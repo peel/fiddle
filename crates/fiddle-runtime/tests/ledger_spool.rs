@@ -28,6 +28,8 @@ const REFUSED_INDEX: usize = 3;
 struct State {
     forced: Option<(u16, String)>,
     delay: Duration,
+    subject: String,
+    whoamis: usize,
     stored: BTreeMap<String, Value>,
     posts: Vec<Vec<u8>>,
 }
@@ -44,6 +46,8 @@ impl Ledger {
         let state = Arc::new(Mutex::new(State {
             forced: None,
             delay: Duration::ZERO,
+            subject: FACTORY.to_string(),
+            whoamis: 0,
             stored: BTreeMap::new(),
             posts: Vec::new(),
         }));
@@ -81,6 +85,14 @@ impl Ledger {
 
     fn delay(&self, delay: Duration) {
         self.state.lock().unwrap().delay = delay;
+    }
+
+    fn answer_subject(&self, subject: &str) {
+        self.state.lock().unwrap().subject = subject.to_string();
+    }
+
+    fn whoamis(&self) -> usize {
+        self.state.lock().unwrap().whoamis
     }
 
     fn release(&self) {
@@ -171,10 +183,13 @@ fn answer(
         return (401, json!({"error": "unknown token"}).to_string());
     }
     match (method, path) {
-        ("GET", "/v1/whoami") => (
-            200,
-            json!({"kind": "factory", "subject": FACTORY}).to_string(),
-        ),
+        ("GET", "/v1/whoami") => {
+            state.whoamis += 1;
+            (
+                200,
+                json!({"kind": "factory", "subject": state.subject}).to_string(),
+            )
+        }
         ("POST", "/v1/records") => {
             state.posts.push(body.to_vec());
             if let Some(forced) = state.forced.clone() {
@@ -763,6 +778,51 @@ fn a_credential_refusal_stops_the_flush_and_keeps_every_line() {
             assert_eq!(refusals[0].line, 1);
             assert!(
                 matches!(refusals[0].error, LedgerClientError::Unauthorized(_)),
+                "{:?}",
+                refusals[0].error
+            );
+        }
+        other => panic!("not a credential refusal: {other:?}"),
+    }
+}
+
+#[test]
+fn a_whoami_subject_outside_the_contract_stops_the_flush_and_keeps_every_line() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let spool = Spool::new(dir.path().join("reference.ndjson"));
+    let offline = LedgerClient::new(&unreachable_url(), TOKEN, PATIENT).expect("the client builds");
+    for index in 0..4 {
+        let outcome = block_on(spool.write(&offline, &batch_for(2, index)));
+        assert!(
+            matches!(outcome, Ok(Delivery::Spooled { .. })),
+            "{outcome:?}"
+        );
+    }
+    let before = read_spool(spool.path());
+    let misnamed = Ledger::start();
+    misnamed.answer_subject("Not A Name");
+
+    let refused = block_on(spool.flush(&misnamed.client()))
+        .expect_err("a subject outside the contract is loud");
+    assert_eq!(
+        misnamed.whoamis(),
+        1,
+        "the flush stops at the refused subject"
+    );
+    assert!(
+        misnamed.posts().is_empty(),
+        "no batch is posted after the refusal"
+    );
+    assert_eq!(read_spool(spool.path()), before, "every line stays");
+    match refused {
+        SpoolError::Refused {
+            flushed, refusals, ..
+        } => {
+            assert_eq!((flushed.batches, flushed.remaining), (0, 4));
+            assert_eq!(refusals.len(), 1);
+            assert_eq!(refusals[0].line, 1);
+            assert!(
+                matches!(refusals[0].error, LedgerClientError::FactorySubject(_)),
                 "{:?}",
                 refusals[0].error
             );

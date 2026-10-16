@@ -99,6 +99,7 @@ fn credential(refusal: &Refusal) -> bool {
             | LedgerClientError::Forbidden(_)
             | LedgerClientError::PersonToken { .. }
             | LedgerClientError::UnknownTokenKind { .. }
+            | LedgerClientError::FactorySubject(_)
     )
 }
 
