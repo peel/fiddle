@@ -1,8 +1,8 @@
 use fiddle_core::AttemptId;
 use fiddle_runtime::journal::{model_calls, FileJournal, ModelCall};
 use fiddle_runtime::ledger::{
-    project, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Declaration,
-    DeclarationError, DeclaredCheck, DeclaredOutcome, ExportDiagnostic, Harness, Name,
+    project, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Coverage,
+    Declaration, DeclarationError, DeclaredCheck, DeclaredOutcome, ExportDiagnostic, Harness, Name,
     OutcomeClass, Projection, ProjectionError, Ref, Subject, Timestamp, Trigger, Verdict,
     WriteBatch,
 };
@@ -513,10 +513,16 @@ fn missing_usage_stays_explicit_and_refuses_a_ledger_total() {
     assert_eq!(
         projection.batch().unwrap_err(),
         [ExportDiagnostic::UsageUnreported {
+            run_id: projection.run_id().as_str().to_string(),
             model: CHILD_MODEL.to_string(),
             unreported: 1,
             calls: 2,
         }]
+    );
+    let message = projection.batch().unwrap_err()[0].to_string();
+    assert!(
+        message.contains(projection.run_id().as_str()) && message.contains(CHILD_MODEL),
+        "the diagnostic names the run and the model: {message}"
     );
 
     let complete = journalled_calls(
@@ -677,4 +683,63 @@ impl Validator {
 
 fn ledger_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ledger")
+}
+
+fn priced_calls(root: &Path, attempt: &AttemptId, prices: [Option<f64>; 2]) -> Vec<ModelCall> {
+    let journal = FileJournal::new(root, SLUG, attempt, REQUEST);
+    for (turn, priced) in prices.into_iter().enumerate() {
+        let turn = turn as u64 + 1;
+        let usage = Usage {
+            input_tokens: 1000 * turn,
+            output_tokens: 100 * turn,
+            total_tokens: 1100 * turn,
+            ..Usage::new()
+        };
+        journal
+            .record_model_call(&ModelCall::observed("parent", PARENT_MODEL, &usage, priced))
+            .unwrap();
+    }
+    model_calls(root, SLUG, attempt).unwrap()
+}
+
+#[test]
+fn a_partly_priced_model_reports_no_cost_to_the_ledger_and_says_so_in_the_report() {
+    let scratch = tempfile::tempdir().unwrap();
+    let measure = |attempt: &str, prices: [Option<f64>; 2]| {
+        let calls = priced_calls(scratch.path(), &AttemptId(attempt.to_string()), prices);
+        assert!(calls.iter().all(|call| call.tokens.is_some()));
+        let projection = project(
+            &declaration(true),
+            &activation_with("nonempty-no-change", calls),
+        )
+        .unwrap();
+        let body = emitted(&projection, attempt);
+        let line = of_type(body["records"].as_array().unwrap(), "run.finished")
+            .next()
+            .unwrap()["usage"][0]
+            .clone();
+        let report = serde_json::to_value(&projection).unwrap();
+        (line, report)
+    };
+
+    let (line, report) = measure("01JPARTLY", [Some(PRICED_USD), None]);
+    assert_eq!(line["model"], json!(PARENT_MODEL));
+    assert_eq!(line["calls"], json!(2));
+    assert_eq!(line["reported_cost"], Value::Null, "{line}");
+    assert_eq!(report["usage"][0]["reported_cost"], json!("partial"));
+    assert_eq!(report["usage"][0]["unpriced_calls"], json!(1));
+    assert_eq!(report["estimated_cost"]["usd"], json!(0.1));
+    assert_eq!(
+        report["usage"][0]["reported_cost"],
+        serde_json::to_value(Coverage::Partial).unwrap()
+    );
+
+    let (line, report) = measure("01JPRICED", [Some(PRICED_USD), Some(PRICED_USD)]);
+    assert_eq!(line["reported_cost"], json!(2.0 * PRICED_USD), "{line}");
+    assert_eq!(report["usage"][0]["reported_cost"], json!("complete"));
+
+    let (line, report) = measure("01JUNPRICED", [None, None]);
+    assert_eq!(line["reported_cost"], Value::Null, "{line}");
+    assert_eq!(report["usage"][0]["reported_cost"], json!("absent"));
+    assert_eq!(report["estimated_cost"]["usd"], json!(0.1));
 }

@@ -305,8 +305,9 @@ pub enum ExportDiagnostic {
     #[error("the factory declaration maps no queue and rule for check {check:?}")]
     UnmappedCheck { check: String },
 
-    #[error("{unreported} of {calls} calls to {model} reported no usage, so the ledger cannot hold its cost")]
+    #[error("run {run_id}: {unreported} of {calls} calls to {model} reported no usage, so the ledger cannot hold its cost")]
     UsageUnreported {
+        run_id: String,
         model: String,
         unreported: u64,
         calls: u64,
@@ -336,6 +337,16 @@ pub struct ModelUsage {
     pub cache_write_tokens: u64,
     pub reported_usd: Option<f64>,
     pub unpriced_calls: u64,
+    pub reported_cost: Coverage,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Coverage {
+    Complete,
+    Partial,
+    #[default]
+    Absent,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -479,6 +490,7 @@ pub fn project(
     for line in &usage {
         if line.unreported_calls > 0 {
             diagnostics.push(ExportDiagnostic::UsageUnreported {
+                run_id: run.as_str().to_string(),
                 model: line.model.clone(),
                 unreported: line.unreported_calls,
                 calls: line.calls,
@@ -722,7 +734,17 @@ fn fold(calls: &[ModelCall]) -> Result<Vec<ModelUsage>, ProjectionError> {
             None => add(&mut line.unpriced_calls, 1, "unpriced_calls")?,
         }
     }
-    Ok(lines.into_values().collect())
+    Ok(lines
+        .into_values()
+        .map(|mut line| {
+            line.reported_cost = match (line.reported_usd, line.unpriced_calls) {
+                (None, _) => Coverage::Absent,
+                (Some(_), 0) => Coverage::Complete,
+                (Some(_), _) => Coverage::Partial,
+            };
+            line
+        })
+        .collect())
 }
 
 fn stable_uuid(fields: &[&str]) -> RecordId {

@@ -8,10 +8,10 @@ pub use client::{
     MAX_RESPONSE_BYTES,
 };
 pub use project::{
-    project, run_id, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Declaration,
-    DeclarationError, DeclaredCheck, DeclaredOutcome, Export, ExportDiagnostic, ModelUsage,
-    OutcomeClass, ProjectedCheck, ProjectedOutcome, Projection, ProjectionError, Resumed, Subject,
-    Verdict, NOTHING_TO_DO, PROJECTION_SCHEMA, RUN_REF_SYSTEM,
+    project, run_id, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Coverage,
+    Declaration, DeclarationError, DeclaredCheck, DeclaredOutcome, Export, ExportDiagnostic,
+    ModelUsage, OutcomeClass, ProjectedCheck, ProjectedOutcome, Projection, ProjectionError,
+    Resumed, Subject, Verdict, NOTHING_TO_DO, PROJECTION_SCHEMA, RUN_REF_SYSTEM,
 };
 pub use record::{
     EventPayload, Harness, LedgerRecordError, Name, Notes, RecordId, Ref, RefList, Refs,
