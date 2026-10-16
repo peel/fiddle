@@ -92,6 +92,16 @@ pub enum SpoolError {
     },
 }
 
+fn credential(refusal: &Refusal) -> bool {
+    matches!(
+        refusal.error,
+        LedgerClientError::Unauthorized(_)
+            | LedgerClientError::Forbidden(_)
+            | LedgerClientError::PersonToken { .. }
+            | LedgerClientError::UnknownTokenKind { .. }
+    )
+}
+
 fn listed(refusals: &[Refusal]) -> String {
     refusals
         .iter()
@@ -184,7 +194,7 @@ impl Spool {
         let mut refusals = Vec::new();
         let mut kept: Vec<&[u8]> = Vec::new();
         for line in lines {
-            if flushed.stopped.is_some() {
+            if flushed.stopped.is_some() || refusals.iter().any(credential) {
                 kept.push(line.bytes);
                 flushed.remaining += 1;
                 continue;

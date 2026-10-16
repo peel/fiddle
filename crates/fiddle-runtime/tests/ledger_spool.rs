@@ -1,4 +1,6 @@
-use fiddle_runtime::ledger::{Delivery, LedgerClient, Name, Spool, SpoolError, WriteBatch};
+use fiddle_runtime::ledger::{
+    Delivery, LedgerClient, LedgerClientError, Name, Spool, SpoolError, WriteBatch,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -728,4 +730,43 @@ fn an_append_during_a_flush_waits_and_survives_the_rewrite() {
         String::from_utf8_lossy(&[encoded(6, 1).as_slice(), b"\n"].concat()),
         "the append waited for the flush lock, so the rewrite kept it"
     );
+}
+
+#[test]
+fn a_credential_refusal_stops_the_flush_and_keeps_every_line() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let spool = Spool::new(dir.path().join("reference.ndjson"));
+    let offline = LedgerClient::new(&unreachable_url(), TOKEN, PATIENT).expect("the client builds");
+    for index in 0..4 {
+        let outcome = block_on(spool.write(&offline, &batch_for(3, index)));
+        assert!(
+            matches!(outcome, Ok(Delivery::Spooled { .. })),
+            "{outcome:?}"
+        );
+    }
+    let before = read_spool(spool.path());
+    let revoked = Ledger::failing(401);
+
+    let refused = block_on(spool.flush(&revoked.client())).expect_err("a refused token is loud");
+    assert_eq!(
+        revoked.posts().len(),
+        1,
+        "the flush stops at the refused token"
+    );
+    assert_eq!(read_spool(spool.path()), before, "every line stays");
+    match refused {
+        SpoolError::Refused {
+            flushed, refusals, ..
+        } => {
+            assert_eq!((flushed.batches, flushed.remaining), (0, 4));
+            assert_eq!(refusals.len(), 1);
+            assert_eq!(refusals[0].line, 1);
+            assert!(
+                matches!(refusals[0].error, LedgerClientError::Unauthorized(_)),
+                "{:?}",
+                refusals[0].error
+            );
+        }
+        other => panic!("not a credential refusal: {other:?}"),
+    }
 }

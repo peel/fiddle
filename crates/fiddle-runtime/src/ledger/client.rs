@@ -218,7 +218,6 @@ impl LedgerClient {
     }
 
     pub async fn append(&self, batch: &WriteBatch) -> Result<Appended, LedgerClientError> {
-        self.whoami().await?;
         let body = batch.encode()?;
         self.append_encoded(body, batch.records().len()).await
     }
