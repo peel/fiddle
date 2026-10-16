@@ -1,6 +1,7 @@
 pub mod assessment;
 pub mod decision;
 pub mod effect;
+pub mod factory_identity;
 pub mod finding;
 pub mod identity;
 pub mod observation;
@@ -23,6 +24,11 @@ pub use effect::{
     ENSURE_PULL_REQUEST_BODY, ENSURE_PULL_REQUEST_READY, JIRA_COMMENT_ADDED, JIRA_ISSUE_FILED,
     JIRA_ISSUE_TRANSITIONED, JIRA_PULL_REQUEST_LINKED, PUBLISH_DECISION_REQUEST,
     PULL_REQUEST_ANSWERED,
+};
+pub use factory_identity::{
+    DefinitionContract, DefinitionDigest, Digest, Direction, FactBinding, GenerationId,
+    IdentityError, NodeId, NodeKey, ProducerDigest, ProducerProfile, RequestKey, WorkKey,
+    IDENTITY_VERSION,
 };
 pub use finding::{
     selected, AdvisoryId, AdvisoryIdError, PackageType, ProjectedFinding, Severities,
