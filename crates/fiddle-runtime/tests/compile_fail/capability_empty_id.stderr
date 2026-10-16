@@ -1,0 +1,5 @@
+error: `Echo`: `id` is empty; a capability states a stable id
+  --> tests/compile_fail/capability_empty_id.rs:15:19
+   |
+15 | #[capability(id = "", version = 1, input = EchoInput, output = EchoOutput)]
+   |                   ^^

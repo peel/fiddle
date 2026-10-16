@@ -1,4 +1,4 @@
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
@@ -12,6 +12,7 @@ enum Value {
     Version(LitInt),
     Input(Type),
     Output(Type),
+    Absent,
     Unknown,
 }
 
@@ -23,6 +24,18 @@ struct Arg {
 impl Parse for Arg {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let key: Ident = input.parse()?;
+        let known = matches!(
+            key.to_string().as_str(),
+            "id" | "version" | "input" | "output"
+        );
+        if !input.peek(Token![=]) {
+            skip_value(input)?;
+            let value = match known {
+                true => Value::Absent,
+                false => Value::Unknown,
+            };
+            return Ok(Arg { key, value });
+        }
         input.parse::<Token![=]>()?;
         let value = match key.to_string().as_str() {
             "id" => Value::Id(input.parse()?),
@@ -30,14 +43,30 @@ impl Parse for Arg {
             "input" => Value::Input(input.parse()?),
             "output" => Value::Output(input.parse()?),
             _ => {
-                while !input.is_empty() && !input.peek(Token![,]) {
-                    input.parse::<proc_macro2::TokenTree>()?;
-                }
+                skip_value(input)?;
                 Value::Unknown
             }
         };
+        if !input.is_empty() && !input.peek(Token![,]) {
+            return Err(syn::Error::new(
+                input.span(),
+                format!("`{key}` takes one value; put `,` before the next key"),
+            ));
+        }
         Ok(Arg { key, value })
     }
+}
+
+fn skip_value(input: ParseStream) -> syn::Result<()> {
+    let mut depth = 0usize;
+    while !input.is_empty() && (depth > 0 || !input.peek(Token![,])) {
+        match input.parse::<TokenTree>()? {
+            TokenTree::Punct(punct) if punct.as_char() == '<' => depth += 1,
+            TokenTree::Punct(punct) if punct.as_char() == '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 struct Declaration {
@@ -134,6 +163,15 @@ fn declaration(capability: &Ident, attrs: &[Attribute]) -> syn::Result<Declarati
             Value::Version(value) => once(capability, &key, &mut version, value)?,
             Value::Input(value) => once(capability, &key, &mut input, value)?,
             Value::Output(value) => once(capability, &key, &mut output, value)?,
+            Value::Absent => {
+                return Err(syn::Error::new_spanned(
+                    &key,
+                    format!(
+                        "`{capability}`: `#[capability(...)]` states `{key}` without a value; \
+                         write `{key} = ...`"
+                    ),
+                ))
+            }
             Value::Unknown => {
                 return Err(syn::Error::new_spanned(
                     &key,

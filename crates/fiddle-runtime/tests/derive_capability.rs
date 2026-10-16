@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::panic;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -10,14 +9,6 @@ use fiddle_runtime::factory::registry::{
     ResourceClaim,
 };
 use serde_json::{json, Value};
-
-const MALFORMED_DECLARATIONS: [&str; 5] = [
-    "tests/compile_fail/capability_missing_input.rs",
-    "tests/compile_fail/capability_unknown_key.rs",
-    "tests/compile_fail/capability_duplicate_metadata.rs",
-    "tests/compile_fail/capability_bad_compose.rs",
-    "tests/compile_fail/capability_without_compose.rs",
-];
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 struct EchoInput {
@@ -260,17 +251,7 @@ fn behaves_alike(left: &Behaviour, right: &Behaviour) -> bool {
     left.nodes == right.nodes && left.output == right.output && left.executed == right.executed
 }
 
-fn malformed_declarations_fail_to_compile() -> bool {
-    panic::catch_unwind(|| {
-        let cases = trybuild::TestCases::new();
-        for declaration in MALFORMED_DECLARATIONS {
-            cases.compile_fail(declaration);
-        }
-    })
-    .is_ok()
-}
-
-fn measure_wiring(input: &Value) -> Value {
+fn exercise(input: Value) -> Value {
     let id = input["id"].as_str().unwrap();
     let version = input["version"].as_u64().unwrap();
     let boundary = json!({"text": "hi", "times": 3});
@@ -340,25 +321,17 @@ fn measure_wiring(input: &Value) -> Value {
     })
 }
 
-fn exercise(input: Value) -> Value {
-    let mut measured = measure_wiring(&input);
-    measured["malformed_declaration_compile_fails"] =
-        json!(malformed_declarations_fail_to_compile());
-    measured
-}
-
 #[test]
 fn generate_capability_descriptors_and_wiring_with_a_derive() {
     let measured = exercise(json!({"id":"fixture.echo","version":1}));
     assert_eq!(measured["generated_equals_handwritten"], json!(true));
     assert_eq!(measured["schemas_match_types"], json!(true));
-    assert_eq!(measured["malformed_declaration_compile_fails"], json!(true));
     assert_eq!(measured["hidden_io"], json!(false));
 }
 
 #[test]
 fn generated_wiring_composes_through_the_declared_function_and_its_types() {
-    let measured = measure_wiring(&json!({"id":"fixture.echo","version":1}));
+    let measured = exercise(json!({"id":"fixture.echo","version":1}));
     assert_eq!(measured["steps_ran_on_run"], json!(true), "{measured:#}");
     assert_eq!(measured["impostor_refused"], json!(true));
     assert_eq!(measured["boundary_input_refused"], json!(true));

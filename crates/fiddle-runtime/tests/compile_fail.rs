@@ -43,4 +43,12 @@ fn a_malformed_capability_declaration_does_not_compile() {
     cases.compile_fail("tests/compile_fail/capability_duplicate_metadata.rs");
     cases.compile_fail("tests/compile_fail/capability_bad_compose.rs");
     cases.compile_fail("tests/compile_fail/capability_without_compose.rs");
+    cases.compile_fail("tests/compile_fail/capability_without_attribute.rs");
+    cases.compile_fail("tests/compile_fail/capability_attribute_twice.rs");
+    cases.compile_fail("tests/compile_fail/capability_empty_id.rs");
+    cases.compile_fail("tests/compile_fail/capability_version_out_of_range.rs");
+    cases.compile_fail("tests/compile_fail/capability_bare_unknown_key.rs");
+    cases.compile_fail("tests/compile_fail/capability_unknown_key_with_a_generic_value.rs");
+    cases.compile_fail("tests/compile_fail/capability_bare_known_key.rs");
+    cases.compile_fail("tests/compile_fail/capability_input_with_two_types.rs");
 }
