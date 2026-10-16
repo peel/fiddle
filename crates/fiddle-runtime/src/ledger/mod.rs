@@ -1,5 +1,10 @@
+mod client;
 mod record;
 
+pub use client::{
+    Appended, FactoryIdentity, LedgerClient, LedgerClientError, Rejection, MAX_DIAGNOSTIC_BYTES,
+    MAX_RESPONSE_BYTES,
+};
 pub use record::{
     EventPayload, Harness, LedgerRecordError, Name, Notes, RecordId, Ref, RefList, Refs,
     ReportedCost, RunEvent, RunFinished, RunStarted, StateChange, StateChanged, Timestamp, Trigger,
