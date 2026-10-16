@@ -1,13 +1,14 @@
+use std::any::Any;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use fiddle_runtime::core::{CapabilityId, DefinitionDigest};
+use fiddle_runtime::core::{CapabilityId, DefinitionDigest, EffectName, HumanDecisionRequirement};
 use fiddle_runtime::factory::plan::{
-    branch, fan_out, repeat, step, Flow, Plan, PlanError, PureStep, StepFailure,
+    branch, fan_out, repeat, step, Flow, Plan, PlanError, PureStep, StepFailure, MAX_PLAN_NODES,
 };
 use fiddle_runtime::factory::registry::{
-    CapabilityDefinition, CapabilityDescriptor, ContractRequirements,
+    CapabilityDefinition, CapabilityDescriptor, ContractRequirements, EffectAuthority,
 };
 use serde_json::{json, Value};
 
@@ -146,11 +147,11 @@ impl Pipeline {
                 }),
             )?,
         )?;
-        Ok(measure
-            .sequence(grow)
-            .sequence(split)
-            .sequence(squares)
-            .sequence(route))
+        measure
+            .sequence(grow)?
+            .sequence(split)?
+            .sequence(squares)?
+            .sequence(route)
     }
 }
 
@@ -351,4 +352,183 @@ fn the_expanded_plan_names_every_bounded_node_and_runs_only_the_taken_ones() {
             "route/then/even"
         ])
     );
+}
+
+fn rewired(_capability: &dyn Any, _input: Value) -> Result<Plan<Value>, PlanError> {
+    Err(PlanError::BoundaryInput("a second entry point".to_string()))
+}
+
+#[test]
+fn descriptors_with_equal_canonical_data_are_equal_whatever_their_entry_point() {
+    let generated = Pipeline::descriptor();
+    let handwritten = CapabilityDescriptor {
+        compose: rewired,
+        ..generated.clone()
+    };
+    assert_eq!(generated, handwritten);
+
+    let revised = CapabilityDescriptor {
+        revision: 2,
+        ..generated.clone()
+    };
+    assert_ne!(generated, revised);
+    let reworded = CapabilityDescriptor {
+        requirements: pure("another acceptance"),
+        ..generated.clone()
+    };
+    assert_ne!(generated, reworded);
+    let renamed = CapabilityDescriptor {
+        id: CapabilityId("fixture.other"),
+        ..generated.clone()
+    };
+    assert_ne!(generated, renamed);
+}
+
+struct Authorised(Vec<EffectAuthority>);
+
+impl PureStep for Authorised {
+    type Input = u64;
+    type Output = u64;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            authority: self.0.clone(),
+            ..pure("the effect is authorised")
+        }
+    }
+
+    fn run(&self, input: u64) -> Result<u64, StepFailure> {
+        Ok(input)
+    }
+}
+
+fn authority(effect: &str, minimum: HumanDecisionRequirement) -> EffectAuthority {
+    EffectAuthority {
+        effect: EffectName::parse(effect).unwrap(),
+        minimum,
+    }
+}
+
+#[test]
+fn an_effect_that_names_its_minimum_authority_twice_is_refused() {
+    let conflicting = step(
+        "act",
+        Authorised(vec![
+            authority("fixture.publish", HumanDecisionRequirement::Automatic),
+            authority("fixture.publish", HumanDecisionRequirement::Human),
+        ]),
+    );
+    assert_eq!(
+        conflicting.err(),
+        Some(PlanError::DuplicateAuthority("fixture.publish".to_string()))
+    );
+    let repeated = step(
+        "act",
+        Authorised(vec![
+            authority("fixture.publish", HumanDecisionRequirement::Human),
+            authority("fixture.publish", HumanDecisionRequirement::Human),
+        ]),
+    );
+    assert_eq!(
+        repeated.err(),
+        Some(PlanError::DuplicateAuthority("fixture.publish".to_string()))
+    );
+    let distinct = step(
+        "act",
+        Authorised(vec![
+            authority("fixture.publish", HumanDecisionRequirement::Human),
+            authority("fixture.comment", HumanDecisionRequirement::Automatic),
+        ]),
+    );
+    assert!(distinct.is_ok());
+}
+
+struct Impostor;
+
+#[test]
+fn wiring_given_an_instance_of_another_type_is_refused_before_it_composes() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pipeline = Pipeline {
+        calls: Arc::clone(&calls),
+    };
+    let descriptor = Pipeline::descriptor();
+    let input = json!({"text": "hello", "repeat_bound": 2, "fan_out_bound": 3});
+
+    let mismatched = (descriptor.compose)(&Impostor, input.clone());
+    match mismatched {
+        Err(PlanError::WiringMismatch(name)) => assert!(name.ends_with("Pipeline"), "{name}"),
+        Err(other) => panic!("expected a wiring mismatch, got {other}"),
+        Ok(_) => panic!("an impostor instance composed a plan"),
+    }
+    let wired = (descriptor.compose)(&pipeline, input).unwrap();
+    assert_eq!(wired.nodes().len(), 10);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+fn lanes_of_repeats(
+    calls: &Arc<AtomicUsize>,
+    iterations: u32,
+    lanes: u32,
+) -> Result<Flow<Vec<u64>, u64>, PlanError> {
+    let lane = repeat(
+        "grow",
+        iterations,
+        step("double", Double::new(calls, "the value doubles", |v| v * 2))?,
+        grown,
+    )?;
+    fan_out("lanes", lanes, lane)?.join(
+        "sum",
+        Sum::new(calls, "the lanes are summed", |v| v.iter().sum()),
+    )
+}
+
+#[test]
+fn nested_bounds_that_multiply_past_the_plan_limit_are_refused_while_the_plan_is_built() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    assert_eq!(MAX_PLAN_NODES, 4096);
+
+    let at_limit = lanes_of_repeats(&calls, 5, 819).unwrap();
+    assert_eq!(at_limit.nodes().len(), 4096);
+    assert_eq!(
+        lanes_of_repeats(&calls, 5, 820).err(),
+        Some(PlanError::PlanTooLarge {
+            limit: 4096,
+            reached: 5 * 820 + 1,
+        })
+    );
+    assert_eq!(
+        lanes_of_repeats(&calls, 1024, 1024).err(),
+        Some(PlanError::PlanTooLarge {
+            limit: 4096,
+            reached: 1024 * 1024 + 1,
+        })
+    );
+    let past_limit = at_limit.then(
+        "label",
+        Label::new(&calls, "the sum is labelled", |value| Verdict {
+            parity: "any".to_string(),
+            value,
+        }),
+    );
+    assert_eq!(
+        past_limit.err(),
+        Some(PlanError::PlanTooLarge {
+            limit: 4096,
+            reached: 4097,
+        })
+    );
+    let arms = branch(
+        "route",
+        |items| items.is_empty(),
+        lanes_of_repeats(&calls, 5, 409).unwrap(),
+        lanes_of_repeats(&calls, 5, 410).unwrap(),
+    );
+    assert_eq!(
+        arms.err(),
+        Some(PlanError::PlanTooLarge {
+            limit: 4096,
+            reached: 2046 + 2051,
+        })
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

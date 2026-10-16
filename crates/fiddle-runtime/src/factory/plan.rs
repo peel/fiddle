@@ -10,6 +10,8 @@ use super::registry::ContractRequirements;
 
 pub const MAX_BOUND: u32 = 1024;
 
+pub const MAX_PLAN_NODES: usize = 4096;
+
 const PURE_STEP: &str = "pure";
 const THEN: &str = "then";
 const ELSE: &str = "else";
@@ -82,6 +84,9 @@ pub enum PlanError {
 
     #[error("the wiring of `{0}` received an instance of another capability type")]
     WiringMismatch(String),
+
+    #[error("the plan would expand to {reached} nodes; the limit is {limit}")]
+    PlanTooLarge { limit: usize, reached: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -184,6 +189,7 @@ pub fn branch<I: Payload, O: Payload>(
     segment_of(segment)?;
     let then_at = joined(segment, THEN);
     let else_at = joined(segment, ELSE);
+    sized(then.nodes.len().saturating_add(otherwise.nodes.len()))?;
     let mut nodes = then.nested(segment, &then_at, Construct::Branch { arm: Arm::Then }, &[])?;
     nodes.extend(otherwise.nested(segment, &else_at, Construct::Branch { arm: Arm::Else }, &[])?);
     let mut exits = then.exits_under(&then_at)?;
@@ -203,6 +209,7 @@ pub fn repeat<T: Payload>(
     until: fn(&T) -> bool,
 ) -> Result<Flow<T, T>, PlanError> {
     let bound = bounded("repeat", segment, bound)?;
+    sized(body.nodes.len().saturating_mul(bound as usize))?;
     let mut nodes = Vec::new();
     let mut exits = Vec::new();
     let mut previous: Vec<NodeId> = Vec::new();
@@ -255,6 +262,12 @@ impl<E: Payload, P: Payload> FanOut<E, P> {
             lane,
         } = self;
         let joiner = self::step(segment, step)?;
+        sized(
+            lane.nodes
+                .len()
+                .saturating_mul(bound as usize)
+                .saturating_add(joiner.nodes.len()),
+        )?;
         let mut nodes = Vec::new();
         let mut lane_exits = Vec::new();
         for index in 0..bound {
@@ -294,7 +307,8 @@ impl<E: Payload, P: Payload> FanOut<E, P> {
 }
 
 impl<I: Payload, O: Payload> Flow<I, O> {
-    pub fn sequence<P: Payload>(self, next: Flow<O, P>) -> Flow<I, P> {
+    pub fn sequence<P: Payload>(self, next: Flow<O, P>) -> Result<Flow<I, P>, PlanError> {
+        sized(self.nodes.len().saturating_add(next.nodes.len()))?;
         let mut nodes = self.nodes;
         nodes.extend(
             next.nodes
@@ -306,11 +320,11 @@ impl<I: Payload, O: Payload> Flow<I, O> {
             let middle = first(trace, prefix, input)?;
             second(trace, prefix, middle)
         });
-        Flow {
+        Ok(Flow {
             nodes,
             exits: next.exits,
             run,
-        }
+        })
     }
 
     pub fn then<S: PureStep<Input = O>>(
@@ -318,7 +332,7 @@ impl<I: Payload, O: Payload> Flow<I, O> {
         segment: &str,
         step: S,
     ) -> Result<Flow<I, S::Output>, PlanError> {
-        Ok(self.sequence(self::step(segment, step)?))
+        self.sequence(self::step(segment, step)?)
     }
 
     pub fn nodes(&self) -> &[NodeDescriptor] {
@@ -406,6 +420,16 @@ fn segment_of(segment: &str) -> Result<NodeId, PlanError> {
         false => {
             NodeId::parse(segment).map_err(|_| PlanError::MalformedSegment(segment.to_string()))
         }
+    }
+}
+
+fn sized(count: usize) -> Result<usize, PlanError> {
+    match count > MAX_PLAN_NODES {
+        true => Err(PlanError::PlanTooLarge {
+            limit: MAX_PLAN_NODES,
+            reached: count,
+        }),
+        false => Ok(count),
     }
 }
 

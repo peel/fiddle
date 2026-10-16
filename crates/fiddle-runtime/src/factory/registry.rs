@@ -90,7 +90,6 @@ impl PartialEq for CapabilityDescriptor {
             && self.input_schema == other.input_schema
             && self.output_schema == other.output_schema
             && self.requirements == other.requirements
-            && std::ptr::fn_addr_eq(self.compose, other.compose)
     }
 }
 
