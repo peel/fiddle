@@ -1,0 +1,30 @@
+{
+  "records": [
+    {
+      "id": "852242a1-35d4-5d58-850f-09a30c089b56",
+      "type": "run.finished",
+      "actor": "drafter",
+      "run_id": "68b5d33b-5dad-5830-9ec6-87d5e4c727a5",
+      "occurred_at": "2026-08-24T10:30:00Z",
+      "outcome": "drafted",
+      "usage": [
+        {
+          "model": "claude-sonnet-5",
+          "input_tokens": 60110,
+          "output_tokens": 9004,
+          "cache_read_tokens": 387732,
+          "cache_write_tokens": 30667,
+          "calls": 22,
+          "web_search_requests": 3,
+          "reported_cost": 0.58
+        },
+        {
+          "model": "claude-haiku-4-5",
+          "input_tokens": 1200,
+          "output_tokens": 300,
+          "calls": 4
+        }
+      ]
+    }
+  ]
+}

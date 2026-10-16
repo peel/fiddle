@@ -1,0 +1,19 @@
+{
+  "records": [
+    {
+      "id": "ec4ca46c-14fe-58fe-bc3b-bfa14f9cf820",
+      "type": "run.finished",
+      "actor": "drafter",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "outcome": "drafted",
+      "usage": [
+        {
+          "model": "claude-sonnet-5",
+          "input_tokens": 100,
+          "cost_usd": 1.25
+        }
+      ]
+    }
+  ]
+}

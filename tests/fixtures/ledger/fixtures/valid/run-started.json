@@ -1,0 +1,17 @@
+{
+  "records": [
+    {
+      "id": "f59e189f-bf35-574b-af79-069558c8775f",
+      "type": "run.started",
+      "actor": "drafter",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "harness": "claude-code",
+      "model": "claude-sonnet-5",
+      "session": "ses_01hzy3v9",
+      "queue": "drafting",
+      "trigger": "event",
+      "environment": "docs-runner"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "records": [
+    {
+      "id": "baced097-fc00-555f-9ad5-34a742bf1992",
+      "type": "state.changed",
+      "kind": "check_failed",
+      "run_id": "b19d8309-b887-5e78-a2f2-e50fd58bc824",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "checks",
+      "notes": "The example output looks stale; flagging for the editor.",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ]
+      }
+    }
+  ]
+}

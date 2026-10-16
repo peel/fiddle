@@ -1,0 +1,13 @@
+{
+  "records": [
+    {
+      "id": "0b7c2f6e-3d9a-5c41-8e2b-7f1d4a9c6e35",
+      "type": "run.started",
+      "actor": "drafter",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "harness": "claude-code",
+      "written_by": "reference"
+    }
+  ]
+}

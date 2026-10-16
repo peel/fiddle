@@ -1,0 +1,19 @@
+{
+  "records": [
+    {
+      "id": "fffc5705-e79e-508b-ac11-bff071c19d46",
+      "type": "state.changed",
+      "kind": "check_failed",
+      "run_id": "b19d8309-b887-5e78-a2f2-e50fd58bc824",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "checks",
+      "rule": "github:example-org/guides:docs/style.md",
+      "notes": "Headings are not sentence case.",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ]
+      }
+    }
+  ]
+}

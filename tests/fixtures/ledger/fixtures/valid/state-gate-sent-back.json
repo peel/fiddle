@@ -1,0 +1,20 @@
+{
+  "records": [
+    {
+      "id": "51cd1247-8329-510c-b557-6e6592e54507",
+      "type": "state.changed",
+      "kind": "gate_sent_back",
+      "via": "human",
+      "actor": "editor",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "guide-approval",
+      "gate": "guide-gate",
+      "notes": "Steps 3 and 4 do not match the approved outline.",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ]
+      }
+    }
+  ]
+}

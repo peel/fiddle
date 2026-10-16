@@ -12,6 +12,7 @@ pub mod github;
 pub mod human;
 pub mod jira;
 pub mod journal;
+pub mod ledger;
 pub mod orchestration;
 pub mod ports;
 pub(crate) mod process;

@@ -1,0 +1,21 @@
+{
+  "records": [
+    {
+      "id": "0f555556-020d-516e-aad3-b122f348deda",
+      "type": "run.finished",
+      "actor": "drafter",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:12:00Z",
+      "outcome": "drafted",
+      "notes": "One guide drafted from the approved outline.",
+      "usage": [
+        {
+          "model": "claude-sonnet-5",
+          "input_tokens": 84210,
+          "output_tokens": 12055,
+          "calls": 31
+        }
+      ]
+    }
+  ]
+}

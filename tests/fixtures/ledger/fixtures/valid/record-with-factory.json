@@ -1,0 +1,23 @@
+{
+  "records": [
+    {
+      "id": "d285cd9c-62c2-5015-a15c-d8a35c428f80",
+      "type": "state.changed",
+      "kind": "gate_approved",
+      "factory": "reference",
+      "via": "human",
+      "actor": "editor",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "outline-approval",
+      "gate": "outline-gate",
+      "refs": {
+        "derived_from": [
+          "linear:DOC-101"
+        ],
+        "produced": [
+          "github:example-org/guides:docs/outlines/doc-101.md"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "records": [
+    {
+      "id": "78c2c1a5-eee7-5bb7-bf4f-3028e88d28b7",
+      "type": "run.finished",
+      "actor": "triage",
+      "run_id": "a66a6e7a-413b-59bd-a627-ec0d1604351a",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "outcome": "nothing-to-do",
+      "notes": "Checked intake; the queue yielded nothing.",
+      "usage": []
+    }
+  ]
+}

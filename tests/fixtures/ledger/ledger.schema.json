@@ -1,0 +1,546 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/snowplow-devops/factory/ledger/schema/ledger.schema.json",
+  "title": "Ledger entry",
+  "description": "One entry in a factory's ledger: one line of ndjson. The ledger is the agents' decision and action log, append-only and queryable: existing entries are never edited, only added to. Every run of every agent is written to it, including a run that checked its queue and found nothing, so an idle agent and a broken one are distinguishable (rule 4). It is read by a person before granting an agent more automation, and by anyone who must show what the factory did. This flat entry is the legacy shape the Go SDK still writes; the typed record contract lives in $defs and replaces it in slice 3.",
+  "type": "object",
+  "properties": {
+    "factory": {
+      "type": "string",
+      "description": "The name of the factory this entry belongs to, as declared in factory.yaml."
+    },
+    "agent": {
+      "type": "string",
+      "description": "The id of the agent whose run wrote this entry, as declared in actors/."
+    },
+    "run": {
+      "type": "string",
+      "description": "The id of the run this entry belongs to. A run is one execution of one actor; its entries share this id."
+    },
+    "session": {
+      "type": "string",
+      "description": "The provenance id of the harness session that executed the run. Provenance, not a resume handle: it traces an action back to the transcript that took it."
+    },
+    "harness": {
+      "type": "string",
+      "description": "What executed the run's agent loop, recorded at run start: claude-code, n8n, a vendor's agent. The manifest declares where an agent should run; the ledger records where it did. Drift between the two is readable evidence, and reconciling it is a person's job at the gates."
+    },
+    "model": {
+      "type": "string",
+      "description": "The model the run executed on, recorded at run start. With the agent's manifest history in git, this scopes the ledger's evidence to the agent as it was, not just the id it ran under: a grant under rule 6 reads runs of this agent, not runs of this name."
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When this entry was written, UTC, RFC 3339."
+    },
+    "queue": {
+      "type": "string",
+      "description": "The id of the queue the run read, as declared in queues/. Every request an actor picks up was read from a declared queue (rule 2)."
+    },
+    "action": {
+      "type": "string",
+      "description": "What the run did, in one word or phrase: start, invoke-skill, finish, send-back, halt."
+    },
+    "outcome": {
+      "type": "string",
+      "description": "What came of the action. A run that checked its queue and found nothing records nothing-found: the empty run is an entry like any other (rule 4). Other examples: routed, drafted, implemented, escalated, sent-back, error."
+    },
+    "notes": {
+      "type": "string",
+      "description": "One line of reasoning: why the outcome is what it is."
+    },
+    "refs": {
+      "type": "object",
+      "description": "What the action touched, so any action can be traced to its artifacts.",
+      "properties": {
+        "ticket": {
+          "type": "string",
+          "description": "The request worked: a ticket id or URL."
+        },
+        "pr": {
+          "type": "string",
+          "description": "The pull request opened or acted on: a number or URL."
+        },
+        "proposal": {
+          "type": "string",
+          "description": "The proposal produced or judged, where it is not a pull request: a document path or URL."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["factory", "agent", "run", "session", "ts", "queue", "action", "outcome"],
+  "additionalProperties": false,
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "description": "An RFC 4122 UUID."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$",
+      "description": "RFC 3339, UTC. The Z suffix is required: a numeric offset is rejected."
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "maxLength": 64,
+      "description": "A declared name: lowercase, digits, hyphens, starting with a letter."
+    },
+    "via": {
+      "type": "string",
+      "pattern": "^(human|webhook:[a-z][a-z0-9-]*)$",
+      "description": "How the ledger learned this when no run wrote it: human, or webhook:<name>. Legal only on state.changed and edge records; edge records are always via: human."
+    },
+    "ref": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*:.+$",
+      "maxLength": 256,
+      "description": "An external identifier in the form system:key, for example jira:PLAT-101 or notion:prd-77. The ledger never mints work-item identity."
+    },
+    "refList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/ref" },
+      "minItems": 1,
+      "maxItems": 64
+    },
+    "refs": {
+      "type": "object",
+      "description": "External refs grouped by role. derived_from and produced make derivation edges (every pair of one derived_from ref and one produced ref); touched never makes an edge, so a shared artifact cannot join two unrelated features.",
+      "properties": {
+        "derived_from": {
+          "$ref": "#/$defs/refList",
+          "description": "The upstream refs this work exists because of."
+        },
+        "produced": {
+          "$ref": "#/$defs/refList",
+          "description": "Artifacts this work created."
+        },
+        "touched": {
+          "$ref": "#/$defs/refList",
+          "description": "Shared artifacts modified in passing."
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [
+        { "required": ["derived_from"] },
+        { "required": ["produced"] },
+        { "required": ["touched"] }
+      ]
+    },
+    "notes": {
+      "type": "string",
+      "maxLength": 4096,
+      "description": "Free text. JSON Schema counts characters; the 4096-byte cap is the server's check."
+    },
+    "usageLine": {
+      "type": "object",
+      "description": "Usage for one model within a run: one line per model, no two lines share a model (the server's check), and the run's total is the sum of its lines. Token counts are the source of truth for cost: dashboards compute dollars from tokens and a price table. reported_cost is the only permitted money field.",
+      "properties": {
+        "model": {
+          "type": "string",
+          "description": "The model this line counts."
+        },
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Includes reasoning and thinking tokens; providers count them as output."
+        },
+        "cache_read_tokens": { "type": "integer", "minimum": 0 },
+        "cache_write_tokens": { "type": "integer", "minimum": 0 },
+        "calls": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many calls this line aggregates."
+        },
+        "web_search_requests": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Server-side web searches this model ran. Providers bill them per request, apart from tokens."
+        },
+        "reported_cost": {
+          "type": "number",
+          "minimum": 0,
+          "description": "USD, an optional cross-check when a harness reports one."
+        }
+      },
+      "required": ["model"],
+      "anyOf": [
+        { "required": ["input_tokens"] },
+        { "required": ["output_tokens"] },
+        { "required": ["cache_read_tokens"] },
+        { "required": ["cache_write_tokens"] }
+      ],
+      "additionalProperties": false
+    },
+    "run.started": {
+      "type": "object",
+      "description": "One activation of a declared actor's implementation begins. A sub-agent is not a run; its usage folds into the parent run's usage lines.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/uuid",
+          "description": "Client-minted identity. A retried batch re-sends the same ids; the server skips a known id with identical content and rejects a known id with different content."
+        },
+        "type": { "const": "run.started" },
+        "factory": {
+          "$ref": "#/$defs/name",
+          "description": "Required with a person token, because person tokens span factories. With a factory token the server derives it and rejects a body that carries it."
+        },
+        "actor": {
+          "$ref": "#/$defs/name",
+          "description": "The declared actor whose run this is, agent or worker. Never a raw external identity."
+        },
+        "run_id": {
+          "$ref": "#/$defs/uuid",
+          "description": "The run this record starts."
+        },
+        "occurred_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "When the fact happened, on the writer's clock."
+        },
+        "harness": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "What executes the actor's loop: claude-code, n8n, a vendor's runner. The manifest declares where an agent should run; the ledger records where it did."
+        },
+        "model": {
+          "type": "string",
+          "description": "The primary model, when known at start."
+        },
+        "session": {
+          "type": "string",
+          "description": "The harness session id, for tracing to a transcript."
+        },
+        "queue": {
+          "$ref": "#/$defs/name",
+          "description": "The queue this run read, as declared in queues/."
+        },
+        "trigger": {
+          "enum": ["schedule", "event", "manual"],
+          "description": "What actually started this run. The declaration names the intended trigger; this records the real one."
+        },
+        "environment": {
+          "type": "string",
+          "description": "The declared environment id the run executed in."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Server-set: the cursor for pagination and sync, and the order for the edge fold. Rejected on write."
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "Server-set: when the ledger accepted the record. Rejected on write."
+        },
+        "written_by": {
+          "type": "string",
+          "description": "Server-set: the subject of the token that wrote the record, a factory name or a person's email. Rejected on write."
+        }
+      },
+      "required": ["id", "type", "actor", "run_id", "occurred_at", "harness"],
+      "additionalProperties": false
+    },
+    "run.finished": {
+      "type": "object",
+      "description": "The same run ends. A run.started with no run.finished is the crash signal.",
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "type": { "const": "run.finished" },
+        "factory": { "$ref": "#/$defs/name" },
+        "actor": {
+          "$ref": "#/$defs/name",
+          "description": "The declared actor whose run this is."
+        },
+        "run_id": { "$ref": "#/$defs/uuid" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "outcome": {
+          "$ref": "#/$defs/name",
+          "description": "The run's outcome. nothing-to-do is reserved for the empty run, because an empty run is evidence. Other values are the factory's own vocabulary."
+        },
+        "notes": { "$ref": "#/$defs/notes" },
+        "usage": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/usageLine" },
+          "maxItems": 32,
+          "description": "Usage lines, one per model. Every v3 writer sends it, empty when no model ran: a worker, an empty queue, a harness that never started. Absent only on a run written before v3, whose cost is unknown. The server will require it once no v2 writer remains."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Server-set. Rejected on write."
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "Server-set. Rejected on write."
+        },
+        "written_by": {
+          "type": "string",
+          "description": "Server-set: the subject of the token that wrote the record, a factory name or a person's email. Rejected on write."
+        }
+      },
+      "required": ["id", "type", "actor", "run_id", "occurred_at", "outcome"],
+      "additionalProperties": false
+    },
+    "state.changed": {
+      "type": "object",
+      "description": "Work moved. The actor that ends an item's stay in a queue records the transition; arrival has no ending actor, so the first actor to read an item records its entry, stamping occurred_at from the artifact's own creation time.",
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "type": { "const": "state.changed" },
+        "factory": { "$ref": "#/$defs/name" },
+        "actor": {
+          "$ref": "#/$defs/name",
+          "description": "Required on every via write and on gate kinds; forbidden when a run wrote the record, because the run's actor is inherited. Never a raw external identity: a webhook relay maps what it observed to the declared actor before it writes."
+        },
+        "run_id": { "$ref": "#/$defs/uuid" },
+        "via": { "$ref": "#/$defs/via" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "kind": {
+          "enum": [
+            "entered_queue",
+            "left_queue",
+            "gate_approved",
+            "gate_sent_back",
+            "check_passed",
+            "check_failed",
+            "checkpoint_reached",
+            "halted",
+            "filed",
+            "shipped"
+          ],
+          "description": "A closed enum, so one query serves every factory. It grows only by schema release."
+        },
+        "queue": {
+          "$ref": "#/$defs/name",
+          "description": "The queue the item entered or left. Required on every kind except shipped."
+        },
+        "gate": {
+          "$ref": "#/$defs/name",
+          "description": "The gate a person decided at. Gate kinds only."
+        },
+        "rule": {
+          "$ref": "#/$defs/ref",
+          "description": "The checked artifact, cited as an ordinary ref: a CI workflow, a checklist line, a decision record. There is no rule registry. Required on check_passed, optional on check_failed: a failure with no rule is the validator's opinion, attached as evidence, and never sends back."
+        },
+        "checkpoint": {
+          "type": "string",
+          "description": "The declared checkpoint the deploy reached. checkpoint_reached only."
+        },
+        "refs": { "$ref": "#/$defs/refs" },
+        "notes": { "$ref": "#/$defs/notes" },
+        "seq": {
+          "type": "integer",
+          "description": "Server-set. Rejected on write."
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "Server-set. Rejected on write."
+        },
+        "written_by": {
+          "type": "string",
+          "description": "Server-set: the subject of the token that wrote the record, a factory name or a person's email. Rejected on write."
+        }
+      },
+      "required": ["id", "type", "kind", "occurred_at", "refs"],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "oneOf": [
+            { "required": ["run_id"], "not": { "required": ["via"] } },
+            { "required": ["via"], "not": { "required": ["run_id"] } }
+          ]
+        },
+        {
+          "if": { "required": ["via"] },
+          "then": { "required": ["actor"] }
+        },
+        {
+          "if": { "required": ["run_id"] },
+          "then": { "not": { "required": ["actor"] } }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "enum": ["gate_approved", "gate_sent_back"] } },
+            "required": ["kind"]
+          },
+          "then": { "required": ["actor", "gate"] },
+          "else": { "not": { "required": ["gate"] } }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "check_passed" } },
+            "required": ["kind"]
+          },
+          "then": { "required": ["rule"] }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "enum": ["check_passed", "check_failed"] } },
+            "required": ["kind"]
+          },
+          "else": { "not": { "required": ["rule"] } }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "checkpoint_reached" } },
+            "required": ["kind"]
+          },
+          "then": { "required": ["checkpoint"] },
+          "else": { "not": { "required": ["checkpoint"] } }
+        },
+        {
+          "if": {
+            "properties": { "kind": { "const": "shipped" } },
+            "required": ["kind"]
+          },
+          "else": { "required": ["queue"] }
+        }
+      ]
+    },
+    "edge.asserted": {
+      "type": "object",
+      "description": "A person asserts a derivation edge the flow missed. The edge is always a derivation edge, so there is no role field.",
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "type": { "const": "edge.asserted" },
+        "factory": { "$ref": "#/$defs/name" },
+        "actor": {
+          "$ref": "#/$defs/name",
+          "description": "The deciding person."
+        },
+        "via": { "const": "human" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "from_ref": { "$ref": "#/$defs/ref" },
+        "to_ref": { "$ref": "#/$defs/ref" },
+        "reason": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "Why the edge holds. JSON Schema counts characters; the byte cap is the server's check."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Server-set. Rejected on write."
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "Server-set. Rejected on write."
+        },
+        "written_by": {
+          "type": "string",
+          "description": "Server-set: the subject of the token that wrote the record, a factory name or a person's email. Rejected on write."
+        }
+      },
+      "required": ["id", "type", "actor", "via", "occurred_at", "from_ref", "to_ref", "reason"],
+      "additionalProperties": false
+    },
+    "edge.retracted": {
+      "type": "object",
+      "description": "A person retracts a derivation edge. Only a person can retract, and the original record stays in the ledger: an edge exists if the latest record for its pair, in seq order, is an assert.",
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "type": { "const": "edge.retracted" },
+        "factory": { "$ref": "#/$defs/name" },
+        "actor": {
+          "$ref": "#/$defs/name",
+          "description": "The deciding person."
+        },
+        "via": { "const": "human" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "from_ref": { "$ref": "#/$defs/ref" },
+        "to_ref": { "$ref": "#/$defs/ref" },
+        "reason": {
+          "type": "string",
+          "maxLength": 4096,
+          "description": "Why the edge is wrong. JSON Schema counts characters; the byte cap is the server's check."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Server-set. Rejected on write."
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "Server-set. Rejected on write."
+        },
+        "written_by": {
+          "type": "string",
+          "description": "Server-set: the subject of the token that wrote the record, a factory name or a person's email. Rejected on write."
+        }
+      },
+      "required": ["id", "type", "actor", "via", "occurred_at", "from_ref", "to_ref", "reason"],
+      "additionalProperties": false
+    },
+    "run.event": {
+      "type": "object",
+      "description": "An agent-owned observation, 0-N per run, for self-learning. Outside the contract: no dashboard, grant, or rule may depend on a payload. Guidance: about ten per run. When a payload field becomes something a consumer needs, promote it to a typed record by schema release.",
+      "properties": {
+        "id": { "$ref": "#/$defs/uuid" },
+        "type": { "const": "run.event" },
+        "factory": { "$ref": "#/$defs/name" },
+        "actor": {
+          "$ref": "#/$defs/name",
+          "description": "The declared actor whose run this is."
+        },
+        "run_id": { "$ref": "#/$defs/uuid" },
+        "occurred_at": { "$ref": "#/$defs/timestamp" },
+        "kind": {
+          "type": "string",
+          "description": "A free string; the factory's own vocabulary."
+        },
+        "payload": {
+          "description": "Any JSON. The 16KB cap is the server's check."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Server-set. Rejected on write."
+        },
+        "recorded_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "Server-set. Rejected on write."
+        },
+        "written_by": {
+          "type": "string",
+          "description": "Server-set: the subject of the token that wrote the record, a factory name or a person's email. Rejected on write."
+        }
+      },
+      "required": ["id", "type", "actor", "run_id", "occurred_at", "kind", "payload"],
+      "additionalProperties": false
+    },
+    "record": {
+      "description": "One ledger record, discriminated on type. The list is closed and grows only by schema release.",
+      "oneOf": [
+        { "$ref": "#/$defs/run.started" },
+        { "$ref": "#/$defs/run.finished" },
+        { "$ref": "#/$defs/state.changed" },
+        { "$ref": "#/$defs/edge.asserted" },
+        { "$ref": "#/$defs/edge.retracted" },
+        { "$ref": "#/$defs/run.event" }
+      ]
+    },
+    "write_record": {
+      "description": "What POST /v1/records accepts: a record without the server-set fields.",
+      "allOf": [{ "$ref": "#/$defs/record" }],
+      "not": {
+        "anyOf": [{ "required": ["seq"] }, { "required": ["recorded_at"] }, { "required": ["written_by"] }]
+      }
+    },
+    "read_record": {
+      "description": "What reads return: a write record plus seq, recorded_at, and written_by, with factory always present. Strict like the write shape: tolerating fields a later additive release introduces is an SDK decoding rule, not a schema rule.",
+      "allOf": [{ "$ref": "#/$defs/record" }],
+      "required": ["seq", "recorded_at", "written_by", "factory"]
+    },
+    "batch": {
+      "type": "object",
+      "description": "The body of POST /v1/records. The server validates the batch against this schema, then inserts it in one transaction: all records land, or none do. An empty batch is a success. The 4MB body cap is the server's check.",
+      "properties": {
+        "records": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/write_record" },
+          "maxItems": 1000
+        }
+      },
+      "required": ["records"]
+    }
+  }
+}

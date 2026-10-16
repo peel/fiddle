@@ -1,0 +1,18 @@
+{
+  "records": [
+    {
+      "id": "e3139874-53c3-5547-8fc3-29b896d930cd",
+      "type": "state.changed",
+      "kind": "halted",
+      "run_id": "f599eb2b-2fde-5c11-af56-ba4bc2f60725",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "publishing",
+      "notes": "Preview build failed twice; auto-halt fired.",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ]
+      }
+    }
+  ]
+}

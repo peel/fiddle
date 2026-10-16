@@ -1,0 +1,17 @@
+{
+  "records": [
+    {
+      "id": "423c58fe-b855-5575-9741-7dd2f1a7dda7",
+      "type": "state.changed",
+      "kind": "checkpoint_reached",
+      "run_id": "f599eb2b-2fde-5c11-af56-ba4bc2f60725",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "publishing",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ]
+      }
+    }
+  ]
+}

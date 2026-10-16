@@ -1,0 +1,18 @@
+{
+  "records": [
+    {
+      "id": "1359fb6e-3402-5b81-bf63-4c8d85c9d54d",
+      "type": "state.changed",
+      "kind": "gate_approved",
+      "via": "human",
+      "actor": "editor",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "guide-approval",
+      "refs": {
+        "derived_from": [
+          "linear:DOC-101"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "records": [
+    {
+      "id": "6d1c237e-6699-5041-9b66-6e163cd8a12d",
+      "type": "run.paused",
+      "actor": "drafter",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:00:00Z"
+    }
+  ]
+}

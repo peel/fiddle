@@ -1,0 +1,17 @@
+{
+  "records": [
+    {
+      "id": "ca50255f-ce8b-5e5d-8187-486c4e06cbe2",
+      "type": "state.changed",
+      "kind": "left_queue",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "drafting",
+      "refs": {
+        "derived_from": [
+          "PLAT-101"
+        ]
+      }
+    }
+  ]
+}

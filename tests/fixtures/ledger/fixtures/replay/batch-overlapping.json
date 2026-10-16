@@ -1,0 +1,36 @@
+{
+  "records": [
+    {
+      "id": "2bafba51-a310-5943-a247-65ff76d0bc42",
+      "type": "run.finished",
+      "actor": "drafter",
+      "run_id": "59647982-6ce2-5cdc-9928-f9a6d1c875aa",
+      "occurred_at": "2026-08-24T12:20:00Z",
+      "outcome": "drafted",
+      "usage": [
+        {
+          "model": "claude-sonnet-5",
+          "input_tokens": 40000,
+          "output_tokens": 6000,
+          "calls": 12
+        }
+      ]
+    },
+    {
+      "id": "26e9e686-4e9f-57c9-8d1b-d743a62ee710",
+      "type": "state.changed",
+      "kind": "entered_queue",
+      "run_id": "59647982-6ce2-5cdc-9928-f9a6d1c875aa",
+      "occurred_at": "2026-08-24T12:20:05Z",
+      "queue": "checks",
+      "refs": {
+        "derived_from": [
+          "linear:DOC-103"
+        ],
+        "produced": [
+          "github:example-org/guides#414"
+        ]
+      }
+    }
+  ]
+}

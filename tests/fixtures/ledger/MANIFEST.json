@@ -1,0 +1,266 @@
+{
+  "repository": "snowplow-devops/factory",
+  "commit": "695f0ecaa6f893f27cb906a521d1f9ad39de6633",
+  "files": [
+    {
+      "path": "fixtures/expected_failures.json",
+      "upstream": "ledger/schema/fixtures/expected_failures.json",
+      "blob": "01e9580ca8fe9c52395bfab506470c9e8c17396d"
+    },
+    {
+      "path": "fixtures/invalid/actor-not-a-slug.json",
+      "upstream": "ledger/schema/fixtures/invalid/actor-not-a-slug.json",
+      "blob": "094ebd98bfda0c8048a5f6dd054ba9ea67d9e459"
+    },
+    {
+      "path": "fixtures/invalid/batch-of-1001.json",
+      "upstream": "ledger/schema/fixtures/invalid/batch-of-1001.json",
+      "blob": "9836f676566f18ad6e4c41756af70ad32f14fc02"
+    },
+    {
+      "path": "fixtures/invalid/both-run-id-and-via.json",
+      "upstream": "ledger/schema/fixtures/invalid/both-run-id-and-via.json",
+      "blob": "c8a83e40d251e74fa4ff4c4081244504363c3337"
+    },
+    {
+      "path": "fixtures/invalid/checkpoint-without-checkpoint.json",
+      "upstream": "ledger/schema/fixtures/invalid/checkpoint-without-checkpoint.json",
+      "blob": "d4f1796f811b7f67668d56cc83dac2e330dc906e"
+    },
+    {
+      "path": "fixtures/invalid/edge-retracted-without-reason.json",
+      "upstream": "ledger/schema/fixtures/invalid/edge-retracted-without-reason.json",
+      "blob": "f7c50d75ef3fa360324eb2193f560573c3cdef0d"
+    },
+    {
+      "path": "fixtures/invalid/edge-with-role-field.json",
+      "upstream": "ledger/schema/fixtures/invalid/edge-with-role-field.json",
+      "blob": "28ff1fc36ee39dd0ff36a5aab24d5e2895a4df7a"
+    },
+    {
+      "path": "fixtures/invalid/gate-approved-without-actor.json",
+      "upstream": "ledger/schema/fixtures/invalid/gate-approved-without-actor.json",
+      "blob": "c027485ac63a79645f17766c6b44c7c52d10d886"
+    },
+    {
+      "path": "fixtures/invalid/gate-approved-without-gate.json",
+      "upstream": "ledger/schema/fixtures/invalid/gate-approved-without-gate.json",
+      "blob": "81952aa1cbe8da4bf08edf1a93a0ce47d02e0b7e"
+    },
+    {
+      "path": "fixtures/invalid/negative-token-count.json",
+      "upstream": "ledger/schema/fixtures/invalid/negative-token-count.json",
+      "blob": "9419711d940f64fcf1e26278133110b523bfcfd4"
+    },
+    {
+      "path": "fixtures/invalid/neither-run-id-nor-via.json",
+      "upstream": "ledger/schema/fixtures/invalid/neither-run-id-nor-via.json",
+      "blob": "ccba18897055841d1eb5829f5f943e229dd60411"
+    },
+    {
+      "path": "fixtures/invalid/non-uuid-id.json",
+      "upstream": "ledger/schema/fixtures/invalid/non-uuid-id.json",
+      "blob": "9d935ef386cd7511c2f01a5ace99b7b530d1bcd6"
+    },
+    {
+      "path": "fixtures/invalid/occurred-at-with-offset.json",
+      "upstream": "ledger/schema/fixtures/invalid/occurred-at-with-offset.json",
+      "blob": "3e5a228ad0fb60416413684f85727301faf4abf1"
+    },
+    {
+      "path": "fixtures/invalid/ref-without-system-prefix.json",
+      "upstream": "ledger/schema/fixtures/invalid/ref-without-system-prefix.json",
+      "blob": "4430cde660d3feb59f95e40db66308a7a8e70381"
+    },
+    {
+      "path": "fixtures/invalid/run-started-without-actor.json",
+      "upstream": "ledger/schema/fixtures/invalid/run-started-without-actor.json",
+      "blob": "c0622689412bc72ca0ebf9ab16108a78a5682bfb"
+    },
+    {
+      "path": "fixtures/invalid/sets-recorded-at.json",
+      "upstream": "ledger/schema/fixtures/invalid/sets-recorded-at.json",
+      "blob": "38ff77c6a62ced253bf245a0469f0e2d0474bec8"
+    },
+    {
+      "path": "fixtures/invalid/sets-seq.json",
+      "upstream": "ledger/schema/fixtures/invalid/sets-seq.json",
+      "blob": "48f1aed7e7d97bf688c23471d3b5f9cdc92a0de7"
+    },
+    {
+      "path": "fixtures/invalid/sets-written-by.json",
+      "upstream": "ledger/schema/fixtures/invalid/sets-written-by.json",
+      "blob": "4435d9014fcbdaa264465710088280651d5d7625"
+    },
+    {
+      "path": "fixtures/invalid/state-changed-no-refs.json",
+      "upstream": "ledger/schema/fixtures/invalid/state-changed-no-refs.json",
+      "blob": "c3bfb5af30a522aac73d930e63bec8400f7946ef"
+    },
+    {
+      "path": "fixtures/invalid/unknown-ref-role.json",
+      "upstream": "ledger/schema/fixtures/invalid/unknown-ref-role.json",
+      "blob": "7974ca5d6282db2c0b55f1db5ae765a38d0fdb3d"
+    },
+    {
+      "path": "fixtures/invalid/unknown-state-kind.json",
+      "upstream": "ledger/schema/fixtures/invalid/unknown-state-kind.json",
+      "blob": "1e69d366c1e2f3b55ee487032d03674224882f77"
+    },
+    {
+      "path": "fixtures/invalid/unknown-type.json",
+      "upstream": "ledger/schema/fixtures/invalid/unknown-type.json",
+      "blob": "b6979220d36e91691d87861a2d2c48558abc8300"
+    },
+    {
+      "path": "fixtures/invalid/usage-money-field.json",
+      "upstream": "ledger/schema/fixtures/invalid/usage-money-field.json",
+      "blob": "564e55d420613b28a8b4613a2d2f53ec6d4ccfbb"
+    },
+    {
+      "path": "fixtures/invalid/webhook-state-change-without-actor.json",
+      "upstream": "ledger/schema/fixtures/invalid/webhook-state-change-without-actor.json",
+      "blob": "5a42adc66d0eb2440ef0b6c0e6c34e3436f6a5c4"
+    },
+    {
+      "path": "fixtures/replay/batch-overlapping.json",
+      "upstream": "ledger/schema/fixtures/replay/batch-overlapping.json",
+      "blob": "7144bd28f29ee9e524ac68ad22bbae76bfc70c79"
+    },
+    {
+      "path": "fixtures/replay/batch-resent.json",
+      "upstream": "ledger/schema/fixtures/replay/batch-resent.json",
+      "blob": "e43cd6c1f615a2e0aa4f343418abcbec7413fca8"
+    },
+    {
+      "path": "fixtures/replay/batch.json",
+      "upstream": "ledger/schema/fixtures/replay/batch.json",
+      "blob": "e43cd6c1f615a2e0aa4f343418abcbec7413fca8"
+    },
+    {
+      "path": "fixtures/valid/batch-finish-with-state-changes.json",
+      "upstream": "ledger/schema/fixtures/valid/batch-finish-with-state-changes.json",
+      "blob": "ac93fdda27e9f585dd22ed49993676b9b60c67e1"
+    },
+    {
+      "path": "fixtures/valid/batch-of-1000.json",
+      "upstream": "ledger/schema/fixtures/valid/batch-of-1000.json",
+      "blob": "e7d73f54a2f125ed045a9dbfb8e6915d8c2e8457"
+    },
+    {
+      "path": "fixtures/valid/edge-asserted.json",
+      "upstream": "ledger/schema/fixtures/valid/edge-asserted.json",
+      "blob": "4b9cf2d90dc4a9a8db8fbf5907d6cd0489eb94c2"
+    },
+    {
+      "path": "fixtures/valid/edge-retracted.json",
+      "upstream": "ledger/schema/fixtures/valid/edge-retracted.json",
+      "blob": "7cb709e954158389d57d49dc0dd0ab317d960423"
+    },
+    {
+      "path": "fixtures/valid/empty-batch.json",
+      "upstream": "ledger/schema/fixtures/valid/empty-batch.json",
+      "blob": "aa38702b8836631ee440235128a8f09ce74897d0"
+    },
+    {
+      "path": "fixtures/valid/record-with-factory.json",
+      "upstream": "ledger/schema/fixtures/valid/record-with-factory.json",
+      "blob": "52c6b6b1d941c462627be3516b58294312130ffb"
+    },
+    {
+      "path": "fixtures/valid/run-event.json",
+      "upstream": "ledger/schema/fixtures/valid/run-event.json",
+      "blob": "64f5f3674ebab058df531533c6e0703721f31f95"
+    },
+    {
+      "path": "fixtures/valid/run-finished-nothing-to-do.json",
+      "upstream": "ledger/schema/fixtures/valid/run-finished-nothing-to-do.json",
+      "blob": "c83772dfc6d43e4401cb5f5fadfd83f752ecb3a7"
+    },
+    {
+      "path": "fixtures/valid/run-finished-one-usage-line.json",
+      "upstream": "ledger/schema/fixtures/valid/run-finished-one-usage-line.json",
+      "blob": "645333833d1f9579e1a6f982c5a9755cc396afbf"
+    },
+    {
+      "path": "fixtures/valid/run-finished-usage-lines.json",
+      "upstream": "ledger/schema/fixtures/valid/run-finished-usage-lines.json",
+      "blob": "5ccde0d9fc54aeceebd904f40966adf73f121d34"
+    },
+    {
+      "path": "fixtures/valid/run-started.json",
+      "upstream": "ledger/schema/fixtures/valid/run-started.json",
+      "blob": "7b8abe30370f64bf4d34a23b39357489dcf82ae3"
+    },
+    {
+      "path": "fixtures/valid/state-check-failed-with-rule.json",
+      "upstream": "ledger/schema/fixtures/valid/state-check-failed-with-rule.json",
+      "blob": "2fa2ebd58fff7e50c38fc37c24091e2078a05d2d"
+    },
+    {
+      "path": "fixtures/valid/state-check-failed-without-rule.json",
+      "upstream": "ledger/schema/fixtures/valid/state-check-failed-without-rule.json",
+      "blob": "fe64bffbefd3367d55145613c930c624b5c83353"
+    },
+    {
+      "path": "fixtures/valid/state-check-passed.json",
+      "upstream": "ledger/schema/fixtures/valid/state-check-passed.json",
+      "blob": "2ad96576d5ce00b55200e34804d794e70db2c164"
+    },
+    {
+      "path": "fixtures/valid/state-checkpoint-reached.json",
+      "upstream": "ledger/schema/fixtures/valid/state-checkpoint-reached.json",
+      "blob": "190aa14c6954271090d2ebca724259c318df58ed"
+    },
+    {
+      "path": "fixtures/valid/state-entered-queue.json",
+      "upstream": "ledger/schema/fixtures/valid/state-entered-queue.json",
+      "blob": "bf9f2d5bdc32352b84b5c739acbf4c2204d452dc"
+    },
+    {
+      "path": "fixtures/valid/state-filed.json",
+      "upstream": "ledger/schema/fixtures/valid/state-filed.json",
+      "blob": "4b2d75750feaf01e0a0fa7e923ca8bc36943bfa3"
+    },
+    {
+      "path": "fixtures/valid/state-gate-approved.json",
+      "upstream": "ledger/schema/fixtures/valid/state-gate-approved.json",
+      "blob": "f24b6f6495be3f8ee29a0e573bf7894e8f7802df"
+    },
+    {
+      "path": "fixtures/valid/state-gate-sent-back.json",
+      "upstream": "ledger/schema/fixtures/valid/state-gate-sent-back.json",
+      "blob": "84d020d2a18567eea8b2aa01d43021caf7bf1e43"
+    },
+    {
+      "path": "fixtures/valid/state-halted.json",
+      "upstream": "ledger/schema/fixtures/valid/state-halted.json",
+      "blob": "28a2137941ae3aaceb11df0b2dd25e7d0940241e"
+    },
+    {
+      "path": "fixtures/valid/state-left-queue.json",
+      "upstream": "ledger/schema/fixtures/valid/state-left-queue.json",
+      "blob": "9c2657b28787210096e5b325d0430e9ab7756892"
+    },
+    {
+      "path": "fixtures/valid/state-shipped.json",
+      "upstream": "ledger/schema/fixtures/valid/state-shipped.json",
+      "blob": "188975764c3a48fad54e63ae65cdaa8c786a59d4"
+    },
+    {
+      "path": "fixtures/valid/state-via-webhook.json",
+      "upstream": "ledger/schema/fixtures/valid/state-via-webhook.json",
+      "blob": "a691e6406acfc97612ad15c2032dcc1e5e9e9e2d"
+    },
+    {
+      "path": "ledger.md",
+      "upstream": "docs/ledger.md",
+      "blob": "50286144377544be2c140602b33f13f3a7373e6d"
+    },
+    {
+      "path": "ledger.schema.json",
+      "upstream": "ledger/schema/ledger.schema.json",
+      "blob": "8978f2ea9eb2f41c118d766c3f04871dd8b9ba38"
+    }
+  ]
+}

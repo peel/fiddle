@@ -1,0 +1,43 @@
+{
+  "records": [
+    {
+      "id": "b658b8b6-fae7-5a5c-a69c-d468f98a28e6",
+      "type": "run.started",
+      "actor": "drafter",
+      "run_id": "59647982-6ce2-5cdc-9928-f9a6d1c875aa",
+      "occurred_at": "2026-08-24T12:00:00Z",
+      "harness": "claude-code",
+      "queue": "drafting",
+      "trigger": "event"
+    },
+    {
+      "id": "11ba7618-b4e1-5a0a-bce8-85c9e69cf86c",
+      "type": "state.changed",
+      "kind": "left_queue",
+      "run_id": "59647982-6ce2-5cdc-9928-f9a6d1c875aa",
+      "occurred_at": "2026-08-24T12:00:10Z",
+      "queue": "drafting",
+      "refs": {
+        "derived_from": [
+          "linear:DOC-103"
+        ]
+      }
+    },
+    {
+      "id": "2bafba51-a310-5943-a247-65ff76d0bc42",
+      "type": "run.finished",
+      "actor": "drafter",
+      "run_id": "59647982-6ce2-5cdc-9928-f9a6d1c875aa",
+      "occurred_at": "2026-08-24T12:20:00Z",
+      "outcome": "drafted",
+      "usage": [
+        {
+          "model": "claude-sonnet-5",
+          "input_tokens": 40000,
+          "output_tokens": 6000,
+          "calls": 12
+        }
+      ]
+    }
+  ]
+}

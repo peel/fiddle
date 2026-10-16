@@ -83,3 +83,4 @@ fiddle-runtime = { path = ".", features = [
   "go-stub",
   "check-stub",
 ] }
+boon = "0.6"

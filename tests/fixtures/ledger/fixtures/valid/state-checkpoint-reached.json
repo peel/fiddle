@@ -1,0 +1,18 @@
+{
+  "records": [
+    {
+      "id": "8fa7dab7-f6d5-5c25-96b1-1cb44a6bd52d",
+      "type": "state.changed",
+      "kind": "checkpoint_reached",
+      "run_id": "f599eb2b-2fde-5c11-af56-ba4bc2f60725",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "publishing",
+      "checkpoint": "canary-25",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ]
+      }
+    }
+  ]
+}

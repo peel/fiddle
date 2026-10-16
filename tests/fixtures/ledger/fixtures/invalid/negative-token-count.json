@@ -1,0 +1,18 @@
+{
+  "records": [
+    {
+      "id": "b5f9ef67-0425-564d-b0c9-c09ba62a2d5c",
+      "type": "run.finished",
+      "actor": "drafter",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "outcome": "drafted",
+      "usage": [
+        {
+          "model": "claude-sonnet-5",
+          "input_tokens": -5
+        }
+      ]
+    }
+  ]
+}

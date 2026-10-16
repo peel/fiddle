@@ -1,0 +1,17 @@
+{
+  "records": [
+    {
+      "id": "b7d78232-19c4-5489-9e28-1413d6f9df51",
+      "type": "state.changed",
+      "kind": "left_queue",
+      "via": "webhook:github-pr-merge",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "publish-approval",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "records": [
+    {
+      "id": "18b9e481-2273-51a9-8798-20fe2483756c",
+      "type": "run.event",
+      "actor": "drafter",
+      "run_id": "4838b93c-ffe0-532e-9e62-5717f2e6b3e5",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "kind": "outline-mismatch",
+      "payload": {
+        "step": 3,
+        "note": "outline says CLI flags, repo uses env vars",
+        "confidence": 0.7
+      }
+    }
+  ]
+}

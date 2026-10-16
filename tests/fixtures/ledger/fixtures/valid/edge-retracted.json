@@ -1,0 +1,14 @@
+{
+  "records": [
+    {
+      "id": "7177e41e-18a9-5d96-8f71-44385517d4cc",
+      "type": "edge.retracted",
+      "via": "human",
+      "actor": "editor",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "from_ref": "linear:DOC-099",
+      "to_ref": "github:example-org/guides#412",
+      "reason": "Wrong ticket: DOC-099 is the sibling request, not this guide's origin."
+    }
+  ]
+}

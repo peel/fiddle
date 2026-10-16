@@ -1,0 +1,21 @@
+{
+  "records": [
+    {
+      "id": "2362daa6-83e6-56b5-a596-f5b412bcb789",
+      "type": "state.changed",
+      "kind": "check_passed",
+      "run_id": "b19d8309-b887-5e78-a2f2-e50fd58bc824",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "checks",
+      "rule": "github:example-org/guides:.github/workflows/style.yml",
+      "refs": {
+        "touched": [
+          "github:example-org/guides#412"
+        ],
+        "derived_from": [
+          "linear:DOC-101"
+        ]
+      }
+    }
+  ]
+}

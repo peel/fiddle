@@ -1,0 +1,13 @@
+{
+  "records": [
+    {
+      "id": "13e02c59-f495-5332-9e58-f8f3385b98f4",
+      "type": "edge.retracted",
+      "via": "human",
+      "actor": "editor",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "from_ref": "linear:DOC-099",
+      "to_ref": "github:example-org/guides#412"
+    }
+  ]
+}

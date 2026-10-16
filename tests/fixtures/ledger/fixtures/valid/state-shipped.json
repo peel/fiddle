@@ -1,0 +1,19 @@
+{
+  "records": [
+    {
+      "id": "699e8d03-90ff-5615-89e7-51261f29fce7",
+      "type": "state.changed",
+      "kind": "shipped",
+      "run_id": "f599eb2b-2fde-5c11-af56-ba4bc2f60725",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "refs": {
+        "derived_from": [
+          "github:example-org/guides#412"
+        ],
+        "produced": [
+          "url:https://guides.example.org/how-to/retry-queues"
+        ]
+      }
+    }
+  ]
+}

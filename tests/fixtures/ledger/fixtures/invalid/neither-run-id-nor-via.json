@@ -1,0 +1,16 @@
+{
+  "records": [
+    {
+      "id": "63c3c402-85c7-5ee1-8904-d1b352b9f8fc",
+      "type": "state.changed",
+      "kind": "left_queue",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "queue": "drafting",
+      "refs": {
+        "derived_from": [
+          "linear:DOC-101"
+        ]
+      }
+    }
+  ]
+}

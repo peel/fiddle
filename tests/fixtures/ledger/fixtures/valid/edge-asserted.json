@@ -1,0 +1,14 @@
+{
+  "records": [
+    {
+      "id": "18f40b40-4d7e-52ad-a90c-85335c72145f",
+      "type": "edge.asserted",
+      "via": "human",
+      "actor": "editor",
+      "occurred_at": "2026-08-24T09:00:00Z",
+      "from_ref": "linear:DOC-101",
+      "to_ref": "github:example-org/guides#412",
+      "reason": "The drafter picked the ticket up by hand; the refs never travelled together."
+    }
+  ]
+}
