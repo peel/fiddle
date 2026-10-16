@@ -1111,15 +1111,23 @@ broken = { outcome = "failed" }
 ```
 
 `actor` is the declared agent id, and it is the only key with no default.
-`endpoint` is a URL, or a table that names the variable holding the URL. A URL
-that names a user name or a password is refused, and the refusal does not repeat
-it. `token` names the variable that holds
+`endpoint` is a URL, or a table that names the variable holding the URL. A
+written URL that names a user name or a password is refused with exit 2, and the
+refusal names the field and not the URL. The same rule applies to
+`agent.base_url`, `jira.site` and `jira.base_url`. `token` names the variable that holds
 a factory token. `queue` is optional and is written on `run.started`. `harness`
 defaults to `fiddle`. `trigger` is `schedule`, `event` or `manual`, and defaults
 to `manual`. `timeout` defaults to `30s`. `policy` is `allow`, `require_human` or
 `deny`, and defaults to `allow`. A `"ledger.records_appended"` row in `[github.policy]` also applies, and the stricter of the two rules wins. An unknown key is refused.
 
-A configuration error in a file that holds a credential key or a URL with a user name or a password shows the file, the line and the column, and no excerpt.
+No configuration error shows an excerpt of the file, in any file. fiddle builds
+each message from the kind of the error and the key path, and never from the
+text of the TOML parser or of serde. A key path segment that names a user name
+or a password, or that is longer than 64 characters, prints as `<key>`. The
+location is `path:line:column` when the error has a span, and `path` otherwise.
+A `[ledger]` table with no spool location, and a spool from
+`FACTORY_LEDGER_SPOOL` inside the workspace, have no span. A variable name in
+`{ env = "..." }` is printed by name when the variable is not set.
 
 The precedence is one rule. A value written in `[ledger]` wins. When the table
 names no `endpoint`, fiddle reads `FACTORY_LEDGER_URL`. When it names no

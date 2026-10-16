@@ -1112,6 +1112,10 @@ fn refused_without_echo(label: &str, table: &str, never: &[&str]) {
             stderr.contains("invalid configuration"),
             "{label}, {command}: the refusal is the configuration's: {stderr}"
         );
+        assert!(
+            !stderr.contains(EXCERPT),
+            "{label}, {command}: no configuration error shows an excerpt: {stderr}"
+        );
         for value in never {
             assert!(
                 !stdout.contains(value) && !stderr.contains(value),
@@ -1278,13 +1282,14 @@ fn a_syntax_error_beside_a_written_token_is_never_echoed() {
 }
 
 fn spool_refusal(label: &str, workspace_root: &str, spool: Option<&str>, env: Option<&str>) {
-    spool_refused_under(label, true, workspace_root, spool, env);
+    spool_refused_under(label, true, workspace_root, spool, env, None);
     spool_refused_under(
         &format!("{label}, relative"),
         false,
         workspace_root,
         spool,
         env,
+        None,
     );
 }
 
@@ -1294,8 +1299,14 @@ fn spool_refused_under(
     workspace_root: &str,
     spool: Option<&str>,
     env: Option<&str>,
+    link: Option<&str>,
 ) {
     let scenario = Scenario::new();
+    if let Some(link) = link {
+        let root = scenario.dir().join(workspace_root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&root, scenario.dir().join(link)).unwrap();
+    }
     let placed = |path: &str| match absolute {
         true => format!("{}/{path}", scenario.dir().display()),
         false => path.to_string(),
@@ -1321,6 +1332,9 @@ fn spool_refused_under(
     let mut run = scenario.run_command(INVOCATION_REF);
     run.arg("--json");
     for command in [&mut check, &mut run] {
+        if link.is_some() {
+            command.current_dir(scenario.dir());
+        }
         for variable in LEDGER_VARIABLES {
             command.env_remove(variable);
         }
@@ -1355,6 +1369,22 @@ fn spool_refused_under(
 fn a_spool_inside_a_workspace_root_that_holds_an_at_is_refused() {
     spool_refusal("root with an @", "w@x", Some("w@x/spool.ndjson"), None);
     spool_refusal("control", "wx", Some("wx/spool.ndjson"), None);
+    spool_refused_under(
+        "a spool with no @ that links into a root with an @",
+        false,
+        "w@x",
+        Some("link/spool.ndjson"),
+        None,
+        Some("link"),
+    );
+    spool_refused_under(
+        "control link",
+        false,
+        "wx",
+        Some("link/spool.ndjson"),
+        None,
+        Some("link"),
+    );
 }
 
 #[test]
@@ -1418,10 +1448,15 @@ fn a_commented_credential_in_a_file_that_holds_credentials_is_never_shown() {
 }
 
 #[test]
-fn a_file_with_no_credential_still_shows_its_excerpt() {
+fn a_file_with_no_credential_shows_no_excerpt_either() {
+    let located = regex::Regex::new(r"fiddle\.toml:13:1: unknown field `ledger\.colour`").unwrap();
     for stderr in excerpt_of("[ledger]\nendpoint = \"https://h\"\nactor = \"a\"\ncolour = 1\n") {
-        assert!(stderr.contains(EXCERPT), "{stderr}");
-        assert!(stderr.contains("colour = 1"), "{stderr}");
+        assert!(!stderr.contains(EXCERPT), "{stderr}");
+        assert!(!stderr.contains("colour = 1"), "{stderr}");
+        assert!(
+            located.is_match(&stderr),
+            "the refusal names the line, the column and the key: {stderr}"
+        );
     }
 }
 
@@ -1432,4 +1467,183 @@ fn a_variable_name_that_is_not_a_name_is_refused_and_never_echoed() {
         format!("[ledger]\nendpoint = \"https://ledger.example\"\ntoken = {{ env = \"u:secret@h\" }}\nactor = \"a\"\n{SPOOLED}"),
         vec!["secret"],
     )]);
+}
+
+#[test]
+fn a_key_that_names_a_user_or_a_password_is_printed_as_a_placeholder() {
+    let long = "k".repeat(65);
+    none_leaked(vec![
+        (
+            "an unknown key that holds userinfo",
+            "[ledger]\nactor = \"a\"\n\"https://u:SECRET02@h\" = 1\n".to_string(),
+            vec!["SECRET02", "u:"],
+        ),
+        (
+            "a duplicate key that holds userinfo",
+            "[ledger]\nactor = \"a\"\n\"u:SECRET03@h\" = 1\n\"u:SECRET03@h\" = 2\n".to_string(),
+            vec!["SECRET03", "u:"],
+        ),
+        (
+            "an unknown key longer than 64 characters",
+            format!("[ledger]\nactor = \"a\"\n{long} = 1\n"),
+            vec![long.as_str()],
+        ),
+    ]);
+    for table in [
+        "[ledger]\nactor = \"a\"\n\"https://u:SECRET02@h\" = 1\n".to_string(),
+        format!("[ledger]\nactor = \"a\"\n{long} = 1\n"),
+    ] {
+        for stderr in excerpt_of(&table) {
+            assert!(
+                stderr.contains("unknown field `ledger.<key>`"),
+                "the key path names the table and masks the key: {stderr}"
+            );
+        }
+    }
+    for stderr in
+        excerpt_of("[ledger]\nactor = \"a\"\n\"u:SECRET03@h\" = 1\n\"u:SECRET03@h\" = 2\n")
+    {
+        assert!(
+            stderr.contains("fiddle.toml:13:1: the TOML defines a key twice"),
+            "the duplicate is located and named by its kind: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn every_url_field_that_names_a_user_or_a_password_is_refused_at_load() {
+    let cases = [
+        (
+            "agent.base_url",
+            "[agent]\nmodel = \"m\"\nbase_url = \"https://u:SECRET30@gw.example\"\napi_key = { env = \"K\" }\n",
+        ),
+        (
+            "jira.site",
+            "[jira]\nsite = \"https://u:SECRET31@x.atlassian.net\"\nproject = \"ISP\"\nuser = { env = \"U\" }\ntoken = { env = \"T\" }\n",
+        ),
+        (
+            "jira.base_url",
+            "[jira]\nsite = \"https://x.atlassian.net\"\nbase_url = \"https://u:SECRET32@127.0.0.1:9\"\nproject = \"ISP\"\nuser = { env = \"U\" }\ntoken = { env = \"T\" }\n",
+        ),
+        (
+            "ledger.endpoint",
+            "[ledger]\nendpoint = \"u:SECRET33@ledger.example\"\ntoken = { env = \"T\" }\nactor = \"a\"\nspool = \"/var/tmp/fiddle-ledger-lane.ndjson\"\n",
+        ),
+    ];
+    none_leaked(
+        cases
+            .iter()
+            .map(|(field, table)| (*field, table.to_string(), vec!["SECRET3", "u:"]))
+            .collect(),
+    );
+    for (field, table) in cases {
+        for stderr in excerpt_of(table) {
+            assert!(
+                stderr.contains(&format!("`{field}` names a user name or a password")),
+                "{field}: the refusal names the field: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_commented_secret_in_a_file_with_no_credential_key_is_never_shown() {
+    let table = "[ledger]\nendpoint = \"https://ledger.example\"\nactor = \"a\"\n# token = \"SECRET01\"\ncolour = 1\n";
+    none_leaked(vec![(
+        "commented token",
+        table.to_string(),
+        vec!["SECRET01"],
+    )]);
+}
+
+#[test]
+fn a_misspelled_credential_key_is_never_shown() {
+    let agent = |line: &str| format!("[agent]\nmodel = \"m\"\nbase_url = \"https://x\"\n{line}\n");
+    none_leaked(vec![
+        (
+            "hyphen",
+            agent("api-key = \"sk-ant-SECRET23\""),
+            vec!["SECRET23", "sk-ant"],
+        ),
+        (
+            "transposed",
+            agent("api_kye = \"SECRET04\""),
+            vec!["SECRET04"],
+        ),
+        (
+            "capital",
+            "[ledger]\nactor = \"a\"\nToken = \"SECRET16\"\n".to_string(),
+            vec!["SECRET16"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_refusal_with_no_span_names_the_path_only() {
+    let scenario = Scenario::new();
+    scenario.append_config(
+        "[ledger]\nendpoint = \"http://127.0.0.1:9\"\ntoken = { env = \"T\" }\nactor = \"a\"\n",
+    );
+    let path = scenario.config_path().display().to_string();
+    let mut check = scenario.command();
+    check.args(["config", "check", "--config", &path]);
+    let mut run = scenario.run_command(INVOCATION_REF);
+    for command in [&mut check, &mut run] {
+        for variable in LEDGER_VARIABLES {
+            command.env_remove(variable);
+        }
+    }
+    let located = regex::Regex::new(&format!("{}:\\d", regex::escape(&path))).unwrap();
+    for (label, out) in [
+        ("config check", check.output().unwrap()),
+        ("run", run.output().unwrap()),
+    ] {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{label}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "invalid configuration in {path}: the [ledger] table names no spool"
+            )),
+            "{label}: the refusal names the path: {stderr}"
+        );
+        assert!(
+            !located.is_match(&stderr),
+            "{label}: a refusal with no span names no line: {stderr}"
+        );
+        assert!(!stderr.contains(EXCERPT), "{label}: {stderr}");
+    }
+}
+
+#[test]
+fn a_value_the_schema_refuses_is_never_echoed() {
+    let agent = |line: &str| {
+        format!("[agent]\nmodel = \"m\"\nbase_url = \"https://x\"\napi_key = {{ env = \"K\" }}\n{line}\n")
+    };
+    none_leaked(vec![
+        (
+            "wrong type",
+            agent("max_turns = \"SECRET19\""),
+            vec!["SECRET19"],
+        ),
+        (
+            "refused duration",
+            agent("deadline = \"SECRET20\""),
+            vec!["SECRET20"],
+        ),
+        (
+            "unknown rule",
+            "[ledger]\nactor = \"a\"\npolicy = \"SECRET21\"\n".to_string(),
+            vec!["SECRET21"],
+        ),
+        (
+            "unknown trigger",
+            "[ledger]\nactor = \"a\"\ntrigger = \"SECRET08\"\n".to_string(),
+            vec!["SECRET08"],
+        ),
+        (
+            "refused name",
+            "[ledger]\nactor = \"sk_SECRET11\"\n".to_string(),
+            vec!["SECRET11"],
+        ),
+    ]);
 }

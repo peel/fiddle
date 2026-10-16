@@ -110,26 +110,40 @@ fn default_ledger_policy() -> DeploymentRule {
 }
 
 fn ledger_name(key: &str, value: &str) -> Result<fiddle_runtime::ledger::Name, String> {
-    fiddle_runtime::ledger::Name::parse(value).map_err(|error| format!("ledger.{key}: {error}"))
+    fiddle_runtime::ledger::Name::parse(value).map_err(|_| {
+        format!(
+            "`ledger.{key}` is not a declared name: lowercase letters, digits and hyphens, \
+             starting with a letter, at most {} characters",
+            fiddle_runtime::ledger::MAX_NAME_CHARS
+        )
+    })
 }
 
-pub const ENDPOINT_NAMES_USERINFO: &str = "`ledger.endpoint` names a user name or a password \
-     in the URL. The ledger takes its credential only as the bearer token that `token` names: \
-     write the URL without them";
+fn mapped_outcome(key: &str, error: fiddle_runtime::ledger::DeclarationError) -> String {
+    match error {
+        fiddle_runtime::ledger::DeclarationError::EmptyRunRenamed { .. } => format!(
+            "`ledger.outcomes.{key}`: a run that selected no work keeps the reserved outcome {}",
+            fiddle_runtime::ledger::NOTHING_TO_DO
+        ),
+        other => format!("`ledger.outcomes.{key}`: {other}"),
+    }
+}
+
+pub fn names_userinfo_refusal(field: &str) -> String {
+    format!(
+        "`{field}` names a user name or a password in the URL. A credential is always named, \
+         never written: write the URL without them"
+    )
+}
 
 impl TryFrom<LedgerDocument> for Ledger {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: LedgerDocument) -> Result<Self, String> {
+    fn try_from(document: LedgerDocument) -> Result<Self, Rule> {
         use fiddle_runtime::ledger::{Declaration, DeclaredOutcome, Harness, OutcomeClass};
-        if let Some(WrittenOrNamed::Written(endpoint)) = &document.endpoint {
-            if fiddle_runtime::ledger::names_userinfo(endpoint) {
-                return Err(ENDPOINT_NAMES_USERINFO.to_string());
-            }
-        }
         let actor = ledger_name("actor", &document.actor)?;
         let harness = Harness::new(document.harness.clone())
-            .map_err(|error| format!("ledger.harness: {error}"))?;
+            .map_err(|error| format!("`ledger.harness`: {error}"))?;
         let queue = document
             .queue
             .as_deref()
@@ -169,7 +183,7 @@ impl TryFrom<LedgerDocument> for Ledger {
             }
             declaration = declaration
                 .map(class, declared)
-                .map_err(|error| format!("ledger.outcomes.{key}: {error}"))?;
+                .map_err(|error| mapped_outcome(key, error))?;
             outcomes.push((key, mapped));
         }
         Ok(Ledger {
@@ -275,24 +289,7 @@ fn inside(path: &Path, root: &Path) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpoolRefusal {
     Unnamed,
-    InsideTheWorkspace {
-        spool: PathBuf,
-        source: &'static str,
-        root: PathBuf,
-    },
-}
-
-impl SpoolRefusal {
-    pub fn withheld(&self) -> String {
-        match self {
-            SpoolRefusal::Unnamed => self.to_string(),
-            SpoolRefusal::InsideTheWorkspace { source, .. } => format!(
-                "the ledger spool ({source}) is inside the agent workspace root; set `spool` in \
-                 [ledger] or {} to a path outside it",
-                fiddle_runtime::ledger::SPOOL_ENV,
-            ),
-        }
-    }
+    InsideTheWorkspace { source: &'static str },
 }
 
 impl std::fmt::Display for SpoolRefusal {
@@ -306,29 +303,14 @@ impl std::fmt::Display for SpoolRefusal {
                 fiddle_runtime::ledger::SPOOL_ENV,
                 fiddle_runtime::ledger::SPOOL_ENV,
             ),
-            SpoolRefusal::InsideTheWorkspace {
-                spool,
-                root,
-                source,
-            } => {
-                let shown = [spool, root].iter().all(|path| {
-                    let written = path.display().to_string();
-                    !written.contains('@') && !fiddle_runtime::ledger::names_userinfo(&written)
-                });
-                match shown {
-                    false => f.write_str(&self.withheld()),
-                    true => write!(
-                        f,
-                        "the ledger spool {} ({source}) is inside the agent workspace root {}. \
-                         The agent's workspace tools could read or rewrite spooled records \
-                         there, so the spool must be outside it: name another `spool` in \
-                         [ledger], or set {} to a path outside the workspace",
-                        spool.display(),
-                        root.display(),
-                        fiddle_runtime::ledger::SPOOL_ENV,
-                    ),
-                }
-            }
+            SpoolRefusal::InsideTheWorkspace { source } => write!(
+                f,
+                "the ledger spool ({source}) is inside the agent workspace root. The agent's \
+                 workspace tools could read or rewrite spooled records there, so the spool must \
+                 be outside it: name another `spool` in [ledger], or set {} to a path outside \
+                 the workspace",
+                fiddle_runtime::ledger::SPOOL_ENV,
+            ),
         }
     }
 }
@@ -345,11 +327,7 @@ pub fn spool_outside_workspace(config: &Config) -> Result<(), SpoolRefusal> {
     };
     match inside(&spool, &workspace.root) {
         false => Ok(()),
-        true => Err(SpoolRefusal::InsideTheWorkspace {
-            spool,
-            source,
-            root: workspace.root.clone(),
-        }),
+        true => Err(SpoolRefusal::InsideTheWorkspace { source }),
     }
 }
 
@@ -388,7 +366,7 @@ pub struct OrchestrationToil {
 pub struct OrchestrationCve {
     pub image: String,
 
-    #[serde(default)]
+    #[serde(default, deserialize_with = "severities")]
     pub severities: Severities,
 
     #[serde(default = "default_max_findings")]
@@ -461,6 +439,29 @@ pub struct EnvRef {
     pub env: String,
 }
 
+const RULE_MARK: char = '\u{1f}';
+
+#[derive(Debug)]
+pub struct Rule(String);
+
+impl From<String> for Rule {
+    fn from(text: String) -> Self {
+        Rule(text)
+    }
+}
+
+impl From<&str> for Rule {
+    fn from(text: &str) -> Self {
+        Rule(text.to_string())
+    }
+}
+
+impl std::fmt::Display for Rule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{RULE_MARK}{}", self.0)
+    }
+}
+
 const CREDENTIAL_MUST_BE_NAMED: &str = "a credential must be named here, never written here: use \
      `{ env = \"VARIABLE_NAME\" }` and export the value instead";
 
@@ -480,7 +481,7 @@ impl<'de> serde::de::Visitor<'de> for EnvRefVisitor {
     }
 
     fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<EnvRef, E> {
-        Err(E::custom(CREDENTIAL_MUST_BE_NAMED))
+        Err(E::custom(Rule::from(CREDENTIAL_MUST_BE_NAMED)))
     }
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<EnvRef, A::Error> {
@@ -504,9 +505,9 @@ fn named_variable<'de, A: serde::de::MapAccess<'de>>(mut map: A) -> Result<Strin
     }
     let env = env.ok_or_else(|| A::Error::missing_field("env"))?;
     if env.trim().is_empty() {
-        return Err(A::Error::custom(
+        return Err(A::Error::custom(Rule::from(
             "the name of an environment variable cannot be empty",
-        ));
+        )));
     }
     let named = env
         .chars()
@@ -514,10 +515,10 @@ fn named_variable<'de, A: serde::de::MapAccess<'de>>(mut map: A) -> Result<Strin
         .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && env.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     if !named {
-        return Err(A::Error::custom(
+        return Err(A::Error::custom(Rule::from(
             "the name of an environment variable holds only ASCII letters, digits and \
              underscores, and does not start with a digit",
-        ));
+        )));
     }
     Ok(env)
 }
@@ -597,11 +598,11 @@ struct WorkspaceDocument {
 }
 
 impl TryFrom<WorkspaceDocument> for Workspace {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: WorkspaceDocument) -> Result<Self, String> {
+    fn try_from(document: WorkspaceDocument) -> Result<Self, Rule> {
         if document.check.is_some() && !document.checks.is_empty() {
-            return Err(
+            return Err(Rule::from(
                 "`[workspace] check` and `[[workspace.checks]]` are two answers \
                  to one question — what judges a repair — and this document \
                  gives both. There is no precedence between them, because \
@@ -610,15 +611,16 @@ impl TryFrom<WorkspaceDocument> for Workspace {
                  check whose success is exit zero, or move it into the list as \
                  an entry declaring its own `success`, but not both"
                     .to_string(),
-            );
+            ));
         }
-        if let Some(twice) = declared_twice(&document.commands) {
-            return Err(format!(
-                "`[[workspace.commands]]` declares `{twice}` twice. A declaration \
-                 is what an attempt may run and how much of it the attempt may \
-                 vary, and two entries spelling the same program and the same \
-                 arguments answer that twice. Keep the one that says what this \
-                 deployment means"
+        if declared_twice(&document.commands) {
+            return Err(Rule::from(
+                "`[[workspace.commands]]` declares one program with the same arguments \
+                 twice. A declaration is what an attempt may run and how much of it the \
+                 attempt may vary, and two entries spelling the same program and the same \
+                 arguments answer that twice. Keep the one that says what this deployment \
+                 means"
+                    .to_string(),
             ));
         }
         Ok(Self {
@@ -634,25 +636,16 @@ impl TryFrom<WorkspaceDocument> for Workspace {
     }
 }
 
-fn declared_twice(commands: &[CommandRef]) -> Option<String> {
+fn declared_twice(commands: &[CommandRef]) -> bool {
     let mut seen: Vec<(&str, &[String])> = Vec::new();
     for command in commands {
         let spelled = (command.program.as_str(), command.args.as_slice());
         if seen.contains(&spelled) {
-            return Some(spelled_command(command));
+            return true;
         }
         seen.push(spelled);
     }
-    None
-}
-
-fn spelled_command(command: &CommandRef) -> String {
-    let mut spelled = command.program.clone();
-    for argument in &command.args {
-        spelled.push(' ');
-        spelled.push_str(argument);
-    }
-    spelled
+    false
 }
 
 #[derive(Debug, Deserialize)]
@@ -781,24 +774,23 @@ struct AuthorDocument {
 }
 
 impl TryFrom<AuthorDocument> for Author {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: AuthorDocument) -> Result<Self, String> {
+    fn try_from(document: AuthorDocument) -> Result<Self, Rule> {
         if document.name.trim().is_empty() {
-            return Err(
+            return Err(Rule::from(
                 "`[github.author] name` is empty, and git refuses a commit whose \
                  author has no name. Name the author fiddle commits as, or leave \
                  `[github.author]` out so fiddle commits as itself"
                     .to_string(),
-            );
+            ));
         }
         if !document.email.contains('@') {
-            return Err(format!(
-                "`[github.author] email = \"{}\"` holds no `@`, so it is not an email \
-                 address and the forge links the commit to no account. Write the \
-                 address the author's account verified, or leave `[github.author]` out \
-                 so fiddle commits as itself",
-                document.email
+            return Err(Rule::from(
+                "`[github.author] email` holds no `@`, so it is not an email address and \
+                 the forge links the commit to no account. Write the address the author's \
+                 account verified, or leave `[github.author]` out so fiddle commits as itself"
+                    .to_string(),
             ));
         }
         Ok(Self {
@@ -859,23 +851,21 @@ struct ReadRetryDocument {
 }
 
 impl TryFrom<ReadRetryDocument> for ReadRetryTable {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: ReadRetryDocument) -> Result<Self, String> {
+    fn try_from(document: ReadRetryDocument) -> Result<Self, Rule> {
         if document.attempts == 0 {
-            return Err(
+            return Err(Rule::from(
                 "a postcondition read must happen at least once; `attempts = 0` \
                  would leave every effect unobserved, and `attempts = 1` is how \
                  a document asks for no waiting"
                     .to_string(),
-            );
+            ));
         }
         if document.initial.as_duration() > document.max.as_duration() {
-            return Err(format!(
-                "the first wait ({}) is longer than the ceiling on any wait ({}), \
-                 so `initial` could never be honoured — raise `max` or lower \
-                 `initial`",
-                document.initial, document.max
+            return Err(Rule::from(
+                "`initial` is longer than the ceiling on any wait, `max`, so `initial` could \
+                 never be honoured — raise `max` or lower `initial`",
             ));
         }
         Ok(Self {
@@ -902,8 +892,7 @@ impl std::str::FromStr for Repo {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        let malformed =
-            || format!("expected a repository as owner/name, as in \"peel/fiddle\" — got {text:?}");
+        let malformed = || "expected a repository as owner/name, as in \"peel/fiddle\"".to_string();
         let (owner, name) = text.split_once('/').ok_or_else(malformed)?;
         if owner.is_empty() || name.is_empty() || name.contains('/') {
             return Err(malformed());
@@ -918,7 +907,8 @@ impl std::str::FromStr for Repo {
 impl<'de> Deserialize<'de> for Repo {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
+        text.parse()
+            .map_err(|refused: String| serde::de::Error::custom(Rule::from(refused)))
     }
 }
 
@@ -931,9 +921,9 @@ pub struct PolicyTable(HashMap<EffectName, DeploymentRule>);
 struct PolicyDocument(BTreeMap<String, DeploymentRule>);
 
 impl TryFrom<PolicyDocument> for PolicyTable {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: PolicyDocument) -> Result<Self, String> {
+    fn try_from(document: PolicyDocument) -> Result<Self, Rule> {
         let mut rules = HashMap::new();
         let mut ungoverned = Vec::new();
         for (key, rule) in document.0 {
@@ -944,11 +934,11 @@ impl TryFrom<PolicyDocument> for PolicyTable {
                 Some(name) => {
                     rules.insert(name, rule);
                 }
-                None => ungoverned.push(format!("`{key}`")),
+                None => ungoverned.push(format!("`{}`", shown_key(&key))),
             }
         }
         if !ungoverned.is_empty() {
-            return Err(format!(
+            return Err(Rule::from(format!(
                 "a rule gates an effect this build performs, and {} names none. \
                  A rule written there gates nothing, and the effect it was meant \
                  for stays ungated, so the document is refused rather than read \
@@ -960,7 +950,7 @@ impl TryFrom<PolicyDocument> for PolicyTable {
                     .map(|descriptor| descriptor.name)
                     .collect::<Vec<_>>()
                     .join(", "),
-            ));
+            )));
         }
         Ok(Self(rules))
     }
@@ -996,18 +986,18 @@ struct DecisionDocument {
 }
 
 impl TryFrom<DecisionDocument> for Decision {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: DecisionDocument) -> Result<Self, String> {
+    fn try_from(document: DecisionDocument) -> Result<Self, Rule> {
         if document.authorized.is_empty() {
-            return Err(
+            return Err(Rule::from(
                 "`authorized = []` names nobody, and nobody is not the permissive \
                  reading: a deployment that can publish a question and can never \
                  accept an answer suspends every run for ever. Name the numeric \
                  user ids that may decide, or leave `[github.decision]` out of the \
                  document altogether"
                     .to_string(),
-            );
+            ));
         }
         Ok(Self {
             authorized: document.authorized,
@@ -1058,29 +1048,30 @@ struct JiraDecisionDocument {
 }
 
 impl TryFrom<JiraDecisionDocument> for JiraDecision {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: JiraDecisionDocument) -> Result<Self, String> {
+    fn try_from(document: JiraDecisionDocument) -> Result<Self, Rule> {
         if document.authorized.is_empty() {
-            return Err(
+            return Err(Rule::from(
                 "`authorized = []` names nobody, and nobody is not the permissive \
                  reading: a run that asks on the issue and can never accept an answer \
                  suspends for ever. Name the Jira account ids that may decide, or \
                  leave `[jira.decision]` out of the document altogether"
                     .to_string(),
-            );
+            ));
         }
         for account in &document.authorized {
             if account.trim().is_empty()
                 || account.contains('@')
                 || account.contains(char::is_whitespace)
             {
-                return Err(format!(
-                    "`authorized = [\"{account}\"]` is not a Jira account id. A reply is \
-                     matched on the `accountId` the site reports, which is an opaque \
-                     token such as `70121:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`, and \
-                     never an email address or a display name. An address written here \
-                     matches no reply, so every run suspends for ever"
+                return Err(Rule::from(
+                    "an entry of `[jira.decision] authorized` is not a Jira account id. A \
+                     reply is matched on the `accountId` the site reports, which is an opaque \
+                     token such as `70121:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`, and never an \
+                     email address or a display name. An address written here matches no \
+                     reply, so every run suspends for ever"
+                        .to_string(),
                 ));
             }
         }
@@ -1136,36 +1127,36 @@ struct JiraFilingDocument {
 }
 
 impl TryFrom<JiraFilingDocument> for JiraFiling {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: JiraFilingDocument) -> Result<Self, String> {
+    fn try_from(document: JiraFilingDocument) -> Result<Self, Rule> {
         if document.project.is_empty()
             || !document
                 .project
                 .chars()
                 .all(|character| character.is_ascii_alphanumeric() || character == '_')
         {
-            return Err(format!(
-                "`project = \"{}\"` is not a bare Jira project key. This table names the \
+            return Err(Rule::from(
+                "`[jira.filing] project` is not a bare Jira project key. This table names the \
                  project fiddle files advisories into, which is a key such as `SEC`, and never \
-                 a name or a URL",
-                document.project
+                 a name or a URL"
+                    .to_string(),
             ));
         }
         if document.issue_type.trim().is_empty() {
-            return Err(
+            return Err(Rule::from(
                 "`issue_type` names the type a created issue is given, such as `Task`. \
                         A create that omits it is refused by the site before it files anything"
                     .to_string(),
-            );
+            ));
         }
         if document.ledger_issue.split_once('-').map(|(key, _)| key) != Some(&document.project) {
-            return Err(format!(
-                "`ledger_issue = \"{}\"` is not an issue in `{}`. The claim ledger holds one \
-                 property for every ticket this deployment files, and it is read with the same \
-                 credential in the same project. One naming another project would hold the \
-                 claims for tickets nobody files there",
-                document.ledger_issue, document.project
+            return Err(Rule::from(
+                "`[jira.filing] ledger_issue` is not an issue in the `project` this table \
+                 names. The claim ledger holds one property for every ticket this deployment \
+                 files, and it is read with the same credential in the same project. One \
+                 naming another project would hold the claims for tickets nobody files there"
+                    .to_string(),
             ));
         }
         Ok(JiraFiling {
@@ -1240,10 +1231,9 @@ impl std::str::FromStr for HumanDuration {
 
     fn from_str(text: &str) -> Result<Self, String> {
         let malformed = || {
-            format!(
-                "expected a duration with a unit — a whole number followed by \
-                 `s`, `m` or `h`, as in \"45m\" — got {text:?}"
-            )
+            "expected a duration with a unit — a whole number followed by `s`, `m` or `h`, \
+             as in \"45m\""
+                .to_string()
         };
         let split = text
             .find(|c: char| !c.is_ascii_digit())
@@ -1256,12 +1246,12 @@ impl std::str::FromStr for HumanDuration {
             "h" => count.checked_mul(3600),
             _ => return Err(malformed()),
         }
-        .ok_or_else(|| format!("the duration {text:?} is longer than this program can express"))?;
+        .ok_or_else(|| "the duration is longer than this program can express".to_string())?;
         if seconds == 0 {
-            return Err(format!(
-                "a bound of {text:?} can never be satisfied; leave the key out \
-                 to take the default"
-            ));
+            return Err(
+                "a bound of zero can never be satisfied; leave the key out to take the default"
+                    .to_string(),
+            );
         }
         Ok(Self::secs(seconds))
     }
@@ -1270,8 +1260,15 @@ impl std::str::FromStr for HumanDuration {
 impl<'de> Deserialize<'de> for HumanDuration {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
+        text.parse()
+            .map_err(|refused: String| serde::de::Error::custom(Rule::from(refused)))
     }
+}
+
+fn severities<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Severities, D::Error> {
+    let grades = Vec::<fiddle_core::Severity>::deserialize(deserializer)?;
+    Severities::of(&grades)
+        .map_err(|refused| serde::de::Error::custom(Rule::from(refused.to_string())))
 }
 
 fn default_max_turns() -> usize {
@@ -1337,9 +1334,9 @@ fn reference_prefix<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     let prefix = String::deserialize(deserializer)?;
     match fiddle_runtime::toil::prefix_is_a_ref(&prefix) {
         true => Ok(prefix),
-        false => Err(serde::de::Error::custom(
+        false => Err(serde::de::Error::custom(Rule::from(
             fiddle_runtime::toil::BRANCH_PREFIX_MUST_BE_A_REF,
-        )),
+        ))),
     }
 }
 
@@ -1455,76 +1452,85 @@ fn default_read_max() -> HumanDuration {
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
-#[error("invalid configuration in {path}")]
-#[diagnostic(code(fiddle::config::invalid))]
-pub struct InvalidConfig {
-    pub path: PathBuf,
-    #[source_code]
-    src: miette::NamedSource<String>,
-    #[label("{message}")]
-    span: Option<miette::SourceSpan>,
-    message: String,
-}
-
-#[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum ConfigError {
     #[error("configuration file not found: {0}")]
     #[diagnostic(code(fiddle::config::not_found))]
     NotFound(PathBuf),
 
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Invalid(#[from] Box<InvalidConfig>),
-
-    #[error(
-        "the configuration names the relative path {path}, and fiddle cannot read its working \
-         directory to resolve it: {reason}"
-    )]
-    #[diagnostic(code(fiddle::config::unresolvable))]
-    Unresolvable { path: PathBuf, reason: String },
-
-    #[error("invalid configuration in {path}: the TOML is malformed at line {line}, column {column}: {message}")]
+    #[error("invalid configuration in {}{at}: {message}", path.display())]
     #[diagnostic(
         code(fiddle::config::invalid),
-        help("no excerpt of the file is shown, because a malformed line can hold a credential")
+        help("no excerpt of the file is shown, because any line of it can hold a credential")
     )]
-    Syntax {
-        path: PathBuf,
-        line: usize,
-        column: usize,
-        message: String,
-    },
-
-    #[error("invalid configuration in {path}{at}: {message}")]
-    #[diagnostic(
-        code(fiddle::config::invalid),
-        help("no excerpt of the file is shown, because it holds a credential")
-    )]
-    Withheld {
+    Invalid {
         path: PathBuf,
         at: String,
         message: String,
     },
+
+    #[error(
+        "the configuration names a relative path at `{key}`, and fiddle cannot read its working \
+         directory to resolve it: {reason}"
+    )]
+    #[diagnostic(code(fiddle::config::unresolvable))]
+    Unresolvable { key: &'static str, reason: String },
 }
 
 pub const THINKING_NEEDS_MESSAGES: &str = "`thinking = \"disabled\"` is sent as a field of the \
      messages protocol, and `protocol` is not `messages`, so nothing would turn thinking off: set \
      `protocol = \"messages\"` or remove `thinking`";
 
+const MAX_SHOWN_KEY_CHARS: usize = 64;
+
+const MASKED_KEY: &str = "<key>";
+
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let text =
         std::fs::read_to_string(path).map_err(|_| ConfigError::NotFound(path.to_path_buf()))?;
     let document = toml_edit::ImDocument::parse(text.as_str())
         .map_err(|error| malformed(path, &text, &error))?;
-    let sensitive = holds_a_credential(document.as_table());
     let config = toml::from_str::<Config>(&text)
-        .map_err(|error| schema_refusal(path, &text, document.as_table(), sensitive, &error))?;
+        .map_err(|error| schema_refusal(path, &text, document.as_table(), &error))?;
     let config = absolutized(config)?;
-    validated(path, &text, sensitive, &config)?;
+    validated(path, &text, document.as_table(), &config)?;
     Ok(config)
 }
 
-fn validated(path: &Path, text: &str, sensitive: bool, config: &Config) -> Result<(), ConfigError> {
+fn url_fields(config: &Config) -> Vec<(&'static str, &[&'static str], &str)> {
+    let mut fields: Vec<(&'static str, &[&'static str], &str)> = Vec::new();
+    if let Some(WrittenOrNamed::Written(url)) = config.agent.as_ref().map(|agent| &agent.base_url) {
+        fields.push(("agent.base_url", &["agent", "base_url"], url));
+    }
+    if let Some(jira) = &config.jira {
+        fields.push(("jira.site", &["jira", "site"], &jira.site));
+        if let Some(url) = &jira.base_url {
+            fields.push(("jira.base_url", &["jira", "base_url"], url));
+        }
+    }
+    if let Some(WrittenOrNamed::Written(url)) =
+        config.ledger.as_ref().map(|ledger| &ledger.endpoint)
+    {
+        fields.push(("ledger.endpoint", &["ledger", "endpoint"], url));
+    }
+    fields
+}
+
+fn validated(
+    path: &Path,
+    text: &str,
+    document: &toml_edit::Table,
+    config: &Config,
+) -> Result<(), ConfigError> {
+    for (field, keys, url) in url_fields(config) {
+        if fiddle_runtime::ledger::names_userinfo(url) {
+            return Err(refusal(
+                path,
+                text,
+                span_of(document, keys),
+                names_userinfo_refusal(field),
+            ));
+        }
+    }
     let refused = config.agent.as_ref().is_some_and(|agent| {
         agent.thinking == fiddle_runtime::Thinking::Disabled
             && agent.protocol != fiddle_runtime::Protocol::Messages
@@ -1533,18 +1539,18 @@ fn validated(path: &Path, text: &str, sensitive: bool, config: &Config) -> Resul
         return Err(refusal(
             path,
             text,
-            sensitive,
-            None,
+            span_of(document, &["agent", "thinking"]),
             THINKING_NEEDS_MESSAGES.to_string(),
         ));
     }
     if let Err(refused) = spool_outside_workspace(config) {
-        let span = text.find("[ledger]").map(|at| at..at + "[ledger]".len());
-        let message = match sensitive {
-            true => refused.withheld(),
-            false => refused.to_string(),
+        let span = match refused {
+            SpoolRefusal::InsideTheWorkspace {
+                source: "ledger.spool",
+            } => span_of(document, &["ledger", "spool"]),
+            _ => None,
         };
-        return Err(refusal(path, text, sensitive, span, message));
+        return Err(refusal(path, text, span, refused.to_string()));
     }
     Ok(())
 }
@@ -1552,28 +1558,42 @@ fn validated(path: &Path, text: &str, sensitive: bool, config: &Config) -> Resul
 fn refusal(
     path: &Path,
     text: &str,
-    sensitive: bool,
     span: Option<std::ops::Range<usize>>,
     message: String,
 ) -> ConfigError {
-    let span = span.filter(|span| span.end <= text.len());
-    match sensitive {
-        false => ConfigError::Invalid(Box::new(InvalidConfig {
-            path: path.to_path_buf(),
-            src: miette::NamedSource::new(path.display().to_string(), text.to_string()),
-            span: span.map(|r| (r.start, r.end - r.start).into()),
-            message,
-        })),
-        true => ConfigError::Withheld {
-            path: path.to_path_buf(),
-            at: span
-                .map(|span| {
-                    let (line, column) = line_and_column(text, span.start);
-                    format!(":{line}:{column}")
-                })
-                .unwrap_or_default(),
-            message,
-        },
+    ConfigError::Invalid {
+        path: path.to_path_buf(),
+        at: span
+            .filter(|span| span.start <= text.len())
+            .map(|span| {
+                let (line, column) = line_and_column(text, span.start);
+                format!(":{line}:{column}")
+            })
+            .unwrap_or_default(),
+        message,
+    }
+}
+
+fn span_of(table: &toml_edit::Table, keys: &[&str]) -> Option<std::ops::Range<usize>> {
+    let (first, rest) = keys.split_first()?;
+    let item = table.get(first)?;
+    match (rest.is_empty(), item) {
+        (true, item) => item.span(),
+        (false, toml_edit::Item::Table(inner)) => span_of(inner, rest),
+        (false, toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            inline_span_of(inline, rest)
+        }
+        _ => None,
+    }
+}
+
+fn inline_span_of(table: &toml_edit::InlineTable, keys: &[&str]) -> Option<std::ops::Range<usize>> {
+    let (first, rest) = keys.split_first()?;
+    let value = table.get(first)?;
+    match (rest.is_empty(), value) {
+        (true, value) => value.span(),
+        (false, toml_edit::Value::InlineTable(inner)) => inline_span_of(inner, rest),
+        _ => None,
     }
 }
 
@@ -1581,49 +1601,91 @@ fn schema_refusal(
     path: &Path,
     text: &str,
     document: &toml_edit::Table,
-    sensitive: bool,
     error: &toml::de::Error,
 ) -> ConfigError {
     let span = error.span();
-    if !sensitive {
-        return refusal(path, text, false, span, error.message().to_string());
+    let field = key_path_at(document, span.as_ref().map_or(0, |span| span.start));
+    refusal(path, text, span, described(error.message(), &field))
+}
+
+pub fn shown_key(segment: &str) -> &str {
+    match fiddle_runtime::ledger::names_userinfo(segment)
+        || segment.chars().count() > MAX_SHOWN_KEY_CHARS
+    {
+        true => MASKED_KEY,
+        false => segment,
     }
-    let at = span.as_ref().map_or(0, |span| span.start);
-    let field = key_path_at(document, at);
-    let reproduced = redacted(text).ok().and_then(|redacted| {
-        let again = toml::from_str::<Config>(&redacted).err()?;
-        let copy = toml_edit::ImDocument::parse(redacted.as_str()).ok()?;
-        let again_at = again.span().map_or(0, |span| span.start);
-        let same = kind_of(again.message()) == kind_of(error.message())
-            && key_path_at(copy.as_table(), again_at) == field;
-        same.then(|| again.message().to_string())
-    });
-    let message = reproduced.unwrap_or_else(|| withheld_schema_message(&field));
-    refusal(path, text, true, span, message)
 }
 
-fn kind_of(message: &str) -> &str {
-    message
-        .split(['`', ':', '"', '\''])
-        .next()
-        .unwrap_or(message)
-        .trim()
+fn shown_path(field: &[String]) -> String {
+    field
+        .iter()
+        .map(|segment| shown_key(segment))
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
-fn withheld_schema_message(field: &[String]) -> String {
-    let named = !field.is_empty()
-        && field
-            .iter()
-            .all(|key| !fiddle_runtime::ledger::names_userinfo(key));
-    match named {
-        true => format!(
-            "the value at `{}` does not fit the schema; its own message is withheld because this \
-             file holds a credential",
-            field.join(".")
-        ),
-        false => "the document does not fit the schema; its own message is withheld because this \
-                  file holds a credential"
-            .to_string(),
+fn at_path(field: &[String]) -> String {
+    match field.is_empty() {
+        true => "the top of the document".to_string(),
+        false => format!("`{}`", shown_path(field)),
+    }
+}
+
+fn schema_name(name: &str) -> Option<&str> {
+    (!name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+    .then_some(name)
+}
+
+fn expected_after(rest: &str) -> Option<&str> {
+    rest.rsplit_once(", expected ")
+        .map(|(_, expected)| expected)
+}
+
+fn described(message: &str, field: &[String]) -> String {
+    let at = at_path(field);
+    if let Some(rest) = message.strip_prefix("unknown field `") {
+        return match expected_after(rest) {
+            Some(expected) => format!("unknown field {at}, expected {expected}"),
+            None => format!("unknown field {at}; this table takes no field"),
+        };
+    }
+    if let Some(rest) = message.strip_prefix("unknown variant `") {
+        return match expected_after(rest) {
+            Some(expected) => format!("unknown variant at {at}, expected {expected}"),
+            None => format!("unknown variant at {at}; this value takes no variant"),
+        };
+    }
+    for (prefix, kind) in [
+        ("missing field `", "missing field"),
+        ("duplicate field `", "duplicate field"),
+    ] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            let mut named = field.to_vec();
+            if let Some(name) = rest.strip_suffix('`').and_then(schema_name) {
+                named.push(name.to_string());
+            }
+            return format!("{kind} {}", at_path(&named));
+        }
+    }
+    for (prefix, kind) in [
+        ("invalid type: ", "wrong type"),
+        ("invalid value: ", "invalid value"),
+        ("invalid length ", "invalid length"),
+    ] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            return match expected_after(rest) {
+                Some(expected) => format!("{kind} at {at}, expected {expected}"),
+                None => format!("{kind} at {at}"),
+            };
+        }
+    }
+    match message.strip_prefix(RULE_MARK) {
+        Some(rule) => rule.to_string(),
+        None => format!("the value at {at} does not fit the schema"),
     }
 }
 
@@ -1632,38 +1694,6 @@ fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
     (line, column)
-}
-
-fn holds_a_credential(table: &toml_edit::Table) -> bool {
-    table.iter().any(|(key, item)| {
-        CREDENTIAL_KEYS.contains(&key)
-            || fiddle_runtime::ledger::names_userinfo(key)
-            || item_holds_a_credential(item)
-    })
-}
-
-fn item_holds_a_credential(item: &toml_edit::Item) -> bool {
-    match item {
-        toml_edit::Item::Value(value) => value_holds_a_credential(value),
-        toml_edit::Item::Table(table) => holds_a_credential(table),
-        toml_edit::Item::ArrayOfTables(tables) => tables.iter().any(holds_a_credential),
-        toml_edit::Item::None => false,
-    }
-}
-
-fn value_holds_a_credential(value: &toml_edit::Value) -> bool {
-    match value {
-        toml_edit::Value::String(written) => {
-            fiddle_runtime::ledger::names_userinfo(written.value())
-        }
-        toml_edit::Value::Array(values) => values.iter().any(value_holds_a_credential),
-        toml_edit::Value::InlineTable(table) => table.iter().any(|(key, value)| {
-            CREDENTIAL_KEYS.contains(&key)
-                || fiddle_runtime::ledger::names_userinfo(key)
-                || value_holds_a_credential(value)
-        }),
-        _ => false,
-    }
 }
 
 fn covers(span: Option<std::ops::Range<usize>>, offset: usize) -> bool {
@@ -1745,22 +1775,20 @@ fn descend_value(
 }
 
 fn malformed(path: &Path, text: &str, error: &toml_edit::TomlError) -> ConfigError {
-    let (line, column) = line_and_column(text, error.span().map_or(0, |span| span.start));
-    ConfigError::Syntax {
-        path: path.to_path_buf(),
-        line,
-        column,
-        message: error.message().trim().replace('\n', "; "),
-    }
+    let message = match error.message().trim_start().starts_with("duplicate key") {
+        true => "the TOML defines a key twice",
+        false => "the TOML is malformed",
+    };
+    refusal(path, text, error.span(), message.to_string())
 }
 
 fn absolutized(mut config: Config) -> Result<Config, ConfigError> {
-    absolute(&mut config.stub.root)?;
-    absolute(&mut config.report.dir)?;
+    absolute("stub.root", &mut config.stub.root)?;
+    absolute("report.dir", &mut config.report.dir)?;
     if let Some(workspace) = config.workspace.as_mut() {
-        absolute(&mut workspace.root)?;
+        absolute("workspace.root", &mut workspace.root)?;
         if let Some(fixture) = workspace.fixture.as_mut() {
-            absolute(fixture)?;
+            absolute("workspace.fixture", fixture)?;
         }
     }
     if let Some(spool) = config
@@ -1768,110 +1796,30 @@ fn absolutized(mut config: Config) -> Result<Config, ConfigError> {
         .as_mut()
         .and_then(|ledger| ledger.spool.as_mut())
     {
-        absolute(spool)?;
+        absolute("ledger.spool", spool)?;
     }
     if let Some(github) = config.github.as_mut() {
-        absolute(&mut github.config_dir)?;
+        absolute("github.config_dir", &mut github.config_dir)?;
         if let Some(work) = github.work.as_mut() {
-            absolute(work)?;
+            absolute("github.work", work)?;
         }
     }
     Ok(config)
 }
 
-fn absolute(path: &mut PathBuf) -> Result<(), ConfigError> {
+fn absolute(key: &'static str, path: &mut PathBuf) -> Result<(), ConfigError> {
     let resolved = std::path::absolute(&*path).map_err(|error| ConfigError::Unresolvable {
-        path: path.clone(),
+        key,
         reason: error.to_string(),
     })?;
     *path = resolved;
     Ok(())
 }
 
-const PLACEHOLDER: &str = "<redacted>";
-
-const URL_PLACEHOLDER: &str = "redacted:redacted@redacted";
-
-const CREDENTIAL_KEYS: [&str; 3] = ["token", "api_key", "user"];
-
-fn redacted(text: &str) -> Result<String, toml_edit::TomlError> {
-    let mut document: toml_edit::DocumentMut = text.parse()?;
-    redact_table(document.as_table_mut());
-    Ok(document.to_string())
-}
-
-fn redact_table(table: &mut toml_edit::Table) {
-    for (key, item) in table.iter_mut() {
-        match CREDENTIAL_KEYS.contains(&key.get()) && !names_a_variable(item) {
-            true => replace_item(item),
-            false => redact_item(item),
-        }
-    }
-}
-
-fn redact_item(item: &mut toml_edit::Item) {
-    match item {
-        toml_edit::Item::Value(value) => redact_value(value),
-        toml_edit::Item::Table(table) => redact_table(table),
-        toml_edit::Item::ArrayOfTables(tables) => tables.iter_mut().for_each(redact_table),
-        toml_edit::Item::None => {}
-    }
-}
-
-fn redact_value(value: &mut toml_edit::Value) {
-    match value {
-        toml_edit::Value::String(written)
-            if fiddle_runtime::ledger::names_userinfo(written.value()) =>
-        {
-            replace_value(value, URL_PLACEHOLDER)
-        }
-        toml_edit::Value::Array(values) => values.iter_mut().for_each(redact_value),
-        toml_edit::Value::InlineTable(table) => {
-            for (key, value) in table.iter_mut() {
-                match CREDENTIAL_KEYS.contains(&key.get()) && !inline_names_a_variable(value) {
-                    true => replace_value(value, PLACEHOLDER),
-                    false => redact_value(value),
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn replace_item(item: &mut toml_edit::Item) {
-    match item {
-        toml_edit::Item::Value(value) => replace_value(value, PLACEHOLDER),
-        other => *other = toml_edit::value(PLACEHOLDER),
-    }
-}
-
-fn replace_value(value: &mut toml_edit::Value, placeholder: &str) {
-    let decor = value.decor().clone();
-    *value = toml_edit::Value::from(placeholder);
-    *value.decor_mut() = decor;
-}
-
-fn names_a_variable(item: &toml_edit::Item) -> bool {
-    match item {
-        toml_edit::Item::Value(value) => inline_names_a_variable(value),
-        toml_edit::Item::Table(table) => {
-            table.len() == 1 && table.get("env").is_some_and(|env| env.as_str().is_some())
-        }
-        _ => false,
-    }
-}
-
-fn inline_names_a_variable(value: &toml_edit::Value) -> bool {
-    value.as_inline_table().is_some_and(|table| {
-        table.len() == 1 && table.get("env").is_some_and(|env| env.as_str().is_some())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const REDACTED: &str = "\"<redacted>\"";
     use fiddle_core::{
         ENSURE_BRANCH_PUBLISHED, ENSURE_CHECK_REQUESTED, ENSURE_PULL_REQUEST,
         ENSURE_PULL_REQUEST_BODY, ENSURE_PULL_REQUEST_READY, JIRA_COMMENT_ADDED, JIRA_ISSUE_FILED,
@@ -2038,8 +1986,10 @@ check = { program = "cargo", args = ["test", "--offline"] }
         ))
         .expect_err("two entries for one command say two things about what may vary");
         assert!(
-            error.message().contains("go mod edit"),
-            "the refusal must name the declaration it refused: {error}"
+            error.message().contains("`[[workspace.commands]]`")
+                && error.message().contains("same arguments twice")
+                && !error.message().contains("mod edit"),
+            "the refusal names the table and the rule, and no value: {error}"
         );
     }
 
@@ -2219,20 +2169,17 @@ success = "artefact-written"
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fiddle.toml");
         std::fs::write(&path, &both).unwrap();
-        let ConfigError::Invalid(invalid) = load(&path).unwrap_err() else {
+        let ConfigError::Invalid { at, .. } = load(&path).unwrap_err() else {
             panic!("a document naming both shapes is an invalid document");
         };
-        let offset = invalid
-            .span
-            .expect("miette needs somewhere to point")
-            .offset();
-        assert_eq!(
-            line_of(&both, offset),
-            both.lines()
-                .position(|line| line.starts_with("[workspace]"))
-                .unwrap()
-                + 1,
-            "the caret belongs on the table holding the contradiction"
+        let line = both
+            .lines()
+            .position(|line| line.starts_with("[workspace]"))
+            .unwrap()
+            + 1;
+        assert!(
+            at.starts_with(&format!(":{line}:")),
+            "the location belongs on the table holding the contradiction, got {at}"
         );
     }
 
@@ -2292,7 +2239,7 @@ success = "artefact-written"
         let error = toml::from_str::<Config>(&bad).unwrap_err();
         assert_eq!(
             error.message(),
-            CREDENTIAL_MUST_BE_NAMED,
+            Rule::from(CREDENTIAL_MUST_BE_NAMED).to_string(),
             "a written endpoint must not make a written credential legal"
         );
     }
@@ -2380,12 +2327,16 @@ success = "artefact-written"
 
     #[test]
     fn turning_thinking_off_without_the_messages_protocol_is_refused() {
-        let ConfigError::Withheld { message, .. } = loaded_with("thinking = \"disabled\"")
+        let ConfigError::Invalid { at, message, .. } = loaded_with("thinking = \"disabled\"")
             .expect_err("a setting nothing would send is refused, not ignored")
         else {
-            panic!("the agent table names its key, so the refusal is withheld");
+            panic!("a setting nothing would send is an invalid document");
         };
         assert_eq!(message, THINKING_NEEDS_MESSAGES);
+        assert_eq!(
+            at, ":11:12",
+            "the refusal points at the value of `thinking`"
+        );
     }
 
     #[test]
@@ -2458,12 +2409,12 @@ success = "artefact-written"
         let path = dir.path().join("fiddle.toml");
         std::fs::write(&path, &text).unwrap();
 
-        let ConfigError::Withheld { at, message, .. } = load(&path).unwrap_err() else {
-            panic!("an unknown key in a file that holds a credential is withheld");
+        let ConfigError::Invalid { at, message, .. } = load(&path).unwrap_err() else {
+            panic!("an unknown key is an invalid document");
         };
         assert!(
-            message.contains("temperature"),
-            "the redacted copy reproduces the error, so its message names the key, got {message}"
+            message.starts_with("unknown field `agent.temperature`, expected one of `model`"),
+            "the message names the key path and the fields the table takes, got {message}"
         );
         let line = text
             .lines()
@@ -2541,8 +2492,8 @@ success = "artefact-written"
 
         let refused = load(&path).unwrap_err();
         assert!(
-            matches!(refused, ConfigError::Withheld { .. }),
-            "a file that holds a credential shows no excerpt: {refused:?}"
+            miette::Diagnostic::source_code(&refused).is_none(),
+            "no configuration error carries the source: {refused:?}"
         );
         let said = refused.to_string();
         let rendered = format!("{:?}", miette::Report::new(refused));
@@ -2552,52 +2503,98 @@ success = "artefact-written"
         );
         assert!(
             rendered.contains("fiddle.toml:14:"),
-            "withholding the excerpt must not cost the location: {rendered}"
+            "showing no excerpt must not cost the location: {rendered}"
         );
         assert!(
             said.contains(CREDENTIAL_MUST_BE_NAMED),
-            "the redacted copy reproduces the refusal, so its message is shown: {said}"
+            "the refusal rule is fiddle's own message, so it is shown: {said}"
         );
     }
 
     #[test]
-    fn redaction_keeps_every_line_where_it_was() {
-        let written = "api_key = \"sk-x\"\nnext = 1\n";
-        assert_eq!(
-            redacted(written).unwrap(),
-            format!("api_key = {REDACTED}\nnext = 1\n")
-        );
+    fn every_schema_message_is_built_from_its_kind_and_its_key_path() {
+        let path = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        let rule = Rule::from(CREDENTIAL_MUST_BE_NAMED).to_string();
+        for (written, keys, built) in [
+            (
+                "invalid type: string \"SECRET, expected nothing\", expected usize",
+                path(&["agent", "max_turns"]),
+                "wrong type at `agent.max_turns`, expected usize",
+            ),
+            (
+                "invalid value: integer `-1`, expected u32",
+                path(&["github", "read_retry", "attempts"]),
+                "invalid value at `github.read_retry.attempts`, expected u32",
+            ),
+            (
+                "invalid length 3, expected a pair",
+                path(&["a", "b"]),
+                "invalid length at `a.b`, expected a pair",
+            ),
+            (
+                "unknown variant `SECRET`, expected one of `allow`, `deny`",
+                path(&["ledger", "policy"]),
+                "unknown variant at `ledger.policy`, expected one of `allow`, `deny`",
+            ),
+            (
+                "unknown field `SECRET`, expected `env`",
+                path(&["ledger", "token", "SECRET"]),
+                "unknown field `ledger.token.SECRET`, expected `env`",
+            ),
+            (
+                "unknown field `https://u:SECRET@h`, expected one of `dir`",
+                path(&["report", "https://u:SECRET@h"]),
+                "unknown field `report.<key>`, expected one of `dir`",
+            ),
+            (
+                "unknown field `x`, there are no fields",
+                path(&["a", "x"]),
+                "unknown field `a.x`; this table takes no field",
+            ),
+            (
+                "missing field `base_url`",
+                path(&["agent"]),
+                "missing field `agent.base_url`",
+            ),
+            (
+                "missing field `project`",
+                path(&[]),
+                "missing field `project`",
+            ),
+            (
+                "duplicate field `env`",
+                path(&["ledger", "token"]),
+                "duplicate field `ledger.token.env`",
+            ),
+            (
+                rule.as_str(),
+                path(&["agent", "api_key"]),
+                CREDENTIAL_MUST_BE_NAMED,
+            ),
+            (
+                CREDENTIAL_MUST_BE_NAMED,
+                path(&["agent", "api_key"]),
+                "the value at `agent.api_key` does not fit the schema",
+            ),
+            (
+                "wanted string or table",
+                path(&["workspace", "isolation"]),
+                "the value at `workspace.isolation` does not fit the schema",
+            ),
+        ] {
+            assert_eq!(described(written, &keys), built, "from {written:?}");
+        }
     }
 
     #[test]
-    fn every_credential_value_and_every_string_with_userinfo_is_redacted_and_nothing_else() {
-        let written = "[ledger]\nendpoint = \"user:p@h\"\ntoken = 't'\n\
-                       [jira]\nuser = 7\nsite = \"https://h\"\n# token = \"c\"\ntoken = { env = \"T\" }\n\
-                       [agent]\napi_key = [\"k\", { a = \"k2\" }]\nmodel = \"token\"\n\
-                       x = { token = \"k3\", url = \"https://u:p2@h\" }\n\
-                       [agent.user]\nvalue = \"k4\"\n";
-        let text = redacted(written).unwrap();
-        for kept in [
-            "site = \"https://h\"",
-            "model = \"token\"",
-            "# token = \"c\"",
-            "token = { env = \"T\" }",
-        ] {
-            assert!(text.contains(kept), "{kept} was redacted: {text}");
-        }
-        for gone in [
-            "user:p@h", "'t'", "= 7", "\"k\"", "k2", "k3", "u:p2@h", "k4",
-        ] {
-            assert!(!text.contains(gone), "{gone} survived: {text}");
-        }
-        assert!(
-            fiddle_runtime::ledger::names_userinfo(URL_PLACEHOLDER),
-            "a redacted URL is still refused as a URL with userinfo"
-        );
-    }
-
-    fn line_of(text: &str, offset: usize) -> usize {
-        text[..offset].chars().filter(|c| *c == '\n').count() + 1
+    fn a_key_path_segment_with_userinfo_or_over_64_characters_is_masked() {
+        let longest = "k".repeat(64);
+        let longer = "k".repeat(65);
+        assert_eq!(shown_key("https://u:p@h"), "<key>");
+        assert_eq!(shown_key("u:p@h"), "<key>");
+        assert_eq!(shown_key(&longer), "<key>");
+        assert_eq!(shown_key(&longest), longest);
+        assert_eq!(shown_key("api_kye"), "api_kye");
     }
 
     const FORGE: &str = r#"
@@ -2695,8 +2692,8 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
             "the refusal names the key it refuses: {refused}"
         );
         assert!(
-            refused.contains("bot.example.com"),
-            "and the value it refuses: {refused}"
+            !refused.contains("bot.example.com"),
+            "and not the value it refuses: {refused}"
         );
     }
 
@@ -2962,8 +2959,8 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
         let error = toml::from_str::<Config>(&bad).unwrap_err();
         assert_eq!(
             error.message(),
-            CREDENTIAL_MUST_BE_NAMED,
-            "the refusal must be the one `load` redacts the source line for"
+            Rule::from(CREDENTIAL_MUST_BE_NAMED).to_string(),
+            "the refusal is the rule `load` prints as fiddle wrote it"
         );
     }
 
@@ -3308,8 +3305,8 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fiddle.toml");
         std::fs::write(&path, &text).unwrap();
-        let ConfigError::Withheld { at, .. } = load(&path).unwrap_err() else {
-            panic!("a forge table names a token, so its refusal is withheld");
+        let ConfigError::Invalid { at, .. } = load(&path).unwrap_err() else {
+            panic!("a table that names nobody is an invalid document");
         };
         let line = text
             .lines()
@@ -3406,8 +3403,8 @@ token = { env = "JIRA_API_TOKEN" }
         let error = toml::from_str::<Config>(&bad).expect_err("a written credential is refused");
         assert_eq!(
             error.message(),
-            CREDENTIAL_MUST_BE_NAMED,
-            "the refusal must be the one `load` redacts the source line for"
+            Rule::from(CREDENTIAL_MUST_BE_NAMED).to_string(),
+            "the refusal is the rule `load` prints as fiddle wrote it"
         );
     }
 
@@ -3419,7 +3416,10 @@ token = { env = "JIRA_API_TOKEN" }
         );
         let error = toml::from_str::<Config>(&bad)
             .expect_err("basic authentication signs with both halves");
-        assert_eq!(error.message(), CREDENTIAL_MUST_BE_NAMED);
+        assert_eq!(
+            error.message(),
+            Rule::from(CREDENTIAL_MUST_BE_NAMED).to_string()
+        );
     }
 
     #[test]
@@ -3566,9 +3566,11 @@ token = { env = "JIRA_API_TOKEN" }
             .message()
             .to_string();
         assert!(
-            refusal.contains("IDENT-1") && refusal.contains("SEC"),
-            "the refusal names both keys, because a reader has to see which one is wrong: \
-             {refusal}"
+            refusal.contains("`[jira.filing] ledger_issue`")
+                && refusal.contains("`project`")
+                && !refusal.contains("IDENT-1"),
+            "the refusal names both keys, because a reader has to see which one is wrong, \
+             and no value: {refusal}"
         );
         assert!(
             toml::from_str::<Config>(&format!("{TRACKER}{FILES_INTO}")).is_ok(),
@@ -4327,7 +4329,7 @@ token = { env = "JIRA_API_TOKEN" }
 }
 
 #[cfg(test)]
-mod sensitivity {
+mod refusals {
     use super::*;
 
     fn refused(text: &str) -> ConfigError {
@@ -4337,52 +4339,102 @@ mod sensitivity {
         load(&path).unwrap_err()
     }
 
+    fn located(error: ConfigError) -> (String, String) {
+        let ConfigError::Invalid { at, message, .. } = error else {
+            panic!("a document fiddle refuses is an invalid document: {error:?}");
+        };
+        (at, message)
+    }
+
     const BASE: &str = "[project]\nname=\"p\"\n[stub]\nroot=\"s\"\n[report]\ndir=\"r\"\n";
 
     #[test]
-    fn a_file_that_names_a_credential_key_or_a_url_with_userinfo_is_sensitive() {
+    fn no_configuration_error_carries_the_source() {
         for (label, table) in [
+            ("no credential key", "[ledger]\nactor = \"a\"\ncolour = 1\n"),
             (
-                "a variable reference",
+                "a credential key",
                 "[agent]\napi_key = { env = \"K\" }\ncolour = 1\n",
             ),
+            ("malformed", "[ledger]\ncolour = = 1\n"),
             (
-                "a userinfo string",
-                "[ledger]\nqueue = \"q@x\"\ncolour = 1\n",
-            ),
-            (
-                "a nested key",
-                "[ledger.outcomes]\nfinished = { token = 1 }\ncolour = 1\n",
+                "a refusal rule",
+                "[agent]\nmodel = \"m\"\nbase_url = \"https://x\"\napi_key = { env = \"K\" }\nthinking = \"disabled\"\n",
             ),
         ] {
+            let error = refused(&format!("{BASE}{table}"));
             assert!(
-                matches!(
-                    refused(&format!("{BASE}{table}")),
-                    ConfigError::Withheld { .. }
-                ),
-                "{label}"
+                miette::Diagnostic::source_code(&error).is_none(),
+                "{label}: {error:?}"
             );
         }
-        assert!(
-            matches!(
-                refused(&format!("{BASE}[ledger]\nactor = \"a\"\ncolour = 1\n")),
-                ConfigError::Invalid(_)
-            ),
-            "a file with neither keeps its excerpt"
-        );
     }
 
     #[test]
-    fn an_error_the_redacted_copy_does_not_reproduce_gets_a_fixed_message() {
-        let ConfigError::Withheld { message, .. } = refused(&format!(
+    fn a_written_integer_token_gets_the_wrong_type_message_and_no_value() {
+        let (at, message) = located(refused(&format!(
             "{BASE}[ledger]\nactor = \"a\"\ntoken = 123456789\n"
-        )) else {
-            panic!("the file names a credential key");
-        };
-        assert!(!message.contains("123456789"), "{message}");
-        assert!(
-            message.contains("`ledger.token`") || message.contains("credential must be named"),
-            "the message names the field or the redacted refusal: {message}"
+        )));
+        assert_eq!(
+            message,
+            "wrong type at `ledger.token`, expected a table naming an environment variable, as \
+             `{ env = \"NAME\" }`"
         );
+        assert_eq!(at, ":9:9");
+    }
+
+    #[test]
+    fn a_malformed_document_gets_a_message_built_from_its_kind() {
+        let (at, message) = located(refused(&format!(
+            "{BASE}[ledger]\nactor = \"a\"\n\"u:SECRET@h\" = 1\n\"u:SECRET@h\" = 2\n"
+        )));
+        assert_eq!(message, "the TOML defines a key twice");
+        assert_eq!(at, ":10:1");
+        let (at, message) = located(refused(&format!(
+            "{BASE}[ledger]\ntoken = \"SECRET\nactor = \"a\"\n"
+        )));
+        assert_eq!(message, "the TOML is malformed");
+        assert!(at.starts_with(":8:"), "{at}");
+    }
+
+    #[test]
+    fn every_url_field_refuses_userinfo_at_its_value() {
+        for (field, table, at) in [
+            (
+                "agent.base_url",
+                "[agent]\nmodel = \"m\"\nbase_url = \"https://u:p@h\"\napi_key = { env = \"K\" }\n",
+                ":9:12",
+            ),
+            (
+                "jira.site",
+                "[jira]\nsite = \"u:p@h\"\nproject = \"P\"\nuser = { env = \"U\" }\ntoken = { env = \"T\" }\n",
+                ":8:8",
+            ),
+            (
+                "jira.base_url",
+                "[jira]\nsite = \"https://h\"\nbase_url = \"https://u@h\"\nproject = \"P\"\nuser = { env = \"U\" }\ntoken = { env = \"T\" }\n",
+                ":9:12",
+            ),
+            (
+                "ledger.endpoint",
+                "[ledger]\nendpoint = \"https://:p@h\"\nactor = \"a\"\nspool = \"/var/tmp/s.ndjson\"\n",
+                ":8:12",
+            ),
+        ] {
+            assert_eq!(
+                located(refused(&format!("{BASE}{table}"))),
+                (at.to_string(), names_userinfo_refusal(field)),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spool_refusal_with_no_key_at_fault_names_no_line() {
+        let (at, message) = located(refused(&format!(
+            "{BASE}[ledger]\nendpoint = \"https://h\"\nactor = \"a\"\n"
+        )));
+        assert_eq!(at, "");
+        assert_eq!(message, SpoolRefusal::Unnamed.to_string());
     }
 }

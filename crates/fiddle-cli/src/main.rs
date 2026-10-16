@@ -609,10 +609,8 @@ fn exit_code_for(termination: &Termination) -> u8 {
         Termination::Rejected(
             CliError::Config(
                 ConfigError::NotFound(_)
-                | ConfigError::Invalid(_)
-                | ConfigError::Unresolvable { .. }
-                | ConfigError::Syntax { .. }
-                | ConfigError::Withheld { .. },
+                | ConfigError::Invalid { .. }
+                | ConfigError::Unresolvable { .. },
             )
             | CliError::InvocationRef(_)
             | CliError::UnknownCapability(_)
