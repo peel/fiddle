@@ -220,9 +220,18 @@ impl LedgerClient {
     pub async fn append(&self, batch: &WriteBatch) -> Result<Appended, LedgerClientError> {
         self.whoami().await?;
         let body = batch.encode()?;
+        self.append_encoded(body, batch.records().len()).await
+    }
+
+    pub(crate) async fn append_encoded(
+        &self,
+        body: Vec<u8>,
+        records: usize,
+    ) -> Result<Appended, LedgerClientError> {
+        self.whoami().await?;
         let answer = self.send(Method::POST, RECORDS, Some(body)).await?;
         let appended: Appended = self.success(&answer)?;
-        let sent = batch.records().len() as u64;
+        let sent = records as u64;
         if appended.accepted.checked_add(appended.duplicates) != Some(sent) {
             return Err(LedgerClientError::Malformed {
                 status: answer.status.as_u16(),
