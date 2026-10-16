@@ -29,3 +29,8 @@ fn the_jira_client_can_be_neither_printed_nor_serialized() {
     cases.compile_fail("tests/compile_fail/jira_http_is_not_printable.rs");
     cases.compile_fail("tests/compile_fail/jira_http_is_not_serializable.rs");
 }
+
+#[test]
+fn a_step_whose_input_is_not_the_previous_output_does_not_compile() {
+    trybuild::TestCases::new().compile_fail("tests/compile_fail/capability_edge_type.rs");
+}

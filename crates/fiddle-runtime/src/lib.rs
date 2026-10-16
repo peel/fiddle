@@ -6,6 +6,7 @@ pub mod cve;
 pub mod effect;
 pub mod evaluate;
 pub mod evidence;
+pub mod factory;
 pub mod gateway;
 pub mod git;
 pub mod github;

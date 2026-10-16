@@ -1,0 +1,18 @@
+error[E0271]: type mismatch resolving `<Square as PureStep>::Input == String`
+  --> tests/compile_fail/capability_edge_type.rs:44:56
+   |
+44 |     let _ = step("name", Name).unwrap().then("square", Square);
+   |                                         ----           ^^^^^^ type mismatch resolving `<Square as PureStep>::Input == String`
+   |                                         |
+   |                                         required by a bound introduced by this call
+   |
+note: expected this to be `String`
+  --> tests/compile_fail/capability_edge_type.rs:31:18
+   |
+31 |     type Input = u64;
+   |                  ^^^
+note: required by a bound in `Flow::<I, O>::then`
+  --> src/factory/plan.rs
+   |
+   |     pub fn then<S: PureStep<Input = O>>(
+   |                             ^^^^^^^^^ required by this bound in `Flow::<I, O>::then`
