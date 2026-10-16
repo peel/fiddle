@@ -997,3 +997,75 @@ fn an_identity_check_the_ledger_cannot_answer_spools_the_batch_and_posts_nothing
         "the cause names the identity check that was not answered: {payload}"
     );
 }
+
+#[test]
+fn an_endpoint_from_the_variable_that_carries_a_user_or_a_password_is_refused_and_never_echoed() {
+    let ledger = Ledger::answering(Answers::Factory);
+    let endpoint = ledger.url.replace("http://", "https://user:secret@");
+    let lane = lane(a_repair_that_reports_its_usage());
+    lane.scenario.append_config(&format!(
+        "[ledger]\n\
+         token = {{ env = \"{TOKEN_VARIABLE}\" }}\n\
+         actor = \"{ACTOR}\"\n\
+         spool = {}\n\
+         \n\
+         [ledger.outcomes]\n\
+         finished = {{ outcome = \"done\" }}\n",
+        support::toml_string(&spool_of(&lane)),
+    ));
+    let unechoed = |label: &str, out: &Output| {
+        for said in [
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ] {
+            assert!(!said.contains("secret"), "{label}: {said}");
+            assert!(!said.contains("user:"), "{label}: {said}");
+            assert!(!said.contains("user@"), "{label}: {said}");
+        }
+    };
+
+    let checked = config_check(&lane, &[("FACTORY_LEDGER_URL", endpoint.clone())]);
+    let stderr = String::from_utf8_lossy(&checked.stderr).to_string();
+    assert_eq!(checked.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("the URL in FACTORY_LEDGER_URL"),
+        "config check names the endpoint by its variable: {stderr}"
+    );
+    assert!(
+        stderr
+            .replace(['\n', '│'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("the ledger URL names a user name or a password"),
+        "the refusal is the client's: {stderr}"
+    );
+    unechoed("config check", &checked);
+
+    let mut command = lane.scenario.run_command(INVOCATION_REF);
+    command
+        .args(["--capability", "fixture_repair", "--json"])
+        .env(MODEL_CREDENTIAL, MODEL_KEY)
+        .env(TOKEN_VARIABLE, LEDGER_TOKEN);
+    for variable in LEDGER_VARIABLES {
+        command.env_remove(variable);
+    }
+    let ran = command
+        .env("FACTORY_LEDGER_URL", &endpoint)
+        .output()
+        .unwrap();
+    unechoed("run", &ran);
+    let payload = payload_of(&ran);
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "the domain run is unchanged: {payload}"
+    );
+    assert_eq!(payload["outcome"], json!("completed"), "{payload}");
+    assert_eq!(payload["export"]["status"], json!("refused"), "{payload}");
+    assert_eq!(payload["export"]["refusal"], json!("unusable"), "{payload}");
+    assert!(
+        ledger.seen().is_empty(),
+        "no request reaches the ledger: {payload}"
+    );
+}
