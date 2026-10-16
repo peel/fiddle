@@ -1119,6 +1119,8 @@ defaults to `fiddle`. `trigger` is `schedule`, `event` or `manual`, and defaults
 to `manual`. `timeout` defaults to `30s`. `policy` is `allow`, `require_human` or
 `deny`, and defaults to `allow`. A `"ledger.records_appended"` row in `[github.policy]` also applies, and the stricter of the two rules wins. An unknown key is refused.
 
+A configuration error in a file that holds a credential key or a URL with a user name or a password shows the file, the line and the column, and no excerpt.
+
 The precedence is one rule. A value written in `[ledger]` wins. When the table
 names no `endpoint`, fiddle reads `FACTORY_LEDGER_URL`. When it names no
 `token`, fiddle reads `FACTORY_LEDGER_TOKEN`. The token is always named, never

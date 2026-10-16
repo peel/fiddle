@@ -939,7 +939,8 @@ pub fn diagnostic(error: &dyn miette::Diagnostic) -> String {
     let mut rendered = String::new();
     let handler = miette::GraphicalReportHandler::new()
         .with_theme(miette::GraphicalTheme::unicode_nocolor())
-        .with_width(120);
+        .with_width(120)
+        .with_wrap_lines(false);
     match handler.render_report(&mut rendered, error) {
         Ok(()) => rendered,
         Err(_) => format!("{error}"),

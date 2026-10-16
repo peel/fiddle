@@ -272,33 +272,84 @@ fn inside(path: &Path, root: &Path) -> bool {
     path.starts_with(&root) || through_links(&path).starts_with(through_links(&root))
 }
 
-pub fn spool_outside_workspace(config: &Config) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpoolRefusal {
+    Unnamed,
+    InsideTheWorkspace {
+        spool: PathBuf,
+        source: &'static str,
+        root: PathBuf,
+    },
+}
+
+impl SpoolRefusal {
+    pub fn withheld(&self) -> String {
+        match self {
+            SpoolRefusal::Unnamed => self.to_string(),
+            SpoolRefusal::InsideTheWorkspace { source, .. } => format!(
+                "the ledger spool ({source}) is inside the agent workspace root; set `spool` in \
+                 [ledger] or {} to a path outside it",
+                fiddle_runtime::ledger::SPOOL_ENV,
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for SpoolRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpoolRefusal::Unnamed => write!(
+                f,
+                "the [ledger] table names no spool, and {} is unset, so a batch the ledger cannot \
+                 take has nowhere to go: write `spool` in [ledger], or set {} to a path outside \
+                 the workspace",
+                fiddle_runtime::ledger::SPOOL_ENV,
+                fiddle_runtime::ledger::SPOOL_ENV,
+            ),
+            SpoolRefusal::InsideTheWorkspace {
+                spool,
+                root,
+                source,
+            } => {
+                let shown = [spool, root].iter().all(|path| {
+                    let written = path.display().to_string();
+                    !written.contains('@') && !fiddle_runtime::ledger::names_userinfo(&written)
+                });
+                match shown {
+                    false => f.write_str(&self.withheld()),
+                    true => write!(
+                        f,
+                        "the ledger spool {} ({source}) is inside the agent workspace root {}. \
+                         The agent's workspace tools could read or rewrite spooled records \
+                         there, so the spool must be outside it: name another `spool` in \
+                         [ledger], or set {} to a path outside the workspace",
+                        spool.display(),
+                        root.display(),
+                        fiddle_runtime::ledger::SPOOL_ENV,
+                    ),
+                }
+            }
+        }
+    }
+}
+
+pub fn spool_outside_workspace(config: &Config) -> Result<(), SpoolRefusal> {
     let Some(ledger) = &config.ledger else {
         return Ok(());
     };
     let Some((spool, source)) = ledger.resolved_spool() else {
-        return Err(format!(
-            "the [ledger] table names no spool, and {} is unset, so a batch the ledger cannot \
-             take has nowhere to go: write `spool` in [ledger], or set {} to a path outside the \
-             workspace",
-            fiddle_runtime::ledger::SPOOL_ENV,
-            fiddle_runtime::ledger::SPOOL_ENV,
-        ));
+        return Err(SpoolRefusal::Unnamed);
     };
     let Some(workspace) = &config.workspace else {
         return Ok(());
     };
     match inside(&spool, &workspace.root) {
         false => Ok(()),
-        true => Err(format!(
-            "the ledger spool {} ({source}) is inside the agent workspace root {}. The agent's \
-             workspace tools could read or rewrite spooled records there, so the spool must be \
-             outside it: name another `spool` in [ledger], or set {} to a path outside the \
-             workspace",
-            spool.display(),
-            workspace.root.display(),
-            fiddle_runtime::ledger::SPOOL_ENV,
-        )),
+        true => Err(SpoolRefusal::InsideTheWorkspace {
+            spool,
+            source,
+            root: workspace.root.clone(),
+        }),
     }
 }
 
@@ -455,6 +506,17 @@ fn named_variable<'de, A: serde::de::MapAccess<'de>>(mut map: A) -> Result<Strin
     if env.trim().is_empty() {
         return Err(A::Error::custom(
             "the name of an environment variable cannot be empty",
+        ));
+    }
+    let named = env
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && env.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !named {
+        return Err(A::Error::custom(
+            "the name of an environment variable holds only ASCII letters, digits and \
+             underscores, and does not start with a digit",
         ));
     }
     Ok(env)
@@ -1432,6 +1494,17 @@ pub enum ConfigError {
         column: usize,
         message: String,
     },
+
+    #[error("invalid configuration in {path}{at}: {message}")]
+    #[diagnostic(
+        code(fiddle::config::invalid),
+        help("no excerpt of the file is shown, because it holds a credential")
+    )]
+    Withheld {
+        path: PathBuf,
+        at: String,
+        message: String,
+    },
 }
 
 pub const THINKING_NEEDS_MESSAGES: &str = "`thinking = \"disabled\"` is sent as a field of the \
@@ -1441,57 +1514,238 @@ pub const THINKING_NEEDS_MESSAGES: &str = "`thinking = \"disabled\"` is sent as 
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let text =
         std::fs::read_to_string(path).map_err(|_| ConfigError::NotFound(path.to_path_buf()))?;
-    let redacted = redacted(&text).map_err(|error| malformed(path, &text, &error))?;
-    validated(path, &redacted, absolutized(parsed(path, &redacted)?)?)?;
-    let config = toml::from_str(&text)
-        .map_err(|_| invalid(path, &redacted, None, UNREAD_AFTER_REDACTION.to_string()))?;
-    absolutized(config)
+    let document = toml_edit::ImDocument::parse(text.as_str())
+        .map_err(|error| malformed(path, &text, &error))?;
+    let sensitive = holds_a_credential(document.as_table());
+    let config = toml::from_str::<Config>(&text)
+        .map_err(|error| schema_refusal(path, &text, document.as_table(), sensitive, &error))?;
+    let config = absolutized(config)?;
+    validated(path, &text, sensitive, &config)?;
+    Ok(config)
 }
 
-const UNREAD_AFTER_REDACTION: &str = "the configuration reads with its credentials redacted and \
-     does not read with them in place, so a credential is written in a form fiddle does not \
-     accept: name every credential as `{ env = \"VARIABLE_NAME\" }`";
-
-fn validated(path: &Path, text: &str, config: Config) -> Result<(), ConfigError> {
+fn validated(path: &Path, text: &str, sensitive: bool, config: &Config) -> Result<(), ConfigError> {
     let refused = config.agent.as_ref().is_some_and(|agent| {
         agent.thinking == fiddle_runtime::Thinking::Disabled
             && agent.protocol != fiddle_runtime::Protocol::Messages
     });
     if refused {
-        return Err(invalid(
+        return Err(refusal(
             path,
             text,
+            sensitive,
             None,
             THINKING_NEEDS_MESSAGES.to_string(),
         ));
     }
-    if let Err(message) = spool_outside_workspace(&config) {
+    if let Err(refused) = spool_outside_workspace(config) {
         let span = text.find("[ledger]").map(|at| at..at + "[ledger]".len());
-        return Err(invalid(path, text, span, message));
+        let message = match sensitive {
+            true => refused.withheld(),
+            false => refused.to_string(),
+        };
+        return Err(refusal(path, text, sensitive, span, message));
     }
     Ok(())
 }
 
-fn invalid(
+fn refusal(
     path: &Path,
-    redacted: &str,
+    text: &str,
+    sensitive: bool,
     span: Option<std::ops::Range<usize>>,
     message: String,
 ) -> ConfigError {
-    let span = span.filter(|span| span.end <= redacted.len());
-    ConfigError::Invalid(Box::new(InvalidConfig {
-        path: path.to_path_buf(),
-        src: miette::NamedSource::new(path.display().to_string(), redacted.to_string()),
-        span: span.map(|r| (r.start, r.end - r.start).into()),
-        message,
-    }))
+    let span = span.filter(|span| span.end <= text.len());
+    match sensitive {
+        false => ConfigError::Invalid(Box::new(InvalidConfig {
+            path: path.to_path_buf(),
+            src: miette::NamedSource::new(path.display().to_string(), text.to_string()),
+            span: span.map(|r| (r.start, r.end - r.start).into()),
+            message,
+        })),
+        true => ConfigError::Withheld {
+            path: path.to_path_buf(),
+            at: span
+                .map(|span| {
+                    let (line, column) = line_and_column(text, span.start);
+                    format!(":{line}:{column}")
+                })
+                .unwrap_or_default(),
+            message,
+        },
+    }
+}
+
+fn schema_refusal(
+    path: &Path,
+    text: &str,
+    document: &toml_edit::Table,
+    sensitive: bool,
+    error: &toml::de::Error,
+) -> ConfigError {
+    let span = error.span();
+    if !sensitive {
+        return refusal(path, text, false, span, error.message().to_string());
+    }
+    let at = span.as_ref().map_or(0, |span| span.start);
+    let field = key_path_at(document, at);
+    let reproduced = redacted(text).ok().and_then(|redacted| {
+        let again = toml::from_str::<Config>(&redacted).err()?;
+        let copy = toml_edit::ImDocument::parse(redacted.as_str()).ok()?;
+        let again_at = again.span().map_or(0, |span| span.start);
+        let same = kind_of(again.message()) == kind_of(error.message())
+            && key_path_at(copy.as_table(), again_at) == field;
+        same.then(|| again.message().to_string())
+    });
+    let message = reproduced.unwrap_or_else(|| withheld_schema_message(&field));
+    refusal(path, text, true, span, message)
+}
+
+fn kind_of(message: &str) -> &str {
+    message
+        .split(['`', ':', '"', '\''])
+        .next()
+        .unwrap_or(message)
+        .trim()
+}
+
+fn withheld_schema_message(field: &[String]) -> String {
+    let named = !field.is_empty()
+        && field
+            .iter()
+            .all(|key| !fiddle_runtime::ledger::names_userinfo(key));
+    match named {
+        true => format!(
+            "the value at `{}` does not fit the schema; its own message is withheld because this \
+             file holds a credential",
+            field.join(".")
+        ),
+        false => "the document does not fit the schema; its own message is withheld because this \
+                  file holds a credential"
+            .to_string(),
+    }
+}
+
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset.min(text.len())).unwrap_or("");
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, column)
+}
+
+fn holds_a_credential(table: &toml_edit::Table) -> bool {
+    table.iter().any(|(key, item)| {
+        CREDENTIAL_KEYS.contains(&key)
+            || fiddle_runtime::ledger::names_userinfo(key)
+            || item_holds_a_credential(item)
+    })
+}
+
+fn item_holds_a_credential(item: &toml_edit::Item) -> bool {
+    match item {
+        toml_edit::Item::Value(value) => value_holds_a_credential(value),
+        toml_edit::Item::Table(table) => holds_a_credential(table),
+        toml_edit::Item::ArrayOfTables(tables) => tables.iter().any(holds_a_credential),
+        toml_edit::Item::None => false,
+    }
+}
+
+fn value_holds_a_credential(value: &toml_edit::Value) -> bool {
+    match value {
+        toml_edit::Value::String(written) => {
+            fiddle_runtime::ledger::names_userinfo(written.value())
+        }
+        toml_edit::Value::Array(values) => values.iter().any(value_holds_a_credential),
+        toml_edit::Value::InlineTable(table) => table.iter().any(|(key, value)| {
+            CREDENTIAL_KEYS.contains(&key)
+                || fiddle_runtime::ledger::names_userinfo(key)
+                || value_holds_a_credential(value)
+        }),
+        _ => false,
+    }
+}
+
+fn covers(span: Option<std::ops::Range<usize>>, offset: usize) -> bool {
+    span.is_some_and(|span| span.start <= offset && offset < span.end.max(span.start + 1))
+}
+
+fn key_path_at(table: &toml_edit::Table, offset: usize) -> Vec<String> {
+    let mut best = Vec::new();
+    descend_table(table, offset, &mut Vec::new(), &mut best);
+    best
+}
+
+fn keep_deepest(path: &[String], best: &mut Vec<String>) {
+    if path.len() > best.len() {
+        *best = path.to_vec();
+    }
+}
+
+fn descend_table(
+    table: &toml_edit::Table,
+    offset: usize,
+    path: &mut Vec<String>,
+    best: &mut Vec<String>,
+) {
+    if covers(table.span(), offset) {
+        keep_deepest(path, best);
+    }
+    for (key, item) in table.iter() {
+        path.push(key.to_string());
+        if covers(table.key(key).and_then(|key| key.span()), offset) || covers(item.span(), offset)
+        {
+            keep_deepest(path, best);
+        }
+        match item {
+            toml_edit::Item::Table(table) => descend_table(table, offset, path, best),
+            toml_edit::Item::ArrayOfTables(tables) => {
+                for table in tables.iter() {
+                    descend_table(table, offset, path, best);
+                }
+            }
+            toml_edit::Item::Value(value) => descend_value(value, offset, path, best),
+            toml_edit::Item::None => {}
+        }
+        path.pop();
+    }
+}
+
+fn descend_value(
+    value: &toml_edit::Value,
+    offset: usize,
+    path: &mut Vec<String>,
+    best: &mut Vec<String>,
+) {
+    match value {
+        toml_edit::Value::InlineTable(table) => {
+            for (key, value) in table.iter() {
+                path.push(key.to_string());
+                if covers(table.key(key).and_then(|key| key.span()), offset)
+                    || covers(value.span(), offset)
+                {
+                    keep_deepest(path, best);
+                }
+                descend_value(value, offset, path, best);
+                path.pop();
+            }
+        }
+        toml_edit::Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                path.push(index.to_string());
+                if covers(value.span(), offset) {
+                    keep_deepest(path, best);
+                }
+                descend_value(value, offset, path, best);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
 }
 
 fn malformed(path: &Path, text: &str, error: &toml_edit::TomlError) -> ConfigError {
-    let at = error.span().map_or(0, |span| span.start.min(text.len()));
-    let before = text.get(..at).unwrap_or("");
-    let line = before.matches('\n').count() + 1;
-    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    let (line, column) = line_and_column(text, error.span().map_or(0, |span| span.start));
     ConfigError::Syntax {
         path: path.to_path_buf(),
         line,
@@ -1532,10 +1786,6 @@ fn absolute(path: &mut PathBuf) -> Result<(), ConfigError> {
     })?;
     *path = resolved;
     Ok(())
-}
-
-fn parsed(path: &Path, redacted: &str) -> Result<Config, ConfigError> {
-    toml::from_str(redacted).map_err(|e| invalid(path, redacted, e.span(), e.message().to_string()))
 }
 
 const PLACEHOLDER: &str = "<redacted>";
@@ -2130,12 +2380,12 @@ success = "artefact-written"
 
     #[test]
     fn turning_thinking_off_without_the_messages_protocol_is_refused() {
-        let ConfigError::Invalid(refused) = loaded_with("thinking = \"disabled\"")
+        let ConfigError::Withheld { message, .. } = loaded_with("thinking = \"disabled\"")
             .expect_err("a setting nothing would send is refused, not ignored")
         else {
-            panic!("the refusal is an invalid document");
+            panic!("the agent table names its key, so the refusal is withheld");
         };
-        assert_eq!(refused.message, THINKING_NEEDS_MESSAGES);
+        assert_eq!(message, THINKING_NEEDS_MESSAGES);
     }
 
     #[test]
@@ -2208,26 +2458,21 @@ success = "artefact-written"
         let path = dir.path().join("fiddle.toml");
         std::fs::write(&path, &text).unwrap();
 
-        let err = load(&path).unwrap_err();
-        let ConfigError::Invalid(invalid) = err else {
-            panic!("an unknown key must be an invalid document");
+        let ConfigError::Withheld { at, message, .. } = load(&path).unwrap_err() else {
+            panic!("an unknown key in a file that holds a credential is withheld");
         };
         assert!(
-            invalid.message.contains("temperature"),
-            "the diagnostic must name the offending key, got {}",
-            invalid.message
+            message.contains("temperature"),
+            "the redacted copy reproduces the error, so its message names the key, got {message}"
         );
-        let offset = invalid
-            .span
-            .expect("miette needs somewhere to point")
-            .offset();
-        assert_eq!(
-            line_of(&text, offset),
-            text.lines()
-                .position(|l| l.starts_with("temperature"))
-                .unwrap()
-                + 1,
-            "the span must land on the offending line"
+        let line = text
+            .lines()
+            .position(|l| l.starts_with("temperature"))
+            .unwrap()
+            + 1;
+        assert!(
+            at.starts_with(&format!(":{line}:")),
+            "the location is the offending line, got {at}"
         );
     }
 
@@ -2294,22 +2539,24 @@ success = "artefact-written"
         let path = dir.path().join("fiddle.toml");
         std::fs::write(&path, &text).unwrap();
 
-        let ConfigError::Invalid(invalid) = load(&path).unwrap_err() else {
-            panic!("a literal credential must be an invalid document");
-        };
-        let rendered = format!("{:?}", miette::Report::new(*invalid));
+        let refused = load(&path).unwrap_err();
+        assert!(
+            matches!(refused, ConfigError::Withheld { .. }),
+            "a file that holds a credential shows no excerpt: {refused:?}"
+        );
+        let said = refused.to_string();
+        let rendered = format!("{:?}", miette::Report::new(refused));
         assert!(
             !rendered.contains("sk-literal-secret"),
             "the rendered diagnostic quoted the credential: {rendered}"
         );
         assert!(
-            rendered.contains(REDACTED),
-            "the value must still be shown as redacted, so the caret has \
-             something to point at: {rendered}"
+            rendered.contains("fiddle.toml:14:"),
+            "withholding the excerpt must not cost the location: {rendered}"
         );
         assert!(
-            rendered.contains("fiddle.toml:14"),
-            "redacting must not cost the location: {rendered}"
+            said.contains(CREDENTIAL_MUST_BE_NAMED),
+            "the redacted copy reproduces the refusal, so its message is shown: {said}"
         );
     }
 
@@ -3061,20 +3308,17 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fiddle.toml");
         std::fs::write(&path, &text).unwrap();
-        let ConfigError::Invalid(invalid) = load(&path).unwrap_err() else {
-            panic!("a document naming nobody must be an invalid document");
+        let ConfigError::Withheld { at, .. } = load(&path).unwrap_err() else {
+            panic!("a forge table names a token, so its refusal is withheld");
         };
-        let offset = invalid
-            .span
-            .expect("miette needs somewhere to point")
-            .offset();
-        assert_eq!(
-            line_of(&text, offset),
-            text.lines()
-                .position(|line| line.starts_with("[github.decision]"))
-                .unwrap()
-                + 1,
-            "the span must land on the table that named nobody"
+        let line = text
+            .lines()
+            .position(|line| line.starts_with("[github.decision]"))
+            .unwrap()
+            + 1;
+        assert!(
+            at.starts_with(&format!(":{line}:")),
+            "the location is the table that named nobody, got {at}"
         );
     }
 
@@ -4078,6 +4322,67 @@ token = { env = "JIRA_API_TOKEN" }
             "a workflow given no scope has no bound to read, so the refusal the row \
              above reads is the resolved scope biting and not the workflow refusing \
              every change: {ran:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sensitivity {
+    use super::*;
+
+    fn refused(text: &str) -> ConfigError {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fiddle.toml");
+        std::fs::write(&path, text).unwrap();
+        load(&path).unwrap_err()
+    }
+
+    const BASE: &str = "[project]\nname=\"p\"\n[stub]\nroot=\"s\"\n[report]\ndir=\"r\"\n";
+
+    #[test]
+    fn a_file_that_names_a_credential_key_or_a_url_with_userinfo_is_sensitive() {
+        for (label, table) in [
+            (
+                "a variable reference",
+                "[agent]\napi_key = { env = \"K\" }\ncolour = 1\n",
+            ),
+            (
+                "a userinfo string",
+                "[ledger]\nqueue = \"q@x\"\ncolour = 1\n",
+            ),
+            (
+                "a nested key",
+                "[ledger.outcomes]\nfinished = { token = 1 }\ncolour = 1\n",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    refused(&format!("{BASE}{table}")),
+                    ConfigError::Withheld { .. }
+                ),
+                "{label}"
+            );
+        }
+        assert!(
+            matches!(
+                refused(&format!("{BASE}[ledger]\nactor = \"a\"\ncolour = 1\n")),
+                ConfigError::Invalid(_)
+            ),
+            "a file with neither keeps its excerpt"
+        );
+    }
+
+    #[test]
+    fn an_error_the_redacted_copy_does_not_reproduce_gets_a_fixed_message() {
+        let ConfigError::Withheld { message, .. } = refused(&format!(
+            "{BASE}[ledger]\nactor = \"a\"\ntoken = 123456789\n"
+        )) else {
+            panic!("the file names a credential key");
+        };
+        assert!(!message.contains("123456789"), "{message}");
+        assert!(
+            message.contains("`ledger.token`") || message.contains("credential must be named"),
+            "the message names the field or the redacted refusal: {message}"
         );
     }
 }

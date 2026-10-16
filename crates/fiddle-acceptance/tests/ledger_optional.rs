@@ -1276,3 +1276,160 @@ fn a_syntax_error_beside_a_written_token_is_never_echoed() {
         ),
     ]);
 }
+
+fn spool_refusal(label: &str, workspace_root: &str, spool: Option<&str>, env: Option<&str>) {
+    spool_refused_under(label, true, workspace_root, spool, env);
+    spool_refused_under(
+        &format!("{label}, relative"),
+        false,
+        workspace_root,
+        spool,
+        env,
+    );
+}
+
+fn spool_refused_under(
+    label: &str,
+    absolute: bool,
+    workspace_root: &str,
+    spool: Option<&str>,
+    env: Option<&str>,
+) {
+    let scenario = Scenario::new();
+    let placed = |path: &str| match absolute {
+        true => format!("{}/{path}", scenario.dir().display()),
+        false => path.to_string(),
+    };
+    let spool_line = spool
+        .map(|spool| format!("spool = \"{}\"\n", placed(spool)))
+        .unwrap_or_default();
+    let root = placed(workspace_root);
+    scenario.append_config(&format!(
+        "[workspace]\nroot = \"{root}\"\n\n[ledger]\nendpoint = \"http://127.0.0.1:9\"\ntoken = {{ env = \"T\" }}\nactor = \"a\"\n{spool_line}"
+    ));
+    let environment: Vec<(&str, String)> = env
+        .map(|path| vec![("FACTORY_LEDGER_SPOOL", placed(path))])
+        .unwrap_or_default();
+    let mut check = scenario.command();
+    check.args([
+        "config",
+        "check",
+        "--json",
+        "--config",
+        scenario.config_path().to_str().unwrap(),
+    ]);
+    let mut run = scenario.run_command(INVOCATION_REF);
+    run.arg("--json");
+    for command in [&mut check, &mut run] {
+        for variable in LEDGER_VARIABLES {
+            command.env_remove(variable);
+        }
+        command.env("T", "a-ledger-token");
+        for (name, value) in &environment {
+            command.env(name, value);
+        }
+    }
+    for (command, out) in [
+        ("config check", check.output().unwrap()),
+        ("run", run.output().unwrap()),
+    ] {
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label}, {command}: {stdout} {stderr}"
+        );
+        assert!(
+            stderr.contains("inside the agent workspace"),
+            "{label}, {command}: the spool refusal: {stderr}"
+        );
+        assert!(
+            !stdout.contains('@') && !stderr.contains('@'),
+            "{label}, {command} printed a path with an @: {stdout} {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_spool_inside_a_workspace_root_that_holds_an_at_is_refused() {
+    spool_refusal("root with an @", "w@x", Some("w@x/spool.ndjson"), None);
+    spool_refusal("control", "wx", Some("wx/spool.ndjson"), None);
+}
+
+#[test]
+fn a_spool_whose_path_climbs_out_of_an_at_segment_into_the_workspace_is_refused() {
+    spool_refusal("segment with an @", "ws", Some("x@y/../ws/s.ndjson"), None);
+    spool_refusal("control", "ws", Some("xy/../ws/s.ndjson"), None);
+}
+
+#[test]
+fn a_spool_from_the_variable_inside_a_workspace_root_that_holds_an_at_is_refused() {
+    spool_refusal("root with an @", "w@z", None, Some("w@z/env.ndjson"));
+    spool_refusal("control", "wz", None, Some("wz/env.ndjson"));
+}
+
+const EXCERPT: &str = "╭─[";
+
+fn excerpt_of(table: &str) -> Vec<String> {
+    let scenario = Scenario::new();
+    scenario.append_config(table);
+    let checked = scenario
+        .command()
+        .args([
+            "config",
+            "check",
+            "--config",
+            scenario.config_path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let ran = scenario.run_command(INVOCATION_REF).output().unwrap();
+    [checked, ran]
+        .iter()
+        .map(|out| String::from_utf8_lossy(&out.stderr).to_string())
+        .collect()
+}
+
+#[test]
+fn a_commented_credential_in_a_file_that_holds_credentials_is_never_shown() {
+    let commented = "[agent]\nmodel = \"m\"\nbase_url = \"https://x\"\napi_key = { env = \"K\" }\n# api_key = \"sk-ant-OLDSECRET\"\ncolour = 1\n";
+    let trailing = format!("[ledger]\nendpoint = \"https://h\"\ntoken = {{ env = \"T\" }} # old: sk-SECRET8\ncolour = 1\nactor = \"a\"\n{SPOOLED}");
+    none_leaked(vec![
+        ("commented key", commented.to_string(), vec!["OLDSECRET"]),
+        ("trailing comment", trailing.clone(), vec!["SECRET8"]),
+    ]);
+    let located = regex::Regex::new(r"fiddle\.toml:\d+:\d+: ").unwrap();
+    for (label, table) in [
+        ("commented key", commented.to_string()),
+        ("trailing comment", trailing),
+    ] {
+        for stderr in excerpt_of(&table) {
+            assert!(
+                !stderr.contains(EXCERPT),
+                "{label}: a file that holds credentials shows no excerpt: {stderr}"
+            );
+            assert!(
+                located.is_match(&stderr),
+                "{label}: the refusal still names the line and the column: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_with_no_credential_still_shows_its_excerpt() {
+    for stderr in excerpt_of("[ledger]\nendpoint = \"https://h\"\nactor = \"a\"\ncolour = 1\n") {
+        assert!(stderr.contains(EXCERPT), "{stderr}");
+        assert!(stderr.contains("colour = 1"), "{stderr}");
+    }
+}
+
+#[test]
+fn a_variable_name_that_is_not_a_name_is_refused_and_never_echoed() {
+    none_leaked(vec![(
+        "userinfo as a variable name",
+        format!("[ledger]\nendpoint = \"https://ledger.example\"\ntoken = {{ env = \"u:secret@h\" }}\nactor = \"a\"\n{SPOOLED}"),
+        vec!["secret"],
+    )]);
+}
