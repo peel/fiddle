@@ -1122,8 +1122,10 @@ to `manual`. `timeout` defaults to `30s`. `policy` is `allow`, `require_human` o
 
 No configuration error shows an excerpt of the file, in any file. fiddle builds
 each message from the kind of the error and the key path, and never from the
-text of the TOML parser or of serde. A key path segment that names a user name
-or a password, or that is longer than 64 characters, prints as `<key>`. The
+text of the TOML parser or of serde. A key path prints only the keys that the
+schema defines, and an effect name in `[github.policy]` that this build
+registers. Every other key prints as `<key>`. An unknown key is never printed:
+the message names its table and the keys that table takes. The
 location is `path:line:column` when the error has a span, and `path` otherwise.
 A `[ledger]` table with no spool location, and a spool from
 `FACTORY_LEDGER_SPOOL` inside the workspace, have no span. A variable name in

@@ -855,7 +855,10 @@ fn config_check_reports_the_factory_identity_and_refuses_what_it_cannot_trust() 
     let out = config_check(&unknown, &[]);
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert_eq!(out.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("colour"), "{stderr}");
+    assert!(
+        stderr.contains("unknown field in `ledger`") && !stderr.contains("colour"),
+        "{stderr}"
+    );
 
     let written = lane(vec![accepted(json!({}))]);
     written.scenario.append_config(&format!(
@@ -1449,7 +1452,7 @@ fn a_commented_credential_in_a_file_that_holds_credentials_is_never_shown() {
 
 #[test]
 fn a_file_with_no_credential_shows_no_excerpt_either() {
-    let located = regex::Regex::new(r"fiddle\.toml:13:1: unknown field `ledger\.colour`").unwrap();
+    let located = regex::Regex::new(r"fiddle\.toml:13:1: unknown field in `ledger`: the table holds a key the schema does not name").unwrap();
     for stderr in excerpt_of("[ledger]\nendpoint = \"https://h\"\nactor = \"a\"\ncolour = 1\n") {
         assert!(!stderr.contains(EXCERPT), "{stderr}");
         assert!(!stderr.contains("colour = 1"), "{stderr}");
@@ -1470,7 +1473,7 @@ fn a_variable_name_that_is_not_a_name_is_refused_and_never_echoed() {
 }
 
 #[test]
-fn a_key_that_names_a_user_or_a_password_is_printed_as_a_placeholder() {
+fn a_key_that_names_a_user_or_a_password_is_never_printed() {
     let long = "k".repeat(65);
     none_leaked(vec![
         (
@@ -1495,8 +1498,10 @@ fn a_key_that_names_a_user_or_a_password_is_printed_as_a_placeholder() {
     ] {
         for stderr in excerpt_of(&table) {
             assert!(
-                stderr.contains("unknown field `ledger.<key>`"),
-                "the key path names the table and masks the key: {stderr}"
+                stderr.contains(
+                    "unknown field in `ledger`: the table holds a key the schema does not name"
+                ),
+                "the refusal names the table and not the key: {stderr}"
             );
         }
     }
@@ -1646,4 +1651,64 @@ fn a_value_the_schema_refuses_is_never_echoed() {
             vec!["SECRET11"],
         ),
     ]);
+}
+
+#[test]
+fn a_key_the_schema_does_not_define_is_never_echoed() {
+    none_leaked(vec![
+        (
+            "a variant written as a table key",
+            "[ledger]\nactor = \"a\"\ntrigger = { SECRETB = 1 }\n".to_string(),
+            vec!["SECRETB"],
+        ),
+        (
+            "a policy key that names no effect",
+            "[github]\nrepo = \"a/b\"\nbase = \"main\"\ntoken = { env = \"T\" }\npolicy = { \"sk-ant-SECRETD\" = \"allow\" }\n".to_string(),
+            vec!["SECRETD", "sk-ant"],
+        ),
+    ]);
+    for stderr in excerpt_of("[ledger]\nactor = \"a\"\ntrigger = { SECRETB = 1 }\n") {
+        assert!(
+            stderr.contains("unknown variant at `ledger.trigger.<key>`"),
+            "the schema names `ledger.trigger` and not the key under it: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_key_in_a_known_table_is_refused_without_its_name() {
+    let table = "[ledger]\nactor = \"a\"\ncolour_SECRETK = 1\n";
+    none_leaked(vec![(
+        "unknown key",
+        table.to_string(),
+        vec!["SECRETK", "colour"],
+    )]);
+    for stderr in excerpt_of(table) {
+        assert!(
+            stderr.contains("unknown field in `ledger`: the table holds a key the schema does not name, expected one of `endpoint`"),
+            "the refusal names the table and what it takes: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_field_the_schema_defines_is_still_named() {
+    for (table, named) in [
+        (
+            "[agent]\nmodel = \"m\"\nbase_url = \"https://x\"\napi_key = { env = \"K\" }\nmax_tokens_total = \"many\"\n",
+            "wrong type at `agent.max_tokens_total`, expected u64",
+        ),
+        (
+            "[ledger]\nactor = \"a\"\n[ledger.outcomes]\nnothing_selected = 1\n",
+            "wrong type at `ledger.outcomes.nothing_selected`",
+        ),
+        (
+            "[github]\nrepo = \"a/b\"\nbase = \"main\"\ntoken = { env = \"T\" }\n[github.policy]\n\"ledger.records_appended\" = \"maybe\"\n",
+            "unknown variant at `github.policy.ledger.records_appended`",
+        ),
+    ] {
+        for stderr in excerpt_of(table) {
+            assert!(stderr.contains(named), "{named}: {stderr}");
+        }
+    }
 }

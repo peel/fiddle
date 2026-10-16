@@ -925,26 +925,22 @@ impl TryFrom<PolicyDocument> for PolicyTable {
 
     fn try_from(document: PolicyDocument) -> Result<Self, Rule> {
         let mut rules = HashMap::new();
-        let mut ungoverned = Vec::new();
+        let mut ungoverned = false;
         for (key, rule) in document.0 {
-            match EffectName::parse(&key)
-                .ok()
-                .filter(|name| registry::describe(name).is_some())
-            {
+            match governed(&key) {
                 Some(name) => {
                     rules.insert(name, rule);
                 }
-                None => ungoverned.push(format!("`{}`", shown_key(&key))),
+                None => ungoverned = true,
             }
         }
-        if !ungoverned.is_empty() {
+        if ungoverned {
             return Err(Rule::from(format!(
-                "a rule gates an effect this build performs, and {} names none. \
-                 A rule written there gates nothing, and the effect it was meant \
-                 for stays ungated, so the document is refused rather than read \
-                 as the silence it would otherwise become. Write a rule for one \
-                 of: {}",
-                ungoverned.join(", "),
+                "a rule gates an effect this build performs, and a key of \
+                 `[github.policy]` names none. A rule written there gates nothing, \
+                 and the effect it was meant for stays ungated, so the document is \
+                 refused rather than read as the silence it would otherwise become. \
+                 Write a rule for one of: {}",
                 registry::registered()
                     .iter()
                     .map(|descriptor| descriptor.name)
@@ -954,6 +950,12 @@ impl TryFrom<PolicyDocument> for PolicyTable {
         }
         Ok(Self(rules))
     }
+}
+
+fn governed(key: &str) -> Option<EffectName> {
+    EffectName::parse(key)
+        .ok()
+        .filter(|name| registry::describe(name).is_some())
 }
 
 impl PolicyTable {
@@ -1480,9 +1482,111 @@ pub const THINKING_NEEDS_MESSAGES: &str = "`thinking = \"disabled\"` is sent as 
      messages protocol, and `protocol` is not `messages`, so nothing would turn thinking off: set \
      `protocol = \"messages\"` or remove `thinking`";
 
-const MAX_SHOWN_KEY_CHARS: usize = 64;
-
 const MASKED_KEY: &str = "<key>";
+
+const SCHEMA_KEYS: &[&str] = &[
+    "account",
+    "actor",
+    "agent",
+    "api_key",
+    "args",
+    "attempts",
+    "author",
+    "authorized",
+    "base",
+    "base_url",
+    "blocked",
+    "branch_prefix",
+    "broken",
+    "check",
+    "checks",
+    "cleanup",
+    "cli",
+    "command_timeout",
+    "commands",
+    "config_dir",
+    "cve",
+    "deadline",
+    "decision",
+    "dir",
+    "done",
+    "email",
+    "endpoint",
+    "enters",
+    "env",
+    "extend",
+    "filing",
+    "finished",
+    "fixture",
+    "git",
+    "github",
+    "handed_off",
+    "harness",
+    "image",
+    "in_progress",
+    "in_review",
+    "initial",
+    "isolation",
+    "issue_type",
+    "jira",
+    "labels",
+    "leaves",
+    "ledger",
+    "ledger_issue",
+    "max",
+    "max_capability_attempts",
+    "max_changed_files",
+    "max_diff_lines",
+    "max_files_changed",
+    "max_findings",
+    "max_tokens",
+    "max_tokens_total",
+    "max_turns",
+    "model",
+    "name",
+    "no_change",
+    "nothing_selected",
+    "orchestration",
+    "outcome",
+    "outcomes",
+    "policy",
+    "program",
+    "project",
+    "protocol",
+    "queue",
+    "read_retry",
+    "ready",
+    "repo",
+    "report",
+    "required_checks",
+    "root",
+    "scanner",
+    "settle",
+    "severities",
+    "site",
+    "spool",
+    "stub",
+    "success",
+    "thinking",
+    "timeout",
+    "title",
+    "toil",
+    "toil_trigger",
+    "token",
+    "tool_timeout",
+    "trigger",
+    "user",
+    "waiting",
+    "work",
+    "workflow",
+    "workspace",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Segment {
+    Key(String),
+    Index(usize),
+}
 
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let text =
@@ -1609,35 +1713,28 @@ fn schema_refusal(
 }
 
 pub fn shown_key(segment: &str) -> &str {
-    match fiddle_runtime::ledger::names_userinfo(segment)
-        || segment.chars().count() > MAX_SHOWN_KEY_CHARS
-    {
-        true => MASKED_KEY,
-        false => segment,
+    match SCHEMA_KEYS.contains(&segment) || governed(segment).is_some() {
+        true => segment,
+        false => MASKED_KEY,
     }
 }
 
-fn shown_path(field: &[String]) -> String {
+fn shown_path(field: &[Segment]) -> String {
     field
         .iter()
-        .map(|segment| shown_key(segment))
+        .map(|segment| match segment {
+            Segment::Key(key) => shown_key(key).to_string(),
+            Segment::Index(index) => index.to_string(),
+        })
         .collect::<Vec<_>>()
         .join(".")
 }
 
-fn at_path(field: &[String]) -> String {
+fn at_path(field: &[Segment]) -> String {
     match field.is_empty() {
         true => "the top of the document".to_string(),
         false => format!("`{}`", shown_path(field)),
     }
-}
-
-fn schema_name(name: &str) -> Option<&str> {
-    (!name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
-    .then_some(name)
 }
 
 fn expected_after(rest: &str) -> Option<&str> {
@@ -1645,12 +1742,29 @@ fn expected_after(rest: &str) -> Option<&str> {
         .map(|(_, expected)| expected)
 }
 
-fn described(message: &str, field: &[String]) -> String {
+fn unknown_key(rest: &str) -> Option<&str> {
+    rest.rsplit_once("`, expected ")
+        .or_else(|| rest.rsplit_once("`, there are no fields"))
+        .map(|(key, _)| key)
+}
+
+fn described(message: &str, field: &[Segment]) -> String {
     let at = at_path(field);
     if let Some(rest) = message.strip_prefix("unknown field `") {
+        let parent = match (unknown_key(rest), field.split_last()) {
+            (Some(key), Some((Segment::Key(last), parent))) if key == last => parent,
+            _ => field,
+        };
+        let table = at_path(parent);
         return match expected_after(rest) {
-            Some(expected) => format!("unknown field {at}, expected {expected}"),
-            None => format!("unknown field {at}; this table takes no field"),
+            Some(expected) => format!(
+                "unknown field in {table}: the table holds a key the schema does not name, \
+                 expected {expected}"
+            ),
+            None => format!(
+                "unknown field in {table}: the table holds a key, and the schema names no key \
+                 there"
+            ),
         };
     }
     if let Some(rest) = message.strip_prefix("unknown variant `") {
@@ -1665,8 +1779,8 @@ fn described(message: &str, field: &[String]) -> String {
     ] {
         if let Some(rest) = message.strip_prefix(prefix) {
             let mut named = field.to_vec();
-            if let Some(name) = rest.strip_suffix('`').and_then(schema_name) {
-                named.push(name.to_string());
+            if let Some(name) = rest.strip_suffix('`') {
+                named.push(Segment::Key(name.to_string()));
             }
             return format!("{kind} {}", at_path(&named));
         }
@@ -1700,13 +1814,13 @@ fn covers(span: Option<std::ops::Range<usize>>, offset: usize) -> bool {
     span.is_some_and(|span| span.start <= offset && offset < span.end.max(span.start + 1))
 }
 
-fn key_path_at(table: &toml_edit::Table, offset: usize) -> Vec<String> {
+fn key_path_at(table: &toml_edit::Table, offset: usize) -> Vec<Segment> {
     let mut best = Vec::new();
     descend_table(table, offset, &mut Vec::new(), &mut best);
     best
 }
 
-fn keep_deepest(path: &[String], best: &mut Vec<String>) {
+fn keep_deepest(path: &[Segment], best: &mut Vec<Segment>) {
     if path.len() > best.len() {
         *best = path.to_vec();
     }
@@ -1715,14 +1829,14 @@ fn keep_deepest(path: &[String], best: &mut Vec<String>) {
 fn descend_table(
     table: &toml_edit::Table,
     offset: usize,
-    path: &mut Vec<String>,
-    best: &mut Vec<String>,
+    path: &mut Vec<Segment>,
+    best: &mut Vec<Segment>,
 ) {
     if covers(table.span(), offset) {
         keep_deepest(path, best);
     }
     for (key, item) in table.iter() {
-        path.push(key.to_string());
+        path.push(Segment::Key(key.to_string()));
         if covers(table.key(key).and_then(|key| key.span()), offset) || covers(item.span(), offset)
         {
             keep_deepest(path, best);
@@ -1744,13 +1858,13 @@ fn descend_table(
 fn descend_value(
     value: &toml_edit::Value,
     offset: usize,
-    path: &mut Vec<String>,
-    best: &mut Vec<String>,
+    path: &mut Vec<Segment>,
+    best: &mut Vec<Segment>,
 ) {
     match value {
         toml_edit::Value::InlineTable(table) => {
             for (key, value) in table.iter() {
-                path.push(key.to_string());
+                path.push(Segment::Key(key.to_string()));
                 if covers(table.key(key).and_then(|key| key.span()), offset)
                     || covers(value.span(), offset)
                 {
@@ -1762,7 +1876,7 @@ fn descend_value(
         }
         toml_edit::Value::Array(values) => {
             for (index, value) in values.iter().enumerate() {
-                path.push(index.to_string());
+                path.push(Segment::Index(index));
                 if covers(value.span(), offset) {
                     keep_deepest(path, best);
                 }
@@ -2413,8 +2527,11 @@ success = "artefact-written"
             panic!("an unknown key is an invalid document");
         };
         assert!(
-            message.starts_with("unknown field `agent.temperature`, expected one of `model`"),
-            "the message names the key path and the fields the table takes, got {message}"
+            message.starts_with(
+                "unknown field in `agent`: the table holds a key the schema does not name, \
+                 expected one of `model`"
+            ) && !message.contains("temperature"),
+            "the message names the table and the fields it takes, and not the key, got {message}"
         );
         let line = text
             .lines()
@@ -2513,7 +2630,14 @@ success = "artefact-written"
 
     #[test]
     fn every_schema_message_is_built_from_its_kind_and_its_key_path() {
-        let path = |keys: &[&str]| keys.iter().map(|key| key.to_string()).collect::<Vec<_>>();
+        let path = |keys: &[&str]| {
+            keys.iter()
+                .map(|key| match key.parse::<usize>() {
+                    Ok(index) => Segment::Index(index),
+                    Err(_) => Segment::Key(key.to_string()),
+                })
+                .collect::<Vec<_>>()
+        };
         let rule = Rule::from(CREDENTIAL_MUST_BE_NAMED).to_string();
         for (written, keys, built) in [
             (
@@ -2528,8 +2652,8 @@ success = "artefact-written"
             ),
             (
                 "invalid length 3, expected a pair",
-                path(&["a", "b"]),
-                "invalid length at `a.b`, expected a pair",
+                path(&["workspace", "checks", "0", "args"]),
+                "invalid length at `workspace.checks.0.args`, expected a pair",
             ),
             (
                 "unknown variant `SECRET`, expected one of `allow`, `deny`",
@@ -2537,19 +2661,34 @@ success = "artefact-written"
                 "unknown variant at `ledger.policy`, expected one of `allow`, `deny`",
             ),
             (
+                "unknown variant `SECRETB`, expected one of `schedule`, `event`, `manual`",
+                path(&["ledger", "trigger", "SECRETB"]),
+                "unknown variant at `ledger.trigger.<key>`, expected one of `schedule`, `event`, \
+                 `manual`",
+            ),
+            (
                 "unknown field `SECRET`, expected `env`",
                 path(&["ledger", "token", "SECRET"]),
-                "unknown field `ledger.token.SECRET`, expected `env`",
+                "unknown field in `ledger.token`: the table holds a key the schema does not name, \
+                 expected `env`",
             ),
             (
                 "unknown field `https://u:SECRET@h`, expected one of `dir`",
                 path(&["report", "https://u:SECRET@h"]),
-                "unknown field `report.<key>`, expected one of `dir`",
+                "unknown field in `report`: the table holds a key the schema does not name, \
+                 expected one of `dir`",
+            ),
+            (
+                "unknown field `colour`, expected one of `project`",
+                path(&["colour"]),
+                "unknown field in the top of the document: the table holds a key the schema does \
+                 not name, expected one of `project`",
             ),
             (
                 "unknown field `x`, there are no fields",
-                path(&["a", "x"]),
-                "unknown field `a.x`; this table takes no field",
+                path(&["ledger", "x"]),
+                "unknown field in `ledger`: the table holds a key, and the schema names no key \
+                 there",
             ),
             (
                 "missing field `base_url`",
@@ -2565,6 +2704,16 @@ success = "artefact-written"
                 "duplicate field `env`",
                 path(&["ledger", "token"]),
                 "duplicate field `ledger.token.env`",
+            ),
+            (
+                "invalid value: string \"maybe\", expected one of `allow`",
+                path(&["github", "policy", "ledger.records_appended"]),
+                "invalid value at `github.policy.ledger.records_appended`, expected one of `allow`",
+            ),
+            (
+                "invalid value: string \"maybe\", expected one of `allow`",
+                path(&["github", "policy", "sk-ant-SECRETD"]),
+                "invalid value at `github.policy.<key>`, expected one of `allow`",
             ),
             (
                 rule.as_str(),
@@ -2587,14 +2736,96 @@ success = "artefact-written"
     }
 
     #[test]
-    fn a_key_path_segment_with_userinfo_or_over_64_characters_is_masked() {
-        let longest = "k".repeat(64);
-        let longer = "k".repeat(65);
-        assert_eq!(shown_key("https://u:p@h"), "<key>");
-        assert_eq!(shown_key("u:p@h"), "<key>");
-        assert_eq!(shown_key(&longer), "<key>");
-        assert_eq!(shown_key(&longest), longest);
-        assert_eq!(shown_key("api_kye"), "api_kye");
+    fn a_key_path_segment_is_shown_only_when_the_schema_defines_it() {
+        for shown in [
+            "agent",
+            "api_key",
+            "max_tokens_total",
+            "nothing_selected",
+            "env",
+            "ledger.records_appended",
+            "ensure_pull_request",
+        ] {
+            assert_eq!(shown_key(shown), shown);
+        }
+        for masked in [
+            "SECRETB",
+            "sk-ant-SECRETD",
+            "api_kye",
+            "api-key",
+            "Token",
+            "https://u:p@h",
+            "ledger.records_appended_x",
+        ] {
+            assert_eq!(shown_key(masked), "<key>", "{masked}");
+        }
+    }
+
+    fn fields_under(path: &[String]) -> Option<Vec<String>> {
+        let probe = "zz_probe";
+        let base: String = [
+            ("project", "[project]\nname=\"p\"\n"),
+            ("stub", "[stub]\nroot=\"s\"\n"),
+            ("report", "[report]\ndir=\"r\"\n"),
+        ]
+        .iter()
+        .filter(|(table, _)| path.first().map(String::as_str) != Some(*table))
+        .map(|(_, text)| *text)
+        .collect();
+        let quoted = path
+            .iter()
+            .map(|key| format!("\"{key}\""))
+            .collect::<Vec<_>>()
+            .join(".");
+        let documents = match path.is_empty() {
+            true => vec![format!("{probe} = 1\n{base}")],
+            false => vec![
+                format!("{base}[{quoted}]\n{probe} = 1\n"),
+                format!("{base}[[{quoted}]]\n{probe} = 1\n"),
+            ],
+        };
+        documents.iter().find_map(|document| {
+            let error = toml::from_str::<Config>(document).err()?;
+            let listed = error
+                .message()
+                .strip_prefix(&format!("unknown field `{probe}`, expected "))?
+                .to_string();
+            Some(
+                listed
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::to_string)
+                    .collect(),
+            )
+        })
+    }
+
+    fn schema_keys_under(path: &mut Vec<String>, found: &mut std::collections::BTreeSet<String>) {
+        let Some(fields) = fields_under(path) else {
+            return;
+        };
+        for field in fields {
+            found.insert(field.clone());
+            path.push(field);
+            schema_keys_under(path, found);
+            path.pop();
+        }
+    }
+
+    #[test]
+    fn the_schema_keys_are_every_field_the_config_schema_defines() {
+        let mut found = std::collections::BTreeSet::new();
+        schema_keys_under(&mut Vec::new(), &mut found);
+        let listed: std::collections::BTreeSet<String> =
+            SCHEMA_KEYS.iter().map(|key| key.to_string()).collect();
+        assert!(
+            found.contains("ledger") && found.contains("nothing_selected") && found.contains("env")
+        );
+        assert_eq!(
+            listed, found,
+            "SCHEMA_KEYS must be the field names the schema reports: {found:?}"
+        );
     }
 
     const FORGE: &str = r#"
@@ -2973,10 +3204,14 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
             .contains("reviewers"));
 
         let bad = format!("{FORGE}\n[github.policy]\nensure_everything = \"deny\"\n");
-        assert!(toml::from_str::<Config>(&bad)
+        let refused = toml::from_str::<Config>(&bad)
             .unwrap_err()
             .message()
-            .contains("ensure_everything"));
+            .to_string();
+        assert!(
+            refused.contains("`[github.policy]`") && !refused.contains("ensure_everything"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -3138,8 +3373,8 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
             .to_string();
         for key in misspelled {
             assert!(
-                refusal.contains(key),
-                "the refusal must name {key}, not only the first offender: {refusal}"
+                !refusal.contains(key),
+                "a key the schema does not define is never named, so {key} is not: {refusal}"
             );
         }
         for descriptor in fiddle_runtime::effect::registry::registered() {

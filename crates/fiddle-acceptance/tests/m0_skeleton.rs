@@ -49,8 +49,9 @@ fn m0_executable_skeleton_scenario() {
     );
     let diagnostic = String::from_utf8_lossy(&rejected.stderr);
     assert!(
-        diagnostic.contains("nickname"),
-        "the diagnostic must name the offending key, got {diagnostic}"
+        diagnostic.contains("unknown field in `project`") && !diagnostic.contains("nickname"),
+        "the diagnostic names the table, and never a key the schema does not define, got \
+         {diagnostic}"
     );
     assert!(
         diagnostic.contains("unknown field"),

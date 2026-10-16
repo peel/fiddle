@@ -350,8 +350,9 @@ fn config_check_rejects_an_unknown_key_inside_the_agent_table() {
     assert_eq!(out.status.code(), Some(2), "unknown key must exit 2");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("temperature") && stderr.contains("unknown field"),
-        "the diagnostic must name the offending key and why, got: {stderr}"
+        stderr.contains("unknown field in `agent`") && !stderr.contains("temperature"),
+        "the diagnostic names the table and why, and never a key the schema does not \
+         define, got: {stderr}"
     );
     assert!(
         stderr.contains("fiddle.toml:14"),
@@ -360,7 +361,7 @@ fn config_check_rejects_an_unknown_key_inside_the_agent_table() {
 }
 
 #[test]
-fn config_check_rejects_an_unknown_key_by_name() {
+fn config_check_rejects_an_unknown_key_without_naming_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fiddle.toml");
     std::fs::write(
@@ -375,11 +376,11 @@ fn config_check_rejects_an_unknown_key_by_name() {
     assert_eq!(out.status.code(), Some(2), "unknown key must exit 2");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("nickname"),
-        "diagnostic must name the offending key, got: {stderr}"
+        stderr.contains("unknown field in `project`") && !stderr.contains("nickname"),
+        "diagnostic names the table and never the key, got: {stderr}"
     );
     assert!(
-        stderr.contains("nickname = \"nope\"") || stderr.contains("fiddle.toml:3"),
+        stderr.contains("fiddle.toml:3"),
         "diagnostic must locate the key in the source, got: {stderr}"
     );
 }
@@ -440,8 +441,9 @@ fn config_check_rejects_an_unknown_key_inside_the_github_table() {
     assert_eq!(out.status.code(), Some(2), "unknown key must exit 2");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("reviewers") && stderr.contains("unknown field"),
-        "the diagnostic must name the offending key and why, got: {stderr}"
+        stderr.contains("unknown field in `github`") && !stderr.contains("reviewers"),
+        "the diagnostic names the table and why, and never a key the schema does not \
+         define, got: {stderr}"
     );
     assert!(
         stderr.contains("fiddle.toml:12"),
@@ -458,10 +460,11 @@ fn a_document_naming_an_unknown_effect_is_refused_by_config_check() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     for key in ["ensure_everything", "ensure_pull_requst"] {
         assert!(
-            stderr.contains(key),
-            "the diagnostic must name {key}, not only the first offender: {stderr}"
+            !stderr.contains(key),
+            "a key that names no effect is never named, so {key} is not: {stderr}"
         );
     }
+    assert!(stderr.contains("`[github.policy]`"), "{stderr}");
     assert!(
         stderr.contains("ensure_pull_request_body"),
         "and must say what a rule may be written for, got: {stderr}"
@@ -554,8 +557,9 @@ fn config_check_rejects_an_unknown_key_inside_the_decision_table() {
     assert_eq!(out.status.code(), Some(2), "unknown key must exit 2");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("authorised") && stderr.contains("unknown field"),
-        "the diagnostic must name the offending key and why, got: {stderr}"
+        stderr.contains("unknown field in `github.decision`") && !stderr.contains("authorised"),
+        "the diagnostic names the table and why, and never a key the schema does not \
+         define, got: {stderr}"
     );
     assert_eq!(
         checked(&with_decision(&format!("authorized = [{DECIDER}]")))["github"]["decision"]
@@ -1007,8 +1011,8 @@ fn a_scanner_table_that_names_a_credential_is_refused() {
             String::from_utf8_lossy(&out.stdout)
         );
         assert!(
-            stderr.contains(field),
-            "the refusal must name the key to delete: {stderr}"
+            stderr.contains("unknown field in `orchestration.cve`") && !stderr.contains(field),
+            "the refusal names the table that holds the key to delete, and not the key: {stderr}"
         );
     }
 
@@ -1372,8 +1376,9 @@ fn config_check_rejects_an_unknown_key_inside_the_jira_decision_table() {
     assert_eq!(out.status.code(), Some(2), "unknown key must exit 2");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("authorised") && stderr.contains("unknown field"),
-        "the diagnostic must name the offending key and why, got: {stderr}"
+        stderr.contains("unknown field in `jira.decision`") && !stderr.contains("authorised"),
+        "the diagnostic names the table and why, and never a key the schema does not \
+         define, got: {stderr}"
     );
 }
 
