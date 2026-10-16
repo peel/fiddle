@@ -8,6 +8,59 @@ use std::sync::{Arc, Mutex};
 
 pub const JOURNAL_DIR: &str = ".attempts";
 
+const MODEL_CALL: &str = "model_call";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallTokens {
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCall {
+    pub agent: String,
+    pub model: String,
+    pub tokens: Option<CallTokens>,
+    pub reported_usd: Option<f64>,
+}
+
+impl ModelCall {
+    pub fn observed(
+        agent: &str,
+        model: &str,
+        usage: &rig_core::completion::Usage,
+        reported_usd: Option<f64>,
+    ) -> Self {
+        let counted = [
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.total_tokens,
+            usage.cached_input_tokens,
+            usage.cache_creation_input_tokens,
+            usage.reasoning_tokens,
+        ]
+        .iter()
+        .any(|count| *count != 0);
+        ModelCall {
+            agent: agent.to_string(),
+            model: model.to_string(),
+            tokens: counted.then_some(CallTokens {
+                input: usage.input_tokens,
+                output: usage.output_tokens,
+                reasoning: usage.reasoning_tokens,
+                cache_read: usage.cached_input_tokens,
+                cache_write: usage.cache_creation_input_tokens,
+            }),
+            reported_usd,
+        }
+    }
+}
+
 pub trait AttemptJournal: Send + Sync {
     fn record_intent(&self, capability: CapabilityId) -> Result<(), EvidenceError>;
 
@@ -61,6 +114,14 @@ impl FileJournal {
         )?;
         let _ = std::fs::File::open(directory).and_then(|dir| dir.sync_all());
         Ok(())
+    }
+
+    pub fn record_model_call(&self, call: &ModelCall) -> Result<(), EvidenceError> {
+        self.append(&serde_json::json!({
+            "record": MODEL_CALL,
+            "attempt_id": self.attempt,
+            "call": call,
+        }))
     }
 
     fn io(&self, path: &Path, result: std::io::Result<()>) -> Result<(), EvidenceError> {
@@ -209,6 +270,37 @@ fn read_records(path: &Path, id: AttemptId) -> Option<InterruptedAttempt> {
         capability,
         effect,
     })
+}
+
+pub fn model_calls(
+    report_dir: &Path,
+    slug: &str,
+    attempt: &AttemptId,
+) -> Result<Vec<ModelCall>, EvidenceError> {
+    let path = journal_dir(report_dir, slug).join(format!("{}.jsonl", attempt.0));
+    let unreadable = |source| EvidenceError::Journal {
+        path: path.clone(),
+        source,
+    };
+    let malformed = |line: usize, reason: String| {
+        unreadable(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("line {line} is not a journal record: {reason}"),
+        ))
+    };
+    let text = std::fs::read_to_string(&path).map_err(unreadable)?;
+    let mut calls = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let record: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| malformed(index + 1, error.to_string()))?;
+        if record["record"] != MODEL_CALL {
+            continue;
+        }
+        let call = serde_json::from_value(record["call"].clone())
+            .map_err(|error| malformed(index + 1, error.to_string()))?;
+        calls.push(call);
+    }
+    Ok(calls)
 }
 
 fn journal_dir(report_dir: &Path, slug: &str) -> PathBuf {
