@@ -331,6 +331,18 @@ pub enum ExportDiagnostic {
 
     #[error("the ledger refuses the projected records: {message}")]
     Record { message: String },
+
+    #[error("run {run_id}: {observed} model calls were answered and the journal holds {recorded}, so the usage it would report is not the run's")]
+    UsageUnrecorded {
+        run_id: String,
+        observed: u64,
+        recorded: u64,
+    },
+
+    #[error(
+        "run {run_id}: the journal that holds the run's model calls could not be read: {reason}"
+    )]
+    UsageUnread { run_id: String, reason: String },
 }
 
 impl From<LedgerRecordError> for ExportDiagnostic {
@@ -403,6 +415,7 @@ pub struct ProjectedCheck {
 pub enum Export {
     Ready { records: Vec<RecordId> },
     Refused { diagnostics: Vec<ExportDiagnostic> },
+    Unconfigured,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -444,11 +457,69 @@ impl Projection {
         match (&self.batch, &self.export) {
             (Some(batch), _) => Ok(batch),
             (None, Export::Refused { diagnostics }) => Err(diagnostics),
+            (None, Export::Unconfigured) => Err(&[]),
             (None, Export::Ready { .. }) => {
                 unreachable!("a ready export always holds its batch")
             }
         }
     }
+
+    pub fn activation(&self) -> ActivationReport<'_> {
+        ActivationReport {
+            schema: self.schema,
+            attempt_id: &self.attempt_id,
+            run_id: &self.run_id,
+            resumes: self.resumes.as_ref(),
+            outcome: ReportedOutcome {
+                class: self.outcome.class,
+                reason: self.outcome.reason.as_deref(),
+            },
+            request: self.request.as_ref(),
+            produced: &self.produced,
+            checks: self
+                .checks
+                .iter()
+                .map(|check| ReportedCheck {
+                    check: &check.check,
+                    verdict: check.verdict,
+                    subject: check.subject.as_ref(),
+                    artifact: check.artifact.as_ref(),
+                })
+                .collect(),
+            usage: &self.usage,
+            estimated_cost: self.estimated_cost.as_ref(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActivationReport<'a> {
+    schema: &'static str,
+    attempt_id: &'a AttemptId,
+    run_id: &'a RecordId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumes: Option<&'a Resumed>,
+    outcome: ReportedOutcome<'a>,
+    request: Option<&'a Ref>,
+    produced: &'a [ProducedArtifact],
+    checks: Vec<ReportedCheck<'a>>,
+    usage: &'a [ModelUsage],
+    estimated_cost: Option<&'a CostEstimate>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportedOutcome<'a> {
+    class: OutcomeClass,
+    reason: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReportedCheck<'a> {
+    check: &'a str,
+    verdict: Verdict,
+    subject: Option<&'a Ref>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artifact: Option<&'a Artifact>,
 }
 
 pub fn run_id(attempt: &AttemptId) -> RecordId {
@@ -457,6 +528,17 @@ pub fn run_id(attempt: &AttemptId) -> RecordId {
 
 pub fn project(
     declaration: &Declaration,
+    activation: &Activation,
+) -> Result<Projection, ProjectionError> {
+    projected(Some(declaration), activation)
+}
+
+pub fn project_unexported(activation: &Activation) -> Result<Projection, ProjectionError> {
+    projected(None, activation)
+}
+
+fn projected(
+    declaration: Option<&Declaration>,
     activation: &Activation,
 ) -> Result<Projection, ProjectionError> {
     let class = activation.outcome.class();
@@ -495,8 +577,8 @@ pub fn project(
     }
     let (usage, overflows) = fold(&run, &activation.calls);
     diagnostics.extend(overflows);
-    let declared = declaration.outcomes.get(&class);
-    if declared.is_none() {
+    let declared = declaration.and_then(|declaration| declaration.outcomes.get(&class));
+    if declaration.is_some() && declared.is_none() {
         diagnostics.push(ExportDiagnostic::UnmappedOutcome { class });
     }
 
@@ -536,8 +618,8 @@ pub fn project(
             }),
             None => {}
         }
-        let mapped = declaration.checks.get(&fact.check);
-        if mapped.is_none() && fact.verdict != Verdict::Pending {
+        let mapped = declaration.and_then(|declaration| declaration.checks.get(&fact.check));
+        if declaration.is_some() && mapped.is_none() && fact.verdict != Verdict::Pending {
             diagnostics.push(ExportDiagnostic::UnmappedCheck {
                 check: fact.check.clone(),
             });
@@ -566,30 +648,33 @@ pub fn project(
         }
     }
 
-    let projected = Projected {
-        declaration,
-        activation,
-        run: &run,
-        resumes: resumes.as_ref(),
-        produced: &produced_refs,
-        checks: &checks,
-        usage: &usage,
-    };
-    let batch = match (diagnostics.is_empty(), declared) {
-        (true, Some(declared)) => match projected.batch(declared) {
-            Ok(batch) => Some(batch),
-            Err(diagnostic) => {
-                diagnostics.push(diagnostic);
-                None
+    let batch = match (diagnostics.is_empty(), declaration, declared) {
+        (true, Some(declaration), Some(declared)) => {
+            let projected = Projected {
+                declaration,
+                activation,
+                run: &run,
+                resumes: resumes.as_ref(),
+                produced: &produced_refs,
+                checks: &checks,
+                usage: &usage,
+            };
+            match projected.batch(declared) {
+                Ok(batch) => Some(batch),
+                Err(diagnostic) => {
+                    diagnostics.push(diagnostic);
+                    None
+                }
             }
-        },
+        }
         _ => None,
     };
-    let export = match &batch {
-        Some(batch) => Export::Ready {
+    let export = match (&batch, declaration) {
+        (Some(batch), _) => Export::Ready {
             records: batch.records().iter().map(|r| r.id().clone()).collect(),
         },
-        None => Export::Refused { diagnostics },
+        (None, None) => Export::Unconfigured,
+        (None, Some(_)) => Export::Refused { diagnostics },
     };
 
     Ok(Projection {

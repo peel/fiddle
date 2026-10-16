@@ -1,7 +1,9 @@
 use crate::capability::{Capability, Executed, ExecutionGrant, ExecutionInput};
 use crate::effect::Recurrence;
 use crate::evidence::{mint_attempt_id, publish, EvidenceError};
-use crate::journal::{AttemptJournal, AttemptTrace, FileJournal};
+use crate::journal::{
+    model_calls, AttemptJournal, AttemptTrace, FileJournal, ModelCall, ModelMeter,
+};
 use crate::ports::{ChangePort, WorkItemPort};
 use fiddle_core::{
     correlation_key, derive_next, CapabilityExecution, ChangeSetState, EvidenceRef, FiddleBuild,
@@ -361,6 +363,7 @@ pub struct AttemptContext<'a> {
     pub changes: &'a dyn ChangePort,
     pub capability: &'a dyn Capability,
     pub trace: Option<&'a AttemptTrace>,
+    pub meter: Option<&'a ModelMeter>,
     pub cancel: &'a CancellationToken,
 }
 
@@ -368,18 +371,23 @@ pub struct AttemptRecord {
     pub bundle: ReportBundle,
     pub published: Option<PathBuf>,
     pub evidence_failure: Option<EvidenceError>,
+    pub model_calls: Result<Vec<ModelCall>, EvidenceError>,
 }
 
 pub async fn attempt(ctx: &AttemptContext<'_>) -> AttemptRecord {
     let attempt_id = mint_attempt_id();
     let invocation = ctx.reference.as_str();
     let slug = ctx.reference.slug();
-    let journal: Arc<dyn AttemptJournal> = Arc::new(FileJournal::new(
+    let file_journal = Arc::new(FileJournal::new(
         ctx.report_dir,
         &slug,
         &attempt_id,
         &invocation,
     ));
+    if let Some(meter) = ctx.meter {
+        meter.attach(Arc::clone(&file_journal));
+    }
+    let journal: Arc<dyn AttemptJournal> = file_journal;
     if let Some(trace) = ctx.trace {
         trace.attach(Arc::clone(&journal));
     }
@@ -404,6 +412,11 @@ pub async fn attempt(ctx: &AttemptContext<'_>) -> AttemptRecord {
     })
     .await;
 
+    if let Some(meter) = ctx.meter {
+        meter.detach();
+    }
+    let model_calls = model_calls(ctx.report_dir, &slug, &attempt_id);
+
     let bundle = ReportBundle {
         schema: fiddle_core::REPORT_SCHEMA,
         fiddle: ctx.build.clone(),
@@ -427,6 +440,7 @@ pub async fn attempt(ctx: &AttemptContext<'_>) -> AttemptRecord {
                 bundle,
                 published: Some(relative.to_path_buf()),
                 evidence_failure,
+                model_calls,
             }
         }
         Err(error) => {
@@ -446,6 +460,7 @@ pub async fn attempt(ctx: &AttemptContext<'_>) -> AttemptRecord {
                 bundle,
                 published: None,
                 evidence_failure: Some(failure),
+                model_calls,
             }
         }
     }
@@ -708,6 +723,7 @@ mod tests {
             changes: &StubChangePort::new(dir),
             capability: &StubMark::new(dir, PROJECT),
             trace: None,
+            meter: None,
             cancel,
         })
         .await

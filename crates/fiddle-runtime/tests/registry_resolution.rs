@@ -323,6 +323,7 @@ async fn every_registered_descriptor_builds_the_operation_its_name_means_or_refu
             "jira.comment_added",
             "jira.issue_transitioned",
             "jira.pull_request_linked",
+            "ledger.records_appended",
         ],
         "each of these carries something a step cannot name: an observed issue revision, a \
          scan verdict, or the reply a workflow writes when a steered run changed nothing. It \

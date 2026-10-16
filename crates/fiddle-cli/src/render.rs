@@ -5,6 +5,7 @@ use fiddle_core::{
     INSPECT_SCHEMA, RUN_SCHEMA,
 };
 use fiddle_runtime::agent::transcript;
+use fiddle_runtime::ledger::{ActivationReport, ExportReport, FactoryIdentity};
 use fiddle_runtime::{EvidenceError, Transcripts};
 use std::path::Path;
 
@@ -45,7 +46,7 @@ const JIRA_DECISION_STATUS_PHRASE: &str =
     "enforced by propose-change and by the toil gate: a reply from anybody else decides \
      nothing, and a comment from anybody else is not context the ambiguity review reads";
 
-pub fn config_check_json(config: &Config) -> String {
+pub fn config_check_json(config: &Config, identity: Option<&FactoryIdentity>) -> String {
     let toil = crate::config::toil_bounds(config);
     let mut body = serde_json::json!({
         "status": "valid",
@@ -185,6 +186,28 @@ pub fn config_check_json(config: &Config) -> String {
             "max_findings": cve.max_findings,
         });
     }
+    if let Some(ledger) = &config.ledger {
+        body["ledger"] = serde_json::json!({
+            "endpoint": written_or_named_json(&ledger.endpoint),
+            "token": { "env": ledger.token.env },
+            "actor": ledger.actor,
+            "harness": ledger.harness,
+            "queue": ledger.queue,
+            "trigger": ledger.trigger,
+            "spool": ledger.spool,
+            "timeout": ledger.timeout.to_string(),
+            "policy": rule(config.ledger_rule()),
+            "outcomes": ledger.outcomes.iter().map(|(class, mapped)| ((*class).to_string(), serde_json::json!({
+                "outcome": mapped.outcome,
+                "leaves": mapped.leaves,
+                "enters": mapped.enters,
+            }))).collect::<serde_json::Map<String, serde_json::Value>>(),
+            "identity": identity.map(|identity| serde_json::json!({
+                "kind": "factory",
+                "factory": identity.factory().as_str(),
+            })),
+        });
+    }
     payload(CONFIG_CHECK_SCHEMA, body)
 }
 
@@ -245,7 +268,7 @@ fn cleanup(cleanup: crate::config::Cleanup) -> &'static str {
     }
 }
 
-pub fn config_check_human(config: &Config) -> String {
+pub fn config_check_human(config: &Config, identity: Option<&FactoryIdentity>) -> String {
     let toil = crate::config::toil_bounds(config);
     let mut out = format!(
         "configuration valid\n  project.name = {}\n  stub.root    = {}\n  report.dir   = {}",
@@ -495,6 +518,49 @@ pub fn config_check_human(config: &Config) -> String {
             },
         ));
     }
+    if let Some(ledger) = &config.ledger {
+        out.push_str(&format!(
+            "\n  {}\
+             \n  ledger.token.env = {}\
+             \n  ledger.actor = {}\
+             \n  ledger.harness = {}\
+             \n  ledger.queue = {}\
+             \n  ledger.trigger = {}\
+             \n  ledger.timeout = {}\
+             \n  ledger.policy = {}\
+             \n  ledger.outcomes = {}\
+             \n  ledger.spool = {}\
+             \n  ledger.identity = {}",
+            written_or_named_line("ledger.endpoint", &ledger.endpoint),
+            ledger.token.env,
+            ledger.actor,
+            ledger.harness,
+            optional(ledger.queue.clone()),
+            serde_json::to_value(ledger.trigger)
+                .ok()
+                .and_then(|trigger| trigger.as_str().map(str::to_string))
+                .unwrap_or_default(),
+            ledger.timeout,
+            rule(config.ledger_rule()),
+            match ledger.outcomes.is_empty() {
+                true => "none mapped, so no run is exported".to_string(),
+                false => ledger
+                    .outcomes
+                    .iter()
+                    .map(|(class, mapped)| format!("{class}:{}", mapped.outcome))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            },
+            ledger
+                .spool
+                .as_ref()
+                .map(|spool| spool.display().to_string())
+                .unwrap_or_else(|| "resolved when a batch is spooled".to_string()),
+            identity
+                .map(|identity| format!("factory {}", identity.factory().as_str()))
+                .unwrap_or_else(|| "not asked".to_string()),
+        ));
+    }
     out
 }
 
@@ -581,7 +647,17 @@ pub fn inspect_human(
     out
 }
 
-pub fn run_json(bundle: &ReportBundle, published: Option<&Path>) -> String {
+pub struct Reported<'a> {
+    pub bundle: &'a ReportBundle,
+    pub published: Option<&'a Path>,
+    pub activation: Option<ActivationReport<'a>>,
+    pub export: &'a ExportReport,
+}
+
+pub fn run_json(reported: &Reported<'_>) -> String {
+    let Reported {
+        bundle, published, ..
+    } = *reported;
     let mut body = serde_json::json!({
         "invocation_ref": bundle.invocation_ref,
         "mode": bundle.mode,
@@ -598,10 +674,17 @@ pub fn run_json(bundle: &ReportBundle, published: Option<&Path>) -> String {
         body["disposition"] = serde_json::to_value(disposition)
             .expect("a disposition holds no value serde can refuse");
     }
+    body["activation"] = serde_json::to_value(&reported.activation)
+        .expect("an activation report holds no value serde can refuse");
+    body["export"] = serde_json::to_value(reported.export)
+        .expect("an export report holds no value serde can refuse");
     payload(RUN_SCHEMA, body)
 }
 
-pub fn run_human(bundle: &ReportBundle, published: Option<&Path>) -> String {
+pub fn run_human(reported: &Reported<'_>) -> String {
+    let Reported {
+        bundle, published, ..
+    } = *reported;
     let mut out = format!(
         "run {}\n  mode        = {}\n  outcome     = {}\n  next action = {}",
         bundle.invocation_ref,
@@ -627,7 +710,47 @@ pub fn run_human(bundle: &ReportBundle, published: Option<&Path>) -> String {
             disposition_line(disposition)
         ));
     }
+    if let Some(activation) = &reported.activation {
+        let value = serde_json::to_value(activation)
+            .expect("an activation report holds no value serde can refuse");
+        out.push_str(&format!(
+            "\n  activation  = {}",
+            value["outcome"]["class"].as_str().unwrap_or("unknown")
+        ));
+        for line in value["usage"].as_array().into_iter().flatten() {
+            out.push_str(&format!(
+                "\n  usage       = {} ({} calls, {} unreported, {} input, {} output)",
+                line["model"].as_str().unwrap_or(""),
+                line["calls"],
+                line["unreported_calls"],
+                line["input_tokens"],
+                line["output_tokens"],
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\n  export      = {}",
+        export_line(reported.export)
+    ));
     out
+}
+
+fn export_line(export: &ExportReport) -> String {
+    let status = serde_json::to_value(export.status)
+        .ok()
+        .and_then(|status| status.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let mut line = status;
+    if let Some(refusal) = export.refusal {
+        line.push_str(&format!(" ({refusal})"));
+    }
+    if let Some(reason) = &export.reason {
+        line.push_str(&format!(" — {reason}"));
+    }
+    for diagnostic in &export.diagnostics {
+        line.push_str(&format!(" — {diagnostic}"));
+    }
+    line
 }
 
 fn projected_line(projected: Option<usize>) -> String {

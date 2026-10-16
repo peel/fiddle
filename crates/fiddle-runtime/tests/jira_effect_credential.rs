@@ -481,6 +481,7 @@ async fn a_credential_the_site_echoes_reaches_no_published_report_bundle() {
         changes: &changes,
         capability: &capability,
         trace: None,
+        meter: None,
         cancel: &tokio_util::sync::CancellationToken::new(),
     })
     .await;

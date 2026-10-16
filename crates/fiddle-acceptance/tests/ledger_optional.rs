@@ -1,0 +1,871 @@
+mod support;
+
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+use support::{accepted, Reply, Scenario, StubGateway};
+
+const WORK_ID: &str = "fiddle-l1-demo";
+const INVOCATION_REF: &str = "beans:fiddle-l1-demo";
+const MODEL: &str = "a-model";
+const MODEL_CREDENTIAL: &str = "LITELLM_API_KEY";
+const MODEL_KEY: &str = "sk-model-key-for-the-ledger-lane-3c1e";
+const LEDGER_TOKEN: &str = "fl-factory-token-must-never-leave-the-controller-8d2a";
+const TOKEN_VARIABLE: &str = "FIDDLE_LEDGER_TOKEN_UNDER_TEST";
+const FACTORY: &str = "fiddle-lane";
+const ACTOR: &str = "fiddle-lane-agent";
+const LEDGER_VARIABLES: [&str; 3] = [
+    "FACTORY_LEDGER_URL",
+    "FACTORY_LEDGER_TOKEN",
+    "FACTORY_LEDGER_SPOOL",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answers {
+    Factory,
+    Person,
+    RefusingTheToken,
+    RefusingTheSchema,
+}
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    path: String,
+    authorization: String,
+    body: Vec<u8>,
+}
+
+struct Ledger {
+    url: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Ledger {
+    fn answering(answers: Answers) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let recorder = Arc::clone(&recorder);
+                std::thread::spawn(move || serve(stream, answers, &recorder));
+            }
+        });
+        Ledger { url, seen }
+    }
+
+    fn offline() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        drop(listener);
+        Ledger {
+            url,
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn posted(&self) -> Vec<Vec<u8>> {
+        self.seen()
+            .into_iter()
+            .filter(|seen| seen.method == "POST" && seen.path == "/v1/records")
+            .map(|seen| seen.body)
+            .collect()
+    }
+}
+
+fn serve(mut stream: TcpStream, answers: Answers, seen: &Arc<Mutex<Vec<Seen>>>) {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head = loop {
+        if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head_text = String::from_utf8_lossy(&request[..head]).to_string();
+    let header = |name: &str| {
+        head_text
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let length: usize = header("content-length").parse().unwrap_or(0);
+    while request.len() < head + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let mut first = head_text.lines().next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let body = request[head..].to_vec();
+    seen.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(Seen {
+            method: method.clone(),
+            path: path.clone(),
+            authorization: header("authorization"),
+            body: body.clone(),
+        });
+    let (status, answer) = match (method.as_str(), path.as_str(), answers) {
+        ("GET", "/v1/whoami", Answers::Person) => (
+            200,
+            json!({"kind": "person", "subject": "someone@example.com"}),
+        ),
+        ("GET", "/v1/whoami", Answers::RefusingTheToken) => {
+            (401, json!({"error": "the token is revoked"}))
+        }
+        ("GET", "/v1/whoami", _) => (200, json!({"kind": "factory", "subject": FACTORY})),
+        ("POST", "/v1/records", Answers::Factory) => {
+            let records = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|batch| batch["records"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            (200, json!({"accepted": records, "duplicates": 0}))
+        }
+        ("POST", "/v1/records", Answers::RefusingTheSchema) => (
+            400,
+            json!({"error": "records[0]: the schema refuses this record", "record_index": 0}),
+        ),
+        ("POST", "/v1/records", Answers::RefusingTheToken) => {
+            (401, json!({"error": "the token is revoked"}))
+        }
+        ("POST", "/v1/records", Answers::Person) => {
+            (403, json!({"error": "a person token writes no run"}))
+        }
+        _ => (404, json!({"error": "no such route"})),
+    };
+    let text = answer.to_string();
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+            text.len()
+        )
+        .as_bytes(),
+    );
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+fn reported(mut reply: Reply, usage: Value) -> Reply {
+    reply.body["usage"] = usage;
+    reply
+}
+
+fn counted(prompt: u64, completion: u64, cached: u64) -> Value {
+    json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+        "prompt_tokens_details": {"cached_tokens": cached},
+    })
+}
+
+fn a_repair_that_reports_its_usage() -> Vec<Reply> {
+    let mut script = support::a_real_repair().into_iter();
+    vec![
+        reported(script.next().unwrap(), counted(100, 20, 30)),
+        reported(script.next().unwrap(), counted(150, 40, 60)),
+    ]
+}
+
+fn a_repair_that_reports_only_totals() -> Vec<Reply> {
+    support::a_real_repair()
+        .into_iter()
+        .map(|reply| {
+            reported(
+                reply,
+                json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 42}),
+            )
+        })
+        .collect()
+}
+
+struct Lane {
+    scenario: Scenario,
+    gateway: StubGateway,
+    env_dump: PathBuf,
+}
+
+struct LedgerSection<'a> {
+    endpoint: &'a str,
+    spool: PathBuf,
+    policy: Option<&'a str>,
+}
+
+fn ledger_toml(section: &LedgerSection) -> String {
+    let policy = section
+        .policy
+        .map(|rule| format!("policy = \"{rule}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "[ledger]\n\
+         endpoint = \"{}\"\n\
+         token = {{ env = \"{TOKEN_VARIABLE}\" }}\n\
+         actor = \"{ACTOR}\"\n\
+         spool = {}\n\
+         {policy}\
+         \n\
+         [ledger.outcomes]\n\
+         finished = {{ outcome = \"done\" }}\n\
+         broken = {{ outcome = \"failed\" }}\n",
+        section.endpoint,
+        support::toml_string(&section.spool),
+    )
+}
+
+fn lane(script: Vec<Reply>) -> Lane {
+    let gateway = StubGateway::serving(script);
+    let scenario = Scenario::new();
+    scenario.write_work_item(WORK_ID, "open");
+    let fixture = scenario.write_fixture_repo();
+    let env_dump = scenario.dir().join("check-environment.txt");
+    let check = format!(
+        "env > '{}' && grep -q 'len - 1' src/lib.rs",
+        env_dump.display()
+    );
+    scenario.append_config(&format!(
+        "[agent]\n\
+         model = \"{MODEL}\"\n\
+         base_url = \"{}\"\n\
+         api_key = {{ env = \"{MODEL_CREDENTIAL}\" }}\n\
+         max_turns = 4\n\
+         max_tokens = 512\n\
+         max_changed_files = 4\n\
+         deadline = \"300s\"\n\
+         tool_timeout = \"300s\"\n\
+         \n\
+         [workspace]\n\
+         root = {}\n\
+         fixture = {}\n\
+         check = {{ program = \"sh\", args = [\"-c\", {check:?}] }}\n\
+         command_timeout = \"300s\"\n",
+        gateway.base_url(),
+        support::toml_string(&scenario.dir().join("workspaces")),
+        support::toml_string(&fixture),
+    ));
+    Lane {
+        scenario,
+        gateway,
+        env_dump,
+    }
+}
+
+fn spool_of(lane: &Lane) -> PathBuf {
+    lane.scenario.dir().join("host-spool").join("fiddle.ndjson")
+}
+
+fn run(lane: &Lane) -> Output {
+    let mut command = lane.scenario.run_command(INVOCATION_REF);
+    command
+        .args(["--capability", "fixture_repair", "--json"])
+        .env(MODEL_CREDENTIAL, MODEL_KEY)
+        .env(TOKEN_VARIABLE, LEDGER_TOKEN);
+    for variable in LEDGER_VARIABLES {
+        command.env_remove(variable);
+    }
+    command.output().unwrap()
+}
+
+fn config_check(lane: &Lane, extra_env: &[(&str, String)]) -> Output {
+    let mut command = lane.scenario.command();
+    command
+        .args([
+            "config",
+            "check",
+            "--json",
+            "--config",
+            lane.scenario.config_path().to_str().unwrap(),
+        ])
+        .env(TOKEN_VARIABLE, LEDGER_TOKEN);
+    for variable in LEDGER_VARIABLES {
+        command.env_remove(variable);
+    }
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+fn payload_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|error| {
+        panic!(
+            "stdout is not JSON ({error}): {}\nstderr = {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn files_under(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files: Vec<(String, Vec<u8>)> = support::walkdir_files(root)
+        .into_iter()
+        .map(|path| {
+            let relative = path.strip_prefix(root).unwrap().display().to_string();
+            (relative, std::fs::read(&path).unwrap_or_default())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+struct Scrub {
+    from: Vec<String>,
+}
+
+impl Scrub {
+    fn of(lane: &Lane, payload: &Value, ledger: Option<&Ledger>) -> Scrub {
+        let mut from = vec![lane.scenario.dir().display().to_string()];
+        if let Ok(canonical) = lane.scenario.dir().canonicalize() {
+            from.push(canonical.display().to_string());
+        }
+        from.push(lane.gateway.base_url());
+        if let Some(ledger) = ledger {
+            from.push(ledger.url.clone());
+        }
+        for key in ["attempt_id", "run_id"] {
+            if let Some(id) = payload["activation"][key].as_str() {
+                from.push(id.to_string());
+            }
+        }
+        if let Some(report) = payload["report"].as_str() {
+            for part in report.split('/') {
+                if part.len() == 26 && part.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    from.push(part.to_string());
+                }
+            }
+        }
+        if let Some(records) = payload["export"]["records"].as_array() {
+            from.extend(records.iter().filter_map(Value::as_str).map(str::to_string));
+        }
+        from.sort_by_key(|text| std::cmp::Reverse(text.len()));
+        from.dedup();
+        Scrub { from }
+    }
+
+    fn text(&self, text: &str) -> String {
+        let mut scrubbed = text.to_string();
+        for from in &self.from {
+            scrubbed = scrubbed.replace(from.as_str(), "<scrubbed>");
+        }
+        scrubbed
+    }
+
+    fn value(&self, value: &Value) -> String {
+        self.text(&value.to_string())
+    }
+
+    fn files(&self, files: &[(String, Vec<u8>)]) -> String {
+        files
+            .iter()
+            .map(|(path, bytes)| {
+                format!(
+                    "{}\n{}\n",
+                    self.text(path),
+                    self.text(&String::from_utf8_lossy(bytes))
+                )
+            })
+            .collect()
+    }
+}
+
+struct Measured {
+    status: Option<i32>,
+    domain: String,
+    evidence: String,
+    effects: String,
+    export: String,
+    export_status: Value,
+    outcome: Value,
+    token_found: bool,
+    bearer_sent: bool,
+}
+
+fn measure(lane: &Lane, ledger: Option<&Ledger>, out: &Output) -> Measured {
+    let payload = payload_of(out);
+    let scrub = Scrub::of(lane, &payload, ledger);
+    let mut domain = payload.clone();
+    let export = domain
+        .as_object_mut()
+        .and_then(|object| object.remove("export"))
+        .unwrap_or(Value::Null);
+    let bundle = lane.scenario.read_bundle(&payload);
+    let mut effects = files_under(&lane.scenario.stub_root());
+    effects.extend(
+        files_under(&lane.scenario.report_dir().join(".attempts"))
+            .into_iter()
+            .map(|(path, bytes)| (format!("journal/{path}"), bytes)),
+    );
+    effects.extend(
+        support::walkdir_dirs(lane.scenario.dir().join("workspaces"))
+            .into_iter()
+            .map(|path| (format!("workspace/{}", path.display()), Vec::new())),
+    );
+    let mut searched = files_under(lane.scenario.dir());
+    searched.push(("stdout".to_string(), out.stdout.clone()));
+    searched.push(("stderr".to_string(), out.stderr.clone()));
+    for (index, body) in lane.gateway.request_bodies().into_iter().enumerate() {
+        searched.push((format!("model request {index}"), body.into_bytes()));
+    }
+    if let Some(ledger) = ledger {
+        for (index, seen) in ledger.seen().into_iter().enumerate() {
+            searched.push((format!("ledger body {index}"), seen.body));
+        }
+    }
+    let token_found = searched
+        .iter()
+        .any(|(_, bytes)| String::from_utf8_lossy(bytes).contains(LEDGER_TOKEN));
+    let bearer_sent = ledger.is_some_and(|ledger| {
+        ledger
+            .seen()
+            .iter()
+            .any(|seen| seen.authorization == format!("Bearer {LEDGER_TOKEN}"))
+    });
+    assert!(
+        lane.env_dump.exists(),
+        "the check ran and wrote its environment, so the token search covers what a workspace \
+         command is given: stdout = {payload}"
+    );
+    Measured {
+        status: out.status.code(),
+        domain: scrub.value(&domain),
+        evidence: scrub.value(&bundle),
+        effects: scrub.files(&effects),
+        export: scrub.value(&export),
+        export_status: export["status"].clone(),
+        outcome: payload["outcome"].clone(),
+        token_found,
+        bearer_sent,
+    }
+}
+
+fn under_mode(mode: &str) -> (Lane, Option<Ledger>, Output) {
+    let lane = lane(a_repair_that_reports_its_usage());
+    let spool = spool_of(&lane);
+    let ledger = match mode {
+        "absent" => None,
+        "ok" | "policy-denied" => Some(Ledger::answering(Answers::Factory)),
+        "offline" => Some(Ledger::offline()),
+        "unauthorized" => Some(Ledger::answering(Answers::RefusingTheToken)),
+        "schema-refused" => Some(Ledger::answering(Answers::RefusingTheSchema)),
+        other => panic!("no ledger mode {other}"),
+    };
+    if let Some(ledger) = &ledger {
+        lane.scenario.append_config(&ledger_toml(&LedgerSection {
+            endpoint: &ledger.url,
+            spool,
+            policy: (mode == "policy-denied").then_some("deny"),
+        }));
+    }
+    let out = run(&lane);
+    (lane, ledger, out)
+}
+
+fn all_equal(values: &[String]) -> bool {
+    values.windows(2).all(|pair| pair[0] == pair[1])
+}
+
+fn exercise(input: Value) -> Value {
+    let modes: Vec<String> = input["ledger_modes"]
+        .as_array()
+        .expect("the input names its ledger modes")
+        .iter()
+        .map(|mode| mode.as_str().unwrap().to_string())
+        .collect();
+    let mut measured = Vec::new();
+    let mut requests = Vec::new();
+    let mut spooled = Vec::new();
+    for mode in &modes {
+        let (lane, ledger, out) = under_mode(mode);
+        measured.push(measure(&lane, ledger.as_ref(), &out));
+        requests.push(
+            ledger
+                .as_ref()
+                .map(|ledger| ledger.seen().len())
+                .unwrap_or(0),
+        );
+        spooled.push(
+            std::fs::read(spool_of(&lane))
+                .map(|bytes| {
+                    bytes
+                        .split(|byte| *byte == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .count()
+                })
+                .unwrap_or(0),
+        );
+    }
+    let domains: Vec<String> = measured.iter().map(|m| m.domain.clone()).collect();
+    let evidence: Vec<String> = measured.iter().map(|m| m.evidence.clone()).collect();
+    let effects: Vec<String> = measured.iter().map(|m| m.effects.clone()).collect();
+    let statuses: Vec<String> = measured.iter().map(|m| format!("{:?}", m.status)).collect();
+    let exports: BTreeSet<String> = measured.iter().map(|m| m.export.clone()).collect();
+    for (mode, m) in modes.iter().zip(&measured) {
+        eprintln!("{mode}: exit {:?} export {}", m.status, m.export);
+    }
+    json!({
+        "domain_results_equal": all_equal(&domains),
+        "domain_evidence_equal": all_equal(&evidence),
+        "domain_effects_equal": all_equal(&effects),
+        "exit_codes_equal": all_equal(&statuses),
+        "export_diagnostics_distinct": exports.len() == modes.len(),
+        "token_in_workspace": measured.iter().any(|m| m.token_found),
+        "exit_codes": measured.iter().map(|m| json!(m.status)).collect::<Vec<_>>(),
+        "outcomes": measured.iter().map(|m| m.outcome.clone()).collect::<Vec<_>>(),
+        "export_statuses": measured.iter().map(|m| m.export_status.clone()).collect::<Vec<_>>(),
+        "bearer_sent": measured.iter().map(|m| m.bearer_sent).collect::<Vec<_>>(),
+        "ledger_requests": requests,
+        "spooled_lines": spooled,
+    })
+}
+
+#[test]
+fn add_optional_ledger_configuration_and_preserve_domain_results() {
+    let measured = exercise(
+        json!({"ledger_modes":["absent","ok","offline","unauthorized","schema-refused","policy-denied"]}),
+    );
+    assert_eq!(measured["domain_results_equal"], json!(true), "{measured}");
+    assert_eq!(measured["domain_evidence_equal"], json!(true), "{measured}");
+    assert_eq!(measured["domain_effects_equal"], json!(true), "{measured}");
+    assert_eq!(measured["exit_codes_equal"], json!(true), "{measured}");
+    assert_eq!(
+        measured["export_diagnostics_distinct"],
+        json!(true),
+        "{measured}"
+    );
+    assert_eq!(measured["token_in_workspace"], json!(false), "{measured}");
+    assert_eq!(
+        measured["exit_codes"],
+        json!([0, 0, 0, 0, 0, 0]),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["outcomes"],
+        json!([
+            "completed",
+            "completed",
+            "completed",
+            "completed",
+            "completed",
+            "completed"
+        ]),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["export_statuses"],
+        json!([
+            "unconfigured",
+            "delivered",
+            "spooled",
+            "refused",
+            "refused",
+            "denied"
+        ]),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["bearer_sent"],
+        json!([false, true, false, true, true, false]),
+        "the token reached the ledger, and only the ledger, so a search that finds it nowhere \
+         else is a search for a value the run held: {measured}"
+    );
+    assert_eq!(
+        measured["ledger_requests"][5],
+        json!(0),
+        "a denied export sends nothing: {measured}"
+    );
+    assert_eq!(
+        measured["spooled_lines"],
+        json!([0, 0, 1, 0, 0, 0]),
+        "only the unreachable ledger spools, and it spools one batch: {measured}"
+    );
+}
+
+#[test]
+fn a_public_run_that_asks_a_model_exports_one_usage_line_per_model_it_called() {
+    let (lane, ledger, out) = under_mode("ok");
+    let ledger = ledger.expect("the ok mode configures a ledger");
+    let payload = payload_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{payload}");
+    assert_eq!(lane.gateway.served(), 2, "the run asked the model twice");
+    let posted = ledger.posted();
+    assert_eq!(
+        posted.len(),
+        1,
+        "one batch at the activation boundary: {payload}"
+    );
+    let batch: Value = serde_json::from_slice(&posted[0]).unwrap();
+    let finished: Vec<&Value> = batch["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == "run.finished")
+        .collect();
+    assert_eq!(finished.len(), 1, "{batch}");
+    assert_eq!(
+        finished[0]["usage"],
+        json!([{
+            "model": MODEL,
+            "input_tokens": 250,
+            "output_tokens": 60,
+            "cache_read_tokens": 90,
+            "cache_write_tokens": 0,
+            "calls": 2,
+        }]),
+        "{batch}"
+    );
+    assert_eq!(
+        payload["activation"]["usage"][0]["calls"],
+        json!(2),
+        "the report reads the same projection: {payload}"
+    );
+}
+
+#[test]
+fn a_model_that_reports_only_a_total_is_unreported_and_the_export_refuses() {
+    let lane = lane(a_repair_that_reports_only_totals());
+    let ledger = Ledger::answering(Answers::Factory);
+    lane.scenario.append_config(&ledger_toml(&LedgerSection {
+        endpoint: &ledger.url,
+        spool: spool_of(&lane),
+        policy: None,
+    }));
+    let out = run(&lane);
+    let payload = payload_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{payload}");
+    assert_eq!(payload["outcome"], json!("completed"), "{payload}");
+    assert_eq!(
+        payload["export"]["status"],
+        json!("unexported"),
+        "{payload}"
+    );
+    let diagnostics = payload["export"]["diagnostics"].to_string();
+    assert!(
+        diagnostics.contains("usage_unreported"),
+        "a total with no parts is no usage the ledger can hold: {payload}"
+    );
+    assert!(
+        ledger.posted().is_empty(),
+        "zero counts are never sent as complete usage: {payload}"
+    );
+}
+
+#[test]
+fn an_export_flushes_the_spool_before_it_writes_its_own_batch() {
+    let shared = tempfile::tempdir().unwrap();
+    let spool = shared.path().join("fiddle.ndjson");
+
+    let first = lane(a_repair_that_reports_its_usage());
+    let offline = Ledger::offline();
+    first.scenario.append_config(&ledger_toml(&LedgerSection {
+        endpoint: &offline.url,
+        spool: spool.clone(),
+        policy: None,
+    }));
+    let out = run(&first);
+    assert_eq!(payload_of(&out)["export"]["status"], json!("spooled"));
+    let held = std::fs::read(&spool).expect("the unreachable ledger left a spooled batch");
+    let held_line = held.strip_suffix(b"\n").unwrap_or(&held).to_vec();
+
+    let second = lane(a_repair_that_reports_its_usage());
+    let ledger = Ledger::answering(Answers::Factory);
+    second.scenario.append_config(&ledger_toml(&LedgerSection {
+        endpoint: &ledger.url,
+        spool: spool.clone(),
+        policy: None,
+    }));
+    let out = run(&second);
+    let payload = payload_of(&out);
+    assert_eq!(payload["export"]["status"], json!("delivered"), "{payload}");
+    let posted = ledger.posted();
+    assert_eq!(
+        posted.len(),
+        2,
+        "the spooled batch and the new one: {payload}"
+    );
+    assert_eq!(
+        posted[0], held_line,
+        "the older spooled batch goes first, byte for byte"
+    );
+    assert_ne!(posted[1], held_line, "and the new batch after it");
+    assert_eq!(
+        std::fs::read(&spool).unwrap_or_default(),
+        Vec::<u8>::new(),
+        "an acknowledged spooled batch leaves the spool"
+    );
+}
+
+#[test]
+fn a_spool_inside_the_agent_workspace_is_refused_explicit_or_resolved() {
+    let lane = lane(a_repair_that_reports_its_usage());
+    let ledger = Ledger::answering(Answers::Factory);
+    let inside = lane.scenario.dir().join("workspaces").join("spool.ndjson");
+    lane.scenario.append_config(&ledger_toml(&LedgerSection {
+        endpoint: &ledger.url,
+        spool: inside.clone(),
+        policy: None,
+    }));
+    let explicit = config_check(&lane, &[]);
+    let stderr = String::from_utf8_lossy(&explicit.stderr).to_string();
+    assert_eq!(explicit.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("inside the agent workspace"), "{stderr}");
+
+    let refused = run(&lane);
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        lane.gateway.served(),
+        0,
+        "a refused configuration asks no model"
+    );
+
+    let resolved = lane_without_spool(&ledger);
+    let inside_env = resolved
+        .scenario
+        .dir()
+        .join("workspaces")
+        .join("env-spool.ndjson");
+    let by_env = config_check(
+        &resolved,
+        &[("FACTORY_LEDGER_SPOOL", inside_env.display().to_string())],
+    );
+    let stderr = String::from_utf8_lossy(&by_env.stderr).to_string();
+    assert_eq!(by_env.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("inside the agent workspace"), "{stderr}");
+    assert!(stderr.contains("(FACTORY_LEDGER_SPOOL)"), "{stderr}");
+
+    let outside = resolved
+        .scenario
+        .dir()
+        .join("host-spool")
+        .join("env-spool.ndjson");
+    let accepted_out = config_check(
+        &resolved,
+        &[("FACTORY_LEDGER_SPOOL", outside.display().to_string())],
+    );
+    assert_eq!(
+        accepted_out.status.code(),
+        Some(0),
+        "the same configuration with the spool outside the workspace is accepted: {}",
+        String::from_utf8_lossy(&accepted_out.stderr)
+    );
+}
+
+fn lane_without_spool(ledger: &Ledger) -> Lane {
+    let lane = lane(a_repair_that_reports_its_usage());
+    lane.scenario.append_config(&format!(
+        "[ledger]\n\
+         endpoint = \"{}\"\n\
+         token = {{ env = \"{TOKEN_VARIABLE}\" }}\n\
+         actor = \"{ACTOR}\"\n",
+        ledger.url
+    ));
+    lane
+}
+
+#[test]
+fn config_check_reports_the_factory_identity_and_refuses_what_it_cannot_trust() {
+    let factory = Ledger::answering(Answers::Factory);
+    let lane_ok = lane(vec![accepted(json!({}))]);
+    lane_ok.scenario.append_config(&ledger_toml(&LedgerSection {
+        endpoint: &factory.url,
+        spool: spool_of(&lane_ok),
+        policy: None,
+    }));
+    let out = config_check(&lane_ok, &[]);
+    let payload = payload_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{payload}");
+    assert_eq!(
+        payload["ledger"]["identity"]["kind"],
+        json!("factory"),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["ledger"]["identity"]["factory"],
+        json!(FACTORY),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["ledger"]["token"],
+        json!({"env": TOKEN_VARIABLE}),
+        "{payload}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(LEDGER_TOKEN));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(LEDGER_TOKEN));
+    assert!(
+        factory.seen().iter().any(|seen| seen.path == "/v1/whoami"
+            && seen.authorization == format!("Bearer {LEDGER_TOKEN}")),
+        "config check asked whoami with the configured token"
+    );
+
+    for (answers, said) in [
+        (Answers::Person, "person"),
+        (Answers::RefusingTheToken, "401"),
+    ] {
+        let ledger = Ledger::answering(answers);
+        let lane = lane(vec![accepted(json!({}))]);
+        lane.scenario.append_config(&ledger_toml(&LedgerSection {
+            endpoint: &ledger.url,
+            spool: spool_of(&lane),
+            policy: None,
+        }));
+        let out = config_check(&lane, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(said), "{stderr}");
+        assert!(!stderr.contains(LEDGER_TOKEN), "{stderr}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(LEDGER_TOKEN));
+    }
+
+    let unknown = lane(vec![accepted(json!({}))]);
+    unknown.scenario.append_config(&format!(
+        "[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{TOKEN_VARIABLE}\" }}\nactor = \"{ACTOR}\"\ncolour = \"red\"\n",
+        factory.url
+    ));
+    let out = config_check(&unknown, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("colour"), "{stderr}");
+
+    let written = lane(vec![accepted(json!({}))]);
+    written.scenario.append_config(&format!(
+        "[ledger]\nendpoint = \"{}\"\ntoken = \"{LEDGER_TOKEN}\"\nactor = \"{ACTOR}\"\n",
+        factory.url
+    ));
+    let out = config_check(&written, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(!stderr.contains(LEDGER_TOKEN), "{stderr}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(LEDGER_TOKEN));
+
+    let absent = lane(vec![accepted(json!({}))]);
+    let before = factory.seen().len();
+    let out = config_check(&absent, &[]);
+    let payload = payload_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{payload}");
+    assert_eq!(payload["ledger"], Value::Null, "{payload}");
+    assert_eq!(
+        factory.seen().len(),
+        before,
+        "no ledger is asked when none is configured"
+    );
+}

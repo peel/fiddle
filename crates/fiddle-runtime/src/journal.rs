@@ -39,7 +39,6 @@ impl ModelCall {
         let counted = [
             usage.input_tokens,
             usage.output_tokens,
-            usage.total_tokens,
             usage.cached_input_tokens,
             usage.cache_creation_input_tokens,
             usage.reasoning_tokens,
@@ -58,6 +57,138 @@ impl ModelCall {
             }),
             reported_usd,
         }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct ModelMeter {
+    held: Arc<Mutex<Metered>>,
+}
+
+#[derive(Default)]
+struct Metered {
+    journal: Option<Arc<FileJournal>>,
+    pending: Vec<ModelCall>,
+    observed: u64,
+    unrecorded: Vec<String>,
+}
+
+impl ModelMeter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn attach(&self, journal: Arc<FileJournal>) {
+        let mut held = self.locked();
+        let pending = std::mem::take(&mut held.pending);
+        for call in &pending {
+            if let Err(error) = journal.record_model_call(call) {
+                held.unrecorded.push(error.to_string());
+            }
+        }
+        held.journal = Some(journal);
+    }
+
+    pub fn detach(&self) {
+        self.locked().journal = None;
+    }
+
+    pub fn record(&self, call: ModelCall) {
+        let mut held = self.locked();
+        held.observed += 1;
+        match held.journal.clone() {
+            Some(journal) => {
+                if let Err(error) = journal.record_model_call(&call) {
+                    held.unrecorded.push(error.to_string());
+                }
+            }
+            None => held.pending.push(call),
+        }
+    }
+
+    pub fn observed(&self) -> u64 {
+        self.locked().observed
+    }
+
+    pub fn unrecorded(&self) -> Vec<String> {
+        self.locked().unrecorded.clone()
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, Metered> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[derive(Clone)]
+pub struct MeteredModel<M> {
+    model: M,
+    agent: String,
+    name: String,
+    meter: ModelMeter,
+}
+
+impl<M> MeteredModel<M> {
+    pub fn wrapping(model: M, agent: &str, name: &str, meter: &ModelMeter) -> Self {
+        MeteredModel {
+            model,
+            agent: agent.to_string(),
+            name: name.to_string(),
+            meter: meter.clone(),
+        }
+    }
+}
+
+impl<M> rig_core::completion::CompletionModel for MeteredModel<M>
+where
+    M: rig_core::completion::CompletionModel,
+{
+    type Response = M::Response;
+    type StreamingResponse = M::StreamingResponse;
+    type Client = M::Client;
+
+    fn make(client: &Self::Client, model: impl Into<String>) -> Self {
+        let name = model.into();
+        MeteredModel {
+            model: M::make(client, name.clone()),
+            agent: String::new(),
+            name,
+            meter: ModelMeter::new(),
+        }
+    }
+
+    async fn completion(
+        &self,
+        request: rig_core::completion::CompletionRequest,
+    ) -> Result<
+        rig_core::completion::CompletionResponse<Self::Response>,
+        rig_core::completion::CompletionError,
+    > {
+        let answered = self.model.completion(request).await;
+        if let Ok(response) = &answered {
+            self.meter.record(ModelCall::observed(
+                &self.agent,
+                &self.name,
+                &response.usage,
+                None,
+            ));
+        }
+        answered
+    }
+
+    async fn stream(
+        &self,
+        request: rig_core::completion::CompletionRequest,
+    ) -> Result<
+        rig_core::streaming::StreamingCompletionResponse<Self::StreamingResponse>,
+        rig_core::completion::CompletionError,
+    > {
+        self.model.stream(request).await
+    }
+
+    fn composes_native_output_with_tools(&self) -> bool {
+        self.model.composes_native_output_with_tools()
     }
 }
 
@@ -544,6 +675,35 @@ mod tests {
             written.contains(r#""record":"effect_step""#)
                 && written.contains(r#""record":"decision_step""#),
             "both orders share this attempt's journal: {written}"
+        );
+    }
+
+    #[test]
+    fn a_usage_that_reports_only_a_total_is_unreported() {
+        let total_only = rig_core::completion::Usage {
+            total_tokens: 42,
+            ..rig_core::completion::Usage::new()
+        };
+        assert_eq!(
+            ModelCall::observed("agent", "a-model", &total_only, None).tokens,
+            None,
+            "a total with no parts gives the ledger zero counts to hold as complete usage"
+        );
+
+        let with_parts = rig_core::completion::Usage {
+            input_tokens: 40,
+            output_tokens: 2,
+            total_tokens: 42,
+            ..rig_core::completion::Usage::new()
+        };
+        assert_eq!(
+            ModelCall::observed("agent", "a-model", &with_parts, None).tokens,
+            Some(CallTokens {
+                input: 40,
+                output: 2,
+                ..CallTokens::default()
+            }),
+            "a total beside its parts is reported usage"
         );
     }
 

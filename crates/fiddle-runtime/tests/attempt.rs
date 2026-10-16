@@ -123,6 +123,7 @@ async fn run_attempt_observing(
         changes,
         capability,
         trace: None,
+        meter: None,
         cancel: &tokio_util::sync::CancellationToken::new(),
     })
     .await

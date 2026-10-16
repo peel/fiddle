@@ -24,6 +24,271 @@ pub struct Config {
     pub scanner: Option<Scanner>,
     #[serde(default)]
     pub orchestration: Option<Orchestration>,
+    #[serde(default)]
+    pub ledger: Option<Ledger>,
+}
+
+pub const LEDGER_URL_ENV: &str = "FACTORY_LEDGER_URL";
+
+pub const LEDGER_TOKEN_ENV: &str = "FACTORY_LEDGER_TOKEN";
+
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "LedgerDocument")]
+pub struct Ledger {
+    pub endpoint: WrittenOrNamed,
+    pub token: EnvRef,
+    pub declaration: fiddle_runtime::ledger::Declaration,
+    pub actor: String,
+    pub harness: String,
+    pub queue: Option<String>,
+    pub trigger: fiddle_runtime::ledger::Trigger,
+    pub spool: Option<PathBuf>,
+    pub timeout: HumanDuration,
+    pub policy: DeploymentRule,
+    pub outcomes: Vec<(&'static str, OutcomeDocument)>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LedgerDocument {
+    #[serde(default)]
+    endpoint: Option<WrittenOrNamed>,
+    #[serde(default)]
+    token: Option<EnvRef>,
+    actor: String,
+    #[serde(default = "default_ledger_harness")]
+    harness: String,
+    #[serde(default)]
+    queue: Option<String>,
+    #[serde(default = "default_ledger_trigger")]
+    trigger: fiddle_runtime::ledger::Trigger,
+    #[serde(default)]
+    spool: Option<PathBuf>,
+    #[serde(default = "default_ledger_timeout")]
+    timeout: HumanDuration,
+    #[serde(default = "default_ledger_policy")]
+    policy: DeploymentRule,
+    #[serde(default)]
+    outcomes: OutcomesDocument,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutcomesDocument {
+    finished: Option<OutcomeDocument>,
+    no_change: Option<OutcomeDocument>,
+    nothing_selected: Option<OutcomeDocument>,
+    waiting: Option<OutcomeDocument>,
+    handed_off: Option<OutcomeDocument>,
+    broken: Option<OutcomeDocument>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutcomeDocument {
+    pub outcome: String,
+    #[serde(default)]
+    pub leaves: Option<String>,
+    #[serde(default)]
+    pub enters: Option<String>,
+}
+
+fn default_ledger_harness() -> String {
+    "fiddle".to_string()
+}
+
+fn default_ledger_trigger() -> fiddle_runtime::ledger::Trigger {
+    fiddle_runtime::ledger::Trigger::Manual
+}
+
+fn default_ledger_timeout() -> HumanDuration {
+    HumanDuration::secs(30)
+}
+
+fn default_ledger_policy() -> DeploymentRule {
+    DeploymentRule::Allow
+}
+
+fn ledger_name(key: &str, value: &str) -> Result<fiddle_runtime::ledger::Name, String> {
+    fiddle_runtime::ledger::Name::parse(value).map_err(|error| format!("ledger.{key}: {error}"))
+}
+
+impl TryFrom<LedgerDocument> for Ledger {
+    type Error = String;
+
+    fn try_from(document: LedgerDocument) -> Result<Self, String> {
+        use fiddle_runtime::ledger::{Declaration, DeclaredOutcome, Harness, OutcomeClass};
+        let actor = ledger_name("actor", &document.actor)?;
+        let harness = Harness::new(document.harness.clone())
+            .map_err(|error| format!("ledger.harness: {error}"))?;
+        let queue = document
+            .queue
+            .as_deref()
+            .map(|queue| ledger_name("queue", queue))
+            .transpose()?;
+        let mut declaration = Declaration::new(actor, harness, queue);
+        let OutcomesDocument {
+            finished,
+            no_change,
+            nothing_selected,
+            waiting,
+            handed_off,
+            broken,
+        } = document.outcomes;
+        let mut outcomes = Vec::new();
+        for (key, class, mapped) in [
+            ("finished", OutcomeClass::Finished, finished),
+            ("no_change", OutcomeClass::NoChange, no_change),
+            (
+                "nothing_selected",
+                OutcomeClass::NothingSelected,
+                nothing_selected,
+            ),
+            ("waiting", OutcomeClass::Waiting, waiting),
+            ("handed_off", OutcomeClass::HandedOff, handed_off),
+            ("broken", OutcomeClass::Broken, broken),
+        ] {
+            let Some(mapped) = mapped else { continue };
+            let field = |name: &str| format!("outcomes.{key}.{name}");
+            let mut declared =
+                DeclaredOutcome::named(ledger_name(&field("outcome"), &mapped.outcome)?);
+            if let Some(queue) = &mapped.leaves {
+                declared = declared.leaving(ledger_name(&field("leaves"), queue)?);
+            }
+            if let Some(queue) = &mapped.enters {
+                declared = declared.entering(ledger_name(&field("enters"), queue)?);
+            }
+            declaration = declaration
+                .map(class, declared)
+                .map_err(|error| format!("ledger.outcomes.{key}: {error}"))?;
+            outcomes.push((key, mapped));
+        }
+        Ok(Ledger {
+            endpoint: document
+                .endpoint
+                .unwrap_or_else(|| WrittenOrNamed::Named(LEDGER_URL_ENV.to_string())),
+            token: document.token.unwrap_or_else(|| EnvRef {
+                env: LEDGER_TOKEN_ENV.to_string(),
+            }),
+            declaration,
+            actor: document.actor,
+            harness: document.harness,
+            queue: document.queue,
+            trigger: document.trigger,
+            spool: document.spool,
+            timeout: document.timeout,
+            policy: document.policy,
+            outcomes,
+        })
+    }
+}
+
+impl Config {
+    pub fn ledger_rule(&self) -> DeploymentRule {
+        let kind = EffectName::shipped(fiddle_runtime::ledger::RECORDS_APPENDED);
+        let rules = [
+            self.ledger.as_ref().map(|ledger| ledger.policy),
+            self.github
+                .as_ref()
+                .map(|github| github.policy.rule_for(&kind)),
+        ];
+        let strictest = |rule: &DeploymentRule| match rule {
+            DeploymentRule::Allow => 0,
+            DeploymentRule::RequireHuman => 1,
+            DeploymentRule::Deny => 2,
+        };
+        rules
+            .into_iter()
+            .flatten()
+            .max_by_key(strictest)
+            .unwrap_or(DeploymentRule::Allow)
+    }
+}
+
+impl Ledger {
+    pub fn resolved_spool(&self) -> Option<(PathBuf, &'static str)> {
+        if let Some(path) = &self.spool {
+            return Some((path.clone(), "ledger.spool"));
+        }
+        if let Some(path) =
+            std::env::var_os(fiddle_runtime::ledger::SPOOL_ENV).filter(|path| !path.is_empty())
+        {
+            return Some((
+                std::path::absolute(PathBuf::from(&path)).unwrap_or_else(|_| PathBuf::from(path)),
+                fiddle_runtime::ledger::SPOOL_ENV,
+            ));
+        }
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                (
+                    PathBuf::from(home).join(".factory").join("spool"),
+                    "the default spool directory under HOME",
+                )
+            })
+    }
+}
+
+fn lexical(path: &Path) -> PathBuf {
+    let mut held = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                held.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => held.push(other),
+        }
+    }
+    held
+}
+
+fn through_links(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        match (
+            existing.file_name().map(|name| name.to_os_string()),
+            existing.parent(),
+        ) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+    let mut resolved = existing.canonicalize().unwrap_or(existing);
+    for name in rest.into_iter().rev() {
+        resolved.push(name);
+    }
+    resolved
+}
+
+fn inside(path: &Path, root: &Path) -> bool {
+    let (path, root) = (lexical(path), lexical(root));
+    path.starts_with(&root) || through_links(&path).starts_with(through_links(&root))
+}
+
+pub fn spool_outside_workspace(config: &Config) -> Result<(), String> {
+    let (Some(ledger), Some(workspace)) = (&config.ledger, &config.workspace) else {
+        return Ok(());
+    };
+    let Some((spool, source)) = ledger.resolved_spool() else {
+        return Ok(());
+    };
+    match inside(&spool, &workspace.root) {
+        false => Ok(()),
+        true => Err(format!(
+            "the ledger spool {} ({source}) is inside the agent workspace root {}. The agent's \
+             workspace tools could read or rewrite spooled records there, so the spool must be \
+             outside it: name another `spool` in [ledger], or set {} to a path outside the \
+             workspace",
+            spool.display(),
+            workspace.root.display(),
+            fiddle_runtime::ledger::SPOOL_ENV,
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1166,6 +1431,17 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
             message: THINKING_NEEDS_MESSAGES.to_string(),
         })));
     }
+    if let Err(message) = spool_outside_workspace(&config) {
+        let span = text
+            .find("[ledger]")
+            .map(|at| (at, "[ledger]".len()).into());
+        return Err(ConfigError::Invalid(Box::new(InvalidConfig {
+            path: path.to_path_buf(),
+            src: miette::NamedSource::new(path.display().to_string(), text),
+            span,
+            message,
+        })));
+    }
     Ok(config)
 }
 
@@ -1177,6 +1453,13 @@ fn absolutized(mut config: Config) -> Result<Config, ConfigError> {
         if let Some(fixture) = workspace.fixture.as_mut() {
             absolute(fixture)?;
         }
+    }
+    if let Some(spool) = config
+        .ledger
+        .as_mut()
+        .and_then(|ledger| ledger.spool.as_mut())
+    {
+        absolute(spool)?;
     }
     if let Some(github) = config.github.as_mut() {
         absolute(&mut github.config_dir)?;
@@ -2351,7 +2634,7 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
         );
     }
 
-    const RULE_KEYS: [&str; 11] = [
+    const RULE_KEYS: [&str; 12] = [
         ENSURE_BRANCH_PUBLISHED,
         ENSURE_PULL_REQUEST,
         ENSURE_CHECK_REQUESTED,
@@ -2363,6 +2646,7 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
         JIRA_COMMENT_ADDED,
         JIRA_ISSUE_TRANSITIONED,
         JIRA_PULL_REQUEST_LINKED,
+        fiddle_runtime::ledger::RECORDS_APPENDED,
     ];
 
     fn row(key: &str, rule: &str) -> String {
@@ -3326,10 +3610,10 @@ token = { env = "JIRA_API_TOKEN" }
 
         let triggering = document("fiddle/toil");
         assert!(
-            crate::render::config_check_human(&triggering)
+            crate::render::config_check_human(&triggering, None)
                 .contains("jira.labels.toil_trigger = fiddle/toil"),
             "the command reports the label it resolved: {}",
-            crate::render::config_check_human(&triggering)
+            crate::render::config_check_human(&triggering, None)
         );
         let admitted = fiddle_runtime::toil::qualify(
             &ticket,
@@ -3345,10 +3629,10 @@ token = { env = "JIRA_API_TOKEN" }
 
         let other = document("fiddle/chore");
         assert!(
-            crate::render::config_check_human(&other)
+            crate::render::config_check_human(&other, None)
                 .contains("jira.labels.toil_trigger = fiddle/chore"),
             "one field changed and the reported value moved with it: {}",
-            crate::render::config_check_human(&other)
+            crate::render::config_check_human(&other, None)
         );
         let refusal = fiddle_runtime::toil::qualify(
             &ticket,
@@ -3420,7 +3704,7 @@ token = { env = "JIRA_API_TOKEN" }
                 (files, lines),
                 "the row's own premise: the resolver returns what the document names"
             );
-            let said = crate::render::config_check_human(&config);
+            let said = crate::render::config_check_human(&config, None);
             for line in [
                 format!("orchestration.toil.max_files_changed = {files}"),
                 format!("orchestration.toil.max_diff_lines = {lines}"),
@@ -3440,7 +3724,7 @@ token = { env = "JIRA_API_TOKEN" }
             "{TOILING}\n[orchestration.toil]\n{named} = {value}\n"
         ))
         .unwrap();
-        let said = crate::render::config_check_human(&config);
+        let said = crate::render::config_check_human(&config, None);
         let line = format!("orchestration.toil.{named} = {value}");
         assert!(
             said.contains(&line),

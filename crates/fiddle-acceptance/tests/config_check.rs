@@ -56,6 +56,7 @@ fn check_with(text: &str, extra: &[&str]) -> std::process::Output {
     support::fiddle_command()
         .args(["config", "check", "--config", path.to_str().unwrap()])
         .args(extra)
+        .env(LEDGER_TOKEN_VARIABLE, "a-config-check-ledger-token")
         .env_remove(CREDENTIAL)
         .env_remove(FORGE_CREDENTIAL)
         .output()
@@ -636,9 +637,10 @@ fn config_check_reports_the_github_table_it_accepted() {
     assert_eq!(github["policy"]["jira.comment_added"], "allow");
     assert_eq!(github["policy"]["jira.issue_transitioned"], "allow");
     assert_eq!(github["policy"]["jira.pull_request_linked"], "allow");
+    assert_eq!(github["policy"]["ledger.records_appended"], "allow");
     assert_eq!(
         github["policy"].as_object().unwrap().len(),
-        11,
+        12,
         "one row per effect this build performs, and no more: {github}"
     );
     assert_eq!(github["decision"], serde_json::Value::Null, "{github}");
@@ -1037,7 +1039,47 @@ fn check_with_env(text: &str, extra: &[&str], env: &[(&str, &str)]) -> std::proc
 
 fn every_table() -> String {
     let forge = FORGE.split_once("[github]").expect("FORGE names a forge").1;
-    format!("{AGENTIC}{CHECK_LIST}{COMMAND_LIST}\n[github]{forge}{SWEEP}{TRACKER}{TRACKER_FILING}")
+    format!(
+        "{AGENTIC}{CHECK_LIST}{COMMAND_LIST}\n[github]{forge}{SWEEP}{TRACKER}{TRACKER_FILING}{}",
+        ledger_table()
+    )
+}
+
+const LEDGER_TOKEN_VARIABLE: &str = "FIDDLE_CONFIG_CHECK_LEDGER_TOKEN";
+
+fn answering_ledger() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let body = r#"{"kind":"factory","subject":"config-check"}"#;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    url
+}
+
+fn ledger_table() -> String {
+    format!(
+        "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\nactor = \"fiddle-agent\"\nqueue = \"toil\"\n\n[ledger.outcomes]\nfinished = {{ outcome = \"done\" }}\n",
+        answering_ledger()
+    )
 }
 
 const TRACKER: &str = r#"

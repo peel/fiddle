@@ -6,6 +6,7 @@ use crate::github::{
 use crate::human::PublishDecisionRequest;
 use crate::jira::file_verdict::FileVerdict;
 use crate::jira::{AddComment, LinkPullRequest, TransitionIssue};
+use crate::ledger::AppendRecords;
 use fiddle_core::{
     EffectName, HumanDecisionRequirement, ENSURE_CHECK_REQUESTED, ENSURE_PULL_REQUEST,
     ENSURE_PULL_REQUEST_BODY, ENSURE_PULL_REQUEST_READY, PUBLISH_DECISION_REQUEST,
@@ -78,6 +79,7 @@ pub const BUILT_IN: &[EffectDescriptor] = &[
     AddComment::descriptor(),
     TransitionIssue::descriptor(),
     LinkPullRequest::descriptor(),
+    AppendRecords::descriptor(),
 ];
 
 static EXTRA: OnceLock<&'static [EffectDescriptor]> = OnceLock::new();
@@ -233,6 +235,23 @@ mod tests {
         .expect("a reply that carries its marker builds")
     }
 
+    fn append_op() -> AppendRecords {
+        AppendRecords::new(
+            "http://127.0.0.1:9",
+            crate::ledger::WriteBatch::new(Vec::new()).unwrap(),
+            std::sync::Arc::new(
+                crate::ledger::LedgerClient::new(
+                    "http://127.0.0.1:9",
+                    "a-token",
+                    std::time::Duration::from_secs(1),
+                )
+                .unwrap(),
+            ),
+            None,
+        )
+        .unwrap()
+    }
+
     const OBSERVED_REVISION: &str = "2026-08-26T09:15:00Z";
 
     fn verdict_op() -> FileVerdict {
@@ -325,6 +344,10 @@ mod tests {
             "jira.pull_request_linked",
             HumanDecisionRequirement::Automatic,
         ),
+        (
+            "ledger.records_appended",
+            HumanDecisionRequirement::Automatic,
+        ),
     ];
 
     fn pinned(name: &str) -> HumanDecisionRequirement {
@@ -336,7 +359,7 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_holds_exactly_the_eleven_this_build_ships() {
+    fn the_registry_holds_exactly_the_twelve_this_build_ships() {
         let held: Vec<(&str, HumanDecisionRequirement)> =
             BUILT_IN.iter().map(|d| (d.name, d.minimum)).collect();
         assert_eq!(
@@ -456,6 +479,7 @@ mod tests {
             (JIRA_COMMENT_ADDED, comment_op().minimum()),
             (JIRA_ISSUE_TRANSITIONED, transition_op().minimum()),
             (JIRA_PULL_REQUEST_LINKED, link_op().minimum()),
+            (crate::ledger::RECORDS_APPENDED, append_op().minimum()),
         ];
         assert_eq!(
             cases.len(),

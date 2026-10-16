@@ -1,0 +1,61 @@
+# 095 — The ledger export is an effect that cannot change the run
+
+Status: accepted
+Cites: crates/fiddle-runtime/src/ledger/client.rs, crates/fiddle-runtime/src/ledger/spool.rs, crates/fiddle-runtime/src/ledger/export.rs, crates/fiddle-runtime/src/ledger/project.rs, crates/fiddle-runtime/src/journal.rs, crates/fiddle-runtime/src/orchestration.rs, crates/fiddle-runtime/src/effect/registry.rs, crates/fiddle-cli/src/config.rs, crates/fiddle-cli/src/main.rs, crates/fiddle-cli/src/render.rs, crates/fiddle-acceptance/tests/ledger_optional.rs, LedgerClient, Spool, AppendRecords, RECORDS_APPENDED, Exporter, ExportReport, ExportStatus, ModelMeter, MeteredModel, ModelCall, model_calls, usage_gap, project_unexported, ActivationReport, spool_outside_workspace, ledger_rule, LEDGER_URL_ENV, LEDGER_TOKEN_ENV, SPOOL_ENV, add_optional_ledger_configuration_and_preserve_domain_results, a_public_run_that_asks_a_model_exports_one_usage_line_per_model_it_called, a_model_that_reports_only_a_total_is_unreported_and_the_export_refuses, an_export_flushes_the_spool_before_it_writes_its_own_batch, a_spool_inside_the_agent_workspace_is_refused_explicit_or_resolved, config_check_reports_the_factory_identity_and_refuses_what_it_cannot_trust, a_usage_that_reports_only_a_total_is_unreported, a_bearer_is_never_sent_over_plain_http_to_a_remote_host, a_request_timeout_the_ledger_reports_is_retryable, a_server_failure_is_retryable_and_separate_from_contract_refusals, a_credential_refusal_stops_the_flush_and_keeps_every_line, a_usage_overflow_refuses_the_export_and_keeps_the_report, docs/technical/RUNBOOKS.md
+
+## Context
+
+`fiddle-9sy4`, task 1.e of epic `fiddle-uk8f`. Tasks 1.a to 1.d built the typed records, the HTTP client, the spool and the projection of one activation. No run used them. No run recorded a model call, so an export would have said that no model ran. The lead amendment to the bean lists seven items that the exporter wiring must hold, and this record is item 7.
+
+## Decision
+
+**A run exports one batch through a `ledger.records_appended` effect after its report bundle is published. The export reports its own status in a separate `export` section, and it changes nothing that the run decided.**
+
+### Direct HTTP
+
+`LedgerClient` sends `GET /v1/whoami` and `POST /v1/records` with reqwest. No SDK, no Go bridge and no CLI subprocess is on the runtime path. The pinned contract is `tests/fixtures/ledger/ledger.md` at upstream revision `695f0ecaa6f893f27cb906a521d1f9ad39de6633`.
+
+### HTTPS, with one exception
+
+The contract says bearer tokens travel over HTTPS only. `LedgerClient` also accepts plain `http` to a loopback host: `localhost`, `127.0.0.0/8` or `::1`. A local ledger and the test ledgers use that. Plain `http` to any other host is `LedgerClientError::InsecureUrl`, and no request is sent. `a_bearer_is_never_sent_over_plain_http_to_a_remote_host` holds this.
+
+### What spools
+
+A batch spools only when the ledger cannot answer: no connection, a 5xx status, 408 or 429. `LedgerClientError::retryable` is true for exactly those. 408 and 429 are in the list because both say "try later" and not "this batch is wrong". `a_request_timeout_the_ledger_reports_is_retryable` and `a_server_failure_is_retryable_and_separate_from_contract_refusals` hold this. A 400, 401, 403 or 409, a person token and a failed spool write are never spooled. They are reported.
+
+### The flush
+
+Before the exporter posts a new batch, it flushes the spool, as `ledger.md` says the SDK does. Older batches then arrive before newer ones. The flush continues past a line that the ledger refuses for its content, keeps that line, and lists it in `export.flushed.refused`. It stops at the first credential refusal (401, 403, a person token or a whoami subject outside the contract) and keeps every remaining line, because every later line would fail the same way. After a credential refusal the exporter posts nothing. `an_export_flushes_the_spool_before_it_writes_its_own_batch` and `a_credential_refusal_stops_the_flush_and_keeps_every_line` hold the order and the stop. The continuation past a content refusal is read off `Spool::flush` and no row isolates it.
+
+### Usage is refused, never truncated
+
+Every model call goes through `MeteredModel`. The CLI wraps each of the five gateway models it builds: the toil ambiguity review, and the model it gives to `fixture_repair`, `propose_change`, `cve_mitigate` and the workflow capabilities. A capability passes clones of that model to each agent step, evaluate step and language interpretation it runs, so each of their calls is counted. This build starts no child agent. `ModelMeter` writes each answered call to the attempt journal through `FileJournal::record_model_call`. A call made before the journal exists waits in the meter until `attempt` attaches the journal. `attempt` reads `model_calls` before it publishes the bundle and supersedes the journal.
+
+A call whose usage holds only `total_tokens` is unreported, because zero input and zero output tokens are not complete usage. `a_usage_that_reports_only_a_total_is_unreported` holds this. An unreported call, a total over the counter range, too many usage lines, a journal that cannot be read, or a meter that counted more calls than the journal holds (`usage_gap`) refuses the whole export with status `unexported`. The exporter never sends part of the usage as if it were all of it. `a_usage_overflow_refuses_the_export_and_keeps_the_report` holds the overflow case.
+
+### The spool is outside the workspace
+
+The agent's tools can read and write under `[workspace] root`. `spool_outside_workspace` refuses a configuration whose spool path is inside that root. It checks the written `spool`, else `FACTORY_LEDGER_SPOOL` (`SPOOL_ENV`), else `~/.factory/spool`. It compares the paths as written and through symbolic links. The refusal is a configuration error, exit 2, before any model is asked.
+
+### The effect
+
+`AppendRecords` is a registered effect with an Automatic minimum. Its payload is the batch's record ids and the digest of its encoding. Delivery is NativeKey: the ledger enforces the record ids, so a replay of the same batch counts as duplicates and not as new records. The executor combines the deployment rule before it applies the effect. A `deny` rule sends nothing and reports `denied`. The effect trace is held in memory and printed as `export.steps`. It is not the attempt journal, and no receipt of the export goes into a later batch.
+
+### One projection
+
+`project` builds the `Projection` once. The run report prints `Projection::activation` as `activation`, and the exporter posts the batch from the same value. A run with no `[ledger]` table uses `project_unexported`, so the report has the same `activation` section and the export status is `unconfigured`.
+
+### Precedence
+
+`[ledger]` values win. With no `endpoint`, fiddle reads `FACTORY_LEDGER_URL` (`LEDGER_URL_ENV`). With no `token`, it reads `FACTORY_LEDGER_TOKEN` (`LEDGER_TOKEN_ENV`). This is the one place the rule is applied, in `TryFrom<LedgerDocument>` in `crates/fiddle-cli/src/config.rs`.
+
+## Consequences
+
+- `fiddle run --json` has two more keys, `activation` and `export`. The keys it had before keep their values. The report bundle on disk does not change.
+- The exit code, the outcome, the effects and the bundle are the same under each of the six export conditions that `add_optional_ledger_configuration_and_preserve_domain_results` runs: no ledger, a ledger that accepts, an unreachable ledger, a refused token, a refused batch and a denying policy.
+- `fiddle config check` asks whoami when `[ledger]` is present. A person token or a refused token exits 2. An unreachable ledger exits 11.
+- `[github.policy]` lists `ledger.records_appended` because every registered effect has a row there. The export applies the stricter of that row and `[ledger] policy` (`Config::ledger_rule`), and `config check` prints the combined rule as `ledger.policy`.
+- The activation does not yet carry produced artifacts or check facts from the run. A run exports `run.started`, `run.finished` and the queue moves that `[ledger.outcomes]` declares, and no check record. Mapping the run's checks and produced artifacts is later work.
+- `RunOutcome::Rejected` maps to `handed_off`, and `Retryable` and `Failed` map to `broken`. A deployment maps those classes to ledger outcomes in `[ledger.outcomes]`.
+
+Measured on 2026-10-16, with logs: the six rows of `crates/fiddle-acceptance/tests/ledger_optional.rs` pass. Six removal probes ran in three batches, each against the whole file. Without the flush, the flush row saw one POST and not two. Without the workspace check, the spool row exited 0 and not 2. With a refused export mapped to exit 20, the six-mode row saw exit codes `[0,0,0,20,20,0]`. Without metering, the usage row saw `usage: []` and the total-only row saw `delivered`. With `total_tokens` counted, the total-only row saw `delivered`. Without `env_clear` on workspace commands, the six-mode row found the token in the check's environment. In each batch the rows the probe did not touch passed. No probe isolates the config check row. Not measured: a live ledger.

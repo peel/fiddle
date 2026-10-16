@@ -140,7 +140,7 @@ fn executable_from(build_log: &[u8], name: &str) -> Option<PathBuf> {
         .find_map(|message| Some(PathBuf::from(message["executable"].as_str()?)))
 }
 
-pub const CREDENTIAL_VARS: [&str; 9] = [
+pub const CREDENTIAL_VARS: [&str; 10] = [
     "GITHUB_TOKEN",
     "GH_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -150,6 +150,7 @@ pub const CREDENTIAL_VARS: [&str; 9] = [
     "LITELLM_API_KEY",
     "WIZ_CLIENT_ID",
     "WIZ_CLIENT_SECRET",
+    "FACTORY_LEDGER_TOKEN",
 ];
 
 pub fn repository_root() -> PathBuf {

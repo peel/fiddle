@@ -19,6 +19,8 @@ use fiddle_runtime::effect::{
 use fiddle_runtime::human::interpret::InterpretationBounds;
 use fiddle_runtime::human::DecisionChannel;
 use fiddle_runtime::jira::{AddComment, MarkedComment};
+use fiddle_runtime::journal::{MeteredModel, ModelMeter};
+use fiddle_runtime::ledger::{Activated, ExportContext, ExportReport, Exporter};
 use fiddle_runtime::ports::{ChangePort, WorkItemPort};
 use fiddle_runtime::toil::{Eligible, Quoted, Refusal, Source, TicketFacts};
 use fiddle_runtime::{
@@ -138,6 +140,22 @@ enum CliError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     CapabilityOverAPullRequest(#[from] CapabilityOverAPullRequest),
+
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    LedgerIdentity(#[from] LedgerIdentity),
+}
+
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+#[error("the factory ledger at {endpoint} did not confirm a factory token: {reason}")]
+#[diagnostic(
+    code(fiddle::ledger::identity),
+    help("config check asks the ledger's whoami with the token [ledger] names; a run exports only with a factory token")
+)]
+struct LedgerIdentity {
+    endpoint: String,
+    reason: String,
+    retryable: bool,
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -461,6 +479,7 @@ struct Resolved<'a> {
     workflow: Option<SelectedWorkflow>,
     qualification: Option<Eligible>,
     pull_request: Option<fiddle_runtime::github::PullRequestFacts>,
+    meter: &'a ModelMeter,
 }
 
 fn selected_workflow(
@@ -583,6 +602,10 @@ fn exit_code_for(termination: &Termination) -> u8 {
             | CliError::ReviewUnreachable(_)
             | CliError::PullRequestUnread(_),
         ) => EXIT_RETRYABLE,
+        Termination::Rejected(CliError::LedgerIdentity(identity)) => match identity.retryable {
+            true => EXIT_RETRYABLE,
+            false => EXIT_INVALID_INPUT,
+        },
         Termination::Rejected(
             CliError::Config(
                 ConfigError::NotFound(_)
@@ -1000,6 +1023,7 @@ async fn qualified(
     selection: Selection,
     reference: &InvocationRef,
     work_items: &dyn WorkItemPort,
+    meter: &ModelMeter,
     cancel: &CancellationToken,
 ) -> Result<Option<Eligible>, CliError> {
     if !qualifies_a_ticket(selection, reference) {
@@ -1035,7 +1059,7 @@ async fn qualified(
             })?;
             let gateway = model_client(agent)?;
             let review = fiddle_runtime::toil::ModelReview::new(
-                gateway.model,
+                metered(gateway.model, agent, "toil_review", meter),
                 fiddle_runtime::toil::ReviewBounds {
                     max_tokens: agent.max_tokens,
                     deadline: agent.deadline.as_duration(),
@@ -1229,6 +1253,52 @@ fn model_client(agent: &config::Agent) -> Result<fiddle_runtime::Gateway, CliErr
     .map_err(|error| CliError::Gateway(GatewayUnavailable(error)))
 }
 
+fn metered(
+    model: fiddle_runtime::GatewayModel,
+    agent: &config::Agent,
+    role: &str,
+    meter: &ModelMeter,
+) -> MeteredModel<fiddle_runtime::GatewayModel> {
+    MeteredModel::wrapping(model, role, &agent.model, meter)
+}
+
+fn ledger_exporter(ledger: &config::Ledger, rule: fiddle_core::DeploymentRule) -> Exporter {
+    let endpoint =
+        resolve_named("ledger.endpoint", &ledger.endpoint).map_err(|absent| absent.to_string());
+    let token = std::env::var(&ledger.token.env)
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "the ledger token is named by {}, and that variable is unset or empty",
+                ledger.token.env
+            )
+        });
+    Exporter::new(
+        endpoint,
+        token,
+        ledger.timeout.as_duration(),
+        ledger.spool.clone(),
+        rule,
+    )
+}
+
+async fn ledger_identity(
+    ledger: &config::Ledger,
+) -> Result<fiddle_runtime::ledger::FactoryIdentity, LedgerIdentity> {
+    ledger_exporter(ledger, fiddle_core::DeploymentRule::Allow)
+        .identity()
+        .await
+        .map_err(|refused| LedgerIdentity {
+            endpoint: match &ledger.endpoint {
+                config::WrittenOrNamed::Written(written) => written.clone(),
+                config::WrittenOrNamed::Named(variable) => format!("the URL in {variable}"),
+            },
+            reason: refused.reason,
+            retryable: refused.retryable,
+        })
+}
+
 fn cancel_on_interrupt(token: &CancellationToken) {
     let token = token.clone();
     tokio::spawn(async move {
@@ -1361,6 +1431,7 @@ fn build_capability<'a>(
         workflow: selected,
         qualification,
         pull_request,
+        meter,
     } = resolved;
     let missing = |missing: &'static str| Unconfigured {
         capability: selection.id(),
@@ -1436,7 +1507,7 @@ fn build_capability<'a>(
             let config::Cleanup::Always = workspace.cleanup;
 
             Ok(Box::new(FixtureRepair::new(
-                gateway.model,
+                metered(gateway.model, agent, selection.id().0, meter),
                 RepairConfig {
                     fixture: fixture.clone(),
                     workspace_root: workspace.root.clone(),
@@ -1504,7 +1575,7 @@ fn build_capability<'a>(
                 executor,
                 &forge.ctx,
                 &forge.trace,
-                gateway.model,
+                metered(gateway.model, agent, selection.id().0, meter),
                 ProposeConfig {
                     repo: github.repo.to_string(),
                     head_owner: github.repo.owner.clone(),
@@ -1598,7 +1669,7 @@ fn build_capability<'a>(
                     scanner.timeout.as_duration(),
                     cancel.clone(),
                 ),
-                gateway.model,
+                metered(gateway.model, agent, selection.id().0, meter),
                 fiddle_runtime::MitigateConfig {
                     repo: github.repo.to_string(),
                     head_owner: github.repo.owner.clone(),
@@ -1774,7 +1845,7 @@ fn build_capability<'a>(
                     },
                 },
                 WorkflowPorts {
-                    model: gateway.model,
+                    model: metered(gateway.model, agent, selection.id().0, meter),
                     host: ToolHost {
                         workspace: isolated,
                         cancel: cancel.clone(),
@@ -1884,10 +1955,14 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                     }
                     .into());
                 }
+                let identity = match &config.ledger {
+                    Some(ledger) => Some(ledger_identity(ledger).await?),
+                    None => None,
+                };
                 if *json {
-                    println!("{}", render::config_check_json(&config));
+                    println!("{}", render::config_check_json(&config, identity.as_ref()));
                 } else {
-                    println!("{}", render::config_check_human(&config));
+                    println!("{}", render::config_check_human(&config, identity.as_ref()));
                 }
                 Ok(RunOutcome::Completed)
             }
@@ -1954,12 +2029,14 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let cancel = CancellationToken::new();
             cancel_on_interrupt(&cancel);
             let (work_items, changes) = ports(&config, &cli.config, &reference)?;
+            let meter = ModelMeter::new();
             let qualification = qualified(
                 &config,
                 &cli.config,
                 selection,
                 &reference,
                 work_items.as_ref(),
+                &meter,
                 &cancel,
             )
             .await?;
@@ -1992,8 +2069,10 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                     workflow: document,
                     qualification,
                     pull_request,
+                    meter: &meter,
                 },
             )?;
+            let started = std::time::SystemTime::now();
             let record = fiddle_runtime::attempt(&AttemptContext {
                 project: &config.project.name,
                 reference: &reference,
@@ -2004,9 +2083,52 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                 changes: changes.as_ref(),
                 capability: selected.as_ref(),
                 trace: forge.as_ref().map(|forge| &forge.trace),
+                meter: Some(&meter),
                 cancel: &cancel,
             })
             .await;
+            let finished = std::time::SystemTime::now();
+            let calls = record.model_calls.as_deref().unwrap_or_default();
+            let activation = fiddle_runtime::ledger::activation(&Activated {
+                bundle: &record.bundle,
+                calls,
+                trigger: config
+                    .ledger
+                    .as_ref()
+                    .map(|ledger| ledger.trigger)
+                    .unwrap_or(fiddle_runtime::ledger::Trigger::Manual),
+                started,
+                finished,
+            });
+            let projection = fiddle_runtime::ledger::declared(
+                config.ledger.as_ref().map(|ledger| &ledger.declaration),
+                &activation,
+            );
+            let export = match (&config.ledger, &projection) {
+                (None, _) => ExportReport::unconfigured(),
+                (Some(_), Err(error)) => ExportReport::unprojected(error),
+                (Some(ledger), Ok(projection)) => {
+                    let gap = fiddle_runtime::ledger::usage_gap(
+                        projection.run_id(),
+                        &record.model_calls,
+                        meter.observed(),
+                        &meter.unrecorded(),
+                    );
+                    ledger_exporter(ledger, config.ledger_rule())
+                        .export(
+                            projection,
+                            gap,
+                            &ExportContext {
+                                capability: selection.id(),
+                                project: &config.project.name,
+                                invocation_ref: &reference.as_str(),
+                                work: config.report.dir.clone(),
+                                cancel: &cancel,
+                            },
+                        )
+                        .await
+                }
+            };
 
             if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
                 eprintln!("{note}");
@@ -2014,16 +2136,19 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             if let Some(failure) = &record.evidence_failure {
                 eprintln!("{}", render::evidence_failure(&config.report.dir, failure));
             }
+            let reported = render::Reported {
+                bundle: &record.bundle,
+                published: record.published.as_deref(),
+                activation: projection
+                    .as_ref()
+                    .ok()
+                    .map(|projection| projection.activation()),
+                export: &export,
+            };
             if *json {
-                println!(
-                    "{}",
-                    render::run_json(&record.bundle, record.published.as_deref())
-                );
+                println!("{}", render::run_json(&reported));
             } else {
-                println!(
-                    "{}",
-                    render::run_human(&record.bundle, record.published.as_deref())
-                );
+                println!("{}", render::run_human(&reported));
             }
             Ok(record.bundle.outcome)
         }
@@ -2475,6 +2600,7 @@ mod tests {
                 workflow: None,
                 qualification: None,
                 pull_request: None,
+                meter: &fiddle_runtime::journal::ModelMeter::new(),
             },
         ) else {
             panic!("nothing exports that variable, so no endpoint exists")
@@ -2552,6 +2678,7 @@ mod tests {
         )
         .unwrap();
         let loaded = config::load(&path).unwrap();
+        let meter = fiddle_runtime::journal::ModelMeter::new();
 
         let Ok(built) = build_capability(
             Selection::Mark,
@@ -2565,6 +2692,7 @@ mod tests {
                 workflow: None,
                 qualification: None,
                 pull_request: None,
+                meter: &meter,
             },
         ) else {
             panic!("the deterministic capability needs nothing but the document")
@@ -2604,6 +2732,7 @@ mod tests {
                 workflow: None,
                 qualification: None,
                 pull_request: None,
+                meter: &fiddle_runtime::journal::ModelMeter::new(),
             },
         ) else {
             panic!("no forge was supplied, so nothing can be built")
@@ -2653,6 +2782,7 @@ mod tests {
                 workflow: None,
                 qualification: None,
                 pull_request: None,
+                meter: &fiddle_runtime::journal::ModelMeter::new(),
             },
         ) else {
             panic!("a publication needs a forge to publish to")
@@ -2818,6 +2948,7 @@ mod tests {
                 workflow: None,
                 qualification: None,
                 pull_request: None,
+                meter: &fiddle_runtime::journal::ModelMeter::new(),
             },
         ) else {
             panic!("a repair needs a model and somewhere to work")
@@ -2861,6 +2992,7 @@ mod tests {
             changes: &changes,
             capability: &marking as &dyn Capability,
             trace: None,
+            meter: None,
             cancel: &CancellationToken::new(),
         })
         .await;
