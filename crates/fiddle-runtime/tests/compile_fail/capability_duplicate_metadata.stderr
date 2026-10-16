@@ -1,0 +1,5 @@
+error: `Echo`: `#[capability(...)]` states `version` twice; state it once
+  --> tests/compile_fail/capability_duplicate_metadata.rs:20:5
+   |
+20 |     version = 2
+   |     ^^^^^^^

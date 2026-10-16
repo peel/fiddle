@@ -34,3 +34,13 @@ fn the_jira_client_can_be_neither_printed_nor_serialized() {
 fn a_step_whose_input_is_not_the_previous_output_does_not_compile() {
     trybuild::TestCases::new().compile_fail("tests/compile_fail/capability_edge_type.rs");
 }
+
+#[test]
+fn a_malformed_capability_declaration_does_not_compile() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/compile_fail/capability_missing_input.rs");
+    cases.compile_fail("tests/compile_fail/capability_unknown_key.rs");
+    cases.compile_fail("tests/compile_fail/capability_duplicate_metadata.rs");
+    cases.compile_fail("tests/compile_fail/capability_bad_compose.rs");
+    cases.compile_fail("tests/compile_fail/capability_without_compose.rs");
+}

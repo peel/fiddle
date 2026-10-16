@@ -1,0 +1,5 @@
+error: `Echo`: `#[capability(...)]` knows no key `model`; it reads `id`, `version`, `input` and `output`
+  --> tests/compile_fail/capability_unknown_key.rs:20:5
+   |
+20 |     model = "fixture-model"
+   |     ^^^^^

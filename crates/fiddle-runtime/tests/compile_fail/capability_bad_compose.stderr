@@ -1,0 +1,14 @@
+error[E0308]: mismatched types
+  --> tests/compile_fail/capability_bad_compose.rs:15:56
+   |
+15 | #[capability(id = "fixture.echo", version = 1, input = EchoInput, output = EchoOutput)]
+   |                                                        ^^^^^^^^^
+   |                                                        |
+   |                                                        expected `String`, found `EchoInput`
+   |                                                        arguments to this function are incorrect
+   |
+note: method defined here
+  --> tests/compile_fail/capability_bad_compose.rs:28:8
+   |
+28 |     fn compose(&self, input: String) -> Result<Plan<EchoOutput>, PlanError> {
+   |        ^^^^^^^        -------------

@@ -1,0 +1,5 @@
+error: `Echo`: `#[capability(...)]` states no `input`; it requires `id`, `version`, `input` and `output`
+  --> tests/compile_fail/capability_missing_input.rs:15:1
+   |
+15 | #[capability(id = "fixture.echo", version = 1, output = EchoOutput)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

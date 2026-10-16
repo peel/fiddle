@@ -1,0 +1,21 @@
+error[E0283]: type annotations needed
+  --> tests/compile_fail/capability_without_compose.rs:15:8
+   |
+15 | struct Echo;
+   |        ^^^^ cannot infer type of the type parameter `Resolution` declared on the function `compose_must_be_an_inherent_fn_of_the_capability`
+   |
+   = note: multiple `impl`s satisfying `(for<'a> fn(&'a Echo, <Echo as CapabilityDefinition>::Input) -> Result<fiddle_runtime::factory::plan::Plan<<Echo as CapabilityDefinition>::Output>, fiddle_runtime::factory::plan::PlanError> {<Echo as CapabilityDefinition>::compose}, for<'a> fn(&'a Echo, <Echo as CapabilityDefinition>::Input) -> Result<fiddle_runtime::factory::plan::Plan<<Echo as CapabilityDefinition>::Output>, fiddle_runtime::factory::plan::PlanError> {<Echo as CapabilityDefinition>::compose}): fiddle_runtime::derive_support::Resolved<_>` found in the `fiddle_runtime` crate:
+           - impl<Declared, Required> fiddle_runtime::derive_support::Resolved<fiddle_runtime::derive_support::DeclaredOnTheType> for (Declared, Required);
+           - impl<Required> fiddle_runtime::derive_support::Resolved<fiddle_runtime::derive_support::OnlyTheTraitMethod> for (Required, Required);
+note: required by a bound in `fiddle_runtime::derive_support::compose_must_be_an_inherent_fn_of_the_capability`
+  --> src/lib.rs
+   |
+   |     pub fn compose_must_be_an_inherent_fn_of_the_capability<Resolution, Pair>(_: &Pair)
+   |            ------------------------------------------------ required by a bound in this function
+   |     where
+   |         Pair: Resolved<Resolution>,
+   |               ^^^^^^^^^^^^^^^^^^^^ required by this bound in `compose_must_be_an_inherent_fn_of_the_capability`
+help: consider specifying the generic arguments
+   |
+15 | struct Echo::<Resolution, _>;
+   |            +++++++++++++++++

@@ -26,6 +26,22 @@ pub mod workspace;
 pub mod derive_support {
     pub use async_trait::async_trait;
     pub use serde_json;
+
+    pub struct DeclaredOnTheType;
+
+    pub struct OnlyTheTraitMethod;
+
+    pub trait Resolved<Resolution> {}
+
+    impl<Declared, Required> Resolved<DeclaredOnTheType> for (Declared, Required) {}
+
+    impl<Required> Resolved<OnlyTheTraitMethod> for (Required, Required) {}
+
+    pub fn compose_must_be_an_inherent_fn_of_the_capability<Resolution, Pair>(_: &Pair)
+    where
+        Pair: Resolved<Resolution>,
+    {
+    }
 }
 
 pub use agent::{

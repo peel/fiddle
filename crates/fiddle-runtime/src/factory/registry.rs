@@ -6,6 +6,8 @@ use fiddle_core::{
 };
 use serde_json::Value;
 
+pub use fiddle_macros::Capability;
+
 use super::plan::{schema_of, Payload, Plan, PlanError};
 
 const CAPABILITY: &str = "capability";

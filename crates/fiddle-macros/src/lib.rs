@@ -7,6 +7,17 @@ use syn::{
     parse_macro_input, Attribute, Data, DeriveInput, Expr, Fields, Ident, LitStr, Token, Type,
 };
 
+mod capability;
+
+#[proc_macro_derive(Capability, attributes(capability))]
+pub fn derive_capability(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    match capability::expand(&input) {
+        Ok(generated) => generated.into(),
+        Err(refusal) => refusal.to_compile_error().into(),
+    }
+}
+
 #[proc_macro_derive(Effect, attributes(effect, payload))]
 pub fn derive_effect(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
