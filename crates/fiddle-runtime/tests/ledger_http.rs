@@ -536,7 +536,7 @@ fn each_contract_refusal_keeps_its_status_and_is_not_retryable() {
 #[test]
 fn a_server_failure_is_retryable_and_separate_from_contract_refusals() {
     let batch = batch_of(fixture("replay/batch.json"));
-    for status in [500u16, 502, 503] {
+    for status in [408u16, 429, 500, 502, 503] {
         let ledger = Ledger::factory();
         ledger.force(status, &format!("upstream broke near {TOKEN}"));
         let error = block_on(ledger.client().append(&batch)).expect_err("the ledger failed");
@@ -551,6 +551,80 @@ fn a_server_failure_is_retryable_and_separate_from_contract_refusals() {
             said.contains("upstream broke near") && !said.contains(TOKEN),
             "{said}"
         );
+    }
+}
+
+#[test]
+fn a_request_timeout_the_ledger_reports_is_retryable() {
+    let ledger = Ledger::factory();
+    ledger.force(408, r#"{"error":"request timed out"}"#);
+    let batch = batch_of(fixture("replay/batch.json"));
+    let error = block_on(ledger.client().append(&batch)).expect_err("the ledger timed out");
+    assert!(
+        matches!(error, LedgerClientError::Unavailable { status: 408, .. }),
+        "{error:?}"
+    );
+    assert!(error.retryable(), "HTTP 408 is transient and may spool");
+}
+
+#[test]
+fn a_token_straddling_a_cut_leaves_no_prefix_in_any_diagnostic() {
+    let batch = batch_of(fixture("replay/batch.json"));
+    let cuts = [
+        fiddle_runtime::ledger::MAX_RESPONSE_BYTES,
+        fiddle_runtime::ledger::MAX_DIAGNOSTIC_BYTES,
+    ];
+    for status in [400u16, 404, 503] {
+        for cut in cuts {
+            for inside in [1usize, 6, TOKEN.len() / 2, TOKEN.len() - 1] {
+                let body = format!("{}{TOKEN}{}", "x".repeat(cut - inside), "y".repeat(64));
+                let ledger = Ledger::factory();
+                ledger.force(status, &body);
+                let error =
+                    block_on(ledger.client().append(&batch)).expect_err("the ledger refused");
+                let said = format!("{error} {error:?}");
+                assert!(
+                    said.contains(&"x".repeat(1000)),
+                    "the answered body reached the diagnostic: HTTP {status} cut {cut}"
+                );
+                let leaked = (6..=TOKEN.len()).find(|n| said.contains(&TOKEN[..*n]));
+                assert_eq!(
+                    leaked,
+                    None,
+                    "HTTP {status}, cut {cut}, {inside} token bytes inside: a token prefix survived"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_success_whose_counts_do_not_cover_the_batch_is_malformed() {
+    let batch = batch_of(fixture("replay/batch.json"));
+    for counts in [
+        r#"{"accepted":0,"duplicates":0}"#,
+        r#"{"accepted":2,"duplicates":0}"#,
+        r#"{"accepted":3,"duplicates":1}"#,
+    ] {
+        let ledger = Ledger::factory();
+        ledger.force(200, counts);
+        let error = block_on(ledger.client().append(&batch))
+            .expect_err("counts that do not cover three records are not a success");
+        assert!(
+            matches!(&error, LedgerClientError::Malformed { status: 200, text } if text.contains("3 records")),
+            "{counts}: {error:?}"
+        );
+        assert!(!error.retryable(), "{counts}");
+    }
+    for counts in [
+        r#"{"accepted":3,"duplicates":0}"#,
+        r#"{"accepted":1,"duplicates":2}"#,
+        r#"{"accepted":0,"duplicates":3}"#,
+    ] {
+        let ledger = Ledger::factory();
+        ledger.force(200, counts);
+        block_on(ledger.client().append(&batch))
+            .expect("counts that cover the batch are a success");
     }
 }
 

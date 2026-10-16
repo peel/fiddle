@@ -221,7 +221,18 @@ impl LedgerClient {
         self.whoami().await?;
         let body = batch.encode()?;
         let answer = self.send(Method::POST, RECORDS, Some(body)).await?;
-        self.success(&answer)
+        let appended: Appended = self.success(&answer)?;
+        let sent = batch.records().len() as u64;
+        if appended.accepted.checked_add(appended.duplicates) != Some(sent) {
+            return Err(LedgerClientError::Malformed {
+                status: answer.status.as_u16(),
+                text: format!(
+                    "the ledger counted {} accepted and {} duplicates for {sent} records",
+                    appended.accepted, appended.duplicates
+                ),
+            });
+        }
+        Ok(appended)
     }
 
     async fn send(
@@ -264,6 +275,10 @@ impl LedgerClient {
             }
             body.extend_from_slice(&chunk);
         }
+        if overflowed {
+            let kept = body.len() - self.token_prefix_at_end(&body);
+            body.truncate(kept);
+        }
         Ok(Answer {
             status,
             body,
@@ -297,7 +312,11 @@ impl LedgerClient {
     fn failure(&self, answer: &Answer) -> LedgerClientError {
         let status = answer.status.as_u16();
         let text = String::from_utf8_lossy(&answer.body);
-        if answer.status.is_server_error() || answer.status == StatusCode::TOO_MANY_REQUESTS {
+        let transient = matches!(
+            answer.status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        );
+        if answer.status.is_server_error() || transient {
             return LedgerClientError::Unavailable {
                 status,
                 text: self.quotable(&text),
@@ -346,6 +365,14 @@ impl LedgerClient {
             },
             other => other,
         }
+    }
+
+    fn token_prefix_at_end(&self, body: &[u8]) -> usize {
+        let token = self.token.as_bytes();
+        (1..token.len())
+            .rev()
+            .find(|length| body.ends_with(&token[..*length]))
+            .unwrap_or(0)
     }
 
     fn quotable(&self, text: &str) -> String {
