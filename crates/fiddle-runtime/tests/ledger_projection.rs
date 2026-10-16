@@ -3,8 +3,7 @@ use fiddle_runtime::journal::{model_calls, FileJournal, ModelCall};
 use fiddle_runtime::ledger::{
     project, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Coverage,
     Declaration, DeclarationError, DeclaredCheck, DeclaredOutcome, ExportDiagnostic, Harness, Name,
-    OutcomeClass, Projection, ProjectionError, Ref, Subject, Timestamp, Trigger, Verdict,
-    WriteBatch,
+    OutcomeClass, Projection, Ref, Subject, Timestamp, Trigger, Verdict, WriteBatch,
 };
 use fiddle_runtime::AttemptJournal;
 use rig_core::completion::Usage;
@@ -42,6 +41,10 @@ fn project_activation_outcomes_and_per_model_usage_once() {
     assert_eq!(measured["human_check_failed_rule"], json!(ACCEPTANCE_RULE));
     assert_eq!(measured["estimate_kept_in_report"], json!(0.1));
     assert_eq!(measured["pending_ci_check_records"], json!(0));
+    assert_eq!(
+        measured["human_entered_queue"],
+        json!({"queue": HUMAN, "derived_from": [REQUEST]})
+    );
 }
 
 fn exercise(input: Value) -> Value {
@@ -74,6 +77,7 @@ fn exercise(input: Value) -> Value {
     let mut estimate_leaked = false;
     let mut kept_estimates = Vec::new();
     let mut human_rule = Value::Null;
+    let mut human_entered = Value::Null;
     let mut pending_checks = Value::Null;
 
     for (index, case) in cases.iter().enumerate() {
@@ -114,6 +118,13 @@ fn exercise(input: Value) -> Value {
                 .next()
                 .map(|record| record["rule"].clone())
                 .unwrap_or(Value::Null);
+            let entered: Vec<&Value> = states(records, "entered_queue").collect();
+            if let [record] = entered.as_slice() {
+                human_entered = json!({
+                    "queue": record["queue"],
+                    "derived_from": record["refs"]["derived_from"],
+                });
+            }
         }
         if *case == "pending-ci" {
             pending_checks = json!(states(records, "check_passed")
@@ -145,6 +156,7 @@ fn exercise(input: Value) -> Value {
         "estimated_cost_in_reported_cost": estimate_leaked,
         "batches_schema_valid": schema_valid,
         "human_check_failed_rule": human_rule,
+        "human_entered_queue": human_entered,
         "estimate_kept_in_report": estimate_kept_in_report,
         "pending_ci_check_records": pending_checks,
     })
@@ -648,9 +660,10 @@ fn a_produced_artifact_is_an_external_ref_and_a_local_commit_is_refused() {
         repository: REPOSITORY.to_string(),
         sha: "HEAD".to_string(),
     }];
-    let refused = project(&declaration(true), &finished).unwrap_err();
+    let projection = project(&declaration(true), &finished).unwrap();
+    let refused = projection.batch().unwrap_err();
     assert!(
-        matches!(&refused, ProjectionError::Artifact { reason, .. } if reason.contains("full lowercase sha")),
+        matches!(refused, [ExportDiagnostic::Artifact { reason, .. }] if reason.contains("full lowercase sha")),
         "got {refused:?}"
     );
 }
@@ -742,4 +755,172 @@ fn a_partly_priced_model_reports_no_cost_to_the_ledger_and_says_so_in_the_report
     assert_eq!(line["reported_cost"], Value::Null, "{line}");
     assert_eq!(report["usage"][0]["reported_cost"], json!("absent"));
     assert_eq!(report["estimated_cost"]["usd"], json!(0.1));
+}
+
+fn broken_declaration(leaving: bool) -> Declaration {
+    let failed = DeclaredOutcome::named(name("failed"));
+    Declaration::new(
+        name("identities-toil"),
+        Harness::new("fiddle").unwrap(),
+        Some(name(TOIL)),
+    )
+    .map(
+        OutcomeClass::Broken,
+        if leaving {
+            failed.leaving(name(TOIL))
+        } else {
+            failed
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_broken_run_exports_failed_whether_or_not_it_selected_work() {
+    for leaving in [false, true] {
+        for request in [Some(reference(REQUEST)), None] {
+            let mut broken = activation_with("nonempty-no-change", Vec::new());
+            broken.outcome = ActivationOutcome::Broken {
+                error: "the worker exited before it reported".to_string(),
+            };
+            broken.request = request.clone();
+            let projection =
+                project(&broken_declaration(leaving), &broken).unwrap_or_else(|error| {
+                    panic!("a broken run with request {request:?} projects: {error}")
+                });
+            let report = serde_json::to_value(&projection).unwrap();
+            assert_eq!(report["outcome"]["class"], json!("broken"));
+            assert_eq!(report["outcome"]["ledger_outcome"], json!("failed"));
+            let body = emitted(&projection, "broken");
+            let records = body["records"].as_array().unwrap();
+            let finish: Vec<&Value> = of_type(records, "run.finished").collect();
+            assert_eq!(finish.len(), 1);
+            assert_eq!(finish[0]["outcome"], json!("failed"));
+            assert_eq!(of_type(records, "run.started").count(), 1);
+            let moved: Vec<&Value> = states(records, "left_queue").collect();
+            let expected = usize::from(leaving && request.is_some());
+            assert_eq!(
+                moved.len(),
+                expected,
+                "leaving {leaving}, request {request:?}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unexportable_artifact_refuses_the_export_and_keeps_the_report() {
+    let mut finished = activation_with("nonempty-no-change", Vec::new());
+    finished.outcome = ActivationOutcome::Finished;
+    finished.produced = vec![
+        pull_request(),
+        Artifact::Commit {
+            repository: REPOSITORY.to_string(),
+            sha: "HEAD".to_string(),
+        },
+    ];
+    let projection = project(&declaration(true), &finished)
+        .unwrap_or_else(|error| panic!("the report survives a bad artifact ref: {error}"));
+    let report = serde_json::to_value(&projection).unwrap();
+    assert_eq!(report["outcome"]["class"], json!("finished"));
+    assert_eq!(report["outcome"]["ledger_outcome"], json!("done"));
+    assert_eq!(report["export"]["status"], json!("refused"));
+    let refused = projection.batch().unwrap_err();
+    assert!(
+        matches!(refused, [ExportDiagnostic::Artifact { reason, .. }] if reason.contains("full lowercase sha")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        report["produced"],
+        json!([
+            {"kind": "pull_request", "repository": REPOSITORY, "number": 412, "reference": "github:snowplow-devops/identities#412"},
+            {"kind": "commit", "repository": REPOSITORY, "sha": "HEAD", "reference": null}
+        ])
+    );
+
+    let mut checked = activation_with("pending-ci", Vec::new());
+    checked.checks[0].subject = Subject::Artifact(Artifact::PullRequest {
+        repository: "not a repository".to_string(),
+        number: 1,
+    });
+    let projection = project(&declaration(true), &checked)
+        .unwrap_or_else(|error| panic!("the report survives a bad check subject: {error}"));
+    let report = serde_json::to_value(&projection).unwrap();
+    assert_eq!(report["checks"][0]["verdict"], json!("pending"));
+    assert_eq!(report["checks"][0]["subject"], Value::Null);
+    assert_eq!(
+        report["checks"][0]["artifact"]["repository"],
+        json!("not a repository")
+    );
+    assert_eq!(report["export"]["status"], json!("refused"));
+    assert!(
+        matches!(projection.batch().unwrap_err(), [ExportDiagnostic::Artifact { reason, .. }] if reason.contains("owner/name")),
+        "{:?}",
+        projection.batch().err()
+    );
+}
+
+#[test]
+fn a_usage_overflow_refuses_the_export_and_keeps_the_report() {
+    let huge = ModelCall {
+        agent: "parent".to_string(),
+        model: PARENT_MODEL.to_string(),
+        tokens: Some(fiddle_runtime::journal::CallTokens {
+            input: u64::MAX,
+            output: 1,
+            ..Default::default()
+        }),
+        reported_usd: None,
+    };
+    let projection = project(
+        &declaration(true),
+        &activation_with("nonempty-no-change", vec![huge.clone(), huge]),
+    )
+    .unwrap_or_else(|error| panic!("the report survives a usage overflow: {error}"));
+    let report = serde_json::to_value(&projection).unwrap();
+    assert_eq!(report["outcome"]["class"], json!("no_change"));
+    assert_eq!(report["usage"][0]["calls"], json!(2));
+    assert_eq!(report["usage"][0]["output_tokens"], json!(2));
+    assert_eq!(report["export"]["status"], json!("refused"));
+    assert_eq!(report["usage"][0]["overflowed"], json!(["input_tokens"]));
+    assert_eq!(
+        projection.batch().unwrap_err(),
+        [ExportDiagnostic::UsageOverflow {
+            run_id: projection.run_id().as_str().to_string(),
+            model: PARENT_MODEL.to_string(),
+            field: "input_tokens",
+        }]
+    );
+}
+
+#[test]
+fn a_repeated_check_fact_is_one_record_and_a_contradicting_one_refuses_export() {
+    let mut repeated = activation_with("human-rejection", Vec::new());
+    repeated.checks.push(repeated.checks[0].clone());
+    let projection = project(&declaration(true), &repeated).unwrap();
+    let report = serde_json::to_value(&projection).unwrap();
+    assert_eq!(report["checks"].as_array().unwrap().len(), 1, "{report}");
+    let body = emitted(&projection, "repeated");
+    let records = body["records"].as_array().unwrap();
+    assert_eq!(states(records, "check_failed").count(), 1, "{body}");
+    let ids: BTreeSet<&str> = records.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), records.len(), "record ids are unique in a batch");
+
+    let mut contradicted = activation_with("human-rejection", Vec::new());
+    let mut passed = contradicted.checks[0].clone();
+    passed.verdict = Verdict::Passed;
+    contradicted.checks.push(passed);
+    let projection = project(&declaration(true), &contradicted).unwrap();
+    assert_eq!(
+        projection.batch().unwrap_err(),
+        [ExportDiagnostic::ConflictingCheck {
+            check: "acceptance".to_string(),
+            subject: REQUEST.to_string(),
+            first: Verdict::Failed,
+            second: Verdict::Passed,
+        }]
+    );
+    let report = serde_json::to_value(&projection).unwrap();
+    assert_eq!(report["checks"].as_array().unwrap().len(), 2, "{report}");
+    assert_eq!(report["export"]["status"], json!("refused"));
 }

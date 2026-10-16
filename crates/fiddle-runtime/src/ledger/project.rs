@@ -189,15 +189,16 @@ impl Declaration {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Artifact {
     PullRequest { repository: String, number: u64 },
     Commit { repository: String, sha: String },
 }
 
 impl Artifact {
-    pub fn reference(&self) -> Result<Ref, ProjectionError> {
-        let refused = |reason: &str| ProjectionError::Artifact {
+    pub fn reference(&self) -> Result<Ref, ExportDiagnostic> {
+        let refused = |reason: &str| ExportDiagnostic::Artifact {
             artifact: format!("{self:?}"),
             reason: reason.to_string(),
         };
@@ -288,12 +289,6 @@ pub enum ProjectionError {
 
     #[error("a run that selected no work cannot produce artifacts or report checks")]
     EmptyRunWorked,
-
-    #[error("{artifact} is not an external artifact ref: {reason}")]
-    Artifact { artifact: String, reason: String },
-
-    #[error("the {field} total for {model} overflows")]
-    UsageOverflow { model: String, field: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -312,6 +307,27 @@ pub enum ExportDiagnostic {
         unreported: u64,
         calls: u64,
     },
+
+    #[error("{artifact} is not an external artifact ref: {reason}")]
+    Artifact { artifact: String, reason: String },
+
+    #[error("run {run_id}: the {field} total for {model} overflows, so the ledger cannot hold it")]
+    UsageOverflow {
+        run_id: String,
+        model: String,
+        field: &'static str,
+    },
+
+    #[error("check {check:?} on {subject} is reported both {first:?} and {second:?}")]
+    ConflictingCheck {
+        check: String,
+        subject: String,
+        first: Verdict,
+        second: Verdict,
+    },
+
+    #[error("the batch mints record id {id} twice")]
+    DuplicateRecord { id: String },
 
     #[error("the ledger refuses the projected records: {message}")]
     Record { message: String },
@@ -338,6 +354,8 @@ pub struct ModelUsage {
     pub reported_usd: Option<f64>,
     pub unpriced_calls: u64,
     pub reported_cost: Coverage,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overflowed: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -363,10 +381,19 @@ pub struct ProjectedOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ProducedArtifact {
+    #[serde(flatten)]
+    pub artifact: Artifact,
+    pub reference: Option<Ref>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProjectedCheck {
     pub check: String,
     pub verdict: Verdict,
-    pub subject: Ref,
+    pub subject: Option<Ref>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<Artifact>,
     pub queue: Option<Name>,
     pub rule: Option<Ref>,
 }
@@ -387,7 +414,7 @@ pub struct Projection {
     resumes: Option<Resumed>,
     outcome: ProjectedOutcome,
     request: Option<Ref>,
-    produced: Vec<Ref>,
+    produced: Vec<ProducedArtifact>,
     checks: Vec<ProjectedCheck>,
     usage: Vec<ModelUsage>,
     estimated_cost: Option<CostEstimate>,
@@ -440,7 +467,9 @@ pub fn project(
                 request: request.as_str().to_string(),
             })
         }
-        (None, false) => return Err(ProjectionError::RequestMissing { class }),
+        (None, false) if class != OutcomeClass::Broken => {
+            return Err(ProjectionError::RequestMissing { class })
+        }
         _ => {}
     }
     if empty && !(activation.produced.is_empty() && activation.checks.is_empty()) {
@@ -452,27 +481,61 @@ pub fn project(
         attempt_id: prior.clone(),
         run_id: run_id(prior),
     });
-    let produced = activation
-        .produced
-        .iter()
-        .map(Artifact::reference)
-        .collect::<Result<Vec<_>, _>>()?;
-    let usage = fold(&activation.calls)?;
-    let declared = declaration.outcomes.get(&class);
-
     let mut diagnostics = Vec::new();
+    let mut produced = Vec::new();
+    for artifact in &activation.produced {
+        let reference = artifact
+            .reference()
+            .map_err(|refused| diagnostics.push(refused))
+            .ok();
+        produced.push(ProducedArtifact {
+            artifact: artifact.clone(),
+            reference,
+        });
+    }
+    let (usage, overflows) = fold(&run, &activation.calls);
+    diagnostics.extend(overflows);
+    let declared = declaration.outcomes.get(&class);
     if declared.is_none() {
         diagnostics.push(ExportDiagnostic::UnmappedOutcome { class });
     }
-    let mut checks = Vec::new();
+
+    let mut checks: Vec<ProjectedCheck> = Vec::new();
     for fact in &activation.checks {
-        let subject = match &fact.subject {
-            Subject::Request => activation
-                .request
-                .clone()
-                .ok_or(ProjectionError::RequestMissing { class })?,
-            Subject::Artifact(artifact) => artifact.reference()?,
+        let (subject, artifact) = match &fact.subject {
+            Subject::Request => (
+                Some(
+                    activation
+                        .request
+                        .clone()
+                        .ok_or(ProjectionError::RequestMissing { class })?,
+                ),
+                None,
+            ),
+            Subject::Artifact(artifact) => (
+                artifact
+                    .reference()
+                    .map_err(|refused| diagnostics.push(refused))
+                    .ok(),
+                Some(artifact.clone()),
+            ),
         };
+        let earlier = checks.iter().find(|seen| {
+            seen.check == fact.check && seen.subject == subject && seen.artifact == artifact
+        });
+        match earlier {
+            Some(seen) if seen.verdict == fact.verdict => continue,
+            Some(seen) => diagnostics.push(ExportDiagnostic::ConflictingCheck {
+                check: fact.check.clone(),
+                subject: subject
+                    .as_ref()
+                    .map(|subject| subject.as_str().to_string())
+                    .unwrap_or_else(|| format!("{artifact:?}")),
+                first: seen.verdict,
+                second: fact.verdict,
+            }),
+            None => {}
+        }
         let mapped = declaration.checks.get(&fact.check);
         if mapped.is_none() && fact.verdict != Verdict::Pending {
             diagnostics.push(ExportDiagnostic::UnmappedCheck {
@@ -483,10 +546,15 @@ pub fn project(
             check: fact.check.clone(),
             verdict: fact.verdict,
             subject,
+            artifact,
             queue: mapped.map(|declared| declared.queue.clone()),
             rule: mapped.map(|declared| declared.rule.clone()),
         });
     }
+    let produced_refs: Vec<Ref> = produced
+        .iter()
+        .filter_map(|produced| produced.reference.clone())
+        .collect();
     for line in &usage {
         if line.unreported_calls > 0 {
             diagnostics.push(ExportDiagnostic::UsageUnreported {
@@ -503,7 +571,7 @@ pub fn project(
         activation,
         run: &run,
         resumes: resumes.as_ref(),
-        produced: &produced,
+        produced: &produced_refs,
         checks: &checks,
         usage: &usage,
     };
@@ -581,16 +649,16 @@ impl Projected<'_> {
                 .clone()
                 .map(|queue| ("entered_queue", StateChange::EnteredQueue { queue })),
         ];
-        for (kind, change) in moved.into_iter().flatten() {
-            let request = activation
-                .request
-                .clone()
-                .expect("only a run that selected work moves a queue");
-            records.push(self.state(&[kind], change, vec![request], self.produced)?);
+        if let Some(request) = &activation.request {
+            for (kind, change) in moved.into_iter().flatten() {
+                records.push(self.state(&[kind], change, vec![request.clone()], self.produced)?);
+            }
         }
 
         for check in self.checks {
-            let (Some(queue), Some(rule)) = (&check.queue, &check.rule) else {
+            let (Some(queue), Some(rule), Some(subject)) =
+                (&check.queue, &check.rule, &check.subject)
+            else {
                 continue;
             };
             let change = match check.verdict {
@@ -605,9 +673,9 @@ impl Projected<'_> {
                 Verdict::Pending => continue,
             };
             records.push(self.state(
-                &["check", &check.check, check.subject.as_str()],
+                &["check", &check.check, subject.as_str()],
                 change,
-                vec![check.subject.clone()],
+                vec![subject.clone()],
                 &[],
             )?);
         }
@@ -627,6 +695,14 @@ impl Projected<'_> {
             usage: Usage::new(lines)?,
         }));
 
+        let mut minted = std::collections::BTreeSet::new();
+        for record in &records {
+            if !minted.insert(record.id().as_str()) {
+                return Err(ExportDiagnostic::DuplicateRecord {
+                    id: record.id().as_str().to_string(),
+                });
+            }
+        }
         let batch = WriteBatch::new(records)?;
         batch.encode()?;
         Ok(batch)
@@ -687,7 +763,7 @@ fn ledger_line(line: &ModelUsage) -> Result<UsageLine, ExportDiagnostic> {
     )?)
 }
 
-fn fold(calls: &[ModelCall]) -> Result<Vec<ModelUsage>, ProjectionError> {
+fn fold(run: &RecordId, calls: &[ModelCall]) -> (Vec<ModelUsage>, Vec<ExportDiagnostic>) {
     let mut lines: BTreeMap<&str, ModelUsage> = BTreeMap::new();
     for call in calls {
         let line = lines
@@ -696,45 +772,55 @@ fn fold(calls: &[ModelCall]) -> Result<Vec<ModelUsage>, ProjectionError> {
                 model: call.model.clone(),
                 ..ModelUsage::default()
             });
-        let model = &call.model;
-        let add = |total: &mut u64, count: u64, field: &'static str| {
-            *total = total
-                .checked_add(count)
-                .ok_or_else(|| ProjectionError::UsageOverflow {
-                    model: model.clone(),
-                    field,
-                })?;
-            Ok::<(), ProjectionError>(())
-        };
-        add(&mut line.calls, 1, "calls")?;
+        let overflowed = &mut line.overflowed;
+        add(overflowed, &mut line.calls, 1, "calls");
         match &call.tokens {
             Some(tokens) => {
-                add(&mut line.input_tokens, tokens.input, "input_tokens")?;
-                add(&mut line.output_tokens, tokens.output, "output_tokens")?;
                 add(
+                    overflowed,
+                    &mut line.input_tokens,
+                    tokens.input,
+                    "input_tokens",
+                );
+                add(
+                    overflowed,
+                    &mut line.output_tokens,
+                    tokens.output,
+                    "output_tokens",
+                );
+                add(
+                    overflowed,
                     &mut line.reasoning_tokens,
                     tokens.reasoning,
                     "reasoning_tokens",
-                )?;
+                );
                 add(
+                    overflowed,
                     &mut line.cache_read_tokens,
                     tokens.cache_read,
                     "cache_read_tokens",
-                )?;
+                );
                 add(
+                    overflowed,
                     &mut line.cache_write_tokens,
                     tokens.cache_write,
                     "cache_write_tokens",
-                )?;
+                );
             }
-            None => add(&mut line.unreported_calls, 1, "unreported_calls")?,
+            None => add(
+                overflowed,
+                &mut line.unreported_calls,
+                1,
+                "unreported_calls",
+            ),
         }
         match call.reported_usd {
             Some(usd) => line.reported_usd = Some(line.reported_usd.unwrap_or(0.0) + usd),
-            None => add(&mut line.unpriced_calls, 1, "unpriced_calls")?,
+            None => add(overflowed, &mut line.unpriced_calls, 1, "unpriced_calls"),
         }
     }
-    Ok(lines
+    let mut diagnostics = Vec::new();
+    let lines = lines
         .into_values()
         .map(|mut line| {
             line.reported_cost = match (line.reported_usd, line.unpriced_calls) {
@@ -742,9 +828,29 @@ fn fold(calls: &[ModelCall]) -> Result<Vec<ModelUsage>, ProjectionError> {
                 (Some(_), 0) => Coverage::Complete,
                 (Some(_), _) => Coverage::Partial,
             };
+            for field in &line.overflowed {
+                diagnostics.push(ExportDiagnostic::UsageOverflow {
+                    run_id: run.as_str().to_string(),
+                    model: line.model.clone(),
+                    field,
+                });
+            }
             line
         })
-        .collect())
+        .collect();
+    (lines, diagnostics)
+}
+
+fn add(overflowed: &mut Vec<&'static str>, total: &mut u64, count: u64, field: &'static str) {
+    match total.checked_add(count) {
+        Some(sum) => *total = sum,
+        None => {
+            *total = u64::MAX;
+            if !overflowed.contains(&field) {
+                overflowed.push(field);
+            }
+        }
+    }
 }
 
 fn stable_uuid(fields: &[&str]) -> RecordId {
