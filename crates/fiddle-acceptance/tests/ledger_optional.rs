@@ -1458,7 +1458,7 @@ fn a_file_with_no_credential_shows_no_excerpt_either() {
         assert!(!stderr.contains("colour = 1"), "{stderr}");
         assert!(
             located.is_match(&stderr),
-            "the refusal names the line, the column and the key: {stderr}"
+            "the refusal names the line, the column and the table: {stderr}"
         );
     }
 }
