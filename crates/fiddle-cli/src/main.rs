@@ -1278,7 +1278,7 @@ fn ledger_exporter(ledger: &config::Ledger, rule: fiddle_core::DeploymentRule) -
         endpoint,
         token,
         ledger.timeout.as_duration(),
-        ledger.spool.clone(),
+        ledger.resolved_spool().map(|(path, _)| path),
         rule,
     )
 }
@@ -1291,7 +1291,12 @@ async fn ledger_identity(
         .await
         .map_err(|refused| LedgerIdentity {
             endpoint: match &ledger.endpoint {
-                config::WrittenOrNamed::Written(written) => written.clone(),
+                config::WrittenOrNamed::Written(written)
+                    if !fiddle_runtime::ledger::names_userinfo(written) =>
+                {
+                    written.clone()
+                }
+                config::WrittenOrNamed::Written(_) => "the configured URL".to_string(),
                 config::WrittenOrNamed::Named(variable) => format!("the URL in {variable}"),
             },
             reason: refused.reason,

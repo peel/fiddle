@@ -1111,7 +1111,9 @@ broken = { outcome = "failed" }
 ```
 
 `actor` is the declared agent id, and it is the only key with no default.
-`endpoint` is a URL, or a table that names the variable holding the URL. `token` names the variable that holds
+`endpoint` is a URL, or a table that names the variable holding the URL. A URL
+that names a user name or a password is refused, and the refusal does not repeat
+it. `token` names the variable that holds
 a factory token. `queue` is optional and is written on `run.started`. `harness`
 defaults to `fiddle`. `trigger` is `schedule`, `event` or `manual`, and defaults
 to `manual`. `timeout` defaults to `30s`. `policy` is `allow`, `require_human` or
@@ -1127,9 +1129,10 @@ The outcome classes are `finished`, `no_change`, `nothing_selected`, `waiting`,
 `unexported` with an `unmapped_outcome` diagnostic. Map the classes to the
 outcomes the approved factory declaration names before you enable export.
 
-The spool location is the first of: `spool`, `FACTORY_LEDGER_SPOOL`,
-`~/.factory/spool/<factory>.ndjson`. fiddle refuses a configuration whose spool,
-written or resolved, is inside `[workspace] root`. On an ephemeral runner the
+The spool location is `spool`, or else `FACTORY_LEDGER_SPOOL`. fiddle has no
+default location: a `[ledger]` table with neither is refused with exit 2, before
+any run, and the refusal names both. fiddle also refuses a spool, written or
+from the variable, that is inside `[workspace] root`. On an ephemeral runner the
 host must keep the spool file, or a spooled batch is lost with the runner.
 
 ### Check the identity
@@ -1139,8 +1142,9 @@ fiddle config check --config fiddle.toml --json
 ```
 
 With `[ledger]`, config check asks `GET /v1/whoami` with the token and prints
-`ledger.identity`. A person token, a refused token, an unset variable or a
-malformed URL exits 2. An unreachable ledger exits 11.
+`ledger.identity`. A person token, a refused token, an unset variable, a
+malformed URL or a URL with a user name or a password exits 2. An unreachable
+ledger exits 11.
 
 ### What a run reports
 
@@ -1153,7 +1157,7 @@ the outcome, the exit code, the effects or the report bundle. Read
 | --- | --- |
 | `unconfigured` | no `[ledger]` table |
 | `delivered` | the ledger answered `accepted` and `duplicates` for the batch |
-| `spooled` | the ledger was unreachable or answered 5xx, 408 or 429; the batch is in the spool |
+| `spooled` | the ledger was unreachable or answered 5xx, 408 or 429; the batch is in the spool. When whoami itself was not answered, nothing was posted and `landed.cause` names the identity check |
 | `refused` | the ledger refused the token or the batch; `refusal` and `http_status` say which |
 | `denied` | the combined rule is `deny`; nothing was sent |
 | `awaiting_decision` | the combined rule is `require_human`; nothing was sent |

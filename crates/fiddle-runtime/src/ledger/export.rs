@@ -3,7 +3,7 @@ use super::project::{
     Activation, ActivationOutcome, Declaration, ExportDiagnostic, Projection, ProjectionError,
 };
 use super::record::{LedgerRecordError, Name, RecordId, Ref, Timestamp, Trigger, WriteBatch};
-use super::spool::{Delivery, Flushed, Spool, SpoolError, SPOOL_ENV};
+use super::spool::{Delivery, Flushed, Spool, SpoolError};
 use crate::effect::{
     AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, Effect, EffectContext,
     EffectError, EffectOutcome, EffectPhase, EffectTrace, ErasedReceipt, ExecutionStep, Executor,
@@ -254,13 +254,34 @@ impl AppendRecords {
         _ctx: &EffectContext,
         _authorized: &AuthorizedEffect<Self>,
     ) -> Result<(), ExportFailure> {
-        let factory = match self.client.whoami().await {
-            Ok(identity) => Some(identity.factory().clone()),
-            Err(error) if error.retryable() => None,
-            Err(error) => return Err(ExportFailure::Ledger(error)),
-        };
-        let spool =
-            located(self.spool.as_deref(), factory.as_ref()).map_err(ExportFailure::Spool)?;
+        let spool = located(self.spool.as_deref()).map_err(ExportFailure::Spool)?;
+        if let Err(error) = self.client.whoami().await {
+            if !error.retryable() {
+                return Err(ExportFailure::Ledger(error));
+            }
+            let cause = format!(
+                "the identity check GET /v1/whoami was not answered, so no batch was posted: \
+                 {error}"
+            );
+            spool
+                .hold(&self.batch, error)
+                .await
+                .map_err(ExportFailure::Spool)?;
+            self.keep(Kept {
+                landed: Landed::Spooled {
+                    path: spool.path().to_path_buf(),
+                    cause,
+                },
+                flushed: FlushReport {
+                    stopped: Some(
+                        "the spool was not flushed: the identity check was not answered"
+                            .to_string(),
+                    ),
+                    ..FlushReport::default()
+                },
+            });
+            return Ok(());
+        }
         let flushed = match spool.flush(&self.client).await {
             Ok(flushed) => FlushReport::of(&flushed, Vec::new()),
             Err(SpoolError::Refused {
@@ -302,23 +323,20 @@ impl AppendRecords {
                 cause: cause.to_string(),
             },
         };
+        self.keep(Kept { landed, flushed });
+        Ok(())
+    }
+
+    fn keep(&self, kept: Kept) {
         *self
             .kept
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Kept { landed, flushed });
-        Ok(())
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(kept);
     }
 }
 
-fn located(configured: Option<&Path>, factory: Option<&Name>) -> Result<Spool, SpoolError> {
-    match (configured, factory) {
-        (Some(path), _) => Ok(Spool::new(path)),
-        (None, Some(factory)) => Spool::locate(None, factory),
-        (None, None) => match std::env::var_os(SPOOL_ENV).filter(|path| !path.is_empty()) {
-            Some(path) => Ok(Spool::new(PathBuf::from(path))),
-            None => Err(SpoolError::NoLocation),
-        },
-    }
+fn located(configured: Option<&Path>) -> Result<Spool, SpoolError> {
+    configured.map(Spool::new).ok_or(SpoolError::NoLocation)
 }
 
 fn credential(error: &LedgerClientError) -> bool {
@@ -675,6 +693,7 @@ fn refusal_of(error: &LedgerClientError) -> &'static str {
         LedgerClientError::Malformed { .. } => "malformed",
         LedgerClientError::Unavailable { .. } | LedgerClientError::Unreachable(_) => "unreachable",
         LedgerClientError::InvalidUrl(_)
+        | LedgerClientError::UrlCredentials
         | LedgerClientError::InsecureUrl(_)
         | LedgerClientError::InvalidToken
         | LedgerClientError::Client(_) => "unusable",

@@ -54,6 +54,9 @@ pub enum LedgerClientError {
     #[error("the ledger URL {0:?} is not an absolute http or https URL")]
     InvalidUrl(String),
 
+    #[error("the ledger URL names a user name or a password, and a credential travels only as the bearer token; the URL is not repeated here")]
+    UrlCredentials,
+
     #[error("the ledger URL {0:?} is plain http to a host that is not loopback; a bearer token travels over https only")]
     InsecureUrl(String),
 
@@ -111,6 +114,7 @@ impl LedgerClientError {
             | LedgerClientError::Unavailable { status, .. }
             | LedgerClientError::Malformed { status, .. } => Some(*status),
             LedgerClientError::InvalidUrl(_)
+            | LedgerClientError::UrlCredentials
             | LedgerClientError::InsecureUrl(_)
             | LedgerClientError::InvalidToken
             | LedgerClientError::Client(_)
@@ -392,7 +396,20 @@ impl LedgerClient {
     }
 }
 
+pub fn names_userinfo(endpoint: &str) -> bool {
+    let rest = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+        || Url::parse(endpoint)
+            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+}
+
 fn base(base_url: &str) -> Result<Url, LedgerClientError> {
+    if names_userinfo(base_url) {
+        return Err(LedgerClientError::UrlCredentials);
+    }
     let invalid = || LedgerClientError::InvalidUrl(clamp(base_url));
     let mut url = Url::parse(base_url).map_err(|_| invalid())?;
     let host = url.host_str().ok_or_else(invalid)?;

@@ -5,8 +5,8 @@ mod record;
 mod spool;
 
 pub use client::{
-    Appended, FactoryIdentity, LedgerClient, LedgerClientError, Rejection, MAX_DIAGNOSTIC_BYTES,
-    MAX_RESPONSE_BYTES,
+    names_userinfo, Appended, FactoryIdentity, LedgerClient, LedgerClientError, Rejection,
+    MAX_DIAGNOSTIC_BYTES, MAX_RESPONSE_BYTES,
 };
 pub use export::{
     activation, activation_outcome, declared, timestamp, usage_gap, Activated, AppendRecords,

@@ -30,6 +30,7 @@ enum Answers {
     Person,
     RefusingTheToken,
     RefusingTheSchema,
+    IdentityUnavailable,
 }
 
 #[derive(Clone, Debug)]
@@ -132,6 +133,16 @@ fn serve(mut stream: TcpStream, answers: Answers, seen: &Arc<Mutex<Vec<Seen>>>) 
             200,
             json!({"kind": "person", "subject": "someone@example.com"}),
         ),
+        ("GET", "/v1/whoami", Answers::IdentityUnavailable) => {
+            (503, json!({"error": "unavailable"}))
+        }
+        ("POST", "/v1/records", Answers::IdentityUnavailable) => {
+            let records = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|batch| batch["records"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            (200, json!({"accepted": records, "duplicates": 0}))
+        }
         ("GET", "/v1/whoami", Answers::RefusingTheToken) => {
             (401, json!({"error": "the token is revoked"}))
         }
@@ -867,5 +878,122 @@ fn config_check_reports_the_factory_identity_and_refuses_what_it_cannot_trust() 
         factory.seen().len(),
         before,
         "no ledger is asked when none is configured"
+    );
+}
+
+#[test]
+fn an_endpoint_that_carries_a_user_or_a_password_is_refused_and_never_echoed() {
+    for endpoint in [
+        "https://user:secret@ledger.example",
+        "https://user@ledger.example",
+        "https://:secret@ledger.example",
+    ] {
+        let lane = lane(vec![accepted(json!({}))]);
+        lane.scenario.append_config(&ledger_toml(&LedgerSection {
+            endpoint,
+            spool: spool_of(&lane),
+            policy: None,
+        }));
+        let out = config_check(&lane, &[]);
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{endpoint}: {stdout} {stderr}");
+        assert!(
+            stderr.contains("user name or a password"),
+            "{endpoint}: the refusal names its reason: {stderr}"
+        );
+        for said in [&stdout, &stderr] {
+            assert!(!said.contains("secret"), "{endpoint}: {said}");
+            assert!(!said.contains("user:"), "{endpoint}: {said}");
+            assert!(!said.contains("user@"), "{endpoint}: {said}");
+        }
+        let refused = run(&lane);
+        assert_eq!(refused.status.code(), Some(2), "{endpoint}");
+        assert_eq!(
+            lane.gateway.served(),
+            0,
+            "a refused configuration asks no model"
+        );
+    }
+}
+
+#[test]
+fn a_ledger_with_no_spool_location_is_refused_before_any_run() {
+    let ledger = Ledger::answering(Answers::Factory);
+    let lane = lane_without_spool(&ledger);
+    let out = config_check(&lane, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("names no spool"), "{stderr}");
+    assert!(
+        stderr.contains("`spool`"),
+        "the remedy names the key: {stderr}"
+    );
+    assert!(
+        stderr.contains("FACTORY_LEDGER_SPOOL"),
+        "the remedy names the variable: {stderr}"
+    );
+    assert!(
+        ledger.seen().is_empty(),
+        "the refusal comes before the identity check"
+    );
+    let refused = run(&lane);
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(
+        lane.gateway.served(),
+        0,
+        "a refused configuration asks no model"
+    );
+
+    let by_env = config_check(
+        &lane,
+        &[(
+            "FACTORY_LEDGER_SPOOL",
+            lane.scenario
+                .dir()
+                .join("host-spool")
+                .join("env.ndjson")
+                .display()
+                .to_string(),
+        )],
+    );
+    assert_eq!(
+        by_env.status.code(),
+        Some(0),
+        "the variable alone is a location: {}",
+        String::from_utf8_lossy(&by_env.stderr)
+    );
+}
+
+#[test]
+fn an_identity_check_the_ledger_cannot_answer_spools_the_batch_and_posts_nothing() {
+    let lane = lane(a_repair_that_reports_its_usage());
+    let ledger = Ledger::answering(Answers::IdentityUnavailable);
+    lane.scenario.append_config(&ledger_toml(&LedgerSection {
+        endpoint: &ledger.url,
+        spool: spool_of(&lane),
+        policy: None,
+    }));
+    let out = run(&lane);
+    let payload = payload_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{payload}");
+    assert_eq!(payload["outcome"], json!("completed"), "{payload}");
+    assert_eq!(payload["export"]["status"], json!("spooled"), "{payload}");
+    assert!(
+        ledger.posted().is_empty(),
+        "an unverified token posts no batch: {payload}"
+    );
+    let held = std::fs::read(spool_of(&lane)).unwrap_or_default();
+    assert_eq!(
+        held.split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .count(),
+        1,
+        "one spooled batch: {payload}"
+    );
+    let cause = payload["export"]["landed"]["cause"].as_str().unwrap_or("");
+    assert!(
+        cause.contains("identity check") && cause.contains("/v1/whoami"),
+        "the cause names the identity check that was not answered: {payload}"
     );
 }

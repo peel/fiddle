@@ -113,11 +113,20 @@ fn ledger_name(key: &str, value: &str) -> Result<fiddle_runtime::ledger::Name, S
     fiddle_runtime::ledger::Name::parse(value).map_err(|error| format!("ledger.{key}: {error}"))
 }
 
+pub const ENDPOINT_NAMES_USERINFO: &str = "`ledger.endpoint` names a user name or a password \
+     in the URL. The ledger takes its credential only as the bearer token that `token` names: \
+     write the URL without them";
+
 impl TryFrom<LedgerDocument> for Ledger {
     type Error = String;
 
     fn try_from(document: LedgerDocument) -> Result<Self, String> {
         use fiddle_runtime::ledger::{Declaration, DeclaredOutcome, Harness, OutcomeClass};
+        if let Some(WrittenOrNamed::Written(endpoint)) = &document.endpoint {
+            if fiddle_runtime::ledger::names_userinfo(endpoint) {
+                return Err(ENDPOINT_NAMES_USERINFO.to_string());
+            }
+        }
         let actor = ledger_name("actor", &document.actor)?;
         let harness = Harness::new(document.harness.clone())
             .map_err(|error| format!("ledger.harness: {error}"))?;
@@ -218,14 +227,7 @@ impl Ledger {
                 fiddle_runtime::ledger::SPOOL_ENV,
             ));
         }
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| {
-                (
-                    PathBuf::from(home).join(".factory").join("spool"),
-                    "the default spool directory under HOME",
-                )
-            })
+        None
     }
 }
 
@@ -271,10 +273,19 @@ fn inside(path: &Path, root: &Path) -> bool {
 }
 
 pub fn spool_outside_workspace(config: &Config) -> Result<(), String> {
-    let (Some(ledger), Some(workspace)) = (&config.ledger, &config.workspace) else {
+    let Some(ledger) = &config.ledger else {
         return Ok(());
     };
     let Some((spool, source)) = ledger.resolved_spool() else {
+        return Err(format!(
+            "the [ledger] table names no spool, and {} is unset, so a batch the ledger cannot \
+             take has nowhere to go: write `spool` in [ledger], or set {} to a path outside the \
+             workspace",
+            fiddle_runtime::ledger::SPOOL_ENV,
+            fiddle_runtime::ledger::SPOOL_ENV,
+        ));
+    };
+    let Some(workspace) = &config.workspace else {
         return Ok(());
     };
     match inside(&spool, &workspace.root) {
@@ -1482,11 +1493,12 @@ fn absolute(path: &mut PathBuf) -> Result<(), ConfigError> {
 fn parsed(path: &Path, text: String) -> Result<Config, ConfigError> {
     toml::from_str(&text).map_err(|e| {
         let message = e.message().to_string();
-        let (source, span) = if message == CREDENTIAL_MUST_BE_NAMED {
-            redacted(text, e.span())
-        } else {
-            (text, e.span())
-        };
+        let (source, span) =
+            if message == CREDENTIAL_MUST_BE_NAMED || message == ENDPOINT_NAMES_USERINFO {
+                redacted(text, e.span())
+            } else {
+                (text, e.span())
+            };
         ConfigError::Invalid(Box::new(InvalidConfig {
             path: path.to_path_buf(),
             src: miette::NamedSource::new(path.display().to_string(), source),

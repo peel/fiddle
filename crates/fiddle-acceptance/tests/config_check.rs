@@ -1077,7 +1077,7 @@ fn answering_ledger() -> String {
 
 fn ledger_table() -> String {
     format!(
-        "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\nactor = \"fiddle-agent\"\nqueue = \"toil\"\n\n[ledger.outcomes]\nfinished = {{ outcome = \"done\" }}\n",
+        "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\nactor = \"fiddle-agent\"\nqueue = \"toil\"\nspool = \"/var/tmp/fiddle-config-check-spool.ndjson\"\n\n[ledger.outcomes]\nfinished = {{ outcome = \"done\" }}\n",
         answering_ledger()
     )
 }

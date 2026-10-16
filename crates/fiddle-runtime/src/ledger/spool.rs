@@ -178,6 +178,21 @@ impl Spool {
         }
     }
 
+    pub async fn hold(
+        &self,
+        batch: &WriteBatch,
+        cause: LedgerClientError,
+    ) -> Result<Delivery, SpoolError> {
+        let body = batch.encode()?;
+        match self.keep(&body).await {
+            Ok(()) => Ok(Delivery::Spooled { cause }),
+            Err(spool) => Err(SpoolError::NotKept {
+                cause,
+                spool: Box::new(spool),
+            }),
+        }
+    }
+
     pub async fn flush(&self, client: &LedgerClient) -> Result<Flushed, SpoolError> {
         let mut file = match OpenOptions::new().read(true).write(true).open(&self.path) {
             Ok(file) => file,
