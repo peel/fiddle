@@ -1435,25 +1435,34 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
             && agent.protocol != fiddle_runtime::Protocol::Messages
     });
     if refused {
-        return Err(ConfigError::Invalid(Box::new(InvalidConfig {
-            path: path.to_path_buf(),
-            src: miette::NamedSource::new(path.display().to_string(), text),
-            span: None,
-            message: THINKING_NEEDS_MESSAGES.to_string(),
-        })));
+        return Err(invalid(
+            path,
+            &text,
+            None,
+            THINKING_NEEDS_MESSAGES.to_string(),
+        ));
     }
     if let Err(message) = spool_outside_workspace(&config) {
-        let span = text
-            .find("[ledger]")
-            .map(|at| (at, "[ledger]".len()).into());
-        return Err(ConfigError::Invalid(Box::new(InvalidConfig {
-            path: path.to_path_buf(),
-            src: miette::NamedSource::new(path.display().to_string(), text),
-            span,
-            message,
-        })));
+        let span = text.find("[ledger]").map(|at| at..at + "[ledger]".len());
+        return Err(invalid(path, &text, span, message));
     }
     Ok(config)
+}
+
+fn invalid(
+    path: &Path,
+    text: &str,
+    span: Option<std::ops::Range<usize>>,
+    message: String,
+) -> ConfigError {
+    let (source, cuts) = redacted_source(text);
+    let span = span.and_then(|span| moved_span(text.len(), &cuts, span));
+    ConfigError::Invalid(Box::new(InvalidConfig {
+        path: path.to_path_buf(),
+        src: miette::NamedSource::new(path.display().to_string(), source),
+        span: span.map(|r| (r.start, r.end - r.start).into()),
+        message,
+    }))
 }
 
 fn absolutized(mut config: Config) -> Result<Config, ConfigError> {
@@ -1491,37 +1500,124 @@ fn absolute(path: &mut PathBuf) -> Result<(), ConfigError> {
 }
 
 fn parsed(path: &Path, text: String) -> Result<Config, ConfigError> {
-    toml::from_str(&text).map_err(|e| {
-        let message = e.message().to_string();
-        let (source, span) =
-            if message == CREDENTIAL_MUST_BE_NAMED || message == ENDPOINT_NAMES_USERINFO {
-                redacted(text, e.span())
-            } else {
-                (text, e.span())
-            };
-        ConfigError::Invalid(Box::new(InvalidConfig {
-            path: path.to_path_buf(),
-            src: miette::NamedSource::new(path.display().to_string(), source),
-            span: span.map(|r| (r.start, r.end - r.start).into()),
-            message,
-        }))
-    })
+    toml::from_str(&text).map_err(|e| invalid(path, &text, e.span(), e.message().to_string()))
 }
 
 const REDACTED: &str = "\"<redacted>\"";
 
-fn redacted(
-    text: String,
-    span: Option<std::ops::Range<usize>>,
-) -> (String, Option<std::ops::Range<usize>>) {
-    let Some(range) = span else {
-        return (text, None);
+const LITERAL_REDACTED: &str = "'<redacted>'";
+
+const CREDENTIAL_KEYS: [&str; 3] = ["token", "api_key", "user"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Cut {
+    start: usize,
+    end: usize,
+    written: usize,
+}
+
+fn redacted_source(text: &str) -> (String, Vec<Cut>) {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cuts = Vec::new();
+    let mut at = 0;
+    let mut copied = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'#' => {
+                at = text[at..].find('\n').map_or(bytes.len(), |end| at + end);
+            }
+            b'"' | b'\'' => {
+                let end = string_end(text, at);
+                let content = &text[at..end];
+                if credential_value(text, at) || names_a_url_credential(content) {
+                    let placeholder = match bytes[at] {
+                        b'\'' => LITERAL_REDACTED,
+                        _ => REDACTED,
+                    };
+                    out.push_str(&text[copied..at]);
+                    out.push_str(placeholder);
+                    cuts.push(Cut {
+                        start: at,
+                        end,
+                        written: placeholder.len(),
+                    });
+                    copied = end;
+                }
+                at = end;
+            }
+            _ => at += 1,
+        }
+    }
+    out.push_str(&text[copied..]);
+    (out, cuts)
+}
+
+fn string_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let quote = bytes[start];
+    let triple = text[start..].starts_with(if quote == b'"' { "\"\"\"" } else { "'''" });
+    let mut at = start + if triple { 3 } else { 1 };
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' if quote == b'"' => at += 2,
+            b'\n' if !triple => return at,
+            byte if byte == quote => {
+                let closes =
+                    !triple || text[at..].starts_with(if quote == b'"' { "\"\"\"" } else { "'''" });
+                if closes {
+                    return (at + if triple { 3 } else { 1 }).min(bytes.len());
+                }
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn credential_value(text: &str, start: usize) -> bool {
+    let line = text[..start].rsplit('\n').next().unwrap_or("");
+    let Some(before) = line.trim_end().strip_suffix('=') else {
+        return false;
     };
-    let (Some(before), Some(after)) = (text.get(..range.start), text.get(range.end..)) else {
-        return (String::new(), None);
+    let key = before
+        .trim_end()
+        .rsplit(['.', '{', ',', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim_matches(['"', '\'']);
+    CREDENTIAL_KEYS.contains(&key)
+}
+
+fn names_a_url_credential(content: &str) -> bool {
+    let inner = content.trim_matches(['"', '\'']);
+    inner.contains("://") && fiddle_runtime::ledger::names_userinfo(inner)
+}
+
+fn moved_span(
+    length: usize,
+    cuts: &[Cut],
+    span: std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    if span.end > length || span.start > span.end {
+        return None;
+    }
+    let moved = |offset: usize, closing: bool| {
+        let mut shifted = offset as isize;
+        for cut in cuts {
+            if offset >= cut.end {
+                shifted += cut.written as isize - (cut.end - cut.start) as isize;
+            } else if offset > cut.start {
+                let base = shifted - (offset as isize - cut.start as isize);
+                return (base + if closing { cut.written as isize } else { 0 }) as usize;
+            }
+        }
+        shifted as usize
     };
-    let redacted = format!("{before}{REDACTED}{after}");
-    (redacted, Some(range.start..range.start + REDACTED.len()))
+    let start = moved(span.start, false);
+    let end = moved(span.end, true).max(start);
+    Some(start..end)
 }
 
 #[cfg(test)]
@@ -2220,16 +2316,35 @@ success = "artefact-written"
 
     #[test]
     fn redaction_keeps_the_span_over_the_placeholder() {
-        let (text, span) = redacted("api_key = \"sk-x\"\nnext = 1\n".into(), Some(10..16));
+        let written = "api_key = \"sk-x\"\nnext = 1\n";
+        let (text, cuts) = redacted_source(written);
         assert_eq!(text, format!("api_key = {REDACTED}\nnext = 1\n"));
-        assert_eq!(&text[span.clone().unwrap()], REDACTED);
-        assert_eq!(
-            span.unwrap().start,
-            10,
-            "the value still starts where it did"
-        );
+        let span = moved_span(written.len(), &cuts, 10..16).unwrap();
+        assert_eq!(&text[span.clone()], REDACTED);
+        assert_eq!(span.start, 10, "the value still starts where it did");
+        let after = moved_span(written.len(), &cuts, 17..21).unwrap();
+        assert_eq!(&text[after], "next", "a span after the cut moves with it");
 
-        assert_eq!(redacted("short".into(), Some(2..99)), (String::new(), None));
+        assert_eq!(moved_span(5, &[], 2..99), None);
+    }
+
+    #[test]
+    fn every_credential_value_and_every_url_with_userinfo_is_redacted_and_nothing_else() {
+        let written = "[ledger]\nendpoint = \"https://u:p@h\"\ntoken = 't'\n\
+                       [jira]\nuser = \"a@b\"\nsite = \"https://h\"\n\
+                       [agent]\napi_key = \"\"\"k\"\"\"\nmodel = \"token\"\n# token = \"c\"\n";
+        let (text, cuts) = redacted_source(written);
+        assert_eq!(cuts.len(), 4, "{text}");
+        for kept in [
+            "site = \"https://h\"",
+            "model = \"token\"",
+            "# token = \"c\"",
+        ] {
+            assert!(text.contains(kept), "{kept} was redacted: {text}");
+        }
+        for gone in ["u:p@h", "'t'", "a@b", "\"\"\"k\"\"\""] {
+            assert!(!text.contains(gone), "{gone} survived: {text}");
+        }
     }
 
     fn line_of(text: &str, offset: usize) -> usize {

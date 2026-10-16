@@ -909,6 +909,14 @@ fn an_endpoint_that_carries_a_user_or_a_password_is_refused_and_never_echoed() {
         }
         let refused = run(&lane);
         assert_eq!(refused.status.code(), Some(2), "{endpoint}");
+        for said in [
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr),
+        ] {
+            assert!(!said.contains("secret"), "{endpoint}, run: {said}");
+            assert!(!said.contains("user:"), "{endpoint}, run: {said}");
+            assert!(!said.contains("user@"), "{endpoint}, run: {said}");
+        }
         assert_eq!(
             lane.gateway.served(),
             0,
@@ -1068,4 +1076,113 @@ fn an_endpoint_from_the_variable_that_carries_a_user_or_a_password_is_refused_an
         ledger.seen().is_empty(),
         "no request reaches the ledger: {payload}"
     );
+}
+
+const WRITTEN_TOKEN: &str = "fl-written-secret-token-must-not-print-4b7c";
+const WRITTEN_KEY: &str = "sk-written-model-key-must-not-print-5e2f";
+
+fn refused_without_echo(label: &str, table: &str, never: &[&str]) {
+    let scenario = Scenario::new();
+    scenario.append_config(table);
+    let checked = scenario
+        .command()
+        .args([
+            "config",
+            "check",
+            "--json",
+            "--config",
+            scenario.config_path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let ran = scenario
+        .run_command(INVOCATION_REF)
+        .arg("--json")
+        .output()
+        .unwrap();
+    for (command, out) in [("config check", &checked), ("run", &ran)] {
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label}, {command}: {stdout} {stderr}"
+        );
+        assert!(
+            stderr.contains("invalid configuration"),
+            "{label}, {command}: the refusal is the configuration's: {stderr}"
+        );
+        for value in never {
+            assert!(
+                !stdout.contains(value) && !stderr.contains(value),
+                "{label}, {command} printed {value:?}: {stdout} {stderr}"
+            );
+        }
+    }
+}
+
+const SPOOLED: &str = "spool = \"/var/tmp/fiddle-ledger-lane.ndjson\"\n";
+
+#[test]
+fn a_userinfo_endpoint_beside_an_unknown_key_is_never_echoed() {
+    for (label, table) in [
+        (
+            "unknown key below",
+            format!("[ledger]\nendpoint = \"https://user:secret@ledger.example\"\ncolour = \"x\"\ntoken = {{ env = \"T\" }}\nactor = \"a\"\n{SPOOLED}"),
+        ),
+        (
+            "unknown key above",
+            format!("[ledger]\ncolour = \"x\"\nendpoint = \"https://user:secret@ledger.example\"\ntoken = {{ env = \"T\" }}\nactor = \"a\"\n{SPOOLED}"),
+        ),
+    ] {
+        refused_without_echo(label, &table, &["secret", "user:", "user@"]);
+    }
+}
+
+#[test]
+fn a_userinfo_endpoint_beside_a_bad_type_is_never_echoed() {
+    for (label, table) in [
+        (
+            "bad type below",
+            format!("[ledger]\nendpoint = \"https://user:secret@ledger.example\"\ntimeout = 5\ntoken = {{ env = \"T\" }}\nactor = \"a\"\n{SPOOLED}"),
+        ),
+        (
+            "bad type above",
+            format!("[ledger]\ntimeout = 5\nendpoint = \"https://user:secret@ledger.example\"\ntoken = {{ env = \"T\" }}\nactor = \"a\"\n{SPOOLED}"),
+        ),
+    ] {
+        refused_without_echo(label, &table, &["secret", "user:", "user@"]);
+    }
+}
+
+#[test]
+fn a_written_ledger_token_after_an_unknown_key_is_never_echoed() {
+    for (label, table) in [
+        (
+            "token after the unknown key",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\ncolour = \"x\"\ntoken = \"{WRITTEN_TOKEN}\"\nactor = \"a\"\n{SPOOLED}"),
+        ),
+        (
+            "token before the unknown key",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\ntoken = \"{WRITTEN_TOKEN}\"\ncolour = \"x\"\nactor = \"a\"\n{SPOOLED}"),
+        ),
+    ] {
+        refused_without_echo(label, &table, &[WRITTEN_TOKEN]);
+    }
+}
+
+#[test]
+fn a_written_agent_api_key_beside_an_unknown_key_is_never_echoed() {
+    for (label, table) in [
+        (
+            "unknown key above the key",
+            format!("[agent]\nmodel = \"m\"\nbase_url = \"https://x\"\ncolour = 1\napi_key = \"{WRITTEN_KEY}\"\nmax_turns = 3\n"),
+        ),
+        (
+            "unknown key below the key",
+            format!("[agent]\nmodel = \"m\"\nbase_url = \"https://x\"\napi_key = '{WRITTEN_KEY}'\ncolour = 1\nmax_turns = 3\n"),
+        ),
+    ] {
+        refused_without_echo(label, &table, &[WRITTEN_KEY]);
+    }
 }
