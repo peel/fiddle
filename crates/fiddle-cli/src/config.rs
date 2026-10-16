@@ -1420,6 +1420,18 @@ pub enum ConfigError {
     )]
     #[diagnostic(code(fiddle::config::unresolvable))]
     Unresolvable { path: PathBuf, reason: String },
+
+    #[error("invalid configuration in {path}: the TOML is malformed at line {line}, column {column}: {message}")]
+    #[diagnostic(
+        code(fiddle::config::invalid),
+        help("no excerpt of the file is shown, because a malformed line can hold a credential")
+    )]
+    Syntax {
+        path: PathBuf,
+        line: usize,
+        column: usize,
+        message: String,
+    },
 }
 
 pub const THINKING_NEEDS_MESSAGES: &str = "`thinking = \"disabled\"` is sent as a field of the \
@@ -1429,7 +1441,18 @@ pub const THINKING_NEEDS_MESSAGES: &str = "`thinking = \"disabled\"` is sent as 
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
     let text =
         std::fs::read_to_string(path).map_err(|_| ConfigError::NotFound(path.to_path_buf()))?;
-    let config = absolutized(parsed(path, text.clone())?)?;
+    let redacted = redacted(&text).map_err(|error| malformed(path, &text, &error))?;
+    validated(path, &redacted, absolutized(parsed(path, &redacted)?)?)?;
+    let config = toml::from_str(&text)
+        .map_err(|_| invalid(path, &redacted, None, UNREAD_AFTER_REDACTION.to_string()))?;
+    absolutized(config)
+}
+
+const UNREAD_AFTER_REDACTION: &str = "the configuration reads with its credentials redacted and \
+     does not read with them in place, so a credential is written in a form fiddle does not \
+     accept: name every credential as `{ env = \"VARIABLE_NAME\" }`";
+
+fn validated(path: &Path, text: &str, config: Config) -> Result<(), ConfigError> {
     let refused = config.agent.as_ref().is_some_and(|agent| {
         agent.thinking == fiddle_runtime::Thinking::Disabled
             && agent.protocol != fiddle_runtime::Protocol::Messages
@@ -1437,32 +1460,44 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
     if refused {
         return Err(invalid(
             path,
-            &text,
+            text,
             None,
             THINKING_NEEDS_MESSAGES.to_string(),
         ));
     }
     if let Err(message) = spool_outside_workspace(&config) {
         let span = text.find("[ledger]").map(|at| at..at + "[ledger]".len());
-        return Err(invalid(path, &text, span, message));
+        return Err(invalid(path, text, span, message));
     }
-    Ok(config)
+    Ok(())
 }
 
 fn invalid(
     path: &Path,
-    text: &str,
+    redacted: &str,
     span: Option<std::ops::Range<usize>>,
     message: String,
 ) -> ConfigError {
-    let (source, cuts) = redacted_source(text);
-    let span = span.and_then(|span| moved_span(text.len(), &cuts, span));
+    let span = span.filter(|span| span.end <= redacted.len());
     ConfigError::Invalid(Box::new(InvalidConfig {
         path: path.to_path_buf(),
-        src: miette::NamedSource::new(path.display().to_string(), source),
+        src: miette::NamedSource::new(path.display().to_string(), redacted.to_string()),
         span: span.map(|r| (r.start, r.end - r.start).into()),
         message,
     }))
+}
+
+fn malformed(path: &Path, text: &str, error: &toml_edit::TomlError) -> ConfigError {
+    let at = error.span().map_or(0, |span| span.start.min(text.len()));
+    let before = text.get(..at).unwrap_or("");
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    ConfigError::Syntax {
+        path: path.to_path_buf(),
+        line,
+        column,
+        message: error.message().trim().replace('\n', "; "),
+    }
 }
 
 fn absolutized(mut config: Config) -> Result<Config, ConfigError> {
@@ -1499,130 +1534,94 @@ fn absolute(path: &mut PathBuf) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn parsed(path: &Path, text: String) -> Result<Config, ConfigError> {
-    toml::from_str(&text).map_err(|e| invalid(path, &text, e.span(), e.message().to_string()))
+fn parsed(path: &Path, redacted: &str) -> Result<Config, ConfigError> {
+    toml::from_str(redacted).map_err(|e| invalid(path, redacted, e.span(), e.message().to_string()))
 }
 
-const REDACTED: &str = "\"<redacted>\"";
+const PLACEHOLDER: &str = "<redacted>";
 
-const LITERAL_REDACTED: &str = "'<redacted>'";
+const URL_PLACEHOLDER: &str = "redacted:redacted@redacted";
 
 const CREDENTIAL_KEYS: [&str; 3] = ["token", "api_key", "user"];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Cut {
-    start: usize,
-    end: usize,
-    written: usize,
+fn redacted(text: &str) -> Result<String, toml_edit::TomlError> {
+    let mut document: toml_edit::DocumentMut = text.parse()?;
+    redact_table(document.as_table_mut());
+    Ok(document.to_string())
 }
 
-fn redacted_source(text: &str) -> (String, Vec<Cut>) {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut cuts = Vec::new();
-    let mut at = 0;
-    let mut copied = 0;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'#' => {
-                at = text[at..].find('\n').map_or(bytes.len(), |end| at + end);
-            }
-            b'"' | b'\'' => {
-                let end = string_end(text, at);
-                let content = &text[at..end];
-                if credential_value(text, at) || names_a_url_credential(content) {
-                    let placeholder = match bytes[at] {
-                        b'\'' => LITERAL_REDACTED,
-                        _ => REDACTED,
-                    };
-                    out.push_str(&text[copied..at]);
-                    out.push_str(placeholder);
-                    cuts.push(Cut {
-                        start: at,
-                        end,
-                        written: placeholder.len(),
-                    });
-                    copied = end;
+fn redact_table(table: &mut toml_edit::Table) {
+    for (key, item) in table.iter_mut() {
+        match CREDENTIAL_KEYS.contains(&key.get()) && !names_a_variable(item) {
+            true => replace_item(item),
+            false => redact_item(item),
+        }
+    }
+}
+
+fn redact_item(item: &mut toml_edit::Item) {
+    match item {
+        toml_edit::Item::Value(value) => redact_value(value),
+        toml_edit::Item::Table(table) => redact_table(table),
+        toml_edit::Item::ArrayOfTables(tables) => tables.iter_mut().for_each(redact_table),
+        toml_edit::Item::None => {}
+    }
+}
+
+fn redact_value(value: &mut toml_edit::Value) {
+    match value {
+        toml_edit::Value::String(written)
+            if fiddle_runtime::ledger::names_userinfo(written.value()) =>
+        {
+            replace_value(value, URL_PLACEHOLDER)
+        }
+        toml_edit::Value::Array(values) => values.iter_mut().for_each(redact_value),
+        toml_edit::Value::InlineTable(table) => {
+            for (key, value) in table.iter_mut() {
+                match CREDENTIAL_KEYS.contains(&key.get()) && !inline_names_a_variable(value) {
+                    true => replace_value(value, PLACEHOLDER),
+                    false => redact_value(value),
                 }
-                at = end;
-            }
-            _ => at += 1,
-        }
-    }
-    out.push_str(&text[copied..]);
-    (out, cuts)
-}
-
-fn string_end(text: &str, start: usize) -> usize {
-    let bytes = text.as_bytes();
-    let quote = bytes[start];
-    let triple = text[start..].starts_with(if quote == b'"' { "\"\"\"" } else { "'''" });
-    let mut at = start + if triple { 3 } else { 1 };
-    while at < bytes.len() {
-        match bytes[at] {
-            b'\\' if quote == b'"' => at += 2,
-            b'\n' if !triple => return at,
-            byte if byte == quote => {
-                let closes =
-                    !triple || text[at..].starts_with(if quote == b'"' { "\"\"\"" } else { "'''" });
-                if closes {
-                    return (at + if triple { 3 } else { 1 }).min(bytes.len());
-                }
-                at += 1;
-            }
-            _ => at += 1,
-        }
-    }
-    bytes.len()
-}
-
-fn credential_value(text: &str, start: usize) -> bool {
-    let line = text[..start].rsplit('\n').next().unwrap_or("");
-    let Some(before) = line.trim_end().strip_suffix('=') else {
-        return false;
-    };
-    let key = before
-        .trim_end()
-        .rsplit(['.', '{', ',', ' ', '\t'])
-        .next()
-        .unwrap_or("")
-        .trim_matches(['"', '\'']);
-    CREDENTIAL_KEYS.contains(&key)
-}
-
-fn names_a_url_credential(content: &str) -> bool {
-    let inner = content.trim_matches(['"', '\'']);
-    inner.contains("://") && fiddle_runtime::ledger::names_userinfo(inner)
-}
-
-fn moved_span(
-    length: usize,
-    cuts: &[Cut],
-    span: std::ops::Range<usize>,
-) -> Option<std::ops::Range<usize>> {
-    if span.end > length || span.start > span.end {
-        return None;
-    }
-    let moved = |offset: usize, closing: bool| {
-        let mut shifted = offset as isize;
-        for cut in cuts {
-            if offset >= cut.end {
-                shifted += cut.written as isize - (cut.end - cut.start) as isize;
-            } else if offset > cut.start {
-                let base = shifted - (offset as isize - cut.start as isize);
-                return (base + if closing { cut.written as isize } else { 0 }) as usize;
             }
         }
-        shifted as usize
-    };
-    let start = moved(span.start, false);
-    let end = moved(span.end, true).max(start);
-    Some(start..end)
+        _ => {}
+    }
+}
+
+fn replace_item(item: &mut toml_edit::Item) {
+    match item {
+        toml_edit::Item::Value(value) => replace_value(value, PLACEHOLDER),
+        other => *other = toml_edit::value(PLACEHOLDER),
+    }
+}
+
+fn replace_value(value: &mut toml_edit::Value, placeholder: &str) {
+    let decor = value.decor().clone();
+    *value = toml_edit::Value::from(placeholder);
+    *value.decor_mut() = decor;
+}
+
+fn names_a_variable(item: &toml_edit::Item) -> bool {
+    match item {
+        toml_edit::Item::Value(value) => inline_names_a_variable(value),
+        toml_edit::Item::Table(table) => {
+            table.len() == 1 && table.get("env").is_some_and(|env| env.as_str().is_some())
+        }
+        _ => false,
+    }
+}
+
+fn inline_names_a_variable(value: &toml_edit::Value) -> bool {
+    value.as_inline_table().is_some_and(|table| {
+        table.len() == 1 && table.get("env").is_some_and(|env| env.as_str().is_some())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REDACTED: &str = "\"<redacted>\"";
     use fiddle_core::{
         ENSURE_BRANCH_PUBLISHED, ENSURE_CHECK_REQUESTED, ENSURE_PULL_REQUEST,
         ENSURE_PULL_REQUEST_BODY, ENSURE_PULL_REQUEST_READY, JIRA_COMMENT_ADDED, JIRA_ISSUE_FILED,
@@ -2315,36 +2314,39 @@ success = "artefact-written"
     }
 
     #[test]
-    fn redaction_keeps_the_span_over_the_placeholder() {
+    fn redaction_keeps_every_line_where_it_was() {
         let written = "api_key = \"sk-x\"\nnext = 1\n";
-        let (text, cuts) = redacted_source(written);
-        assert_eq!(text, format!("api_key = {REDACTED}\nnext = 1\n"));
-        let span = moved_span(written.len(), &cuts, 10..16).unwrap();
-        assert_eq!(&text[span.clone()], REDACTED);
-        assert_eq!(span.start, 10, "the value still starts where it did");
-        let after = moved_span(written.len(), &cuts, 17..21).unwrap();
-        assert_eq!(&text[after], "next", "a span after the cut moves with it");
-
-        assert_eq!(moved_span(5, &[], 2..99), None);
+        assert_eq!(
+            redacted(written).unwrap(),
+            format!("api_key = {REDACTED}\nnext = 1\n")
+        );
     }
 
     #[test]
-    fn every_credential_value_and_every_url_with_userinfo_is_redacted_and_nothing_else() {
-        let written = "[ledger]\nendpoint = \"https://u:p@h\"\ntoken = 't'\n\
-                       [jira]\nuser = \"a@b\"\nsite = \"https://h\"\n\
-                       [agent]\napi_key = \"\"\"k\"\"\"\nmodel = \"token\"\n# token = \"c\"\n";
-        let (text, cuts) = redacted_source(written);
-        assert_eq!(cuts.len(), 4, "{text}");
+    fn every_credential_value_and_every_string_with_userinfo_is_redacted_and_nothing_else() {
+        let written = "[ledger]\nendpoint = \"user:p@h\"\ntoken = 't'\n\
+                       [jira]\nuser = 7\nsite = \"https://h\"\n# token = \"c\"\ntoken = { env = \"T\" }\n\
+                       [agent]\napi_key = [\"k\", { a = \"k2\" }]\nmodel = \"token\"\n\
+                       x = { token = \"k3\", url = \"https://u:p2@h\" }\n\
+                       [agent.user]\nvalue = \"k4\"\n";
+        let text = redacted(written).unwrap();
         for kept in [
             "site = \"https://h\"",
             "model = \"token\"",
             "# token = \"c\"",
+            "token = { env = \"T\" }",
         ] {
             assert!(text.contains(kept), "{kept} was redacted: {text}");
         }
-        for gone in ["u:p@h", "'t'", "a@b", "\"\"\"k\"\"\""] {
+        for gone in [
+            "user:p@h", "'t'", "= 7", "\"k\"", "k2", "k3", "u:p2@h", "k4",
+        ] {
             assert!(!text.contains(gone), "{gone} survived: {text}");
         }
+        assert!(
+            fiddle_runtime::ledger::names_userinfo(URL_PLACEHOLDER),
+            "a redacted URL is still refused as a URL with userinfo"
+        );
     }
 
     fn line_of(text: &str, offset: usize) -> usize {

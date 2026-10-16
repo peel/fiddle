@@ -1158,7 +1158,7 @@ the outcome, the exit code, the effects or the report bundle. Read
 | `unconfigured` | no `[ledger]` table |
 | `delivered` | the ledger answered `accepted` and `duplicates` for the batch |
 | `spooled` | the ledger was unreachable or answered 5xx, 408 or 429; the batch is in the spool. When whoami itself was not answered, nothing was posted and `landed.cause` names the identity check |
-| `refused` | the ledger refused the token or the batch; `refusal` and `http_status` say which. Refusal `unusable` means fiddle refused locally, because the token or endpoint variable is unset, or the URL is malformed, is plain http to a host that is not loopback, or names a user name or a password. It sent no request |
+| `refused` | the ledger refused the token or the batch; `refusal` and `http_status` say which. Refusal `unusable` means fiddle refused locally, because the token or endpoint variable is unset, or the URL is malformed, is plain http to a host that is not loopback, or names a user name or a password, or the token cannot be sent as a bearer header, or no HTTP client could be built. It sent no request |
 | `denied` | the combined rule is `deny`; nothing was sent |
 | `awaiting_decision` | the combined rule is `require_human`; nothing was sent |
 | `unexported` | the projection refused the batch, for example `usage_unreported` |

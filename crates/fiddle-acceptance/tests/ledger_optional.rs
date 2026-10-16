@@ -1186,3 +1186,93 @@ fn a_written_agent_api_key_beside_an_unknown_key_is_never_echoed() {
         refused_without_echo(label, &table, &[WRITTEN_KEY]);
     }
 }
+
+fn leaked(label: &str, table: &str, never: &[&str]) -> Option<String> {
+    let outcome = std::panic::catch_unwind(|| refused_without_echo(label, table, never));
+    outcome.err().map(|cause| {
+        cause
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_else(|| label.to_string())
+    })
+}
+
+fn none_leaked(cases: Vec<(&str, String, Vec<&str>)>) {
+    let leaks: Vec<String> = cases
+        .iter()
+        .filter_map(|(label, table, never)| leaked(label, table, never))
+        .collect();
+    assert!(
+        leaks.is_empty(),
+        "{} of {} cases failed:\n{}",
+        leaks.len(),
+        cases.len(),
+        leaks.join("\n----\n")
+    );
+}
+
+#[test]
+fn a_userinfo_endpoint_without_a_scheme_separator_is_never_echoed() {
+    none_leaked(
+        [
+            ("no scheme", "user:secret@ledger.example"),
+            ("no slashes", "https:user:secret@ledger.example"),
+        ]
+        .into_iter()
+        .map(|(label, endpoint)| {
+            (
+                label,
+                format!("[ledger]\nendpoint = \"{endpoint}\"\ntoken = {{ env = \"T\" }}\nactor = \"a\"\n{SPOOLED}"),
+                vec!["secret", "user:", "user@"],
+            )
+        })
+        .collect(),
+    );
+}
+
+#[test]
+fn a_credential_of_any_shape_under_a_credential_key_is_never_echoed() {
+    none_leaked(vec![
+        (
+            "inline table",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\ntoken = {{ value = \"secret\" }}\nactor = \"a\"\n{SPOOLED}"),
+            vec!["secret"],
+        ),
+        (
+            "array",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\ntoken = [\"secret\"]\nactor = \"a\"\n{SPOOLED}"),
+            vec!["secret"],
+        ),
+        (
+            "sub-table",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\nactor = \"a\"\n{SPOOLED}\n[ledger.token]\nvalue = \"secret\"\n"),
+            vec!["secret"],
+        ),
+        (
+            "integer beside an unknown key",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\ncolour = \"x\"\ntoken = 123456789\nactor = \"a\"\n{SPOOLED}"),
+            vec!["123456789"],
+        ),
+    ]);
+}
+
+#[test]
+fn a_syntax_error_beside_a_written_token_is_never_echoed() {
+    none_leaked(vec![
+        (
+            "broken line after the token",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\ntoken = \"secret-written-token\"\ncolour = = 1\nactor = \"a\"\n{SPOOLED}"),
+            vec!["secret"],
+        ),
+        (
+            "broken line before the token",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\ncolour = = 1\ntoken = \"secret-written-token\"\nactor = \"a\"\n{SPOOLED}"),
+            vec!["secret"],
+        ),
+        (
+            "an unterminated multi-line string above the token",
+            format!("[ledger]\nendpoint = \"https://ledger.example\"\nactor = \"a\"\n{SPOOLED}colour = \"\"\"unterminated\ntoken = \"secret-written-token\"\n"),
+            vec!["secret"],
+        ),
+    ]);
+}
