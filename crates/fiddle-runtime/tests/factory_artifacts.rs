@@ -8,7 +8,7 @@ use fiddle_runtime::core::{
 };
 use fiddle_runtime::factory::artifact::{
     artifact_digest, ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader,
-    ResolvedArtifact, MAX_JSON_BYTES,
+    RepositoryUnavailable, ResolvedArtifact, MAX_JSON_BYTES,
 };
 use fiddle_runtime::factory::record::{
     ClaimEntry, ClaimState, GenerationEntry, LeaseEntry, OutputBinding, RecordError,
@@ -72,7 +72,15 @@ fn refuse_malformed_unbounded_duplicated_and_unreadable_records_and_artifacts() 
             "output_without_artifacts": "no_artifacts",
             "output_with_artifacts": "accepted",
             "not_a_repository": "unreadable",
+            "relative_non_repository": "unreadable",
+            "relative_named_repository": "accepted",
+            "absent_repository": "repository_unavailable",
+            "partial_clone_without_blob": "missing",
+            "partial_clone_plain_git_fetches": "accepted",
+            "partial_clone_after_fetch": "accepted",
             "unknown_record_field": "malformed_record",
+            "generation_id_not_of_request": "generation_mismatch",
+            "generation_id_of_request": "accepted",
         })
     );
 }
@@ -88,7 +96,7 @@ struct Repo {
 
 fn exercise(input: Value) -> Value {
     let repo = repository();
-    let reader = ObjectReader::new(&repo.root);
+    let reader = ObjectReader::new(&repo.root).unwrap();
     let record = record_with(&repo, artifacts_named(&repo, &input["valid"]));
     let stored = write_blob(&repo, "record.json", &record.encode().unwrap());
     let decoded = WorkRecord::decode(&read_blob(&repo, &stored)).unwrap();
@@ -128,7 +136,7 @@ fn exercise(input: Value) -> Value {
 
 fn exercise_bounds() -> Value {
     let repo = repository();
-    let reader = ObjectReader::new(&repo.root);
+    let reader = ObjectReader::new(&repo.root).unwrap();
     let mut measured = BTreeMap::<String, String>::new();
 
     let malformed = b"{\"verdict\":\"accepted\"".to_vec();
@@ -217,12 +225,51 @@ fn exercise_bounds() -> Value {
 
     let nested = repo.root.join("nested");
     std::fs::create_dir_all(&nested).unwrap();
-    let elsewhere = ObjectReader::new(&nested);
+    let elsewhere = ObjectReader::new(&nested).unwrap();
     let reference = reference(ArtifactKind::Json, &repo.json, JSON_OUTPUT.as_bytes());
     measured.insert(
         "not_a_repository".into(),
         artifact_outcome(elsewhere.resolve(&reference)),
     );
+
+    let sub = nested.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    for (name, target) in [
+        ("relative_non_repository", &sub),
+        ("relative_named_repository", &repo.root),
+    ] {
+        let relative = relative_to_working_directory(target);
+        assert!(relative.is_relative());
+        let reader = ObjectReader::new(&relative).unwrap();
+        measured.insert(name.into(), artifact_outcome(reader.resolve(&reference)));
+    }
+
+    let absent = match ObjectReader::new(&repo.scratch.join("absent")) {
+        Ok(_) => "accepted",
+        Err(RepositoryUnavailable { .. }) => "repository_unavailable",
+    };
+    measured.insert("absent_repository".into(), absent.into());
+
+    let (lazy, fetched, after) = partial_clone_outcomes(&repo);
+    measured.insert("partial_clone_without_blob".into(), lazy);
+    measured.insert("partial_clone_plain_git_fetches".into(), fetched);
+    measured.insert("partial_clone_after_fetch".into(), after);
+
+    let request = record.generations[0].request;
+    for (name, id) in [
+        (
+            "generation_id_not_of_request",
+            GenerationId(Digest::of_fields("test.generation", &[b"other"])),
+        ),
+        ("generation_id_of_request", GenerationId::of(&request)),
+    ] {
+        let mut wire = serde_json::to_value(&record).unwrap();
+        wire["generations"][0]["id"] = serde_json::to_value(id).unwrap();
+        measured.insert(
+            name.into(),
+            record_outcome(WorkRecord::decode(&serde_json::to_vec(&wire).unwrap())),
+        );
+    }
 
     let mut unknown = serde_json::to_value(&record).unwrap();
     unknown["generations"][0]["extra"] = json!("field");
@@ -477,6 +524,7 @@ fn record_outcome<T>(result: Result<T, RecordError>) -> String {
         Err(RecordError::UnsupportedSchema(_)) => "unsupported_schema",
         Err(RecordError::Malformed(_)) => "malformed_record",
         Err(RecordError::DuplicateEntry { .. }) => "duplicate_entry",
+        Err(RecordError::GenerationMismatch { .. }) => "generation_mismatch",
     }
     .to_string()
 }
@@ -554,4 +602,74 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Vec<u8> {
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
+}
+
+fn relative_to_working_directory(target: &Path) -> PathBuf {
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let target = target.canonicalize().unwrap();
+    let mut relative = PathBuf::new();
+    for _ in here.components().skip(1) {
+        relative.push("..");
+    }
+    relative.join(target.strip_prefix("/").unwrap())
+}
+
+fn partial_clone_outcomes(repo: &Repo) -> (String, String, String) {
+    let content = b"{\"verdict\":\"held by the promisor remote\"}";
+    let source = repo.scratch.join("promisor");
+    let clone = repo.scratch.join("partial");
+    std::fs::create_dir_all(&source).unwrap();
+    git_stdout(&source, &["init", "-q", "-b", "main"]);
+    git_stdout(&source, &["config", "uploadpack.allowFilter", "true"]);
+    git_stdout(
+        &source,
+        &["config", "uploadpack.allowAnySHA1InWant", "true"],
+    );
+    std::fs::write(source.join("lazy.json"), content).unwrap();
+    git_stdout(&source, &["add", "lazy.json"]);
+    git_stdout(
+        &source,
+        &[
+            "-c",
+            "user.name=fiddle",
+            "-c",
+            "user.email=fiddle@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "promisor",
+        ],
+    );
+    let blob = git_text(&source, &["rev-parse", "HEAD:lazy.json"]);
+    let url = format!("file://{}", source.canonicalize().unwrap().display());
+    git_stdout(
+        &repo.scratch,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &url,
+            clone.to_str().unwrap(),
+        ],
+    );
+    let reader = ObjectReader::new(&clone).unwrap();
+    let reference = reference(ArtifactKind::Json, &blob, content);
+    let lazy = artifact_outcome(reader.resolve(&reference));
+    let fetched = Command::new("git")
+        .args(["cat-file", "-e", &blob])
+        .current_dir(&clone)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap()
+        .success();
+    let fetched = match fetched {
+        true => "accepted",
+        false => "missing",
+    };
+    let after = artifact_outcome(reader.resolve(&reference));
+    (lazy, fetched.to_string(), after)
 }

@@ -85,7 +85,7 @@ fn exercise() -> Value {
         digest: artifact_digest(ArtifactKind::Json, CONTENT),
         kind: ArtifactKind::Json,
     };
-    let reader = ObjectReader::new(&named);
+    let reader = ObjectReader::new(&named).unwrap();
     for (name, value) in &values {
         std::env::set_var(name, value);
     }

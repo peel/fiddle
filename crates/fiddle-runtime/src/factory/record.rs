@@ -22,6 +22,12 @@ pub enum RecordError {
     #[error("the record is not a {RECORD_SCHEMA} document: {0}")]
     Malformed(String),
 
+    #[error(
+        "the generation entry {id} does not belong to its request; \
+         the generation of that request is {expected}"
+    )]
+    GenerationMismatch { id: Digest, expected: Digest },
+
     #[error("the record holds the {collection} entry {id} more than once")]
     DuplicateEntry {
         collection: &'static str,
@@ -145,6 +151,15 @@ impl WorkRecord {
     }
 
     fn validate(&self) -> Result<(), RecordError> {
+        for entry in &self.generations {
+            let expected = GenerationId::of(&entry.request);
+            if entry.id != expected {
+                return Err(RecordError::GenerationMismatch {
+                    id: entry.id.0,
+                    expected: expected.0,
+                });
+            }
+        }
         unique(
             "generation",
             self.generations.iter().map(|entry| entry.id.0),

@@ -165,16 +165,29 @@ pub enum ArtifactError {
     },
 }
 
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+#[error("the repository {repository} cannot be named for artifact reads: {reason}")]
+pub struct RepositoryUnavailable {
+    pub repository: PathBuf,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct ObjectReader {
     repository: PathBuf,
 }
 
 impl ObjectReader {
-    pub fn new(repository: &Path) -> ObjectReader {
-        ObjectReader {
-            repository: repository.to_path_buf(),
-        }
+    pub fn new(repository: &Path) -> Result<ObjectReader, RepositoryUnavailable> {
+        let canonical = repository
+            .canonicalize()
+            .map_err(|error| RepositoryUnavailable {
+                repository: repository.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        Ok(ObjectReader {
+            repository: canonical,
+        })
     }
 
     pub fn accept(&self, output: &OutputBinding) -> Result<Vec<ResolvedArtifact>, ArtifactError> {
@@ -286,6 +299,7 @@ impl ObjectReader {
         for variable in SCRUBBED_ENVIRONMENT {
             command.env_remove(variable);
         }
+        command.env("GIT_NO_LAZY_FETCH", "1");
         if let Some(parent) = self.repository.parent() {
             command.env("GIT_CEILING_DIRECTORIES", parent);
         }
