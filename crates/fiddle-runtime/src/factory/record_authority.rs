@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use fiddle_core::{CapabilityId, Digest, EffectId, EffectName, PayloadHash, WorkKey};
@@ -51,6 +51,8 @@ struct Binding {
     expected: Option<String>,
     digest: String,
     namespace: String,
+    repository: String,
+    remote: String,
 }
 
 impl Binding {
@@ -66,6 +68,16 @@ impl Binding {
         }
         if self.namespace != presented.namespace {
             return Some(diverged("namespace", &self.namespace, &presented.namespace));
+        }
+        if self.repository != presented.repository {
+            return Some(diverged(
+                "repository",
+                &self.repository,
+                &presented.repository,
+            ));
+        }
+        if self.remote != presented.remote {
+            return Some(diverged("remote", &self.remote, &presented.remote));
         }
         if self.expected != presented.expected {
             return Some(diverged(
@@ -119,6 +131,14 @@ impl AuthorizedRecordUpdate {
 
     pub fn namespace(&self) -> &str {
         &self.binding.namespace
+    }
+
+    pub fn repository(&self) -> &str {
+        &self.binding.repository
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.binding.remote
     }
 }
 
@@ -176,6 +196,10 @@ pub struct UpdateRecord {
     digest: String,
     #[payload]
     namespace: String,
+    #[payload]
+    repository: String,
+    #[payload]
+    remote: String,
     grant: Arc<Mutex<Option<AuthorizedRecordUpdate>>>,
 }
 
@@ -197,6 +221,8 @@ impl UpdateRecord {
         expected: Option<&str>,
         digest: String,
         namespace: &str,
+        repository: &Path,
+        remote: String,
     ) -> Self {
         UpdateRecord {
             record_ref,
@@ -204,6 +230,8 @@ impl UpdateRecord {
             expected: expected.map(str::to_string),
             digest,
             namespace: namespace.to_string(),
+            repository: repository.display().to_string(),
+            remote,
             grant: Arc::new(Mutex::new(None)),
         }
     }
@@ -214,6 +242,8 @@ impl UpdateRecord {
             expected: self.expected.clone(),
             digest: self.digest.clone(),
             namespace: self.namespace.clone(),
+            repository: self.repository.clone(),
+            remote: self.remote.clone(),
         }
     }
 
@@ -260,7 +290,6 @@ impl EffectTrace for Unjournaled {
 }
 
 pub struct RecordAuthority {
-    repository: PathBuf,
     namespace: String,
     work: WorkKey,
     store: RecordStore,
@@ -288,7 +317,6 @@ impl RecordAuthority {
         let store =
             RecordStore::open(repository, remote, namespace, work.clone(), git, cancel).await?;
         Ok(RecordAuthority {
-            repository: repository.to_path_buf(),
             namespace: namespace.to_string(),
             work,
             store,
@@ -315,13 +343,15 @@ impl RecordAuthority {
             expected,
             digest_of(record)?,
             &self.namespace,
+            self.store.repository(),
+            self.store.spelled_remote(),
         );
         let grant = Arc::clone(&operation.grant);
         let ctx = EffectContext {
             gh: None,
             git: None,
             jira: None,
-            work: self.repository.clone(),
+            work: self.store.repository().to_path_buf(),
             cancel: scope.cancel.clone(),
         };
         let executor = Executor::new(
@@ -368,6 +398,8 @@ impl RecordAuthority {
             expected: expected.map(str::to_string),
             digest: digest_of(record)?,
             namespace: self.namespace.clone(),
+            repository: self.store.repository().display().to_string(),
+            remote: self.store.spelled_remote(),
         };
         if let Some(diverged) = grant.binding.divergence(&presented) {
             return Err(diverged);

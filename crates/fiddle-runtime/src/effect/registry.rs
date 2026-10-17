@@ -266,6 +266,8 @@ mod tests {
             None,
             "0".repeat(64),
             "fiddle/meta",
+            std::path::Path::new("/work/acme"),
+            "/remotes/acme.git".to_string(),
         )
     }
 

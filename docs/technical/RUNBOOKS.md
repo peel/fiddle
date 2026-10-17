@@ -1120,13 +1120,15 @@ defaults to `fiddle`. `trigger` is `schedule`, `event` or `manual`, and defaults
 to `manual`. `timeout` defaults to `30s`. `policy` is `allow`, `require_human` or
 `deny`, and defaults to `allow`. A `"ledger.records_appended"` row in `[github.policy]` also applies, and the stricter of the two rules wins. An unknown key is refused.
 
-A `"factory.record_updated"` row in `[github.policy]` gates a write to a work
-record, the branch `<namespace>/<work>` that `RecordAuthority` updates. The
-effect's minimum is automatic, so an absent row is `allow`. A `require_human` or
-`deny` row stops the write before fiddle runs a Git command for it, and
-`RecordAuthority::update_then` then does not run the work that follows. No
-`[ledger]` key applies to this row. No command in this build writes a work
-record yet, so the row gates nothing until one does.
+A `"factory.record_updated"` row in `[github.policy]` is the rule for a write
+to a work record, the branch `<namespace>/<work>` that `RecordAuthority`
+updates. No command in this build writes a work record yet, so today the row
+changes nothing. An absent row is `allow`, as it is for every effect. The
+effect's minimum is automatic, so with an absent row a record write proceeds
+without a human decision. When code writes through `RecordAuthority`, a
+`require_human` or `deny` row stops the write before fiddle runs a Git command
+for it, and `RecordAuthority::update_then` then does not run the work that
+follows. No `[ledger]` key applies to this row.
 
 No configuration error shows an excerpt of the file, in any file. fiddle builds
 each message from the kind of the error and the key path, and never from the

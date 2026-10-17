@@ -77,6 +77,59 @@ fn an_unavailable_store_stops_observed_work_and_never_spells_the_remote_user() {
 }
 
 #[test]
+fn a_grant_minted_on_one_store_cannot_be_presented_to_another() {
+    let remote = tamper("remote");
+    assert_eq!(remote["refusal"], "grant_diverged:remote", "{remote:#}");
+    assert_eq!(remote["writes_before_grant"], 0, "{remote:#}");
+    assert_eq!(remote["writes_after_refusal"], 0, "{remote:#}");
+    assert_eq!(remote["other_remote_after_refusal"], 0, "{remote:#}");
+    assert_eq!(remote["twin"], "stored", "{remote:#}");
+    assert_eq!(remote["other_remote_after_twin"], 1, "{remote:#}");
+
+    let repository = tamper("repository");
+    assert_eq!(
+        repository["refusal"], "grant_diverged:repository",
+        "{repository:#}"
+    );
+    assert_eq!(repository["writes_after_refusal"], 0, "{repository:#}");
+    assert_eq!(repository["twin"], "stored", "{repository:#}");
+}
+
+#[test]
+fn a_grant_refused_for_another_remote_never_spells_the_remote_user() {
+    let world = World::new();
+    let work = work_key("jira:ISP-42");
+    let user = "deployuser";
+    let open = |host: &str| {
+        block(RecordAuthority::open(
+            &world.repository,
+            &format!("ssh://{user}@{host}/record.git"),
+            NAMESPACE,
+            work.clone(),
+            git_cli(Duration::from_secs(20)),
+            &world.cancel,
+        ))
+        .expect("an ssh remote with a user name is an allowed form")
+    };
+    let (first, second) = (open("first.invalid"), open("second.invalid"));
+    let deployment = Counted::new(DeploymentRule::Allow);
+    let record = leased(&work, &["ssh"]);
+    let grant = block(first.authorize(&scope(&deployment, &world.cancel), None, &record))
+        .expect("an Automatic update under an Allow rule is granted");
+    let grant_debug = format!("{grant:?}");
+    let refused = block(second.store(grant, None, &record, &world.cancel))
+        .expect_err("a grant for another remote is refused");
+    let error_text = format!("{refused} {refused:?}");
+    assert_eq!(refusal(&refused), "grant_diverged:remote", "{error_text}");
+    assert!(
+        error_text.contains("[redacted]@first.invalid"),
+        "{error_text}"
+    );
+    assert!(!error_text.contains(user), "{error_text}");
+    assert!(!grant_debug.contains(user), "{grant_debug}");
+}
+
+#[test]
 fn the_record_update_is_a_registered_automatic_effect() {
     let descriptor = describe(&EffectName::parse(RECORD_UPDATED).unwrap())
         .expect("the executor refuses an effect the registry does not hold");
@@ -280,6 +333,40 @@ fn tamper(kind: &str) -> Value {
                 twin: record,
             }
         }
+        "remote" => {
+            let record = leased(&work, &["first"]);
+            Tamper {
+                granted_by: world.open(NAMESPACE, &work),
+                presented_to: world.open_at(
+                    &world.repository,
+                    &world.other_remote,
+                    NAMESPACE,
+                    &work,
+                ),
+                expected_at_grant: None,
+                expected_presented: None,
+                granted: record.clone(),
+                presented: record.clone(),
+                twin: record,
+            }
+        }
+        "repository" => {
+            let record = leased(&work, &["first"]);
+            Tamper {
+                granted_by: world.open(NAMESPACE, &work),
+                presented_to: world.open_at(
+                    &world.other_repository,
+                    &world.remote,
+                    NAMESPACE,
+                    &work,
+                ),
+                expected_at_grant: None,
+                expected_presented: None,
+                granted: record.clone(),
+                presented: record.clone(),
+                twin: record,
+            }
+        }
         other => panic!("`{other}` is not a tamper this driver knows"),
     };
 
@@ -301,6 +388,7 @@ fn tamper(kind: &str) -> Value {
         Err(error) => refusal(&error),
     };
     let writes_after_refusal = world.writes();
+    let other_remote_after_refusal = world.writes_on_other_remote();
 
     let twin = block(case.presented_to.update(
         &scope,
@@ -315,6 +403,8 @@ fn tamper(kind: &str) -> Value {
         "refusal": refused,
         "writes_before_grant": writes_before_grant,
         "writes_after_refusal": writes_after_refusal,
+        "other_remote_after_refusal": other_remote_after_refusal,
+        "other_remote_after_twin": world.writes_on_other_remote(),
         "twin": twin,
     })
 }
@@ -513,32 +603,54 @@ struct World {
     _dir: tempfile::TempDir,
     remote: PathBuf,
     repository: PathBuf,
+    other_remote: PathBuf,
+    other_repository: PathBuf,
     cancel: CancellationToken,
 }
 
 impl World {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let remote = dir.path().join("remote.git");
-        let repository = dir.path().join("repository");
-        git(
-            dir.path(),
-            &["init", "-q", "--bare", "-b", "main", path(&remote)],
-        );
-        git(&remote, &["config", "core.logAllRefUpdates", "always"]);
-        git(dir.path(), &["init", "-q", "-b", "main", path(&repository)]);
+        let bare = |name: &str| {
+            let remote = dir.path().join(name);
+            git(
+                dir.path(),
+                &["init", "-q", "--bare", "-b", "main", path(&remote)],
+            );
+            git(&remote, &["config", "core.logAllRefUpdates", "always"]);
+            remote.canonicalize().unwrap()
+        };
+        let working = |name: &str| {
+            let repository = dir.path().join(name);
+            git(dir.path(), &["init", "-q", "-b", "main", path(&repository)]);
+            repository
+        };
+        let (remote, other_remote) = (bare("remote.git"), bare("other-remote.git"));
+        let (repository, other_repository) = (working("repository"), working("other-repository"));
         World {
-            remote: remote.canonicalize().unwrap(),
+            remote,
             repository,
+            other_remote,
+            other_repository,
             _dir: dir,
             cancel: CancellationToken::new(),
         }
     }
 
     fn open(&self, namespace: &str, work: &WorkKey) -> RecordAuthority {
+        self.open_at(&self.repository, &self.remote, namespace, work)
+    }
+
+    fn open_at(
+        &self,
+        repository: &Path,
+        remote: &Path,
+        namespace: &str,
+        work: &WorkKey,
+    ) -> RecordAuthority {
         block(RecordAuthority::open(
-            &self.repository,
-            path(&self.remote),
+            repository,
+            path(remote),
             namespace,
             work.clone(),
             git_cli(Duration::from_secs(60)),
@@ -548,18 +660,14 @@ impl World {
     }
 
     fn writes(&self) -> usize {
-        let refs = git(
-            &self.remote,
-            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
-        );
-        refs.lines()
-            .map(|name| {
-                std::fs::read_to_string(self.remote.join("logs").join(name))
-                    .unwrap_or_default()
-                    .lines()
-                    .count()
-            })
+        [&self.remote, &self.other_remote]
+            .into_iter()
+            .map(|remote| writes_on(remote))
             .sum()
+    }
+
+    fn writes_on_other_remote(&self) -> usize {
+        writes_on(&self.other_remote)
     }
 
     fn head(&self, namespace: &str, work: &WorkKey) -> Option<String> {
@@ -582,6 +690,21 @@ impl World {
         assert!(output.status.success(), "{output:?}");
         WorkRecord::decode(&output.stdout).unwrap()
     }
+}
+
+fn writes_on(remote: &Path) -> usize {
+    let refs = git(
+        remote,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+    );
+    refs.lines()
+        .map(|name| {
+            std::fs::read_to_string(remote.join("logs").join(name))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        })
+        .sum()
 }
 
 fn leased(work: &WorkKey, owners: &[&str]) -> WorkRecord {

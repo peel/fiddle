@@ -215,6 +215,14 @@ impl RecordStore {
         Ok(store)
     }
 
+    pub(crate) fn repository(&self) -> &Path {
+        &self.repository
+    }
+
+    pub(crate) fn spelled_remote(&self) -> String {
+        redacted_remote(&self.remote)
+    }
+
     pub fn record_ref(&self) -> String {
         format!("refs/heads/{}/{}", self.namespace, self.work.as_str())
     }

@@ -1,31 +1,17 @@
-warning: unreachable expression
- --> tests/compile_fail/record_grant_is_unforgeable.rs:5:19
-  |
-5 |       let _forged = AuthorizedRecordUpdate {
-  |  ___________________^
-6 | |         effect_id: EffectId("0000000000000000".to_string()),
-7 | |         payload_hash: PayloadHash("0000000000000000".to_string()),
-8 | |         binding: unimplemented!(),
-  | |                  ---------------- any code following this expression is unreachable
-9 | |     };
-  | |_____^ unreachable expression
-  |
-  = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
-
 error[E0451]: fields `effect_id`, `payload_hash` and `binding` of struct `AuthorizedRecordUpdate` are private
- --> tests/compile_fail/record_grant_is_unforgeable.rs:6:9
-  |
-5 |     let _forged = AuthorizedRecordUpdate {
-  |                   ---------------------- in this type
-6 |         effect_id: EffectId("0000000000000000".to_string()),
-  |         ^^^^^^^^^ private field
-7 |         payload_hash: PayloadHash("0000000000000000".to_string()),
-  |         ^^^^^^^^^^^^ private field
-8 |         binding: unimplemented!(),
-  |         ^^^^^^^ private field
+  --> tests/compile_fail/record_grant_is_unforgeable.rs:10:9
+   |
+ 9 |     let _forged = AuthorizedRecordUpdate {
+   |                   ---------------------- in this type
+10 |         effect_id: EffectId("0000000000000000".to_string()),
+   |         ^^^^^^^^^ private field
+11 |         payload_hash: PayloadHash("0000000000000000".to_string()),
+   |         ^^^^^^^^^^^^ private field
+12 |         binding: any(),
+   |         ^^^^^^^ private field
 
 error: type `record_authority::Binding` is private
- --> tests/compile_fail/record_grant_is_unforgeable.rs:8:18
-  |
-8 |         binding: unimplemented!(),
-  |                  ^^^^^^^^^^^^^^^^ private type
+  --> tests/compile_fail/record_grant_is_unforgeable.rs:12:18
+   |
+12 |         binding: any(),
+   |                  ^^^^^ private type
