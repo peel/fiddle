@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 proposal="$root/docs/factory/identities-declaration-proposal.md"
 
-for tool in rg mktemp perl awk cmp; do
+for tool in rg mktemp perl awk cmp dirname; do
   command -v "$tool" >/dev/null 2>&1 || { echo "CANNOT RUN: $tool is not on the PATH" >&2; exit 2; }
 done
 
@@ -44,6 +44,7 @@ check() {
   require "$file" 'Owner decision required' "the proposal does not mark the owner decision as required"
   require "$file" '^## Operator approval' "the proposal has no Operator approval section"
   require "$file" '^## Operator prerequisites' "the proposal has no Operator prerequisites section"
+  require "$file" 'FACTORY_LEDGER_TOKEN' "the proposal does not name FACTORY_LEDGER_TOKEN"
   require "$file" 'APPROVER-TO-BE-NAMED' "the approver placeholder APPROVER-TO-BE-NAMED is absent"
   require "$file" '^  kind: manual$' "the agent trigger is not kind: manual"
   read -r tables noactor notrigger < <(ledger_tables "$file")
@@ -122,6 +123,7 @@ controls=(
   "no-owner-decision|fails|does not mark the owner decision as required|s/Owner decision required/Owner chosen/g"
   "no-approval-section|fails|has no Operator approval section|s/^## Operator approval/## Approval/m"
   "no-prerequisites-section|fails|has no Operator prerequisites section|s/^## Operator prerequisites/## Prerequisites/m"
+  "no-token-name|fails|does not name FACTORY_LEDGER_TOKEN|s/FACTORY_LEDGER_TOKEN/FACTORY_LEDGER_KEY/g"
   "no-placeholder|fails|placeholder APPROVER-TO-BE-NAMED is absent|s/APPROVER-TO-BE-NAMED/approver-pending/g"
   "no-manual-kind|fails|the agent trigger is not kind: manual|s/^  kind: manual\$/  kind: schedule/m"
   "no-ledger-table|fails|has no [ledger] table|s/^\\[ledger\\]\$/[export]/mg"
