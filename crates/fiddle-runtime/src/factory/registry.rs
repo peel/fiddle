@@ -9,6 +9,7 @@ use serde_json::Value;
 pub use fiddle_macros::Capability;
 
 use super::plan::{schema_of, Payload, Plan, PlanError};
+use crate::effect::EffectDescriptor;
 
 const CAPABILITY: &str = "capability";
 const NO_AUTHORITY: &str = "none";
@@ -138,4 +139,140 @@ fn compose_erased<C: CapabilityDefinition>(
     let input: C::Input = serde_json::from_value(input)
         .map_err(|error| PlanError::BoundaryInput(error.to_string()))?;
     Ok(capability.compose(input)?.erase())
+}
+
+type Construct = Box<dyn Fn() -> Result<Box<dyn Any + Send + Sync>, String> + Send + Sync>;
+
+pub struct Registration {
+    descriptor: CapabilityDescriptor,
+    construct: Construct,
+}
+
+impl Registration {
+    pub fn new<C: CapabilityDefinition>(
+        construct: impl Fn() -> Result<C, String> + Send + Sync + 'static,
+    ) -> Registration {
+        Registration {
+            descriptor: C::descriptor(),
+            construct: Box::new(move || {
+                construct().map(|capability| Box::new(capability) as Box<dyn Any + Send + Sync>)
+            }),
+        }
+    }
+
+    pub fn descriptor(&self) -> &CapabilityDescriptor {
+        &self.descriptor
+    }
+}
+
+pub struct Registered {
+    descriptor: CapabilityDescriptor,
+    contract: DefinitionDigest,
+    construct: Construct,
+}
+
+impl Registered {
+    pub fn descriptor(&self) -> &CapabilityDescriptor {
+        &self.descriptor
+    }
+
+    pub fn contract(&self) -> &DefinitionDigest {
+        &self.contract
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum AssemblyError {
+    #[error("`{id}` is declared by more than one linked capability")]
+    DuplicateId { id: String },
+
+    #[error(
+        "`{capability}` names the effect `{effect}`, and no linked effect descriptor holds it"
+    )]
+    UnknownEffect { capability: String, effect: String },
+
+    #[error("`{capability}` declares a contract that does not derive: {source}")]
+    Contract {
+        capability: String,
+        source: PlanError,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum DispatchError {
+    #[error("no linked capability is named `{id}`")]
+    Unknown { id: String },
+
+    #[error("`{capability}` could not be constructed: {reason}")]
+    Construction { capability: String, reason: String },
+
+    #[error(transparent)]
+    Compose(#[from] PlanError),
+}
+
+pub struct CapabilityRegistry {
+    entries: BTreeMap<&'static str, Registered>,
+}
+
+impl CapabilityRegistry {
+    pub fn assemble(
+        registrations: Vec<Registration>,
+        effects: &[&EffectDescriptor],
+    ) -> Result<CapabilityRegistry, AssemblyError> {
+        let mut entries = BTreeMap::new();
+        for Registration {
+            descriptor,
+            construct,
+        } in registrations
+        {
+            let id = descriptor.id.0;
+            if entries.contains_key(id) {
+                return Err(AssemblyError::DuplicateId { id: id.to_string() });
+            }
+            if let Some(unknown) = descriptor.requirements.authority.iter().find(|entry| {
+                !effects
+                    .iter()
+                    .any(|effect| effect.name == entry.effect.as_str())
+            }) {
+                return Err(AssemblyError::UnknownEffect {
+                    capability: id.to_string(),
+                    effect: unknown.effect.to_string(),
+                });
+            }
+            let contract = descriptor
+                .contract()
+                .map_err(|source| AssemblyError::Contract {
+                    capability: id.to_string(),
+                    source,
+                })?;
+            entries.insert(
+                id,
+                Registered {
+                    descriptor,
+                    contract,
+                    construct,
+                },
+            );
+        }
+        Ok(CapabilityRegistry { entries })
+    }
+
+    pub fn describe(&self, id: &str) -> Option<&Registered> {
+        self.entries.get(id)
+    }
+
+    pub fn capabilities(&self) -> impl Iterator<Item = &Registered> {
+        self.entries.values()
+    }
+
+    pub fn compose(&self, id: &str, input: Value) -> Result<Plan<Value>, DispatchError> {
+        let entry = self
+            .describe(id)
+            .ok_or_else(|| DispatchError::Unknown { id: id.to_string() })?;
+        let capability = (entry.construct)().map_err(|reason| DispatchError::Construction {
+            capability: id.to_string(),
+            reason,
+        })?;
+        Ok((entry.descriptor.compose)(capability.as_ref(), input)?)
+    }
 }
