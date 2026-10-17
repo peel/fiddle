@@ -33,7 +33,18 @@ layout() {
     function refuse(reason) { if (!(reason in seen)) { seen[reason] = 1; print reason } }
     function close_ledger() {
       if (inledger && manual != 1) refuse("a [ledger] table does not write trigger = \"manual\" exactly once")
-      inledger = 0; manual = 0
+      inledger = 0; manual = 0; inoutcomes = 0
+    }
+    function allow_keys(section, allowed,    key) {
+      if ($0 ~ /^[ \t]*$/) return
+      if ($0 !~ /^[A-Za-z0-9_-]+[ \t]*=/) {
+        refuse("a " section " line is not a bare key: " $0)
+        return
+      }
+      key = $0
+      sub(/[ \t]*=.*/, "", key)
+      if (index(" " allowed " ", " " key " ") == 0)
+        refuse("a " section " table holds the key " key ", which this check does not allow")
     }
     /^[ \t]+(```|~~~)/ || /^~~~/ {
       refuse("a fence does not start at column 0 with three backticks: " $0)
@@ -86,10 +97,13 @@ layout() {
       if ($0 ~ /^[ \t]*\[/) {
         close_ledger()
         if ($0 == "[ledger]") { inledger = 1; tables++ }
+        else if ($0 == "[ledger.outcomes]") inoutcomes = 1
         else if ($0 != "[ledger.outcomes]" && $0 ~ /[Ll][Ee][Dd][Gg][Ee][Rr]/)
           refuse("a TOML header names ledger outside the exact [ledger] layout: " $0)
         next
       }
+      if (inledger) allow_keys("[ledger]", "actor queue trigger")
+      if (inoutcomes) allow_keys("[ledger.outcomes]", "finished no_change nothing_selected handed_off broken")
       if ($0 ~ /[Ll][Ee][Dd][Gg][Ee][Rr][^=]*=/)
         refuse("a TOML key names ledger outside the exact [ledger] layout: " $0)
       if ($0 ~ /(^|[^A-Za-z0-9_-])[Tt][Rr][Ii][Gg][Gg][Ee][Rr]($|[^A-Za-z0-9_-])/) {
@@ -137,7 +151,6 @@ check() {
   require "$file" '^automation: none$' "the agent declares automation"
   require "$file" '^kind: release$' "the declaration has no release gate"
   require "$file" 'APPROVER-TO-BE-NAMED' "the approver is not left for the operator to name"
-  forbid "$file" '^  kind: (schedule|event)$' "the agent trigger is not manual"
   only "$file" 'automation: ' 'none' "the agent declares automation"
   forbid "$file" 'FACTORY_LEDGER_TOKEN *[=:] *[^ $<{]' "the proposal writes a FACTORY_LEDGER_TOKEN value"
   forbid "$file" '(ghp_|gho_|ghs_|github_pat_|xox[abp]-|sk-ant-|sk-[A-Za-z0-9]{20})' "the proposal holds a credential"
@@ -246,6 +259,10 @@ controls=(
   "y-escaped-person|fails|a YAML line quotes a key|s/^(people:\n)/\$1  - \"i\\\\x64\": jane-doe\n    role: Guessed.\n    reads: [review]\n/m"
   "y-complex-person|fails|a YAML line writes a complex key|s/^(people:\n)/\$1  - ? id\n    : jane-doe\n    role: Guessed.\n    reads: [review]\n/m"
   "y-tagged-kind|fails|a YAML line tags a value|s/^  kind: manual\$/  kind: !!str event/m; s/\\z/\\n  kind: manual\\n/"
+  "ledger-token-key|fails|a [ledger] table holds the key token,|s/^(\$toil)/\$1token = \"fct0123456789abcdef\"\n/m"
+  "outcomes-waiting-key|fails|a [ledger.outcomes] table holds the key waiting,|s/^(\[ledger.outcomes\]\n)/\$1waiting = { outcome = \"escalated\" }\n/m"
+  "ledger-not-a-key|fails|a [ledger] line is not a bare key|s/^(\$toil)/\$1fct0123456789abcdef\n/m"
+  "a1-escaped-kind|fails|a YAML or TOML line contains a backslash|s/^(\`\.factory\/gates\/merge\.yaml\`\n)/\`.factory\/agents\/sweep.yaml\`\n\n\`\`\`yaml\nid: sweep\nkind: agent\nreads: [cve]\ntrigger:\n  kind: \"sch\\\\x65dule\"\nautomation: none\n\`\`\`\n\n\$1/m"
   "workflow-step-id|fails|names an id outside the canonical layout|s/^(\`\`\`yaml\n)(FACTORY_LEDGER_TOKEN: )/\$1- id: run\n\$2/m"
 )
 
