@@ -1,0 +1,699 @@
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use fiddle_runtime::core::{NodeId, ProducerProfile};
+use fiddle_runtime::factory::plan::{
+    branch, fan_out, repeat, schema_of, step, Construct, Flow, NodeDescriptor, Payload, Plan,
+    PlanError, PureStep, StepFailure,
+};
+use fiddle_runtime::factory::registry::ContractRequirements;
+use fiddle_runtime::factory::validate::{
+    preflight, ContractDigest, EdgeKind, PreflightError, Validated,
+};
+use serde_json::{json, Value};
+
+const TRACKER_FACT: &str = "tracker.issue";
+const ACCEPTANCE: &str = "the draft answers every point of the brief";
+
+thread_local! {
+    static PREDICATE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Brief {
+    topic: String,
+    points: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[schemars(description = "A ticket carries the same request as a brief, under another Rust name.")]
+struct Ticket {
+    #[schemars(description = "The points the draft covers.")]
+    points: Vec<String>,
+    #[schemars(description = "The subject of the draft.")]
+    topic: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Draft {
+    text: String,
+    rounds: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Note {
+    claim: String,
+    holds: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Tally {
+    held: u32,
+    failed: u32,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Verdict {
+    accepted: bool,
+    held: u32,
+}
+
+#[derive(Clone)]
+struct FakeModel {
+    requests: Arc<AtomicUsize>,
+    profile: ProducerProfile,
+}
+
+impl FakeModel {
+    fn new(model: &str) -> FakeModel {
+        FakeModel {
+            requests: Arc::new(AtomicUsize::new(0)),
+            profile: profile(model),
+        }
+    }
+
+    fn sharing(&self, model: &str) -> FakeModel {
+        FakeModel {
+            requests: Arc::clone(&self.requests),
+            profile: profile(model),
+        }
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+fn profile(model: &str) -> ProducerProfile {
+    ProducerProfile {
+        model: model.to_string(),
+        reasoning: "high".to_string(),
+        prompt: "draft the answer".to_string(),
+        tools: vec!["read".to_string()],
+        guides: vec!["style".to_string()],
+        context_policy: "brief-only".to_string(),
+        feedback: "per-round".to_string(),
+    }
+}
+
+fn requirements(facts: &[&str], acceptance: &str) -> ContractRequirements {
+    ContractRequirements {
+        facts: facts.iter().map(|fact| fact.to_string()).collect(),
+        authority: vec![],
+        resources: vec![],
+        acceptance: acceptance.to_string(),
+    }
+}
+
+struct ModelStep<I> {
+    model: FakeModel,
+    read: fn(I) -> String,
+    acceptance: &'static str,
+}
+
+impl<I: Payload + Sync> PureStep for ModelStep<I> {
+    type Input = I;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements(&[TRACKER_FACT], self.acceptance)
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Some(self.model.profile.clone())
+    }
+
+    fn run(&self, input: I) -> Result<Draft, StepFailure> {
+        self.model.requests.fetch_add(1, Ordering::SeqCst);
+        Ok(Draft {
+            text: (self.read)(input),
+            rounds: 0,
+        })
+    }
+}
+
+struct Pure<I, O> {
+    acceptance: &'static str,
+    apply: fn(I) -> O,
+}
+
+impl<I: Payload + Sync, O: Payload + Sync> PureStep for Pure<I, O> {
+    type Input = I;
+    type Output = O;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements(&[], self.acceptance)
+    }
+
+    fn run(&self, input: I) -> Result<O, StepFailure> {
+        Ok((self.apply)(input))
+    }
+}
+
+fn pure<I, O>(acceptance: &'static str, apply: fn(I) -> O) -> Pure<I, O> {
+    Pure { acceptance, apply }
+}
+
+fn read_brief(brief: Brief) -> String {
+    format!("{} {}", brief.topic, brief.points.join(" "))
+}
+
+fn read_ticket(ticket: Ticket) -> String {
+    format!("{} {}", ticket.topic, ticket.points.join(" "))
+}
+
+fn revise(draft: Draft) -> Draft {
+    Draft {
+        text: draft.text,
+        rounds: draft.rounds + 1,
+    }
+}
+
+fn revised(draft: &Draft) -> bool {
+    draft.rounds >= 1
+}
+
+fn claims(draft: Draft) -> Vec<String> {
+    draft.text.split_whitespace().map(str::to_string).collect()
+}
+
+fn check(claim: String) -> Note {
+    Note {
+        holds: !claim.is_empty(),
+        claim,
+    }
+}
+
+fn tally(notes: Vec<Note>) -> Tally {
+    let held = notes.iter().filter(|note| note.holds).count() as u32;
+    Tally {
+        held,
+        failed: notes.len() as u32 - held,
+    }
+}
+
+fn passing(tally: &Tally) -> bool {
+    PREDICATE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    tally.failed == 0
+}
+
+fn accept(tally: Tally) -> Verdict {
+    Verdict {
+        accepted: true,
+        held: tally.held,
+    }
+}
+
+fn reject(tally: Tally) -> Verdict {
+    Verdict {
+        accepted: false,
+        held: tally.held,
+    }
+}
+
+fn review<I: Payload + Sync>(
+    model: &FakeModel,
+    read: fn(I) -> String,
+    acceptance: &'static str,
+) -> Result<Flow<I, Verdict>, PlanError> {
+    let draft = step(
+        "draft",
+        ModelStep {
+            model: model.clone(),
+            read,
+            acceptance,
+        },
+    )?;
+    let polish = repeat(
+        "polish",
+        2,
+        step("revise", pure("the draft is revised once", revise))?,
+        revised,
+    )?;
+    let split = step("split", pure("the draft is split into claims", claims))?;
+    let lanes = fan_out(
+        "lanes",
+        3,
+        step("check", pure("a claim is checked", check))?,
+    )?
+    .join("tally", pure("the notes are tallied", tally))?;
+    let route = branch(
+        "route",
+        passing,
+        step("accept", pure("a clean tally is accepted", accept))?,
+        step("reject", pure("a failed tally is rejected", reject))?,
+    )?;
+    draft
+        .sequence(polish)?
+        .sequence(split)?
+        .sequence(lanes)?
+        .sequence(route)
+}
+
+fn brief() -> Brief {
+    Brief {
+        topic: "ship".to_string(),
+        points: vec!["fast".to_string(), "safe".to_string()],
+    }
+}
+
+fn ticket() -> Ticket {
+    Ticket {
+        points: vec!["fast".to_string(), "safe".to_string()],
+        topic: "ship".to_string(),
+    }
+}
+
+fn reviewed(model: &FakeModel, acceptance: &'static str) -> Plan<Verdict> {
+    Plan::new(brief(), review(model, read_brief, acceptance).unwrap())
+}
+
+fn bound_facts() -> BTreeSet<String> {
+    BTreeSet::from([TRACKER_FACT.to_string()])
+}
+
+fn paths(nodes: &[NodeDescriptor]) -> Vec<String> {
+    nodes
+        .iter()
+        .map(|node| node.path.as_str().to_string())
+        .collect()
+}
+
+fn node<'a>(nodes: &'a mut [NodeDescriptor], path: &str) -> &'a mut NodeDescriptor {
+    nodes
+        .iter_mut()
+        .find(|node| node.path.as_str() == path)
+        .unwrap_or_else(|| panic!("the fixture plan has no node `{path}`"))
+}
+
+fn id(path: &str) -> NodeId {
+    NodeId::parse(path).unwrap()
+}
+
+fn validated<T: Payload>(plan: &Plan<T>) -> Validated {
+    plan.preflight(&bound_facts()).unwrap()
+}
+
+fn contract<T: Payload>(plan: &Plan<T>) -> ContractDigest {
+    validated(plan).contract
+}
+
+fn definitions(nodes: &[NodeDescriptor]) -> Vec<String> {
+    nodes
+        .iter()
+        .map(|node| node.definition.0.to_string())
+        .collect()
+}
+
+fn checked(plan: &Plan<Verdict>, nodes: &[NodeDescriptor]) -> Result<Validated, PreflightError> {
+    preflight(plan.input_schema(), nodes, &bound_facts())
+}
+
+fn refusal(case: &str, model: &FakeModel, base: &Plan<Verdict>) -> Value {
+    let mut nodes = base.nodes().to_vec();
+    let (outcome, refused, corrected) = match case {
+        "duplicate-node" => {
+            let duplicated = step(
+                "draft",
+                ModelStep {
+                    model: model.clone(),
+                    read: read_brief,
+                    acceptance: ACCEPTANCE,
+                },
+            )
+            .and_then(|flow| flow.then("draft", pure("the draft is revised once", revise)))
+            .map(|flow| Plan::new(brief(), flow))
+            .unwrap();
+            let distinct = step(
+                "draft",
+                ModelStep {
+                    model: model.clone(),
+                    read: read_brief,
+                    acceptance: ACCEPTANCE,
+                },
+            )
+            .and_then(|flow| flow.then("revise", pure("the draft is revised once", revise)))
+            .map(|flow| Plan::new(brief(), flow))
+            .unwrap();
+            let corrected = distinct.preflight(&bound_facts()).is_ok();
+            let outcome = duplicated.run().map(|_| ()).map_err(|error| match error {
+                PlanError::Preflight(refusal) => refusal,
+                other => panic!("the duplicate plan failed outside preflight: {other}"),
+            });
+            let refused = matches!(
+                &outcome,
+                Err(PreflightError::DuplicatePath { path }) if path == "draft"
+            );
+            (outcome, refused, corrected)
+        }
+        "cycle" => {
+            node(&mut nodes, "draft")
+                .depends_on
+                .push(id("route/then/accept"));
+            let outcome = checked(base, &nodes).map(|_| ());
+            let refused = matches!(
+                &outcome,
+                Err(PreflightError::Cycle { through, .. })
+                    if through.iter().any(|path| path == "draft")
+                        && through.iter().any(|path| path == "route/then/accept")
+            );
+            (outcome, refused, checked(base, base.nodes()).is_ok())
+        }
+        "unbounded-repeat" => {
+            for descriptor in nodes.iter_mut() {
+                for enclosure in descriptor.within.iter_mut() {
+                    if let Construct::Repeat { bound, .. } = &mut enclosure.construct {
+                        *bound = u32::MAX;
+                    }
+                }
+            }
+            let outcome = checked(base, &nodes).map(|_| ());
+            let refused = matches!(
+                &outcome,
+                Err(PreflightError::Unbounded { path, at, bound, .. })
+                    if path == "polish/0/revise" && at == "polish" && *bound == u32::MAX
+            );
+            (outcome, refused, checked(base, base.nodes()).is_ok())
+        }
+        "unsupported-edge" => {
+            node(&mut nodes, "tally").input_schema = schema_of::<Vec<Draft>>();
+            let outcome = checked(base, &nodes).map(|_| ());
+            let refused = matches!(
+                &outcome,
+                Err(PreflightError::UnsupportedEdge { from, to, .. })
+                    if from == "lanes/0/check" && to == "tally"
+            );
+            (outcome, refused, checked(base, base.nodes()).is_ok())
+        }
+        "missing-port" => {
+            nodes.retain(|descriptor| descriptor.path.as_str() != "split");
+            let outcome = checked(base, &nodes).map(|_| ());
+            let refused = matches!(
+                &outcome,
+                Err(PreflightError::MissingPort { path, port })
+                    if path == "lanes/0/check" && port == "split"
+            );
+            (outcome, refused, checked(base, base.nodes()).is_ok())
+        }
+        "missing-fact" => {
+            let outcome = base.preflight(&BTreeSet::new()).map(|_| ());
+            let refused = matches!(
+                &outcome,
+                Err(PreflightError::MissingFact { path, fact })
+                    if path == "draft" && fact == TRACKER_FACT
+            );
+            (outcome, refused, base.preflight(&bound_facts()).is_ok())
+        }
+        other => panic!("no fixture builds the invalid case `{other}`"),
+    };
+    json!({
+        "refused": refused,
+        "corrected_accepted": corrected,
+        "reason": outcome.err().map(|error| error.to_string()),
+    })
+}
+
+fn exercise(input: Value) -> Value {
+    let model = FakeModel::new("model-a");
+    let base = reviewed(&model, ACCEPTANCE);
+
+    let cases: Vec<&str> = input["invalid"]
+        .as_array()
+        .map(|cases| cases.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let refusals: serde_json::Map<String, Value> = cases
+        .iter()
+        .map(|case| (case.to_string(), refusal(case, &model, &base)))
+        .collect();
+    let all_invalid_refused = !refusals.is_empty()
+        && refusals.values().all(|outcome| {
+            outcome["refused"] == json!(true) && outcome["corrected_accepted"] == json!(true)
+        });
+
+    let rebuilt = reviewed(&model, ACCEPTANCE);
+    let renamed = Plan::new(ticket(), review(&model, read_ticket, ACCEPTANCE).unwrap());
+    let moved = reviewed(&model, "the draft answers the brief and cites a source");
+    let producer_only_change = input["producer_only_change"] == json!(true);
+    let other = match producer_only_change {
+        true => reviewed(&model.sharing("model-b"), ACCEPTANCE),
+        false => reviewed(&model, ACCEPTANCE),
+    };
+
+    let producer_at = |plan: &Plan<Verdict>| {
+        plan.nodes()
+            .iter()
+            .find(|node| node.path.as_str() == "draft")
+            .and_then(|node| node.producer)
+    };
+    let base_paths = paths(base.nodes());
+    let paths_stable = !base_paths.is_empty()
+        && base_paths == paths(rebuilt.nodes())
+        && base_paths == paths(other.nodes())
+        && base_paths == paths(renamed.nodes());
+    let producers_differ = producer_at(&base).is_some()
+        && producer_at(&other).is_some()
+        && producer_at(&base) != producer_at(&other);
+    let producer_keeps_definition_digest = producers_differ
+        && definitions(base.nodes()) == definitions(other.nodes())
+        && contract(&base) == contract(&other);
+    let moved_definitions: Vec<String> = base
+        .nodes()
+        .iter()
+        .zip(moved.nodes())
+        .filter(|(left, right)| left.definition != right.definition)
+        .map(|(left, _)| left.path.as_str().to_string())
+        .collect();
+
+    json!({
+        "all_invalid_refused": all_invalid_refused,
+        "refusals": refusals,
+        "paths_stable": paths_stable,
+        "paths": base_paths,
+        "producers_differ": producers_differ,
+        "producer_keeps_definition_digest": producer_keeps_definition_digest,
+        "renamed_keeps_contract": definitions(base.nodes()) == definitions(renamed.nodes())
+            && contract(&base) == contract(&renamed),
+        "renamed_schema_differs": base.input_schema() != renamed.input_schema(),
+        "acceptance_change_moves_contract": contract(&base) != contract(&moved),
+        "moved_definitions": moved_definitions,
+        "paid_calls": model.requests(),
+    })
+}
+
+#[test]
+fn validate_finite_expanded_plans_and_semantic_contract_digests() {
+    let measured = exercise(
+        json!({"invalid":["duplicate-node","cycle","unbounded-repeat","unsupported-edge","missing-port"],"producer_only_change":true}),
+    );
+    assert_eq!(measured["all_invalid_refused"], json!(true));
+    assert_eq!(measured["paths_stable"], json!(true));
+    assert_eq!(measured["producer_keeps_definition_digest"], json!(true));
+    assert_eq!(measured["paid_calls"], json!(0));
+}
+
+#[test]
+fn every_refusal_names_its_node_and_its_corrected_twin_passes() {
+    let measured = exercise(
+        json!({"invalid":["duplicate-node","cycle","unbounded-repeat","unsupported-edge","missing-port","missing-fact"],"producer_only_change":true}),
+    );
+    let refusals = &measured["refusals"];
+    for case in [
+        "duplicate-node",
+        "cycle",
+        "unbounded-repeat",
+        "unsupported-edge",
+        "missing-port",
+        "missing-fact",
+    ] {
+        assert_eq!(
+            refusals[case]["refused"],
+            json!(true),
+            "{case}: {measured:#}"
+        );
+        assert_eq!(
+            refusals[case]["corrected_accepted"],
+            json!(true),
+            "{case}: {measured:#}"
+        );
+    }
+    assert_eq!(
+        refusals["duplicate-node"]["reason"],
+        json!("more than one node of the plan has the path `draft`")
+    );
+    assert_eq!(
+        refusals["cycle"]["reason"],
+        json!("the node `draft` depends on itself through `draft` <- `route/then/accept` <- `tally` <- `lanes/0/check` <- `split` <- `polish/0/revise` <- `draft`")
+    );
+    assert_eq!(
+        refusals["unbounded-repeat"]["reason"],
+        json!("the node `polish/0/revise` is inside the repeat at `polish`, which declares a bound of 4294967295; a bound is between 1 and 1024")
+    );
+    assert_eq!(
+        refusals["unsupported-edge"]["reason"],
+        json!("the edge from `lanes/0/check` to `tally` is not supported: the collect edge of depth 1 carries a schema the target does not read")
+    );
+    assert_eq!(
+        refusals["missing-port"]["reason"],
+        json!("the node `lanes/0/check` reads from `split`, and the plan has no node at that path")
+    );
+    assert_eq!(
+        refusals["missing-fact"]["reason"],
+        json!("the node `draft` requires the fact `tracker.issue`, and preflight holds no binding for it")
+    );
+    assert_eq!(measured["paid_calls"], json!(0));
+}
+
+#[test]
+fn producer_and_rust_spelling_changes_keep_the_contract_and_an_acceptance_change_moves_it() {
+    let measured = exercise(json!({"invalid":[],"producer_only_change":true}));
+    assert_eq!(measured["producers_differ"], json!(true));
+    assert_eq!(measured["producer_keeps_definition_digest"], json!(true));
+    assert_eq!(measured["renamed_schema_differs"], json!(true));
+    assert_eq!(measured["renamed_keeps_contract"], json!(true));
+    assert_eq!(measured["acceptance_change_moves_contract"], json!(true));
+    assert_eq!(measured["moved_definitions"], json!(["draft"]));
+    assert_eq!(
+        measured["paths"],
+        json!([
+            "draft",
+            "polish/0/revise",
+            "polish/1/revise",
+            "split",
+            "lanes/0/check",
+            "lanes/1/check",
+            "lanes/2/check",
+            "tally",
+            "route/then/accept",
+            "route/else/reject"
+        ])
+    );
+
+    let unchanged = exercise(json!({"invalid":[],"producer_only_change":false}));
+    assert_eq!(unchanged["producers_differ"], json!(false));
+    assert_eq!(unchanged["producer_keeps_definition_digest"], json!(false));
+}
+
+#[test]
+fn preflight_derives_edge_kinds_from_enclosures_and_reports_branches_as_alternatives() {
+    let model = FakeModel::new("model-a");
+    let plan = reviewed(&model, ACCEPTANCE);
+    let before = PREDICATE_CALLS.with(Cell::get);
+    let validated = validated(&plan);
+    let predicate_calls = PREDICATE_CALLS.with(Cell::get) - before;
+
+    let kind = |from: Option<&str>, to: &str| {
+        validated
+            .edges
+            .iter()
+            .find(|edge| edge.from.as_ref().map(NodeId::as_str) == from && edge.to.as_str() == to)
+            .map(|edge| edge.kind)
+            .unwrap_or_else(|| panic!("no edge from {from:?} to `{to}`"))
+    };
+    assert_eq!(kind(None, "draft"), EdgeKind::Value);
+    assert_eq!(kind(Some("draft"), "polish/0/revise"), EdgeKind::Value);
+    assert_eq!(
+        kind(Some("polish/0/revise"), "polish/1/revise"),
+        EdgeKind::Value
+    );
+    assert_eq!(
+        kind(Some("split"), "lanes/1/check"),
+        EdgeKind::Element { depth: 1 }
+    );
+    assert_eq!(
+        kind(Some("lanes/2/check"), "tally"),
+        EdgeKind::Collect { depth: 1 }
+    );
+    assert_eq!(kind(Some("tally"), "route/else/reject"), EdgeKind::Value);
+    let declared: usize = plan.nodes().iter().map(|node| node.depends_on.len()).sum();
+    let entries = plan
+        .nodes()
+        .iter()
+        .filter(|node| node.depends_on.is_empty())
+        .count();
+    assert_eq!(validated.edges.len(), declared + entries);
+
+    assert_eq!(validated.alternatives.len(), 1);
+    let alternative = &validated.alternatives[0];
+    assert_eq!(alternative.at, id("route"));
+    assert_eq!(alternative.then, vec![id("route/then/accept")]);
+    assert_eq!(alternative.otherwise, vec![id("route/else/reject")]);
+    assert_eq!(predicate_calls, 0);
+    assert_eq!(model.requests(), 0);
+}
+
+#[test]
+fn preflight_refuses_each_unsupported_edge_bound_and_dialect_at_its_node() {
+    let model = FakeModel::new("model-a");
+    let base = reviewed(&model, ACCEPTANCE);
+    let refused = |mutate: &dyn Fn(&mut Vec<NodeDescriptor>)| {
+        let mut nodes = base.nodes().to_vec();
+        mutate(&mut nodes);
+        checked(&base, &nodes).map(|_| ()).unwrap_err().to_string()
+    };
+
+    assert_eq!(
+        refused(&|nodes| node(nodes, "lanes/1/check")
+            .depends_on
+            .push(id("lanes/0/check"))),
+        "the edge from `lanes/0/check` to `lanes/1/check` is not supported: it joins lane 0 and lane 1 of the fan-out at `lanes`"
+    );
+    assert_eq!(
+        refused(&|nodes| node(nodes, "route/else/reject")
+            .depends_on
+            .push(id("route/then/accept"))),
+        "the edge from `route/then/accept` to `route/else/reject` is not supported: it joins the then and else arms of the branch at `route`"
+    );
+    assert_eq!(
+        refused(&|nodes| node(nodes, "polish/1/revise")
+            .depends_on
+            .push(id("draft"))),
+        "the edge from `draft` to `polish/1/revise` is not supported: it enters iteration 1 of the repeat at `polish` from outside it"
+    );
+    assert_eq!(
+        refused(&|nodes| node(nodes, "split").output_schema = schema_of::<String>()),
+        "the edge from `split` to `lanes/0/check` is not supported: the element edge of depth 1 carries a schema the target does not read"
+    );
+    assert_eq!(
+        refused(&|nodes| node(nodes, "polish/1/revise").input_schema = schema_of::<Note>()),
+        "the edge from `polish/0/revise` to `polish/1/revise` is not supported: the value edge carries a schema the target does not read"
+    );
+    assert_eq!(
+        refused(&|nodes| {
+            let draft = node(nodes, "draft");
+            draft.input_schema["$schema"] = json!("http://json-schema.org/draft-07/schema#");
+        }),
+        "the node `draft` declares its input schema in the dialect `http://json-schema.org/draft-07/schema#`; preflight supports only `https://json-schema.org/draft/2020-12/schema`"
+    );
+    assert_eq!(
+        refused(&|nodes| {
+            for enclosure in node(nodes, "lanes/2/check").within.iter_mut() {
+                if let Construct::FanOut { lane, .. } = &mut enclosure.construct {
+                    *lane = 7;
+                }
+            }
+        }),
+        "the node `lanes/2/check` is position 7 of the fan-out at `lanes`, past its bound of 3"
+    );
+    assert_eq!(
+        refused(&|nodes| node(nodes, "draft").depends_on.push(id("draft"))),
+        "the node `draft` depends on itself through `draft` <- `draft`"
+    );
+    assert_eq!(checked(&base, base.nodes()).map(|_| ()), Ok(()));
+}
+
+#[test]
+fn a_valid_plan_passes_preflight_and_runs_its_model_once() {
+    let model = FakeModel::new("model-a");
+    let before = PREDICATE_CALLS.with(Cell::get);
+    let ran = reviewed(&model, ACCEPTANCE).run().unwrap();
+    assert_eq!(model.requests(), 1);
+    assert_eq!(PREDICATE_CALLS.with(Cell::get) - before, 1);
+    assert!(ran.output.accepted);
+    assert_eq!(ran.output.held, 3);
+    assert!(ran
+        .executed
+        .iter()
+        .any(|path| path.as_str() == "route/then/accept"));
+}

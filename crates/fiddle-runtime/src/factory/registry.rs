@@ -9,6 +9,7 @@ use serde_json::Value;
 pub use fiddle_macros::Capability;
 
 use super::plan::{schema_of, Payload, Plan, PlanError};
+use super::validate::canonical_schema;
 use crate::effect::EffectDescriptor;
 
 const CAPABILITY: &str = "capability";
@@ -43,8 +44,8 @@ impl ContractRequirements {
     ) -> Result<DefinitionDigest, PlanError> {
         let contract = DefinitionContract {
             step_kind: step_kind.to_string(),
-            input_schema: input_schema.to_string(),
-            output_schema: output_schema.to_string(),
+            input_schema: canonical_schema(input_schema).to_string(),
+            output_schema: canonical_schema(output_schema).to_string(),
             required_facts: self.facts.clone(),
             minimum_authority: self.minimum_authority()?,
             acceptance: self.acceptance.clone(),

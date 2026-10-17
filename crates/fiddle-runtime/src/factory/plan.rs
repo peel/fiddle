@@ -1,12 +1,14 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use fiddle_core::{DefinitionDigest, IdentityError, NodeId};
+use fiddle_core::{DefinitionDigest, IdentityError, NodeId, ProducerDigest, ProducerProfile};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
 use super::registry::ContractRequirements;
+use super::validate::{self, PreflightError, Validated};
 
 pub const MAX_BOUND: u32 = 1024;
 
@@ -29,6 +31,10 @@ pub trait PureStep: Send + Sync + 'static {
     type Output: Payload;
 
     fn requirements(&self) -> ContractRequirements;
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        None
+    }
 
     fn run(&self, input: Self::Input) -> Result<Self::Output, StepFailure>;
 }
@@ -87,6 +93,9 @@ pub enum PlanError {
 
     #[error("the plan would expand to {reached} nodes; the limit is {limit}")]
     PlanTooLarge { limit: usize, reached: usize },
+
+    #[error("preflight refused the plan: {0}")]
+    Preflight(#[from] PreflightError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,6 +126,7 @@ pub struct NodeDescriptor {
     pub output_schema: Value,
     pub requirements: ContractRequirements,
     pub definition: DefinitionDigest,
+    pub producer: Option<ProducerDigest>,
 }
 
 type Runner<I, O> = Arc<dyn Fn(&mut Vec<NodeId>, &str, I) -> Result<O, PlanError> + Send + Sync>;
@@ -136,6 +146,7 @@ pub struct FanOut<E, P> {
 }
 
 pub struct Plan<T> {
+    input_schema: Value,
     nodes: Vec<NodeDescriptor>,
     run: Invocation<T>,
 }
@@ -156,6 +167,10 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
     let output_schema = schema_of::<S::Output>();
     let requirements = step.requirements();
     let definition = requirements.definition(PURE_STEP, &input_schema, &output_schema)?;
+    let producer = step
+        .producer()
+        .map(|profile| ProducerDigest::derive(&profile))
+        .transpose()?;
     let node = NodeDescriptor {
         path: path.clone(),
         depends_on: Vec::new(),
@@ -164,6 +179,7 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
         output_schema,
         requirements,
         definition,
+        producer,
     };
     let run: Runner<S::Input, S::Output> = Arc::new(move |trace, prefix, input| {
         let path = NodeId::parse(&joined(prefix, path.as_str()))?;
@@ -387,6 +403,7 @@ impl<T: Payload> Plan<T> {
     pub fn new<I: Payload>(input: I, flow: Flow<I, T>) -> Plan<T> {
         let run = flow.run;
         Plan {
+            input_schema: schema_of::<I>(),
             nodes: flow.nodes,
             run: Box::new(move |trace| run(trace, "", input)),
         }
@@ -396,7 +413,16 @@ impl<T: Payload> Plan<T> {
         &self.nodes
     }
 
+    pub fn input_schema(&self) -> &Value {
+        &self.input_schema
+    }
+
+    pub fn preflight(&self, facts: &BTreeSet<String>) -> Result<Validated, PreflightError> {
+        validate::preflight(&self.input_schema, &self.nodes, facts)
+    }
+
     pub fn run(self) -> Result<Ran<T>, PlanError> {
+        validate::structure(&self.input_schema, &self.nodes)?;
         let mut executed = Vec::new();
         let output = (self.run)(&mut executed)?;
         Ok(Ran { output, executed })
@@ -405,6 +431,7 @@ impl<T: Payload> Plan<T> {
     pub fn erase(self) -> Plan<Value> {
         let run = self.run;
         Plan {
+            input_schema: self.input_schema,
             nodes: self.nodes,
             run: Box::new(move |trace| {
                 let output = run(trace)?;
