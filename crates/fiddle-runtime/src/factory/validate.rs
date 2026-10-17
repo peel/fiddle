@@ -10,6 +10,8 @@ pub const SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 const PLAN_CONTRACT: &str = "plan_contract";
 const PLAN_INPUT: &str = "the plan input";
 const DEFINITION_REF: &str = "#/$defs/";
+const ROOT_REF: &str = "#";
+const BINDER_REF: &str = "#binder/";
 const ANNOTATIONS: [&str; 4] = ["$schema", "$defs", "title", "description"];
 const SCHEMA_KEYWORDS: [&str; 11] = [
     "items",
@@ -190,58 +192,115 @@ pub fn canonical_schema(schema: &Value) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    canonical(schema, &definitions, &mut Vec::new())
+    let root = without(schema, &["$schema", "$defs"]);
+    let root_alias = definitions
+        .iter()
+        .find(|(_, definition)| without(definition, &["$schema", "$defs"]) == root)
+        .map(|(name, _)| name.clone());
+    let resolver = Resolver {
+        definitions: &definitions,
+        root_alias: root_alias.as_deref(),
+    };
+    resolver.canonical(schema, &mut vec![Scope::Root])
 }
 
-fn canonical(schema: &Value, definitions: &Map<String, Value>, open: &mut Vec<String>) -> Value {
-    let Value::Object(object) = schema else {
-        return schema.clone();
-    };
-    let referenced = object
-        .get("$ref")
-        .and_then(Value::as_str)
-        .and_then(|reference| reference.strip_prefix(DEFINITION_REF))
-        .filter(|name| !open.iter().any(|entered| entered.as_str() == *name))
-        .and_then(|name| definitions.get(name).map(|definition| (name, definition)));
-    let mut out = match referenced {
-        Some((name, definition)) => {
-            open.push(name.to_string());
-            let inlined = canonical(definition, definitions, open);
-            open.pop();
-            match inlined {
-                Value::Object(inlined) => inlined,
-                other => return other,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Scope<'a> {
+    Root,
+    Definition(&'a str),
+}
+
+struct Resolver<'a> {
+    definitions: &'a Map<String, Value>,
+    root_alias: Option<&'a str>,
+}
+
+impl<'a> Resolver<'a> {
+    fn scope(&self, reference: &'a str) -> Option<Scope<'a>> {
+        match reference {
+            ROOT_REF => Some(Scope::Root),
+            reference => {
+                let name = reference.strip_prefix(DEFINITION_REF)?;
+                match Some(name) == self.root_alias {
+                    true => Some(Scope::Root),
+                    false => Some(Scope::Definition(name)),
+                }
             }
         }
-        None => Map::new(),
-    };
-    for (key, value) in object {
-        let key = key.as_str();
-        if ANNOTATIONS.contains(&key) || (key == "$ref" && referenced.is_some()) {
-            continue;
-        }
-        let value = match (key, value) {
-            (key, value) if SCHEMA_KEYWORDS.contains(&key) => canonical(value, definitions, open),
-            (key, Value::Array(list)) if SCHEMA_LISTS.contains(&key) => Value::Array(
-                list.iter()
-                    .map(|item| canonical(item, definitions, open))
-                    .collect(),
-            ),
-            (key, Value::Object(map)) if SCHEMA_MAPS.contains(&key) => Value::Object(
-                map.iter()
-                    .map(|(name, item)| (name.clone(), canonical(item, definitions, open)))
-                    .collect(),
-            ),
-            ("required", Value::Array(names)) => {
-                let mut names = names.clone();
-                names.sort_by_key(Value::to_string);
-                Value::Array(names)
-            }
-            (_, value) => value.clone(),
-        };
-        out.insert(key.to_string(), value);
     }
-    Value::Object(out)
+
+    fn canonical(&self, schema: &'a Value, open: &mut Vec<Scope<'a>>) -> Value {
+        let Value::Object(object) = schema else {
+            return schema.clone();
+        };
+        let target = object
+            .get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| self.scope(reference));
+        let mut out: BTreeMap<String, Value> = BTreeMap::new();
+        let mut resolved = false;
+        if let Some(target) = target {
+            if let Some(entered) = open.iter().rposition(|scope| *scope == target) {
+                let depth = open.len() - 1 - entered;
+                out.insert(
+                    "$ref".to_string(),
+                    Value::String(format!("{BINDER_REF}{depth}")),
+                );
+                resolved = true;
+            } else if let Scope::Definition(name) = target {
+                if let Some(definition) = self.definitions.get(name) {
+                    open.push(target);
+                    let inlined = self.canonical(definition, open);
+                    open.pop();
+                    match inlined {
+                        Value::Object(inlined) => out.extend(inlined),
+                        other => return other,
+                    }
+                    resolved = true;
+                }
+            }
+        }
+        for (key, value) in object {
+            let key = key.as_str();
+            if ANNOTATIONS.contains(&key) || (key == "$ref" && resolved) {
+                continue;
+            }
+            let value = match (key, value) {
+                (key, value) if SCHEMA_KEYWORDS.contains(&key) => self.canonical(value, open),
+                (key, Value::Array(list)) if SCHEMA_LISTS.contains(&key) => {
+                    Value::Array(list.iter().map(|item| self.canonical(item, open)).collect())
+                }
+                (key, Value::Object(map)) if SCHEMA_MAPS.contains(&key) => Value::Object(
+                    map.iter()
+                        .map(|(name, item)| (name.clone(), self.canonical(item, open)))
+                        .collect::<BTreeMap<_, _>>()
+                        .into_iter()
+                        .collect(),
+                ),
+                ("required", Value::Array(names)) => {
+                    let mut names = names.clone();
+                    names.sort_by_key(Value::to_string);
+                    Value::Array(names)
+                }
+                (_, value) => value.clone(),
+            };
+            out.insert(key.to_string(), value);
+        }
+        Value::Object(out.into_iter().collect())
+    }
+}
+
+fn without(schema: &Value, keys: &[&str]) -> Value {
+    match schema {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .filter(|(key, _)| !keys.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn indexed(nodes: &[NodeDescriptor]) -> Result<BTreeMap<&str, usize>, PreflightError> {

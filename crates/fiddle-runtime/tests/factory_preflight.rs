@@ -10,7 +10,7 @@ use fiddle_runtime::factory::plan::{
 };
 use fiddle_runtime::factory::registry::ContractRequirements;
 use fiddle_runtime::factory::validate::{
-    preflight, ContractDigest, EdgeKind, PreflightError, Validated,
+    canonical_schema, preflight, ContractDigest, EdgeKind, PreflightError, Validated,
 };
 use serde_json::{json, Value};
 
@@ -800,4 +800,161 @@ fn the_contract_digest_moves_with_each_semantic_change_alone_and_holds_under_noi
     assert_eq!(contract(&renamed_type), baseline);
     assert_eq!(digest(&schema_of::<Vec<String>>(), lanes.nodes()), list);
     assert_eq!(model.requests(), 0);
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Tree {
+    label: String,
+    children: Vec<Tree>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Arbor {
+    label: String,
+    children: Vec<Arbor>,
+}
+
+mod one {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct S {
+        pub p: Vec<X>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct X {
+        pub q: Vec<Y>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct Y {
+        pub r: Vec<X>,
+    }
+}
+
+mod two {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct S {
+        pub p: Vec<Z>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct Z {
+        pub q: Vec<X>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct X {
+        pub r: Vec<X>,
+    }
+}
+
+fn prune(tree: Tree) -> Tree {
+    Tree {
+        label: tree.label,
+        children: vec![],
+    }
+}
+
+fn count(trees: Vec<Tree>) -> u32 {
+    trees.len() as u32
+}
+
+fn leaf(label: &str) -> Tree {
+    Tree {
+        label: label.to_string(),
+        children: vec![],
+    }
+}
+
+fn definition_of(input: Value) -> String {
+    requirements(&[], "the payload is read")
+        .definition("pure", &input, &schema_of::<u32>())
+        .unwrap()
+        .0
+        .to_string()
+}
+
+#[test]
+fn a_recursive_payload_runs_through_a_fan_out_and_join() {
+    let flow = fan_out(
+        "lanes",
+        3,
+        step("prune", pure("a tree is pruned", prune)).unwrap(),
+    )
+    .and_then(|lanes| lanes.join("count", pure("the trees are counted", count)))
+    .unwrap();
+    let forest = vec![
+        Tree {
+            label: "root".to_string(),
+            children: vec![leaf("a"), leaf("b")],
+        },
+        leaf("c"),
+    ];
+    let ran = Plan::new(forest, flow).run();
+    assert_eq!(ran.map(|ran| ran.output), Ok(2));
+}
+
+#[test]
+fn mutually_recursive_shapes_that_differ_do_not_share_a_canonical_form() {
+    let first = schema_of::<one::S>();
+    let second = schema_of::<two::S>();
+    assert_ne!(canonical_schema(&first), canonical_schema(&second));
+    assert_ne!(definition_of(first), definition_of(second));
+}
+
+#[test]
+fn renaming_a_recursive_type_keeps_its_definition_digest() {
+    assert_ne!(schema_of::<Vec<Tree>>(), schema_of::<Vec<Arbor>>());
+    assert_eq!(
+        definition_of(schema_of::<Vec<Tree>>()),
+        definition_of(schema_of::<Vec<Arbor>>())
+    );
+    assert_eq!(
+        definition_of(schema_of::<Tree>()),
+        definition_of(schema_of::<Arbor>())
+    );
+    assert_eq!(
+        canonical_schema(&schema_of::<Tree>()),
+        canonical_schema(&schema_of::<Vec<Tree>>())["items"]
+    );
+}
+
+#[test]
+fn the_canonical_form_orders_object_keys_by_name() {
+    let mut reversed = serde_json::Map::new();
+    reversed.insert("type".to_string(), json!("object"));
+    reversed.insert("required".to_string(), json!(["b", "a"]));
+    reversed.insert(
+        "properties".to_string(),
+        json!({"b": {"type": "string"}, "a": {"type": "integer"}}),
+    );
+    let text = canonical_schema(&Value::Object(reversed)).to_string();
+    assert_eq!(
+        text,
+        r#"{"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"],"type":"object"}"#
+    );
+}
+
+#[test]
+fn a_named_reference_to_the_root_binds_like_the_root_reference() {
+    let node = json!({
+        "type": "object",
+        "properties": {"next": {"type": "array", "items": {"$ref": "#/$defs/Node"}}}
+    });
+    let mut named = node.clone();
+    named["$defs"] = json!({ "Node": node.clone() });
+    let anonymous = json!({
+        "type": "object",
+        "properties": {"next": {"type": "array", "items": {"$ref": "#"}}}
+    });
+    let mut unrelated = anonymous.clone();
+    unrelated["$defs"] = json!({
+        "Other": {"type": "object", "properties": {"next": {"type": "string"}}}
+    });
+    assert_eq!(canonical_schema(&named), canonical_schema(&anonymous));
+    assert_eq!(canonical_schema(&unrelated), canonical_schema(&anonymous));
+    assert_eq!(
+        canonical_schema(&anonymous)["properties"]["next"]["items"],
+        json!({"$ref": "#binder/0"})
+    );
 }
