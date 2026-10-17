@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use fiddle_core::{CapabilityId, Digest, EffectId, EffectName, PayloadHash, WorkKey};
@@ -339,6 +339,28 @@ impl RecordAuthority {
         cancel: &CancellationToken,
     ) -> Result<Vec<ArtifactRef>, StoreError> {
         self.store.unretained(revision, artifacts, cancel).await
+    }
+
+    pub(crate) async fn linked_worktrees(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StoreError> {
+        self.store.linked_worktrees(cancel).await
+    }
+
+    pub(crate) async fn remove_worktree(
+        &self,
+        worktree: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), StoreError> {
+        self.store.remove_worktree(worktree, cancel).await
+    }
+
+    pub(crate) async fn prune_worktrees(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), StoreError> {
+        self.store.prune_worktrees(cancel).await
     }
 
     pub async fn read(&self, cancel: &CancellationToken) -> Result<Option<RecordHead>, StoreError> {

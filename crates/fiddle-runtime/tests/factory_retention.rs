@@ -17,7 +17,7 @@ use fiddle_runtime::factory::artifact::{
 use fiddle_runtime::factory::git_record::StoreError;
 use fiddle_runtime::factory::record::{OutputBinding, RecordHead, WorkRecord};
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
-use fiddle_runtime::factory::retain::{retain, RetainError, Retained, Retention};
+use fiddle_runtime::factory::retain::{retain, ReleaseError, RetainError, Retained, Retention};
 use fiddle_runtime::git::GitCli;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -53,9 +53,9 @@ fn retain_accepted_candidate_and_evidence_before_suspension() {
     assert_eq!(
         measured["runs"],
         json!({
-            "suspended": {"exit": "killed", "selection": false, "worktrees_left": 0},
-            "published": {"exit": PUBLISHED, "selection": true, "worktrees_left": 0},
-            "refused": {"exit": REFUSED, "selection": false, "worktrees_left": 2},
+            "suspended": {"exit": "killed", "selection": false, "worktrees_left": 0, "listed_linked_worktrees": 0},
+            "published": {"exit": PUBLISHED, "selection": true, "worktrees_left": 0, "listed_linked_worktrees": 0},
+            "refused": {"exit": REFUSED, "selection": false, "worktrees_left": 2, "listed_linked_worktrees": 2},
         }),
         "{measured}"
     );
@@ -91,6 +91,29 @@ fn retention_refuses_what_it_cannot_retain_and_stores_each_corrected_twin() {
             "remote_dropped_record": "not_retained",
             "after_remote_recovered": "retained",
             "refusals_left_remote_unchanged": true,
+        })
+    );
+}
+
+#[test]
+fn release_removes_only_worktrees_of_retained_candidates() {
+    assert_eq!(
+        exercise_release(),
+        json!({
+            "other_candidate_worktree": "refused",
+            "base_worktree": "refused",
+            "plain_directory": "refused",
+            "missing_path": "refused",
+            "main_worktree_at_candidate": "refused",
+            "mixed_with_retained": "refused",
+            "refusal_names_its_path": true,
+            "nothing_removed_by_refusals": true,
+            "corrected_twin": "released",
+            "twin_removed": true,
+            "twin_entry_listed_after_release": false,
+            "second_released_after_its_retention": "released",
+            "listed_linked_worktrees_after_release": 1,
+            "listed_worktree_is_the_unretained_base": true,
         })
     );
 }
@@ -348,6 +371,7 @@ impl World {
             "exit": exit,
             "selection": self.selection_file().exists(),
             "worktrees_left": self.worktrees.iter().filter(|worktree| worktree.exists()).count(),
+            "listed_linked_worktrees": listed_linked_worktrees(&self.clone),
         })
     }
 }
@@ -477,7 +501,7 @@ fn work_as_worker(order: &Value) -> i32 {
             return REFUSED;
         }
     };
-    retained.release(&worktrees).unwrap();
+    release(&store, &retained, &worktrees).unwrap();
 
     match order["mode"].as_str().unwrap() {
         "suspend" => {
@@ -546,6 +570,137 @@ fn remote_retains(remote: &Path, outputs: &[OutputBinding]) -> Option<bool> {
             })
     });
     Some(held)
+}
+
+fn exercise_release() -> Value {
+    let world = World::new(2);
+    let store = open(&world.clone, path(&world.remote)).unwrap();
+    let [first, second] = <[OutputBinding; 2]>::try_from(world.outputs.clone()).unwrap();
+    let [first_worktree, second_worktree] =
+        <[PathBuf; 2]>::try_from(world.worktrees.clone()).unwrap();
+    let base_worktree = world.clone.join("worktrees/base");
+    git(
+        &world.clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            path(&base_worktree),
+            "main",
+        ],
+    );
+    let plain = world.dir.path().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let missing = world.dir.path().join("missing");
+    git(
+        &world.clone,
+        &["checkout", "-q", "--detach", &world.candidates[0]],
+    );
+
+    let Ok(Retention::Retained(retained_first)) =
+        attempt(&store, None, std::slice::from_ref(&first))
+    else {
+        panic!("the first candidate is retained");
+    };
+    let everything = [
+        &world.clone,
+        &first_worktree,
+        &second_worktree,
+        &base_worktree,
+        &plain,
+    ];
+    let mut measured = serde_json::Map::new();
+    let mut names_path = true;
+    let cases: [(&str, Vec<PathBuf>); 6] = [
+        ("other_candidate_worktree", vec![second_worktree.clone()]),
+        ("base_worktree", vec![base_worktree.clone()]),
+        ("plain_directory", vec![plain.clone()]),
+        ("missing_path", vec![missing.clone()]),
+        ("main_worktree_at_candidate", vec![world.clone.clone()]),
+        (
+            "mixed_with_retained",
+            vec![first_worktree.clone(), second_worktree.clone()],
+        ),
+    ];
+    for (name, paths) in &cases {
+        let outcome = release(&store, &retained_first, paths);
+        if let Err(ReleaseError::NotRetainedWorktree { path: named, .. }) = &outcome {
+            names_path &= paths.contains(named);
+        }
+        measured.insert((*name).into(), json!(release_name(&outcome)));
+    }
+    measured.insert("refusal_names_its_path".into(), json!(names_path));
+    measured.insert(
+        "nothing_removed_by_refusals".into(),
+        json!(everything.iter().all(|kept| kept.exists())),
+    );
+
+    let twin = release(
+        &store,
+        &retained_first,
+        std::slice::from_ref(&first_worktree),
+    );
+    measured.insert("corrected_twin".into(), json!(release_name(&twin)));
+    measured.insert("twin_removed".into(), json!(!first_worktree.exists()));
+    let listed = worktree_listing(&world.clone);
+    measured.insert(
+        "twin_entry_listed_after_release".into(),
+        json!(listed.contains(path(&first_worktree))),
+    );
+
+    let current = observe(&store);
+    let Ok(Retention::Retained(retained_second)) =
+        attempt(&store, current.as_ref(), std::slice::from_ref(&second))
+    else {
+        panic!("the second candidate is retained");
+    };
+    let second_release = release(
+        &store,
+        &retained_second,
+        std::slice::from_ref(&second_worktree),
+    );
+    measured.insert(
+        "second_released_after_its_retention".into(),
+        json!(release_name(&second_release)),
+    );
+    measured.insert(
+        "listed_linked_worktrees_after_release".into(),
+        json!(listed_linked_worktrees(&world.clone)),
+    );
+    measured.insert(
+        "listed_worktree_is_the_unretained_base".into(),
+        json!(worktree_listing(&world.clone).contains("worktrees/base")),
+    );
+    Value::Object(measured)
+}
+
+fn release_name(outcome: &Result<(), ReleaseError>) -> String {
+    match outcome {
+        Ok(()) => "released".into(),
+        Err(ReleaseError::NotRetainedWorktree { .. }) => "refused".into(),
+        Err(ReleaseError::Store(error)) => format!("store: {error}"),
+    }
+}
+
+fn worktree_listing(clone: &Path) -> String {
+    git(clone, &["worktree", "list", "--porcelain"])
+}
+
+fn listed_linked_worktrees(clone: &Path) -> usize {
+    worktree_listing(clone)
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count()
+        .saturating_sub(1)
+}
+
+fn release(
+    store: &RecordAuthority,
+    retained: &Retained,
+    worktrees: &[PathBuf],
+) -> Result<(), ReleaseError> {
+    block(retained.release(store, worktrees, &CancellationToken::new()))
 }
 
 fn exercise_refusals() -> Value {

@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use fiddle_core::Digest;
 use tokio_util::sync::CancellationToken;
@@ -42,6 +43,15 @@ pub enum RetainError {
     Store(#[from] StoreError),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ReleaseError {
+    #[error("{} cannot be released, so nothing was removed: {reason}", .path.display())]
+    NotRetainedWorktree { path: PathBuf, reason: &'static str },
+
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
 #[derive(Debug)]
 pub enum Retention {
     Retained(Retained),
@@ -63,13 +73,52 @@ impl Retained {
         &self.outputs
     }
 
-    pub fn release<P: AsRef<Path>>(&self, worktrees: &[P]) -> std::io::Result<()> {
+    pub async fn release<P: AsRef<Path>>(
+        &self,
+        authority: &RecordAuthority,
+        worktrees: &[P],
+        cancel: &CancellationToken,
+    ) -> Result<(), ReleaseError> {
+        let linked = authority.linked_worktrees(cancel).await?;
+        let candidates: BTreeSet<&str> = self
+            .outputs
+            .iter()
+            .flat_map(|output| &output.artifacts)
+            .filter(|artifact| artifact.kind == ArtifactKind::Candidate)
+            .map(|artifact| artifact.object.as_str())
+            .collect();
+        let mut released = Vec::new();
         for worktree in worktrees {
-            match std::fs::remove_dir_all(worktree) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-                _ => {}
+            let worktree = worktree.as_ref();
+            let refuse = |reason| ReleaseError::NotRetainedWorktree {
+                path: worktree.to_path_buf(),
+                reason,
+            };
+            let canonical = worktree
+                .canonicalize()
+                .map_err(|_| refuse("the path does not exist"))?;
+            let Some((listed, head)) = linked
+                .iter()
+                .find(|(listed, _)| listed.canonicalize().ok().as_ref() == Some(&canonical))
+            else {
+                return Err(refuse(
+                    "it is not a linked worktree of the record repository",
+                ));
+            };
+            if !head
+                .as_deref()
+                .is_some_and(|head| candidates.contains(head))
+            {
+                return Err(refuse(
+                    "its HEAD is not a candidate commit that this retention holds",
+                ));
             }
+            released.push(listed);
         }
+        for worktree in released {
+            authority.remove_worktree(worktree, cancel).await?;
+        }
+        authority.prune_worktrees(cancel).await?;
         Ok(())
     }
 }

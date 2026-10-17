@@ -345,6 +345,63 @@ impl RecordStore {
             .collect())
     }
 
+    pub(crate) async fn linked_worktrees(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StoreError> {
+        let listing = self
+            .succeed(
+                "worktree",
+                &["worktree", "list", "--porcelain"],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        let listing = String::from_utf8_lossy(&listing);
+        Ok(listing
+            .split("\n\n")
+            .skip(1)
+            .filter_map(|entry| {
+                let field = |name: &str| {
+                    entry
+                        .lines()
+                        .find_map(|line| line.strip_prefix(name))
+                        .map(str::to_string)
+                };
+                let worktree = field("worktree ")?;
+                Some((PathBuf::from(worktree), field("HEAD ")))
+            })
+            .collect())
+    }
+
+    pub(crate) async fn remove_worktree(
+        &self,
+        worktree: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(), StoreError> {
+        let spelled = worktree.to_str().ok_or_else(|| {
+            self.failed(
+                "worktree",
+                format!("{} is not a UTF-8 path", worktree.display()),
+            )
+        })?;
+        let remove = ["worktree", "remove", "--", spelled];
+        self.succeed("worktree", &remove, None, Network::Local, cancel)
+            .await
+            .map(drop)
+    }
+
+    pub(crate) async fn prune_worktrees(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), StoreError> {
+        let prune = ["worktree", "prune"];
+        self.succeed("worktree", &prune, None, Network::Local, cancel)
+            .await
+            .map(drop)
+    }
+
     async fn genesis(&self, cancel: &CancellationToken) -> Result<ObjectId, StoreError> {
         let empty = WorkRecord {
             schema: RECORD_SCHEMA.to_string(),
