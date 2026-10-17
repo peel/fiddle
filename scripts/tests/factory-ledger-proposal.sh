@@ -35,6 +35,15 @@ layout() {
       if (inledger && manual != 1) refuse("a [ledger] table does not write trigger = \"manual\" exactly once")
       inledger = 0; manual = 0
     }
+    /^[ \t]+(```|~~~)/ || /^~~~/ {
+      refuse("a fence does not start at column 0 with three backticks: " $0)
+    }
+    /--approver/ {
+      rest = $0
+      count = gsub(/--approver/, "", rest)
+      if (count != 1 || $0 !~ /--approver <approved-person-id>( |$)/)
+        refuse("a line passes --approver a value that is not <approved-person-id>: " $0)
+    }
     !fence && /^```/ {
       lang = substr($0, 4)
       if (lang != "yaml" && lang != "toml" && lang != "sh") refuse("a fenced block has a language this check does not read: " lang)
@@ -42,7 +51,19 @@ layout() {
     }
     fence && /^```$/ { if (lang == "toml") close_ledger(); fence = 0; next }
     !fence { next }
+    /secret[ \t]+set/ && $0 !~ /^gh secret set [A-Z][A-Z0-9_]* --repo [A-Za-z0-9._\/-]+$/ {
+      refuse("a gh secret set line is not the prompting form: " $0)
+    }
+    (lang == "yaml" || lang == "toml") && index($0, "\\") {
+      refuse("a YAML or TOML line contains a backslash: " $0)
+    }
     lang == "yaml" {
+      if ($0 ~ /(^[ \t]*(-[ \t]+)*|[{,\[][ \t]*)["\047][^"\047]*["\047][ \t]*:/)
+        refuse("a YAML line quotes a key: " $0)
+      if ($0 ~ /^[ \t]*(-[ \t]+)*\?([ \t]|$)/)
+        refuse("a YAML line writes a complex key: " $0)
+      if ($0 ~ /(^|[ \t:,\[{-])!(!|<|[A-Za-z])/)
+        refuse("a YAML line tags a value: " $0)
       if ($0 ~ /^[A-Za-z]/) { block = $0; sub(/:.*/, "", block) }
       if ($0 ~ /(^|[^A-Za-z0-9_])["\047]?id["\047]?[ \t]*:/) {
         if ($0 ~ /^id: [a-z][a-z0-9-]*$/) {
@@ -60,6 +81,8 @@ layout() {
       next
     }
     lang == "toml" {
+      if ($0 ~ /^[ \t]*\[+[^\]]*["\047]/ || $0 ~ /(^[ \t]*|[{,.][ \t]*)["\047][^"\047]*["\047][ \t]*[=.]/)
+        refuse("a TOML line quotes a key: " $0)
       if ($0 ~ /^[ \t]*\[/) {
         close_ledger()
         if ($0 == "[ledger]") { inledger = 1; tables++ }
@@ -69,7 +92,7 @@ layout() {
       }
       if ($0 ~ /[Ll][Ee][Dd][Gg][Ee][Rr][^=]*=/)
         refuse("a TOML key names ledger outside the exact [ledger] layout: " $0)
-      if ($0 ~ /[Tt][Rr][Ii][Gg][Gg][Ee][Rr]/) {
+      if ($0 ~ /(^|[^A-Za-z0-9_-])[Tt][Rr][Ii][Gg][Gg][Ee][Rr]($|[^A-Za-z0-9_-])/) {
         if (inledger && $0 == "trigger = \"manual\"") manual++
         else refuse("a TOML line writes a trigger outside the exact layout: " $0)
       }
@@ -143,68 +166,95 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
 control() {
-  local name=$1 expected=$2 expr=$3
+  local name=$1 expected=$2 reason=$3 expr=$4
   local copy="$scratch/$name.md"
-  perl -0pe "$expr" "$proposal" > "$copy"
-  if cmp -s "$copy" "$proposal" && [ "$expected" = fails ]; then
-    echo "control $name: the mutation changed nothing"
+  if ! perl -0pe "$expr" "$proposal" > "$copy"; then
+    echo "control $name: the mutation did not run"
+    return 1
+  fi
+  if cmp -s "$copy" "$proposal" && [ "$name" != unchanged ]; then
+    echo "control $name: the mutation changed nothing, so it tests nothing"
     return 1
   fi
   check "$copy"
-  local got=holds
-  [ "${#failures[@]}" -eq 0 ] || got=fails
-  if [ "$got" != "$expected" ]; then
-    echo "control $name: expected $expected, got $got"
-    [ "${#failures[@]}" -eq 0 ] || printf '  - %s\n' "${failures[@]}"
+  if [ "$expected" = holds ]; then
+    if [ "${#failures[@]}" -eq 0 ]; then
+      echo "control $name: holds as expected"
+      return 0
+    fi
+    echo "control $name: expected holds, got fails"
+    printf '  - %s\n' "${failures[@]}"
     return 1
   fi
-  if [ "$got" = fails ]; then
-    echo "control $name: fails as expected (${failures[0]})"
-  else
-    echo "control $name: holds as expected"
-  fi
+  local failure
+  for failure in "${failures[@]}"; do
+    if [[ "$failure" == *"$reason"* ]]; then
+      echo "control $name: fails for its reason ($failure)"
+      return 0
+    fi
+  done
+  echo "control $name: expected the reason \"$reason\", got none of it"
+  [ "${#failures[@]}" -eq 0 ] || printf '  - %s\n' "${failures[@]}"
+  return 1
 }
 
+toil='\[ledger\]\nactor = "identities"\nqueue = "toil"\n'
+
 controls=(
-  "unchanged|holds|s/\\A//"
-  "empty|fails|s/.*//s"
-  "other-factory|fails|s/^name: identities\$/name: other/m"
-  "other-actor|fails|s/actor = \"identities\"/actor = \"other\"/g"
-  "no-approval-section|fails|s/^## Operator approval/## Approval/m"
-  "no-prerequisites-section|fails|s/^## Operator prerequisites/## Prerequisites/m"
-  "no-home|fails|s/^## Proposed home/## Home/m"
-  "no-owner-decision|fails|s/owner decision required/owner chosen/gi"
-  "no-token-name|fails|s/FACTORY_LEDGER_TOKEN/LEDGER_SECRET/g"
-  "no-spool|fails|s/FACTORY_LEDGER_SPOOL/LEDGER_FILE/g"
-  "scheduled-trigger|fails|s/^  kind: manual\$/  kind: schedule/m"
-  "event-trigger-beside-manual|fails|s/^  kind: manual\$/  kind: manual\\n  kind: event/m"
-  "granted-automation|fails|s/^automation: none\$/automation: full/m"
-  "guessed-approver|fails|s/^approver: APPROVER-TO-BE-NAMED\$/approver: jane/m"
-  "written-token|fails|s/\\z/\\nFACTORY_LEDGER_TOKEN=abc123\\n/"
-  "pasted-credential|fails|s/\\z/\\nghp_0123456789abcdefghijklmnopqrstuvwxyz\\n/"
-  "no-release-gate|fails|s/^kind: release\$/kind: work/m"
-  "guessed-person|fails|s/^  - id: APPROVER-TO-BE-NAMED\$/  - id: jane-doe/m"
-  "second-person|fails|s/^people:\$/people:\n  - id: jane-doe\n    role: Guessed.\n    reads: [review]/m"
-  "ledger-schedule-trigger|fails|s/^trigger = \"manual\"\$/trigger = \"schedule\"/m"
-  "ledger-event-trigger-last|fails|s/(.*)^trigger = \"manual\"\$/\$1trigger = \"event\"/ms"
-  "ledger-trigger-absent|fails|s/^trigger = \"manual\"\n//m"
-  "p-flow|fails|s/^(people:\n)/\$1  - {id: jane-doe, role: Guessed., reads: [review]}\n/m"
-  "p-keyorder|fails|s/^(people:\n)/\$1  - role: Guessed.\n    id: jane-doe\n    reads: [review]\n/m"
-  "p-wideindent|fails|s/^(people:\n)/\$1  -   id: jane-doe\n      role: Guessed.\n      reads: [review]\n/m"
-  "p-multi|fails|s/^(approver: APPROVER-TO-BE-NAMED\n)/\$1multiApprover:\n  approvers: [jane-doe, APPROVER-TO-BE-NAMED]\n  coverage: all\n/m"
-  "l-inline|fails|s/^\[ledger\]\nactor = \"identities\"\nqueue = \"cve\"\ntrigger = \"manual\"\n/ledger = { actor = \"identities\", queue = \"cve\", trigger = \"schedule\" }\n/m"
-  "l-spaced-header|fails|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"cve\"\n)trigger = \"manual\"/[ ledger ]\n\$1trigger = \"schedule\"/m"
-  "l-trailing-ws|fails|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"cve\"\n)trigger = \"manual\"/[ledger] \n\$1trigger = \"schedule\"/m"
-  "l-indented|fails|s/^trigger = \"manual\"\$/  trigger = \"schedule\"/m"
-  "l-all-schedule|fails|s/^trigger = \"manual\"\$/trigger = \"schedule\"/mg"
-  "unknown-fence|fails|s/^\`\`\`toml\$/\`\`\`ini/m"
+  "unchanged|holds||s/\\A//"
+  "empty|fails|the proposal is absent or empty|s/.*//s"
+  "other-factory|fails|does not name the factory identities|s/^name: identities\$/name: other/m"
+  "other-actor|fails|does not write the actor identities|s/actor = \"identities\"/actor = \"other\"/g"
+  "no-approval-section|fails|has no Operator approval section|s/^## Operator approval/## Approval/m"
+  "no-prerequisites-section|fails|has no Operator prerequisites section|s/^## Operator prerequisites/## Prerequisites/m"
+  "no-home|fails|has no Proposed home section|s/^## Proposed home/## Home/m"
+  "no-owner-decision|fails|does not mark the owner decision as required|s/owner decision required/owner chosen/gi"
+  "no-token-name|fails|does not name FACTORY_LEDGER_TOKEN|s/FACTORY_LEDGER_TOKEN/LEDGER_SECRET/g"
+  "no-spool|fails|does not name the host spool|s/FACTORY_LEDGER_SPOOL/LEDGER_FILE/g"
+  "scheduled-trigger|fails|the agent trigger is not manual|s/^  kind: manual\$/  kind: schedule/m"
+  "event-trigger-beside-manual|fails|declares a trigger that is not manual|s/^  kind: manual\$/  kind: manual\\n  kind: event/m"
+  "granted-automation|fails|declares automation other than none|s/^automation: none\$/automation: full/m"
+  "guessed-approver|fails|names an approver the operator did not name|s/^approver: APPROVER-TO-BE-NAMED\$/approver: jane/m"
+  "written-token|fails|writes a FACTORY_LEDGER_TOKEN value|s/\\z/\\nFACTORY_LEDGER_TOKEN=abc123\\n/"
+  "pasted-credential|fails|holds a credential|s/\\z/\\nghp_0123456789abcdefghijklmnopqrstuvwxyz\\n/"
+  "no-release-gate|fails|has no release gate|s/^kind: release\$/kind: work/m"
+  "guessed-person|fails|names an id outside the canonical layout|s/^  - id: APPROVER-TO-BE-NAMED\$/  - id: jane-doe/m"
+  "second-person|fails|names an id outside the canonical layout|s/^people:\$/people:\n  - id: jane-doe\n    role: Guessed.\n    reads: [review]/m"
+  "ledger-schedule-trigger|fails|writes a trigger outside the exact layout|s/^trigger = \"manual\"\$/trigger = \"schedule\"/m"
+  "ledger-event-trigger-last|fails|writes a trigger outside the exact layout|s/(.*)^trigger = \"manual\"\$/\$1trigger = \"event\"/ms"
+  "ledger-trigger-absent|fails|exactly once|s/^trigger = \"manual\"\n//m"
+  "p-flow|fails|names an id outside the canonical layout|s/^(people:\n)/\$1  - {id: jane-doe, role: Guessed., reads: [review]}\n/m"
+  "p-keyorder|fails|names an id outside the canonical layout|s/^(people:\n)/\$1  - role: Guessed.\n    id: jane-doe\n    reads: [review]\n/m"
+  "p-wideindent|fails|names an id outside the canonical layout|s/^(people:\n)/\$1  -   id: jane-doe\n      role: Guessed.\n      reads: [review]\n/m"
+  "p-multi|fails|names an approver outside the canonical layout|s/^(approver: APPROVER-TO-BE-NAMED\n)/\$1multiApprover:\n  approvers: [jane-doe, APPROVER-TO-BE-NAMED]\n  coverage: all\n/m"
+  "l-inline|fails|a TOML key names ledger|s/^\[ledger\]\nactor = \"identities\"\nqueue = \"cve\"\ntrigger = \"manual\"\n/ledger = { actor = \"identities\", queue = \"cve\", trigger = \"schedule\" }\n/m"
+  "l-spaced-header|fails|a TOML header names ledger|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"cve\"\n)trigger = \"manual\"/[ ledger ]\n\$1trigger = \"schedule\"/m"
+  "l-trailing-ws|fails|a TOML header names ledger|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"cve\"\n)trigger = \"manual\"/[ledger] \n\$1trigger = \"schedule\"/m"
+  "l-indented|fails|writes a trigger outside the exact layout|s/^trigger = \"manual\"\$/  trigger = \"schedule\"/m"
+  "l-all-schedule|fails|writes a trigger outside the exact layout|s/^trigger = \"manual\"\$/trigger = \"schedule\"/mg"
+  "unknown-fence|fails|a language this check does not read|s/^\`\`\`toml\$/\`\`\`ini/m"
+  "sh-approver|fails|passes --approver a value|s/--approver <approved-person-id>/--approver jane-doe/"
+  "sh-approver-equals|fails|passes --approver a value|s/--approver <approved-person-id>/--approver=jane-doe/"
+  "sh-token|fails|not the prompting form|s/^(gh secret set FACTORY_LEDGER_TOKEN) (--repo .*)\$/\$1 --body s3cr3tvalue \$2/m"
+  "sh-token-short|fails|not the prompting form|s/^(gh secret set FACTORY_LEDGER_TOKEN) (--repo .*)\$/\$1 -b s3cr3tvalue \$2/m"
+  "sh-token-pipe|fails|not the prompting form|s/^(gh secret set FACTORY_LEDGER_TOKEN .*)\$/printf s3cr3tvalue | \$1/m"
+  "sh-token-file|fails|not the prompting form|s/^(gh secret set FACTORY_LEDGER_TOKEN .*)\$/\$1 < token.txt/m"
+  "md-tilde-toil|fails|a fence does not start at column 0|s/^\`\`\`toml\n(\$toil)trigger = \"manual\"\n((?:.*\n)*?)\`\`\`\n/~~~toml\n\$1trigger = \"schedule\"\n\$2~~~\n/m"
+  "md-indent-toil|fails|a fence does not start at column 0|s/^\`\`\`toml\n(\$toil)trigger = \"manual\"\n((?:.*\n)*?)\`\`\`\n/   \`\`\`toml\n\$1trigger = \"schedule\"\n\$2   \`\`\`\n/m"
+  "t-escaped-table|fails|a TOML line quotes a key|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"toil\"\n)trigger = \"manual\"/[\"l\\\\u0065dger\"]\n\$1\"t\\\\u0072igger\" = \"schedule\"/m"
+  "toml-toil-trigger-legit|holds||s/^(\$toil)trigger = \"manual\"\n\n/\$1trigger = \"manual\"\n\n[jira.labels]\ntoil_trigger = \"fiddle\/toil\"\n\n/m"
+  "y-escaped-person|fails|a YAML line quotes a key|s/^(people:\n)/\$1  - \"i\\\\x64\": jane-doe\n    role: Guessed.\n    reads: [review]\n/m"
+  "y-complex-person|fails|a YAML line writes a complex key|s/^(people:\n)/\$1  - ? id\n    : jane-doe\n    role: Guessed.\n    reads: [review]\n/m"
+  "y-tagged-kind|fails|a YAML line tags a value|s/^  kind: manual\$/  kind: !!str event/m; s/\\z/\\n  kind: manual\\n/"
+  "workflow-step-id|fails|names an id outside the canonical layout|s/^(\`\`\`yaml\n)(FACTORY_LEDGER_TOKEN: )/\$1- id: run\n\$2/m"
 )
 
 passed=0
 total=${#controls[@]}
 for entry in "${controls[@]}"; do
-  IFS='|' read -r name expected expr <<<"$entry"
-  if control "$name" "$expected" "$expr"; then
+  IFS='|' read -r name expected reason expr <<<"$entry"
+  expr=${expr//\$toil/$toil}
+  if control "$name" "$expected" "$reason" "$expr"; then
     passed=$((passed + 1))
   fi
 done
