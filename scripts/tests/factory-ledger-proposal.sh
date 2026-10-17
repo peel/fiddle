@@ -28,51 +28,65 @@ only() {
   fi
 }
 
-people_ids() {
-  awk '
-    /^```/ { fence = !fence; inpeople = 0; next }
-    fence && /^people:$/ { inpeople = 1; next }
-    fence && inpeople && /^[^ ]/ { inpeople = 0 }
-    fence && inpeople && /^  - id: / { sub(/^  - id: /, ""); print }
-  ' "$1"
-}
-
-people() {
-  local file=$1 ids
-  ids=$(people_ids "$file")
-  if [ -z "$ids" ]; then
-    failures+=("the declaration declares no person")
-    return
-  fi
-  if printf '%s\n' "$ids" | rg -q -v -x -F -e 'APPROVER-TO-BE-NAMED'; then
-    failures+=("the declaration names a person the operator did not name")
-  fi
-}
-
-ledger_triggers() {
-  awk '
-    /^```/ { if (inledger && !manual) bad++; fence = !fence; inledger = 0; next }
-    fence && /^\[/ {
-      if (inledger && !manual) bad++
-      inledger = ($0 == "[ledger]"); manual = 0
-      if (inledger) tables++
+layout() {
+  awk -v placeholder=APPROVER-TO-BE-NAMED '
+    function refuse(reason) { if (!(reason in seen)) { seen[reason] = 1; print reason } }
+    function close_ledger() {
+      if (inledger && manual != 1) refuse("a [ledger] table does not write trigger = \"manual\" exactly once")
+      inledger = 0; manual = 0
+    }
+    !fence && /^```/ {
+      lang = substr($0, 4)
+      if (lang != "yaml" && lang != "toml" && lang != "sh") refuse("a fenced block has a language this check does not read: " lang)
+      fence = 1; block = ""; next
+    }
+    fence && /^```$/ { if (lang == "toml") close_ledger(); fence = 0; next }
+    !fence { next }
+    lang == "yaml" {
+      if ($0 ~ /^[A-Za-z]/) { block = $0; sub(/:.*/, "", block) }
+      if ($0 ~ /(^|[^A-Za-z0-9_])["\047]?id["\047]?[ \t]*:/) {
+        if ($0 ~ /^id: [a-z][a-z0-9-]*$/) {
+        } else if (block == "sources" && $0 ~ /^  - id: [a-z][a-z0-9-]*$/) {
+        } else if (block == "people" && $0 == "  - id: " placeholder) {
+          people++
+        } else refuse("a YAML line names an id outside the canonical layout: " $0)
+      }
+      if ($0 ~ /(^|[^A-Za-z0-9_])["\047]?(approvers?|multiApprover)["\047]?[ \t]*:/ && $0 != "approver: " placeholder)
+        refuse("a YAML line names an approver outside the canonical layout: " $0)
+      if ($0 ~ /(^|[^A-Za-z0-9_])["\047]?automation["\047]?[ \t]*:/ && $0 != "automation: none")
+        refuse("a YAML line declares automation other than none: " $0)
+      if ($0 ~ /kind[ \t]*:[ \t]*["\047]?(schedule|event)/)
+        refuse("a YAML line declares a trigger that is not manual: " $0)
       next
     }
-    fence && inledger && /^trigger *=/ {
-      if ($0 == "trigger = \"manual\"") manual = 1; else bad++
+    lang == "toml" {
+      if ($0 ~ /^[ \t]*\[/) {
+        close_ledger()
+        if ($0 == "[ledger]") { inledger = 1; tables++ }
+        else if ($0 != "[ledger.outcomes]" && $0 ~ /[Ll][Ee][Dd][Gg][Ee][Rr]/)
+          refuse("a TOML header names ledger outside the exact [ledger] layout: " $0)
+        next
+      }
+      if ($0 ~ /[Ll][Ee][Dd][Gg][Ee][Rr][^=]*=/)
+        refuse("a TOML key names ledger outside the exact [ledger] layout: " $0)
+      if ($0 ~ /[Tt][Rr][Ii][Gg][Gg][Ee][Rr]/) {
+        if (inledger && $0 == "trigger = \"manual\"") manual++
+        else refuse("a TOML line writes a trigger outside the exact layout: " $0)
+      }
     }
-    END { printf "%d %d\n", tables, bad }
+    END {
+      if (fence) refuse("a fenced block is not closed")
+      if (people == 0) refuse("the declaration declares no person")
+      if (tables == 0) refuse("the proposal has no [ledger] table")
+    }
   ' "$1"
 }
 
-ledger() {
-  local file=$1 tables bad
-  read -r tables bad < <(ledger_triggers "$file")
-  if [ "$tables" -eq 0 ]; then
-    failures+=("the proposal has no [ledger] table")
-  elif [ "$bad" -ne 0 ]; then
-    failures+=("a [ledger] table does not write trigger = \"manual\"")
-  fi
+structure() {
+  local file=$1 reason
+  while IFS= read -r reason; do
+    failures+=("$reason")
+  done < <(layout "$file")
 }
 
 check() {
@@ -105,8 +119,7 @@ check() {
   forbid "$file" 'FACTORY_LEDGER_TOKEN *[=:] *[^ $<{]' "the proposal writes a FACTORY_LEDGER_TOKEN value"
   forbid "$file" '(ghp_|gho_|ghs_|github_pat_|xox[abp]-|sk-ant-|sk-[A-Za-z0-9]{20})' "the proposal holds a credential"
   only "$file" 'approver: ' 'APPROVER-TO-BE-NAMED' "the proposal names an approver the operator did not name"
-  people "$file"
-  ledger "$file"
+  structure "$file"
 }
 
 report() {
@@ -175,6 +188,16 @@ controls=(
   "ledger-schedule-trigger|fails|s/^trigger = \"manual\"\$/trigger = \"schedule\"/m"
   "ledger-event-trigger-last|fails|s/(.*)^trigger = \"manual\"\$/\$1trigger = \"event\"/ms"
   "ledger-trigger-absent|fails|s/^trigger = \"manual\"\n//m"
+  "p-flow|fails|s/^(people:\n)/\$1  - {id: jane-doe, role: Guessed., reads: [review]}\n/m"
+  "p-keyorder|fails|s/^(people:\n)/\$1  - role: Guessed.\n    id: jane-doe\n    reads: [review]\n/m"
+  "p-wideindent|fails|s/^(people:\n)/\$1  -   id: jane-doe\n      role: Guessed.\n      reads: [review]\n/m"
+  "p-multi|fails|s/^(approver: APPROVER-TO-BE-NAMED\n)/\$1multiApprover:\n  approvers: [jane-doe, APPROVER-TO-BE-NAMED]\n  coverage: all\n/m"
+  "l-inline|fails|s/^\[ledger\]\nactor = \"identities\"\nqueue = \"cve\"\ntrigger = \"manual\"\n/ledger = { actor = \"identities\", queue = \"cve\", trigger = \"schedule\" }\n/m"
+  "l-spaced-header|fails|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"cve\"\n)trigger = \"manual\"/[ ledger ]\n\$1trigger = \"schedule\"/m"
+  "l-trailing-ws|fails|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"cve\"\n)trigger = \"manual\"/[ledger] \n\$1trigger = \"schedule\"/m"
+  "l-indented|fails|s/^trigger = \"manual\"\$/  trigger = \"schedule\"/m"
+  "l-all-schedule|fails|s/^trigger = \"manual\"\$/trigger = \"schedule\"/mg"
+  "unknown-fence|fails|s/^\`\`\`toml\$/\`\`\`ini/m"
 )
 
 passed=0

@@ -35,8 +35,8 @@ Read on 2026-10-17 with `gh api`.
 | `snowplow-incubator/snowplow-identities` at `main` | `jira-quickfix.yml` | `repository_dispatch` and `workflow_dispatch` | `anthropics/claude-code-action` with the fiddle skills plugin. It does not run the fiddle binary |
 | `snowplow-incubator/snowplow-identities` at `main` | `release.yml` | `push: tags: '*'` | builds the image `snowplow/icecube:<tag>`, scans it with Wiz and pushes it. A merge into `main` does not release |
 | `snowplow-incubator/snowplow-identities` at `fiddle/cve-remediation-runs-fiddle` (`4dc28f0`) | `cve-remediation.yml` | the same `cron` and `workflow_dispatch` | `fiddle run cve` from the release `v0.42.0`, pinned by sha256, with the document `fiddle.toml` |
-| `snowplow-incubator/snowplow-identities` at `fiddle-ai-trial` (`ada03f0`), an unmerged trial | `fiddle-toil-trial.yml` | `pull_request_review: submitted`, when an `OWNER`, `MEMBER` or `COLLABORATOR` writes `/fiddle jira:<KEY>` in the review body | `fiddle run jira:<KEY>` from `v0.45.0-pr.2`, pinned by sha256, with the document `.github/fiddle-ai/deployment.toml`, as the App |
-| `snowplow-incubator/snowplow-identities` at `fiddle-ai-trial` (`ada03f0`), an unmerged trial | `fiddle-ai.yml` | `issue_comment: created` and `pull_request_review: submitted`, when an `OWNER`, `MEMBER` or `COLLABORATOR` mentions `@` and the handle in the variable `FIDDLE_AI_HANDLE` | `fiddle run "pr:<owner>/<repo>#<n>"` from `v0.45.0-pr.2`, pinned by sha256, with the same document, as the App |
+| `snowplow-incubator/snowplow-identities` at `fiddle-ai-trial` (`ada03f0`), an unmerged trial | `fiddle-toil-trial.yml` | `pull_request_review: submitted` on #311, when an `OWNER`, `MEMBER` or `COLLABORATOR` writes `/fiddle jira:<KEY>` in the review body | `fiddle run jira:<KEY>` from `v0.45.0-pr.2`, pinned by sha256, with the document `.github/fiddle-ai/deployment.toml`, as the App |
+| `snowplow-incubator/snowplow-identities` at `fiddle-ai-trial` (`ada03f0`), an unmerged trial | `fiddle-ai.yml` | today, only `pull_request_review: submitted` on #311, when an `OWNER`, `MEMBER` or `COLLABORATOR` mentions `@` and the handle in the variable `FIDDLE_AI_HANDLE`. The file also names `issue_comment: created`, which starts no run until the file is on `main` | `fiddle run "pr:<owner>/<repo>#<n>"` from `v0.45.0-pr.2`, pinned by sha256, with the same document, as the App |
 | `peel/fiddle` at `feat/observation-runtime` (`d620090`) | `acceptance-repo.yml`, `github-effects.yml`, `release.yml`, `rust.yml`, `skill-quality.yml` | push, pull request, tag and dispatch | the gate, the acceptance lanes and the release. None of them runs fiddle against `identities` |
 
 GitHub runs a `schedule` trigger only from the default branch. The `cron` line
@@ -46,11 +46,16 @@ fiddle run there is a manual dispatch.
 The branch `fiddle-ai-trial` is the head of pull request #311, "fiddle-ai trial
 (do not merge)", which is open. `fiddle-toil-trial.yml` begins "Trial only. Do
 not merge." GitHub runs a `pull_request_review` workflow from the pull request's
-merge ref, which holds the branch's workflow files, so the two trial workflows
-run while #311 stays open. `fiddle-toil-trial.yml` ran 3
-times and `fiddle-ai.yml` 4 times, all on `pull_request_review`, on 2026-10-15
-and 2026-10-16. Pull request #312, from the branch `fiddle/ISP-302`, was opened
-by `snowplow-identities-ai[bot]` on 2026-10-16 and is open. `fiddle-ai.yml` is
+merge ref, which holds the branch's workflow files. Only #311's merge ref holds
+the two trial workflows, so a review starts them only on #311. GitHub runs an
+`issue_comment` workflow only from the default branch, and `main` (`c66d7b0`)
+has no `fiddle-ai.yml`, so a comment starts no fiddle run.
+`fiddle-toil-trial.yml` has 3 runs: 1 succeeded and 2 failed.
+`fiddle-ai.yml` has 4 runs: the job ran in 2 and was skipped in 2. All 7 runs
+are on `pull_request_review` of #311, on 2026-10-15 and 2026-10-16. None is on
+`issue_comment`. Pull request #312, from the branch `fiddle/ISP-302`, was
+opened by `snowplow-identities-ai[bot]` on 2026-10-16 and is open. Its merge
+ref has no `fiddle-ai.yml`, it has no review, and no fiddle workflow ran on it. `fiddle-ai.yml` is
 the template `docs/technical/host-workflow-fiddle-ai.yml` of `peel/fiddle` (ADR
 093), with the tag, the digest, the checkout ref, a Go setup step and an upload
 step changed. These are event-triggered runs, not manual dispatches. Decision 3
@@ -70,7 +75,7 @@ has no `crates/fiddle-runtime/src/ledger/client.rs`. Both pinned releases,
 | queue | `toil` | `ISP` tickets with the label `fiddle/toil`, of type `Task` or `Bug`, not done. The label is the `[jira.labels] toil_trigger` default in `docs/technical/RUNBOOKS.md`, and the trial document writes it |
 | queue | `cve` | findings of the scan with severity `HIGH` or `CRITICAL`, or with a known exploit and a fixed version |
 | queue | `review` | open pull requests that fiddle opened in `snowplow-identities`. This is the gate's queue |
-| queue | `steer` | fiddle's open pull requests that a reviewer sent back with changes requested. A send-back starts a run only when the review or a comment mentions the App handle |
+| queue | `steer` | fiddle's open pull requests that a reviewer sent back with changes requested. Today no send-back on a fiddle pull request starts a run, because no fiddle pull request holds `fiddle-ai.yml` and `main` does not. A person runs fiddle on it by hand |
 | agent | `identities` | fiddle itself, on all three routes: `toil`, `cve` and the pull request route |
 | gate | `merge` | a person merges the pull request into `main`. The draft declares it the release gate. Decision 2 asks the operator to confirm or change that |
 | environment | `identities-actions` | the GitHub-hosted runners of `snowplow-identities` |
@@ -166,10 +171,10 @@ id: steer
 source: github
 filter: is:pr is:open repo:snowplow-incubator/snowplow-identities author:app/snowplow-identities-ai review:changes_requested
 plainLanguage: >
-  fiddle's open pull requests that a reviewer sent back. On the trial branch,
-  fiddle-ai.yml runs fiddle when the review or a later comment mentions the
-  App handle. A review that does not mention the handle starts no run, and a
-  person runs fiddle on the pull request by hand.
+  fiddle's open pull requests that a reviewer sent back. Today no send-back
+  starts a run, because fiddle-ai.yml is only on the trial branch, and a
+  person runs fiddle on the pull request by hand. After fiddle-ai.yml merges
+  to main, a review or a comment that mentions the App handle starts a run.
 yields: requests
 order: oldest-first
 ```
@@ -182,7 +187,7 @@ kind: agent
 reads: [steer, cve, toil]
 trigger:
   kind: manual
-  detail: An operator dispatches cve-remediation.yml from the Actions tab of snowplow-identities. A member starts a toil run with a review, and a pull request run with a review or a comment, that names fiddle. Decision 3 settles whether those count as manual.
+  detail: An operator dispatches cve-remediation.yml from the Actions tab of snowplow-identities. On the trial pull request #311 only, a member starts a toil run or a pull request run with a review that names fiddle. A person runs fiddle by hand on any other ticket or pull request. Decision 3 settles whether review-started runs count as manual.
   via: .github/workflows/cve-remediation.yml
   environment: identities-actions
 automation: none
@@ -326,18 +331,21 @@ document records no answer.
    Then write the approver's person id in `people` and in each gate. Add more
    people, or `multiApprover`, if the owner wants them.
 3. The trigger. The declaration says `kind: manual`, `automation: none`, and
-   every `[ledger]` table writes `trigger = "manual"`. The two trial workflows
-   start fiddle on a `pull_request_review` or `issue_comment` event that a
-   member writes. Choose one:
+   every `[ledger]` table writes `trigger = "manual"`. Today the two trial
+   workflows start fiddle only on a `pull_request_review` of #311 that a member
+   writes. Choose one:
    - The member's review or comment is the person launching the run by hand,
      and `trigger` stays `manual`. Write that in the agent's `detail`.
    - The runs are event-triggered. Then `trigger: event` is a promotion, which
      a person grants from the ledger of manual runs and records as a decision.
      Until then, the trial workflows do not export to the ledger.
 
-   `fiddle-ai.yml` also runs on a mention in any pull request, not only in
-   fiddle's own. No declared queue yields such a pull request. Decide whether
-   to add a queue for it or to limit the workflow to fiddle's pull requests.
+   Today no send-back on a fiddle pull request starts a run, and no comment
+   starts one. Two paths apply only after `fiddle-ai.yml` merges to `main`: a
+   comment that mentions the handle, and a mention on any pull request, not
+   only on fiddle's own. No declared queue yields a pull request that fiddle
+   did not open. Before that merge, decide whether to add a queue for it or to
+   limit the workflow to fiddle's pull requests.
 4. The `waiting` outcome. Choose one: keep it unmapped, so a suspended run is
    not exported; or map it to `escalated`, which also counts a wait on CI as a
    handoff to a person.
@@ -375,7 +383,7 @@ them and guesses none of them.
 | the repository secret `FACTORY_LEDGER_TOKEN` and the variable `FACTORY_LEDGER_URL` in `snowplow-identities` | an admin of that repository | not set |
 | a host spool that survives the runner | the workflow owner | not designed into any workflow |
 | a fiddle release that holds the ledger export | the fiddle maintainer | no release holds it; the host pins `v0.42.0` and the trial pins `v0.45.0-pr.2` |
-| access to the private `snowplow-devops/factory` validate action from the home repository | the owner of `snowplow-devops/factory` | not available. Its access switch, "Accessible from repositories in the snowplow-devops organization", reaches only `snowplow-devops` repositories, and `snowplow-identities` is in `snowplow-incubator`. Without other access, or a home in `snowplow-devops`, the CI step of step 1 cannot run |
+| access to the private `snowplow-devops/factory` validate action from the home repository | the owner of `snowplow-devops/factory` | argued, not observed: the access setting of `snowplow-devops/factory` could not be read (the API answered 404). The upstream `docs/declaring-a-factory.md` says the action is private and is reachable after the switch "Accessible from repositories in the snowplow-devops organization". `gh api` reports `snowplow-devops/factory` as `private`. GitHub lets a private repository share its actions only with its own organization, and `snowplow-identities` is in `snowplow-incubator`. Without other access, or a home in `snowplow-devops`, the CI step of step 1 cannot run |
 | read access to `snowplow-devops/factory` for the person who installs the CLI | the owner of `snowplow-devops/factory` | not checked for the operator |
 
 ## Operator steps
@@ -467,8 +475,9 @@ The proposed host change, for separate review with the workflow owner:
 - Use a different key prefix in each workflow.
 - `cve-remediation.yml` has `concurrency: group: cve-remediation`, and
   `fiddle-toil-trial.yml` has `group: fiddle-toil-trial`, so each runs one job
-  at a time. `fiddle-ai.yml` groups by pull request number, so two of its runs
-  on different pull requests can overlap. The later save then holds only its
+  at a time. `fiddle-ai.yml` groups by pull request number. Today it runs only
+  on #311, but after it merges to `main`, two of its runs on different pull
+  requests can overlap. The later save then holds only its
   own run's spool, and a batch that only the earlier run spooled is lost.
   Give `fiddle-ai.yml` one group for the whole workflow, or accept that loss.
 
