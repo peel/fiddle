@@ -1,18 +1,22 @@
 use std::collections::BTreeSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 
 use fiddle_core::{Digest, WorkKey};
+use tokio_util::sync::CancellationToken;
 
 use super::artifact::{ArtifactError, ArtifactKind, ObjectId, ObjectReader};
-use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, WorkRecord};
+use super::record::{
+    CompareResult, OutputBinding, RecordError, RecordHead, WorkRecord, RECORD_SCHEMA,
+};
 use crate::git::publish::{rejected_reason, validate_branch};
-use crate::git::repository_command;
+use crate::git::GitCli;
 
 const RECORD_FILE: &str = "record.json";
 const ARTIFACT_DIRECTORY: &str = "artifacts";
 const OBSERVED_PREFIX: &str = "refs/fiddle/observed";
+const REDACTED: &str = "[redacted]";
+const GLOBAL_OPTIONS: [&str; 3] = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null"];
 const IDENTITY: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "fiddle"),
     ("GIT_AUTHOR_EMAIL", "fiddle@localhost"),
@@ -94,28 +98,48 @@ pub enum StoreError {
     },
 }
 
-#[derive(Debug)]
 pub struct RecordStore {
     repository: PathBuf,
     remote: String,
     namespace: String,
     work: WorkKey,
     reader: ObjectReader,
+    git: GitCli,
+}
+
+impl std::fmt::Debug for RecordStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordStore")
+            .field("repository", &self.repository)
+            .field("remote", &redacted_remote(&self.remote))
+            .field("namespace", &self.namespace)
+            .field("work", &self.work.as_str())
+            .field("git", &self.git)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Network {
+    Local,
+    Remote,
 }
 
 impl RecordStore {
-    pub fn open(
+    pub async fn open(
         repository: &Path,
         remote: &str,
         namespace: &str,
         work: WorkKey,
+        git: GitCli,
+        cancel: &CancellationToken,
     ) -> Result<RecordStore, StoreError> {
         validate_branch(namespace).map_err(|error| StoreError::InvalidNamespace {
             namespace: namespace.to_string(),
             reason: error.to_string(),
         })?;
         if remote.is_empty() || remote.starts_with('-') || remote.contains(['\0', '\n']) {
-            return Err(StoreError::InvalidRemote(remote.to_string()));
+            return Err(StoreError::InvalidRemote(redacted_remote(remote)));
         }
         let unavailable = |reason: String| StoreError::RepositoryUnavailable {
             repository: repository.to_path_buf(),
@@ -124,16 +148,18 @@ impl RecordStore {
         let canonical = repository
             .canonicalize()
             .map_err(|error| unavailable(error.to_string()))?;
-        refuse_redirects(&canonical)?;
         let reader =
             ObjectReader::new(&canonical).map_err(|error| unavailable(error.reason.clone()))?;
-        Ok(RecordStore {
+        let store = RecordStore {
             repository: canonical,
             remote: remote.to_string(),
             namespace: namespace.to_string(),
             work,
             reader,
-        })
+            git,
+        };
+        store.refuse_redirects(cancel).await?;
+        Ok(store)
     }
 
     pub fn record_ref(&self) -> String {
@@ -148,43 +174,40 @@ impl RecordStore {
         )
     }
 
-    pub fn read(&self) -> Result<Option<RecordHead>, StoreError> {
-        if self.remote_head()?.is_none() {
+    pub async fn read(&self, cancel: &CancellationToken) -> Result<Option<RecordHead>, StoreError> {
+        if self.remote_head(cancel).await?.is_none() {
             return Ok(None);
         }
         let refspec = format!("+{}:{}", self.record_ref(), self.observed_ref());
-        self.succeed(
+        let fetch = [
             "fetch",
-            &[
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--refmap=",
-                &self.remote,
-                &refspec,
-            ],
-            None,
-        )?;
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            &self.remote,
+            &refspec,
+        ];
+        self.succeed("fetch", &fetch, None, Network::Remote, cancel)
+            .await?;
         let observed = format!("{}^{{commit}}", self.observed_ref());
-        let revision = self.text(
-            "rev-parse",
-            &["rev-parse", "--verify", "--end-of-options", &observed],
-            None,
-        )?;
-        let record = self.record_at(&revision)?;
+        let rev_parse = ["rev-parse", "--verify", "--end-of-options", &observed];
+        let revision = self.object("rev-parse", &rev_parse, None, cancel).await?;
+        let record = self.record_at(&revision, cancel).await?;
         Ok(Some(RecordHead { revision, record }))
     }
 
-    pub fn compare_store(
+    pub async fn compare_store(
         &self,
         expected: Option<&str>,
         record: &WorkRecord,
+        cancel: &CancellationToken,
     ) -> Result<CompareResult, StoreError> {
         self.own(record)?;
         let encoded = record.encode()?;
-        let predecessor = expected
-            .map(|revision| self.predecessor(revision))
-            .transpose()?;
+        let predecessor = match expected {
+            Some(revision) => Some(self.predecessor(revision, cancel).await?),
+            None => None,
+        };
         for output in &record.outputs {
             self.reader.accept(output)?;
         }
@@ -194,16 +217,18 @@ impl RecordStore {
             .flat_map(|output| &output.artifacts)
             .any(|artifact| artifact.kind == ArtifactKind::Candidate);
         let first_parent = match (predecessor, has_candidates) {
-            (None, true) => Some(self.genesis()?),
+            (None, true) => Some(self.genesis(cancel).await?),
             (predecessor, _) => predecessor,
         };
-        let commit = self.record_commit(first_parent.as_ref(), &record.outputs, &encoded)?;
-        self.publish(expected, &commit, record)
+        let commit = self
+            .record_commit(first_parent.as_ref(), &record.outputs, &encoded, cancel)
+            .await?;
+        self.publish(expected, &commit, record, cancel).await
     }
 
-    fn genesis(&self) -> Result<ObjectId, StoreError> {
+    async fn genesis(&self, cancel: &CancellationToken) -> Result<ObjectId, StoreError> {
         let empty = WorkRecord {
-            schema: super::record::RECORD_SCHEMA.to_string(),
+            schema: RECORD_SCHEMA.to_string(),
             work: self.work.clone(),
             generations: vec![],
             outputs: vec![],
@@ -211,7 +236,9 @@ impl RecordStore {
             reservations: vec![],
             claims: vec![],
         };
-        let commit = self.record_commit(None, &[], &empty.encode()?)?;
+        let commit = self
+            .record_commit(None, &[], &empty.encode()?, cancel)
+            .await?;
         ObjectId::parse(&commit).map_err(|error| self.failed("commit-tree", error.to_string()))
     }
 
@@ -225,30 +252,103 @@ impl RecordStore {
         }
     }
 
-    fn predecessor(&self, revision: &str) -> Result<ObjectId, StoreError> {
+    async fn predecessor(
+        &self,
+        revision: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ObjectId, StoreError> {
         let refuse = |reason: String| StoreError::Predecessor {
             revision: revision.to_string(),
             reason,
         };
         let object = ObjectId::parse(revision).map_err(|error| refuse(error.to_string()))?;
-        self.record_at(object.as_str())
-            .map_err(|error| refuse(error.to_string()))?;
-        Ok(object)
+        match self.record_at(object.as_str(), cancel).await {
+            Ok(_) => Ok(object),
+            Err(error @ StoreError::Unavailable { .. }) => Err(error),
+            Err(error) => Err(refuse(error.to_string())),
+        }
     }
 
-    fn record_at(&self, revision: &str) -> Result<WorkRecord, StoreError> {
-        let path = format!("{revision}:{RECORD_FILE}");
-        let bytes = self.succeed("cat-file", &["cat-file", "blob", &path], None)?;
+    async fn record_at(
+        &self,
+        revision: &str,
+        cancel: &CancellationToken,
+    ) -> Result<WorkRecord, StoreError> {
+        let not_a_record = |reason: String| {
+            StoreError::Record(RecordError::Malformed(format!("{revision} {reason}")))
+        };
+        let exists = self
+            .git(
+                "cat-file",
+                &["cat-file", "-e", revision],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        match exists.status.code() {
+            Some(0) => {}
+            Some(1) if exists.stderr.is_empty() => {
+                return Err(not_a_record("is not in the repository".to_string()))
+            }
+            _ => return Err(self.unavailable("cat-file", &exists)),
+        }
+        let kind = self
+            .succeed(
+                "cat-file",
+                &["cat-file", "-t", revision],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        let kind = String::from_utf8_lossy(&kind).trim().to_string();
+        if kind != "commit" {
+            return Err(not_a_record(format!(
+                "is a Git {kind}, not a record commit"
+            )));
+        }
+        let listing = self
+            .succeed(
+                "ls-tree",
+                &["ls-tree", revision, RECORD_FILE],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        let listing = String::from_utf8_lossy(&listing);
+        let blob = listing
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(_, name)| *name == RECORD_FILE)
+            .find_map(
+                |(entry, _)| match entry.split(' ').collect::<Vec<_>>()[..] {
+                    [_, "blob", object] => Some(object.to_string()),
+                    _ => None,
+                },
+            )
+            .ok_or_else(|| not_a_record(format!("holds no {RECORD_FILE} blob")))?;
+        let bytes = self
+            .succeed(
+                "cat-file",
+                &["cat-file", "blob", &blob],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
         let record = WorkRecord::decode(&bytes)?;
         self.own(&record)?;
         Ok(record)
     }
 
-    fn record_commit(
+    async fn record_commit(
         &self,
         predecessor: Option<&ObjectId>,
         outputs: &[OutputBinding],
         encoded: &[u8],
+        cancel: &CancellationToken,
     ) -> Result<String, StoreError> {
         let artifacts = outputs.iter().flat_map(|output| &output.artifacts);
         let blobs: BTreeSet<&ObjectId> = artifacts
@@ -261,21 +361,24 @@ impl RecordStore {
             .map(|artifact| &artifact.object)
             .collect();
 
-        let record_blob = self.text(
-            "hash-object",
-            &["hash-object", "-w", "--stdin"],
-            Some(encoded),
-        )?;
+        let hash = ["hash-object", "-w", "--stdin"];
+        let record_blob = self
+            .object("hash-object", &hash, Some(encoded.to_vec()), cancel)
+            .await?;
         let mut root = format!("100644 blob {record_blob}\t{RECORD_FILE}\n");
         if !blobs.is_empty() {
             let listing: String = blobs
                 .iter()
                 .map(|object| format!("100644 blob {object}\t{object}\n"))
                 .collect();
-            let subtree = self.text("mktree", &["mktree"], Some(listing.as_bytes()))?;
+            let subtree = self
+                .object("mktree", &["mktree"], Some(listing.into_bytes()), cancel)
+                .await?;
             root.push_str(&format!("040000 tree {subtree}\t{ARTIFACT_DIRECTORY}\n"));
         }
-        let tree = self.text("mktree", &["mktree"], Some(root.as_bytes()))?;
+        let tree = self
+            .object("mktree", &["mktree"], Some(root.into_bytes()), cancel)
+            .await?;
 
         let message = format!("fiddle record {}", self.work.as_str());
         let mut args = vec![
@@ -288,30 +391,30 @@ impl RecordStore {
         for parent in predecessor.into_iter().chain(candidates) {
             args.extend(["-p", parent.as_str()]);
         }
-        self.text("commit-tree", &args, None)
+        self.object("commit-tree", &args, None, cancel).await
     }
 
-    fn publish(
+    async fn publish(
         &self,
         expected: Option<&str>,
         commit: &str,
         record: &WorkRecord,
+        cancel: &CancellationToken,
     ) -> Result<CompareResult, StoreError> {
         let record_ref = self.record_ref();
         let lease = format!("--force-with-lease={record_ref}:{}", expected.unwrap_or(""));
         let refspec = format!("{commit}:{record_ref}");
-        let output = self.git(
+        let push = [
             "push",
-            &[
-                "push",
-                "--porcelain",
-                "--no-verify",
-                &lease,
-                &self.remote,
-                &refspec,
-            ],
-            None,
-        )?;
+            "--porcelain",
+            "--no-verify",
+            &lease,
+            &self.remote,
+            &refspec,
+        ];
+        let output = self
+            .git("push", &push, None, Network::Remote, cancel)
+            .await?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let updated = stdout.lines().any(|line| {
             let mut fields = line.split('\t');
@@ -327,12 +430,15 @@ impl RecordStore {
         if !output.status.success() && rejected.is_none() {
             return Err(self.unavailable("push", &output));
         }
-        let current = self.remote_head()?;
+        let current = self.remote_head(cancel).await?;
         if current.as_deref() != expected {
             return Ok(CompareResult::Conflict { current });
         }
         match rejected {
-            Some(reason) => Err(StoreError::Rejected { record_ref, reason }),
+            Some(reason) => Err(StoreError::Rejected {
+                record_ref,
+                reason: self.redact(&reason),
+            }),
             None => Err(self.failed(
                 "push",
                 format!("git answered without updating {record_ref}: {stdout}"),
@@ -340,13 +446,12 @@ impl RecordStore {
         }
     }
 
-    fn remote_head(&self) -> Result<Option<String>, StoreError> {
+    async fn remote_head(&self, cancel: &CancellationToken) -> Result<Option<String>, StoreError> {
         let record_ref = self.record_ref();
-        let output = self.git(
-            "ls-remote",
-            &["ls-remote", "--exit-code", &self.remote, &record_ref],
-            None,
-        )?;
+        let ls_remote = ["ls-remote", "--exit-code", &self.remote, &record_ref];
+        let output = self
+            .git("ls-remote", &ls_remote, None, Network::Remote, cancel)
+            .await?;
         match output.status.code() {
             Some(2) => return Ok(None),
             Some(0) => {}
@@ -365,13 +470,70 @@ impl RecordStore {
         }
     }
 
-    fn text(
+    async fn refuse_redirects(&self, cancel: &CancellationToken) -> Result<(), StoreError> {
+        let repository = &self.repository;
+        let unavailable = |reason: String| StoreError::RepositoryUnavailable {
+            repository: repository.clone(),
+            reason,
+        };
+        let redirected = |through| StoreError::Redirected {
+            repository: repository.clone(),
+            through,
+        };
+        let rev_parse = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ];
+        let output = match self
+            .git("rev-parse", &rev_parse, None, Network::Local, cancel)
+            .await
+        {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                return Err(unavailable(
+                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                ))
+            }
+            Err(error) => return Err(unavailable(error.to_string())),
+        };
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let directories: Vec<PathBuf> = listing
+            .lines()
+            .map(|line| Path::new(line).canonicalize())
+            .collect::<Result<_, _>>()
+            .map_err(|error| unavailable(error.to_string()))?;
+        let [git_dir, common_dir] = directories.as_slice() else {
+            return Err(unavailable(format!("git rev-parse answered `{listing}`")));
+        };
+        let own = repository.join(".git");
+        if !linked_worktree(&own, git_dir, common_dir) {
+            if *git_dir != own && git_dir != repository {
+                return Err(redirected(Redirect::GitDir));
+            }
+            if common_dir != git_dir {
+                return Err(redirected(Redirect::CommonDir));
+            }
+        }
+        match std::fs::read_to_string(common_dir.join("objects/info/alternates")) {
+            Ok(text) if !text.trim().is_empty() => Err(redirected(Redirect::Alternates)),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(unavailable(error.to_string())),
+        }
+    }
+
+    async fn object(
         &self,
         operation: &'static str,
         args: &[&str],
-        input: Option<&[u8]>,
+        input: Option<Vec<u8>>,
+        cancel: &CancellationToken,
     ) -> Result<String, StoreError> {
-        let bytes = self.succeed(operation, args, input)?;
+        let bytes = self
+            .succeed(operation, args, input, Network::Local, cancel)
+            .await?;
         let text = String::from_utf8_lossy(&bytes).trim().to_string();
         match ObjectId::parse(&text) {
             Ok(object) => Ok(object.to_string()),
@@ -382,48 +544,36 @@ impl RecordStore {
         }
     }
 
-    fn succeed(
+    async fn succeed(
         &self,
         operation: &'static str,
         args: &[&str],
-        input: Option<&[u8]>,
+        input: Option<Vec<u8>>,
+        network: Network,
+        cancel: &CancellationToken,
     ) -> Result<Vec<u8>, StoreError> {
-        let output = self.git(operation, args, input)?;
+        let output = self.git(operation, args, input, network, cancel).await?;
         match output.status.success() {
             true => Ok(output.stdout),
             false => Err(self.unavailable(operation, &output)),
         }
     }
 
-    fn git(
+    async fn git(
         &self,
         operation: &'static str,
         args: &[&str],
-        input: Option<&[u8]>,
+        input: Option<Vec<u8>>,
+        network: Network,
+        cancel: &CancellationToken,
     ) -> Result<Output, StoreError> {
-        let mut command = repository_command(&self.repository);
-        command
-            .args(["-c", "core.hooksPath=/dev/null"])
-            .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .envs(IDENTITY)
-            .stdin(match input {
-                Some(_) => Stdio::piped(),
-                None => Stdio::null(),
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|error| self.failed(operation, error.to_string()))?;
-        if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin
-                .write_all(bytes)
-                .map_err(|error| self.failed(operation, error.to_string()))?;
-        }
-        child
-            .wait_with_output()
-            .map_err(|error| self.failed(operation, error.to_string()))
+        let credential = matches!(network, Network::Remote);
+        let mut command = self.git.repository_command(&self.repository, credential);
+        command.args(GLOBAL_OPTIONS).args(args).envs(IDENTITY);
+        self.git
+            .bounded(&mut command, input, cancel)
+            .await
+            .map_err(|interrupted| self.failed(operation, interrupted.to_string()))
     }
 
     fn unavailable(&self, operation: &'static str, output: &Output) -> StoreError {
@@ -441,56 +591,47 @@ impl RecordStore {
         StoreError::Unavailable {
             operation,
             repository: self.repository.clone(),
-            reason,
+            reason: self.redact(&reason),
+        }
+    }
+
+    fn redact(&self, text: &str) -> String {
+        redact_userinfo(&self.remote, &self.git.redact(text))
+    }
+}
+
+fn linked_worktree(own: &Path, git_dir: &Path, common_dir: &Path) -> bool {
+    let back_link = std::fs::read_to_string(git_dir.join("gitdir"))
+        .ok()
+        .and_then(|text| git_dir.join(text.trim()).canonicalize().ok());
+    git_dir.parent() == Some(common_dir.join("worktrees").as_path())
+        && back_link.as_deref() == Some(own)
+}
+
+fn userinfo(remote: &str) -> Option<&str> {
+    let (_, rest) = remote.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    authority
+        .rsplit_once('@')
+        .map(|(userinfo, _)| userinfo)
+        .filter(|userinfo| !userinfo.is_empty())
+}
+
+fn redact_userinfo(remote: &str, text: &str) -> String {
+    match userinfo(remote) {
+        None => text.to_string(),
+        Some(userinfo) => {
+            let text = text.replace(userinfo, REDACTED);
+            match userinfo.split_once(':') {
+                Some((_, secret)) if !secret.is_empty() => text.replace(secret, REDACTED),
+                _ => text,
+            }
         }
     }
 }
 
-fn refuse_redirects(repository: &Path) -> Result<(), StoreError> {
-    let unavailable = |reason: String| StoreError::RepositoryUnavailable {
-        repository: repository.to_path_buf(),
-        reason,
-    };
-    let redirected = |through| StoreError::Redirected {
-        repository: repository.to_path_buf(),
-        through,
-    };
-    let output = repository_command(repository)
-        .args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-dir",
-            "--git-common-dir",
-        ])
-        .output()
-        .map_err(|error| unavailable(error.to_string()))?;
-    if !output.status.success() {
-        return Err(unavailable(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    let listing = String::from_utf8_lossy(&output.stdout);
-    let directories: Vec<PathBuf> = listing
-        .lines()
-        .map(|line| Path::new(line).canonicalize())
-        .collect::<Result<_, _>>()
-        .map_err(|error| unavailable(error.to_string()))?;
-    let [git_dir, common_dir] = directories.as_slice() else {
-        return Err(unavailable(format!("git rev-parse answered `{listing}`")));
-    };
-    let own = repository.join(".git");
-    if *git_dir != own && git_dir != repository {
-        return Err(redirected(Redirect::GitDir));
-    }
-    if common_dir != git_dir {
-        return Err(redirected(Redirect::CommonDir));
-    }
-    match std::fs::read_to_string(git_dir.join("objects/info/alternates")) {
-        Ok(text) if !text.trim().is_empty() => Err(redirected(Redirect::Alternates)),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(unavailable(error.to_string())),
-    }
+fn redacted_remote(remote: &str) -> String {
+    redact_userinfo(remote, remote)
 }
 
 pub fn merge_disjoint(current: &WorkRecord, ours: &WorkRecord) -> Result<WorkRecord, StoreError> {

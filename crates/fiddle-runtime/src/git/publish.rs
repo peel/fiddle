@@ -74,6 +74,18 @@ impl AdapterError for GitError {
     }
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum Interrupted {
+    #[error("git exceeded its {0:?} timeout and was killed")]
+    TimedOut(Duration),
+
+    #[error("git was cancelled and killed")]
+    Cancelled,
+
+    #[error("{0}")]
+    Unrunnable(String),
+}
+
 pub struct GitCli {
     program: PathBuf,
     token: String,
@@ -245,6 +257,38 @@ impl GitCli {
         }
     }
 
+    pub(crate) fn repository_command(
+        &self,
+        repository: &Path,
+        credential: bool,
+    ) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(&self.program);
+        command.current_dir(repository);
+        self.common_environment(&mut command);
+        command.envs(super::isolation(repository));
+        if credential {
+            self.offer_credential(&mut command);
+        }
+        command
+    }
+
+    pub(crate) async fn bounded(
+        &self,
+        command: &mut tokio::process::Command,
+        stdin: Option<Vec<u8>>,
+        cancel: &CancellationToken,
+    ) -> Result<std::process::Output, Interrupted> {
+        match run_bounded(command, stdin, self.timeout, cancel).await {
+            Err(source) => Err(Interrupted::Unrunnable(self.redact(&format!(
+                "{} could not be run: {source}",
+                self.program.display()
+            )))),
+            Ok(Bounded::TimedOut) => Err(Interrupted::TimedOut(self.timeout)),
+            Ok(Bounded::CancelledAfterSpawn) => Err(Interrupted::Cancelled),
+            Ok(Bounded::Finished(output)) => Ok(output),
+        }
+    }
+
     fn common_environment(&self, command: &mut tokio::process::Command) {
         command.env_clear();
         command.env(
@@ -273,7 +317,7 @@ impl GitCli {
         )
     }
 
-    fn redact(&self, text: &str) -> String {
+    pub(crate) fn redact(&self, text: &str) -> String {
         if self.token.is_empty() {
             return text.to_string();
         }

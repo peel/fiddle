@@ -11,16 +11,19 @@ use fiddle_runtime::core::{
 use fiddle_runtime::factory::artifact::{artifact_digest, ArtifactKind, ArtifactRef, ObjectId};
 use fiddle_runtime::factory::git_record::{merge_disjoint, RecordStore, StoreError};
 use fiddle_runtime::factory::record::{
-    ClaimEntry, ClaimState, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, WorkRecord,
-    RECORD_SCHEMA,
+    ClaimEntry, ClaimState, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, RecordHead,
+    WorkRecord, RECORD_SCHEMA,
 };
+use fiddle_runtime::git::GitCli;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 const WORKER: &str = "FIDDLE_RECORD_CAS_WORKER";
 const NAMESPACE: &str = "fiddle/meta";
 const FIRST_STORED: i32 = 0;
 const FIRST_CONFLICT: i32 = 3;
 const BARRIER_LIMIT: Duration = Duration::from_secs(60);
+const PATIENT: Duration = Duration::from_secs(60);
 
 #[test]
 fn conditionally_publish_one_git_metadata_ref() {
@@ -82,9 +85,50 @@ fn each_refusal_names_its_reason_and_its_corrected_twin_is_stored() {
             "invalid_artifact": ["artifact", "stored"],
             "entry_conflict": ["entry_conflict", "merged"],
             "identical_entry_merged_once": true,
+            "predecessor_unreadable": ["unavailable", "stored"],
             "invalid_remote": ["invalid_remote", "opened"],
             "invalid_namespace": ["invalid_namespace", "opened"],
             "remote_unchanged_by_refusals": true,
+        })
+    );
+}
+
+#[test]
+fn a_remote_with_userinfo_never_reaches_debug_or_an_error() {
+    assert_eq!(
+        exercise_userinfo(),
+        json!({
+            "debug_leaks": false,
+            "debug_names_host": true,
+            "read": "unavailable",
+            "read_error_leaks": false,
+            "invalid_remote": "invalid_remote",
+            "invalid_remote_leaks": false,
+            "transport_error": "unavailable",
+            "transport_error_leaks": false,
+            "transport_error_redacted": true,
+        })
+    );
+}
+
+#[test]
+fn a_hanging_remote_ends_unavailable_within_the_timeout() {
+    let measured = exercise_hanging_remote();
+    assert_eq!(measured["read"], json!("unavailable"), "{measured}");
+    assert_eq!(measured["store"], json!("unavailable"), "{measured}");
+    assert_eq!(measured["bounded"], json!(true), "{measured}");
+}
+
+#[test]
+fn a_linked_worktree_is_stored_and_a_borrowed_one_is_refused() {
+    assert_eq!(
+        exercise_worktrees(),
+        json!({
+            "linked_worktree": "stored",
+            "retained_after_prune": true,
+            "gitfile_to_another_worktree": "redirected:git directory",
+            "nothing_published_by_borrower": true,
+            "linked_worktree_with_alternates": "redirected:object alternates",
         })
     );
 }
@@ -345,9 +389,9 @@ fn work_as_worker(order: &Value) -> i32 {
     let remote = order["remote"].as_str().unwrap();
     let barrier = PathBuf::from(order["barrier"].as_str().unwrap());
     let work = work_key("jira:ISP-42");
-    let store = RecordStore::open(&clone, remote, NAMESPACE, work.clone()).unwrap();
+    let store = open(&clone, remote, NAMESPACE, work.clone()).unwrap();
 
-    let head = store.read().unwrap();
+    let head = observe(&store).unwrap();
     let read = head.as_ref().map(|head| head.revision.clone());
     let base = head
         .map(|head| head.record)
@@ -364,17 +408,14 @@ fn work_as_worker(order: &Value) -> i32 {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    let first = store.compare_store(read.as_deref(), &ours).unwrap();
+    let first = put(&store, read.as_deref(), &ours).unwrap();
     let (code, revision, retry, conflict_current) = match first {
         CompareResult::Stored(head) => (FIRST_STORED, head.revision, Value::Null, Value::Null),
         CompareResult::Conflict { current } => {
-            let current_head = store.read().unwrap().expect("a conflict leaves a head");
+            let current_head = observe(&store).unwrap().expect("a conflict leaves a head");
             assert_eq!(Some(&current_head.revision), current.as_ref());
             let merged = merge_disjoint(&current_head.record, &entry).unwrap();
-            match store
-                .compare_store(Some(&current_head.revision), &merged)
-                .unwrap()
-            {
+            match put(&store, Some(&current_head.revision), &merged).unwrap() {
                 CompareResult::Stored(head) => (
                     FIRST_CONFLICT,
                     head.revision,
@@ -456,8 +497,8 @@ fn exercise_redirects() -> Value {
         resolves.insert(kind, json!(found));
 
         let record = merge_disjoint(&empty_record(&work), &entry).unwrap();
-        let refused = match RecordStore::open(&named, path(&remote), NAMESPACE, work.clone()) {
-            Ok(store) => outcome(store.compare_store(None, &record)),
+        let refused = match open(&named, path(&remote), NAMESPACE, work.clone()) {
+            Ok(store) => outcome(put(&store, None, &record)),
             Err(error) => error_name(&error),
         };
         redirected.insert(kind, json!(refused));
@@ -469,8 +510,8 @@ fn exercise_redirects() -> Value {
         let content = git_bytes(&other, &["cat-file", "blob", &made.json], None);
         let rewritten = git_with_input(&twin, &["hash-object", "-w", "--stdin"], &content);
         assert_eq!(rewritten, made.json);
-        let store = RecordStore::open(&twin, path(&remote), NAMESPACE, work.clone()).unwrap();
-        twins.insert(kind, json!(outcome(store.compare_store(None, &record))));
+        let store = open(&twin, path(&remote), NAMESPACE, work.clone()).unwrap();
+        twins.insert(kind, json!(outcome(put(&store, None, &record))));
 
         std::fs::remove_dir_all(&other).unwrap();
         std::fs::remove_dir_all(&named).unwrap();
@@ -500,6 +541,176 @@ fn exercise_redirects() -> Value {
     })
 }
 
+const SECRET_REMOTE: &str = "https://user:secret@127.0.0.1:1/record.git";
+const HANG: Duration = Duration::from_secs(20);
+const TIMEOUT: Duration = Duration::from_secs(2);
+const TIMEOUT_SLACK: Duration = Duration::from_secs(3);
+
+fn leaks(text: &str) -> bool {
+    text.contains("secret") || text.contains("user:")
+}
+
+fn exercise_userinfo() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = dir.path().join("repository");
+    git(dir.path(), &["init", "-q", "-b", "main", path(&repository)]);
+    let work = work_key("jira:ISP-7");
+    let store = open(&repository, SECRET_REMOTE, NAMESPACE, work.clone()).unwrap();
+    let debug = format!("{store:?}");
+    let read = observe(&store);
+    let read_text = match &read {
+        Ok(_) => String::new(),
+        Err(error) => format!("{error} {error:?}"),
+    };
+    let invalid = open(&repository, &format!("-{SECRET_REMOTE}"), NAMESPACE, work);
+    let invalid_text = match &invalid {
+        Ok(store) => format!("{store:?}"),
+        Err(error) => format!("{error} {error:?}"),
+    };
+    let echo = dir.path().join("echoing-ssh");
+    std::fs::write(
+        &echo,
+        "#!/bin/sh\necho \"ssh: connect to $* refused\" >&2\nexit 255\n",
+    )
+    .unwrap();
+    make_executable(&echo);
+    git(&repository, &["config", "core.sshCommand", path(&echo)]);
+    let transport = open(
+        &repository,
+        "ssh://user:secret@example.invalid/record.git",
+        NAMESPACE,
+        work_key("jira:ISP-9"),
+    )
+    .unwrap();
+    let transported = observe(&transport);
+    let transport_text = match &transported {
+        Ok(_) => String::new(),
+        Err(error) => format!("{error} {error:?}"),
+    };
+    json!({
+        "transport_error": read_outcome(transported),
+        "transport_error_leaks": leaks(&transport_text),
+        "transport_error_redacted": transport_text.contains("[redacted]@example.invalid"),
+        "debug_leaks": leaks(&debug),
+        "debug_names_host": debug.contains("127.0.0.1:1/record.git"),
+        "read": read_outcome(read),
+        "read_error_leaks": leaks(&read_text),
+        "invalid_remote": open_outcome(invalid),
+        "invalid_remote_leaks": leaks(&invalid_text),
+    })
+}
+
+fn exercise_hanging_remote() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = dir.path().join("repository");
+    git(dir.path(), &["init", "-q", "-b", "main", path(&repository)]);
+    let hang = dir.path().join("hanging-ssh");
+    std::fs::write(&hang, format!("#!/bin/sh\nsleep {}\n", HANG.as_secs())).unwrap();
+    make_executable(&hang);
+    git(&repository, &["config", "core.sshCommand", path(&hang)]);
+    let work = work_key("jira:ISP-8");
+    let store = open_within(
+        &repository,
+        "ssh://example.invalid/record.git",
+        NAMESPACE,
+        work.clone(),
+        TIMEOUT,
+    )
+    .unwrap();
+    let (entry, _) = entry_for(&repository, &work, "hanging");
+    let record = merge_disjoint(&empty_record(&work), &entry).unwrap();
+
+    let started = Instant::now();
+    let read = read_outcome(observe(&store));
+    let read_took = started.elapsed();
+    let started = Instant::now();
+    let stored = outcome(put(&store, None, &record));
+    let store_took = started.elapsed();
+    let within = |took: Duration| took >= TIMEOUT && took < TIMEOUT + TIMEOUT_SLACK;
+    json!({
+        "read": read,
+        "store": stored,
+        "read_ms": read_took.as_millis() as u64,
+        "store_ms": store_took.as_millis() as u64,
+        "bounded": within(read_took) && within(store_took),
+    })
+}
+
+fn exercise_worktrees() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let main = dir.path().join("main");
+    let linked = dir.path().join("linked");
+    git(dir.path(), &["init", "-q", "-b", "main", path(&main)]);
+    let empty_tree = git_with_input(&main, &["mktree"], b"");
+    let base = git(&main, &["commit-tree", &empty_tree, "-m", "base"]);
+    git(&main, &["update-ref", "refs/heads/main", &base]);
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", path(&linked), "main"],
+    );
+
+    let work = work_key("jira:ISP-worktree");
+    let (entry, made) = entry_for(&linked, &work, "linked");
+    let record = merge_disjoint(&empty_record(&work), &entry).unwrap();
+    let linked_outcome = match open(&linked, path(&remote), NAMESPACE, work.clone()) {
+        Ok(store) => outcome(put(&store, None, &record)),
+        Err(error) => error_name(&error),
+    };
+
+    let borrower = dir.path().join("borrower");
+    std::fs::create_dir_all(&borrower).unwrap();
+    let admin = main.join(".git/worktrees/linked").canonicalize().unwrap();
+    std::fs::write(
+        borrower.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .unwrap();
+    let borrowed_work = work_key("jira:ISP-borrowed");
+    let (borrowed_entry, _) = entry_for(&linked, &borrowed_work, "borrowed");
+    let borrowed_record = merge_disjoint(&empty_record(&borrowed_work), &borrowed_entry).unwrap();
+    let borrowed = match open(&borrower, path(&remote), NAMESPACE, borrowed_work.clone()) {
+        Ok(store) => outcome(put(&store, None, &borrowed_record)),
+        Err(error) => error_name(&error),
+    };
+    let nothing = remote_head(&remote, &borrowed_work).is_none();
+
+    let elsewhere = dir.path().join("elsewhere");
+    git(dir.path(), &["init", "-q", "-b", "main", path(&elsewhere)]);
+    std::fs::write(
+        main.join(".git/objects/info/alternates"),
+        format!(
+            "{}\n",
+            elsewhere
+                .join(".git/objects")
+                .canonicalize()
+                .unwrap()
+                .display()
+        ),
+    )
+    .unwrap();
+    let with_alternates = match open(&linked, path(&remote), NAMESPACE, work.clone()) {
+        Ok(_) => "opened".to_string(),
+        Err(error) => error_name(&error),
+    };
+    std::fs::remove_file(main.join(".git/objects/info/alternates")).unwrap();
+
+    for checkout in [&linked, &main, &borrower] {
+        std::fs::remove_dir_all(checkout).unwrap();
+    }
+    json!({
+        "linked_worktree": linked_outcome,
+        "retained_after_prune": retained_in_remote(&remote, &work, std::slice::from_ref(&made), 2),
+        "gitfile_to_another_worktree": borrowed,
+        "nothing_published_by_borrower": nothing,
+        "linked_worktree_with_alternates": with_alternates,
+    })
+}
+
 fn exercise_refusals() -> Value {
     let dir = tempfile::tempdir().unwrap();
     let remote = dir.path().join("remote.git");
@@ -513,31 +724,29 @@ fn exercise_refusals() -> Value {
 
     let work = work_key("jira:ISP-1");
     let foreign = work_key("jira:ISP-2");
-    let store = RecordStore::open(&clone, path(&remote), NAMESPACE, work.clone()).unwrap();
+    let store = open(&clone, path(&remote), NAMESPACE, work.clone()).unwrap();
     let (entry, made) = entry_for(&clone, &work, "first");
     let (foreign_entry, _) = entry_for(&clone, &foreign, "foreign");
     let foreign_record = merge_disjoint(&empty_record(&foreign), &foreign_entry).unwrap();
     let record = merge_disjoint(&empty_record(&work), &entry).unwrap();
     let guarded_work = work_key("jira:ISP-5");
-    let guarded =
-        RecordStore::open(&clone, path(&remote), NAMESPACE, guarded_work.clone()).unwrap();
+    let guarded = open(&clone, path(&remote), NAMESPACE, guarded_work.clone()).unwrap();
     let (guarded_entry, _) = entry_for(&clone, &guarded_work, "guarded");
     let guarded_record = merge_disjoint(&empty_record(&guarded_work), &guarded_entry).unwrap();
     measured.insert(
         "foreign_work_store".into(),
         json!([
-            outcome(guarded.compare_store(None, &foreign_record)),
-            outcome(guarded.compare_store(None, &guarded_record)),
+            outcome(put(&guarded, None, &foreign_record)),
+            outcome(put(&guarded, None, &guarded_record)),
         ]),
     );
-    let first = match store.compare_store(None, &record).unwrap() {
+    let first = match put(&store, None, &record).unwrap() {
         CompareResult::Stored(head) => head.revision,
         other => panic!("the first record was not stored: {other:?}"),
     };
 
-    let foreign_store =
-        RecordStore::open(&clone, path(&remote), NAMESPACE, foreign.clone()).unwrap();
-    let stored_foreign = match foreign_store.compare_store(None, &foreign_record).unwrap() {
+    let foreign_store = open(&clone, path(&remote), NAMESPACE, foreign.clone()).unwrap();
+    let stored_foreign = match put(&foreign_store, None, &foreign_record).unwrap() {
         CompareResult::Stored(head) => head.revision,
         other => panic!("the foreign work stored nothing: {other:?}"),
     };
@@ -554,32 +763,29 @@ fn exercise_refusals() -> Value {
             ),
         ],
     );
-    let hijacked_store =
-        RecordStore::open(&clone, path(&remote), NAMESPACE, hijacked.clone()).unwrap();
+    let hijacked_store = open(&clone, path(&remote), NAMESPACE, hijacked.clone()).unwrap();
     measured.insert(
         "foreign_record_read".into(),
         json!([
-            read_outcome(hijacked_store.read()),
-            read_outcome(foreign_store.read()),
+            read_outcome(observe(&hijacked_store)),
+            read_outcome(observe(&foreign_store)),
         ]),
     );
 
     let (second, _) = entry_for(&clone, &work, "second");
     let next = merge_disjoint(&record, &second).unwrap();
-    let not_a_record = outcome(store.compare_store(Some(&made.candidate), &next));
+    let not_a_record = outcome(put(&store, Some(&made.candidate), &next));
     let unchanged_after_predecessor = remote_head(&remote, &work) == Some(first.clone());
     measured.insert(
         "predecessor_not_a_record".into(),
-        json!([
-            not_a_record,
-            outcome(store.compare_store(Some(&first), &next))
-        ]),
+        json!([not_a_record, outcome(put(&store, Some(&first), &next))]),
     );
     let after_second = remote_head(&remote, &work).unwrap();
 
     let (third, _) = entry_for(&clone, &work, "third");
-    let current = store.read().unwrap().unwrap();
-    let stale = store.compare_store(
+    let current = observe(&store).unwrap().unwrap();
+    let stale = put(
+        &store,
         Some(&first),
         &merge_disjoint(&current.record, &third).unwrap(),
     );
@@ -591,7 +797,8 @@ fn exercise_refusals() -> Value {
         "stale_expectation".into(),
         json!([
             outcome(stale),
-            outcome(store.compare_store(
+            outcome(put(
+                &store,
                 Some(&after_second),
                 &merge_disjoint(&current.record, &third).unwrap()
             )),
@@ -600,10 +807,10 @@ fn exercise_refusals() -> Value {
     measured.insert("conflict_names_current".into(), json!(names_current));
 
     let (sixth, _) = entry_for(&clone, &work, "sixth");
-    let current = store.read().unwrap().unwrap();
+    let current = observe(&store).unwrap().unwrap();
     let with_sixth = merge_disjoint(&current.record, &sixth).unwrap();
-    let first_try = store.compare_store(Some(&current.revision), &with_sixth);
-    let second_try = store.compare_store(Some(&current.revision), &with_sixth);
+    let first_try = put(&store, Some(&current.revision), &with_sixth);
+    let second_try = put(&store, Some(&current.revision), &with_sixth);
     let names_own = match (&first_try, &second_try) {
         (Ok(CompareResult::Stored(head)), Ok(CompareResult::Conflict { current })) => {
             current.as_ref() == Some(&head.revision)
@@ -623,24 +830,25 @@ fn exercise_refusals() -> Value {
     std::fs::write(&hook, "#!/bin/sh\necho refused by policy >&2\nexit 1\n").unwrap();
     make_executable(&hook);
     let (fourth, _) = entry_for(&clone, &work, "fourth");
-    let current = store.read().unwrap().unwrap();
+    let current = observe(&store).unwrap().unwrap();
     let with_fourth = merge_disjoint(&current.record, &fourth).unwrap();
-    let rejected = outcome(store.compare_store(Some(&current.revision), &with_fourth));
+    let rejected = outcome(put(&store, Some(&current.revision), &with_fourth));
     let unchanged_by_hook = remote_head(&remote, &work) == Some(current.revision.clone());
     std::fs::remove_file(&hook).unwrap();
     measured.insert(
         "remote_hook_rejection".into(),
         json!([
             rejected,
-            outcome(store.compare_store(Some(&current.revision), &with_fourth)),
+            outcome(put(&store, Some(&current.revision), &with_fourth)),
         ]),
     );
 
     let (fifth, _) = entry_for(&clone, &work, "fifth");
-    let current = store.read().unwrap().unwrap();
+    let current = observe(&store).unwrap().unwrap();
     let mut broken = fifth.clone();
     broken.outputs[0].artifacts[1].digest = artifact_digest(ArtifactKind::Json, b"{}");
-    let broken_outcome = outcome(store.compare_store(
+    let broken_outcome = outcome(put(
+        &store,
         Some(&current.revision),
         &merge_disjoint(&current.record, &broken).unwrap(),
     ));
@@ -649,14 +857,15 @@ fn exercise_refusals() -> Value {
         "invalid_artifact".into(),
         json!([
             broken_outcome,
-            outcome(store.compare_store(
+            outcome(put(
+                &store,
                 Some(&current.revision),
                 &merge_disjoint(&current.record, &fifth).unwrap()
             )),
         ]),
     );
 
-    let current = store.read().unwrap().unwrap();
+    let current = observe(&store).unwrap().unwrap();
     let mut moved = current.record.clone();
     moved.leases[0].epoch += 1;
     let (disjoint, _) = entry_for(&clone, &work, "disjoint");
@@ -673,38 +882,33 @@ fn exercise_refusals() -> Value {
         json!(twice == current.record),
     );
 
+    let (seventh, _) = entry_for(&clone, &work, "seventh");
+    let current = observe(&store).unwrap().unwrap();
+    let with_seventh = merge_disjoint(&current.record, &seventh).unwrap();
+    let objects = clone.join(".git/objects");
+    set_mode(&objects, 0o000);
+    let unreadable = outcome(put(&store, Some(&current.revision), &with_seventh));
+    set_mode(&objects, 0o755);
+    measured.insert(
+        "predecessor_unreadable".into(),
+        json!([
+            unreadable,
+            outcome(put(&store, Some(&current.revision), &with_seventh)),
+        ]),
+    );
+
     measured.insert(
         "invalid_remote".into(),
         json!([
-            open_outcome(RecordStore::open(
-                &clone,
-                "--upload-pack=touch",
-                NAMESPACE,
-                work.clone()
-            )),
-            open_outcome(RecordStore::open(
-                &clone,
-                path(&remote),
-                NAMESPACE,
-                work.clone()
-            )),
+            open_outcome(open(&clone, "--upload-pack=touch", NAMESPACE, work.clone())),
+            open_outcome(open(&clone, path(&remote), NAMESPACE, work.clone())),
         ]),
     );
     measured.insert(
         "invalid_namespace".into(),
         json!([
-            open_outcome(RecordStore::open(
-                &clone,
-                path(&remote),
-                "fiddle/../meta",
-                work.clone()
-            )),
-            open_outcome(RecordStore::open(
-                &clone,
-                path(&remote),
-                "fiddle/meta",
-                work.clone()
-            )),
+            open_outcome(open(&clone, path(&remote), "fiddle/../meta", work.clone())),
+            open_outcome(open(&clone, path(&remote), "fiddle/meta", work.clone())),
         ]),
     );
     measured.insert(
@@ -808,8 +1012,60 @@ fn error_name(error: &StoreError) -> String {
         StoreError::Artifact(_) => "artifact".to_string(),
         StoreError::EntryConflict { .. } => "entry_conflict".to_string(),
         StoreError::Rejected { .. } => "rejected".to_string(),
-        StoreError::Unavailable { .. } => format!("unavailable:{error}"),
+        StoreError::Unavailable { .. } => "unavailable".to_string(),
     }
+}
+
+fn block<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn open(
+    repository: &Path,
+    remote: &str,
+    namespace: &str,
+    work: WorkKey,
+) -> Result<RecordStore, StoreError> {
+    open_within(repository, remote, namespace, work, PATIENT)
+}
+
+fn open_within(
+    repository: &Path,
+    remote: &str,
+    namespace: &str,
+    work: WorkKey,
+    timeout: Duration,
+) -> Result<RecordStore, StoreError> {
+    let git = GitCli::new(
+        PathBuf::from("git"),
+        String::new(),
+        "FIDDLE_GITHUB_TOKEN",
+        timeout,
+    );
+    block(RecordStore::open(
+        repository,
+        remote,
+        namespace,
+        work,
+        git,
+        &CancellationToken::new(),
+    ))
+}
+
+fn observe(store: &RecordStore) -> Result<Option<RecordHead>, StoreError> {
+    block(store.read(&CancellationToken::new()))
+}
+
+fn put(
+    store: &RecordStore,
+    expected: Option<&str>,
+    record: &WorkRecord,
+) -> Result<CompareResult, StoreError> {
+    block(store.compare_store(expected, record, &CancellationToken::new()))
 }
 
 fn work_key(invocation: &str) -> WorkKey {
@@ -949,8 +1205,12 @@ fn remote_head(remote: &Path, work: &WorkKey) -> Option<String> {
 }
 
 fn make_executable(file: &Path) {
+    set_mode(file, 0o755);
+}
+
+fn set_mode(file: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 fn path(path: &Path) -> &str {

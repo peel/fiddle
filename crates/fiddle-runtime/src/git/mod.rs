@@ -1,5 +1,6 @@
 pub mod publish;
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
@@ -18,9 +19,14 @@ pub(crate) fn repository_command(repository: &Path) -> Command {
     for variable in SCRUBBED_ENVIRONMENT {
         command.env_remove(variable);
     }
-    command.env("GIT_NO_LAZY_FETCH", "1");
-    if let Some(parent) = repository.parent() {
-        command.env("GIT_CEILING_DIRECTORIES", parent);
-    }
+    command.envs(isolation(repository));
     command
+}
+
+pub(crate) fn isolation(repository: &Path) -> Vec<(&'static str, OsString)> {
+    let mut environment = vec![("GIT_NO_LAZY_FETCH", OsString::from("1"))];
+    if let Some(parent) = repository.parent() {
+        environment.push(("GIT_CEILING_DIRECTORIES", parent.as_os_str().to_os_string()));
+    }
+    environment
 }
