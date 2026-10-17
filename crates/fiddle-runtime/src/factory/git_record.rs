@@ -60,8 +60,11 @@ pub enum StoreError {
     #[error("the record namespace `{namespace}` was refused: {reason}")]
     InvalidNamespace { namespace: String, reason: String },
 
-    #[error("the remote `{0}` was refused: name a remote or a URL that does not begin with `-`")]
-    InvalidRemote(String),
+    #[error("the remote `{remote}` was refused: {reason}")]
+    InvalidRemote {
+        remote: String,
+        reason: &'static str,
+    },
 
     #[error(
         "a record of work {} cannot be read or stored as work {}",
@@ -139,7 +142,17 @@ impl RecordStore {
             reason: error.to_string(),
         })?;
         if remote.is_empty() || remote.starts_with('-') || remote.contains(['\0', '\n']) {
-            return Err(StoreError::InvalidRemote(redacted_remote(remote)));
+            return Err(StoreError::InvalidRemote {
+                remote: redacted_remote(remote),
+                reason: "name a remote or a URL that does not begin with `-`",
+            });
+        }
+        if carries_credential(remote) {
+            return Err(StoreError::InvalidRemote {
+                remote: redacted_remote(remote),
+                reason: "a credential in the URL reaches the git command line; \
+                         remove it and offer the credential through the configured token",
+            });
         }
         let unavailable = |reason: String| StoreError::RepositoryUnavailable {
             repository: repository.to_path_buf(),
@@ -609,24 +622,28 @@ fn linked_worktree(own: &Path, git_dir: &Path, common_dir: &Path) -> bool {
 }
 
 fn userinfo(remote: &str) -> Option<&str> {
-    let (_, rest) = remote.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    authority
-        .rsplit_once('@')
-        .map(|(userinfo, _)| userinfo)
-        .filter(|userinfo| !userinfo.is_empty())
+    let userinfo = match remote.split_once("://") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next()?.rsplit_once('@')?.0,
+        None if remote.starts_with(['/', '.']) => return None,
+        None => remote.split('/').next()?.split_once('@')?.0,
+    };
+    Some(userinfo).filter(|userinfo| !userinfo.is_empty())
+}
+
+fn carries_credential(remote: &str) -> bool {
+    let Some(userinfo) = userinfo(remote) else {
+        return false;
+    };
+    let scheme = remote
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    userinfo.contains(':') || matches!(scheme.as_deref(), Some("http" | "https"))
 }
 
 fn redact_userinfo(remote: &str, text: &str) -> String {
     match userinfo(remote) {
         None => text.to_string(),
-        Some(userinfo) => {
-            let text = text.replace(userinfo, REDACTED);
-            match userinfo.split_once(':') {
-                Some((_, secret)) if !secret.is_empty() => text.replace(secret, REDACTED),
-                _ => text,
-            }
-        }
+        Some(userinfo) => text.replace(&format!("{userinfo}@"), &format!("{REDACTED}@")),
     }
 }
 

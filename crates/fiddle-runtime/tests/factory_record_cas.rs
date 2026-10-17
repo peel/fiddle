@@ -94,19 +94,47 @@ fn each_refusal_names_its_reason_and_its_corrected_twin_is_stored() {
 }
 
 #[test]
-fn a_remote_with_userinfo_never_reaches_debug_or_an_error() {
+fn a_remote_that_carries_a_credential_is_refused_before_git_runs() {
     assert_eq!(
         exercise_userinfo(),
         json!({
+            "refused": {
+                "https_password": "invalid_remote",
+                "https_user": "invalid_remote",
+                "http_token": "invalid_remote",
+                "ssh_password": "invalid_remote",
+                "scp_password": "invalid_remote",
+            },
+            "refusal_leaks": false,
+            "git_runs_for_refusals": 0,
+            "twins": {
+                "https_password": "opened",
+                "https_user": "opened",
+                "http_token": "opened",
+                "ssh_password": "opened",
+                "scp_password": "opened",
+            },
+            "git_runs_for_twins": true,
+            "ssh_git_user": "opened",
+            "scp_git_user": "opened",
             "debug_leaks": false,
             "debug_names_host": true,
-            "read": "unavailable",
-            "read_error_leaks": false,
-            "invalid_remote": "invalid_remote",
-            "invalid_remote_leaks": false,
             "transport_error": "unavailable",
-            "transport_error_leaks": false,
             "transport_error_redacted": true,
+            "git_word_kept": true,
+            "git_user_redacted_as_token": true,
+        })
+    );
+}
+
+#[test]
+fn a_leftover_ref_lock_is_never_read_as_a_conflict() {
+    assert_eq!(
+        exercise_locks(),
+        json!({
+            "remote_lock_on_existing_ref": ["rejected", "stored"],
+            "remote_lock_on_absent_ref": ["rejected", "stored"],
+            "local_lock_on_observed_ref": ["unavailable", "read"],
         })
     );
 }
@@ -541,32 +569,63 @@ fn exercise_redirects() -> Value {
     })
 }
 
-const SECRET_REMOTE: &str = "https://user:secret@127.0.0.1:1/record.git";
 const HANG: Duration = Duration::from_secs(20);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(3);
+const CREDENTIAL_REMOTES: [(&str, &str, &str); 5] = [
+    (
+        "https_password",
+        "https://user:secret@127.0.0.1:1/record.git",
+        "https://127.0.0.1:1/record.git",
+    ),
+    (
+        "https_user",
+        "https://user@127.0.0.1:1/record.git",
+        "https://127.0.0.1:1/record.git",
+    ),
+    (
+        "http_token",
+        "HTTP://secret@127.0.0.1:1/record.git",
+        "http://127.0.0.1:1/record.git",
+    ),
+    (
+        "ssh_password",
+        "ssh://user:secret@example.invalid/record.git",
+        "ssh://user@example.invalid/record.git",
+    ),
+    (
+        "scp_password",
+        "user:secret@example.invalid:record.git",
+        "user@example.invalid:record.git",
+    ),
+];
 
 fn leaks(text: &str) -> bool {
-    text.contains("secret") || text.contains("user:")
+    text.contains("secret") || text.contains("user:") || text.contains("user@")
+}
+
+fn rendered<T: std::fmt::Debug>(result: &Result<T, StoreError>) -> String {
+    match result {
+        Ok(value) => format!("{value:?}"),
+        Err(error) => format!("{error} {error:?}"),
+    }
 }
 
 fn exercise_userinfo() -> Value {
     let dir = tempfile::tempdir().unwrap();
     let repository = dir.path().join("repository");
     git(dir.path(), &["init", "-q", "-b", "main", path(&repository)]);
-    let work = work_key("jira:ISP-7");
-    let store = open(&repository, SECRET_REMOTE, NAMESPACE, work.clone()).unwrap();
-    let debug = format!("{store:?}");
-    let read = observe(&store);
-    let read_text = match &read {
-        Ok(_) => String::new(),
-        Err(error) => format!("{error} {error:?}"),
-    };
-    let invalid = open(&repository, &format!("-{SECRET_REMOTE}"), NAMESPACE, work);
-    let invalid_text = match &invalid {
-        Ok(store) => format!("{store:?}"),
-        Err(error) => format!("{error} {error:?}"),
-    };
+    let calls = dir.path().join("git-calls");
+    let recorder = dir.path().join("recording-git");
+    std::fs::write(
+        &recorder,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nexec git \"$@\"\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    make_executable(&recorder);
     let echo = dir.path().join("echoing-ssh");
     std::fs::write(
         &echo,
@@ -575,28 +634,119 @@ fn exercise_userinfo() -> Value {
     .unwrap();
     make_executable(&echo);
     git(&repository, &["config", "core.sshCommand", path(&echo)]);
-    let transport = open(
-        &repository,
-        "ssh://user:secret@example.invalid/record.git",
-        NAMESPACE,
-        work_key("jira:ISP-9"),
-    )
-    .unwrap();
-    let transported = observe(&transport);
-    let transport_text = match &transported {
-        Ok(_) => String::new(),
-        Err(error) => format!("{error} {error:?}"),
+    let recorded = || {
+        std::fs::read_to_string(&calls)
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
     };
+    let attempt = |remote: &str| {
+        open_using(
+            &repository,
+            remote,
+            NAMESPACE,
+            work_key("jira:ISP-7"),
+            &recorder,
+        )
+    };
+
+    let mut refused = serde_json::Map::new();
+    let mut refusal_text = String::new();
+    for (name, remote, _) in CREDENTIAL_REMOTES {
+        let result = attempt(remote);
+        refusal_text.push_str(&rendered(&result));
+        refused.insert(name.into(), json!(open_outcome(result)));
+    }
+    let runs_for_refusals = recorded();
+
+    let mut twins = serde_json::Map::new();
+    let mut debug = String::new();
+    for (name, _, twin) in CREDENTIAL_REMOTES {
+        let result = attempt(twin);
+        debug.push_str(&rendered(&result));
+        twins.insert(name.into(), json!(open_outcome(result)));
+    }
+    let runs_for_twins = recorded() > runs_for_refusals;
+
+    let ssh_git_user = attempt("ssh://git@example.invalid/record.git");
+    let scp_git_user = attempt("git@example.invalid:record.git");
+    let transported = observe(&attempt("ssh://user@example.invalid/record.git").unwrap());
+    let transport_text = rendered(&transported);
+    let git_user = observe(ssh_git_user.as_ref().unwrap());
+    let git_user_text = rendered(&git_user);
     json!({
-        "transport_error": read_outcome(transported),
-        "transport_error_leaks": leaks(&transport_text),
-        "transport_error_redacted": transport_text.contains("[redacted]@example.invalid"),
+        "refused": refused,
+        "refusal_leaks": leaks(&refusal_text),
+        "git_runs_for_refusals": runs_for_refusals,
+        "twins": twins,
+        "git_runs_for_twins": runs_for_twins,
+        "ssh_git_user": open_outcome(ssh_git_user),
+        "scp_git_user": open_outcome(scp_git_user),
         "debug_leaks": leaks(&debug),
         "debug_names_host": debug.contains("127.0.0.1:1/record.git"),
-        "read": read_outcome(read),
-        "read_error_leaks": leaks(&read_text),
-        "invalid_remote": open_outcome(invalid),
-        "invalid_remote_leaks": leaks(&invalid_text),
+        "transport_error": read_outcome(transported),
+        "transport_error_redacted": transport_text.contains("[redacted]@example.invalid")
+            && !leaks(&transport_text),
+        "git_word_kept": git_user_text.contains("git-upload-pack"),
+        "git_user_redacted_as_token": git_user_text.contains("[redacted]@example.invalid")
+            && !git_user_text.contains("git@example.invalid"),
+    })
+}
+
+fn exercise_locks() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let clone = dir.path().join("clone");
+    git(dir.path(), &["clone", "-q", path(&remote), path(&clone)]);
+    let lock = |root: &Path, reference: &str| {
+        let lock = root.join(format!("{reference}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, b"").unwrap();
+        lock
+    };
+
+    let work = work_key("jira:ISP-locked");
+    let store = open(&clone, path(&remote), NAMESPACE, work.clone()).unwrap();
+    let (first, _) = entry_for(&clone, &work, "first");
+    let head = match put(
+        &store,
+        None,
+        &merge_disjoint(&empty_record(&work), &first).unwrap(),
+    )
+    .unwrap()
+    {
+        CompareResult::Stored(head) => head,
+        other => panic!("the first record was not stored: {other:?}"),
+    };
+    let (second, _) = entry_for(&clone, &work, "second");
+    let next = merge_disjoint(&head.record, &second).unwrap();
+    let held = lock(&remote, &store.record_ref());
+    let locked = outcome(put(&store, Some(&head.revision), &next));
+    std::fs::remove_file(&held).unwrap();
+    let existing = json!([locked, outcome(put(&store, Some(&head.revision), &next))]);
+
+    let absent_work = work_key("jira:ISP-locked-absent");
+    let absent = open(&clone, path(&remote), NAMESPACE, absent_work.clone()).unwrap();
+    let (entry, _) = entry_for(&clone, &absent_work, "absent");
+    let record = merge_disjoint(&empty_record(&absent_work), &entry).unwrap();
+    let held = lock(&remote, &absent.record_ref());
+    let locked = outcome(put(&absent, None, &record));
+    std::fs::remove_file(&held).unwrap();
+    let absent_outcome = json!([locked, outcome(put(&absent, None, &record))]);
+
+    let observed = format!("refs/fiddle/observed/{NAMESPACE}/{}", work.as_str());
+    let held = lock(&clone.join(".git"), &observed);
+    let locked = read_outcome(observe(&store));
+    std::fs::remove_file(&held).unwrap();
+    let local = json!([locked, read_outcome(observe(&store))]);
+
+    json!({
+        "remote_lock_on_existing_ref": existing,
+        "remote_lock_on_absent_ref": absent_outcome,
+        "local_lock_on_observed_ref": local,
     })
 }
 
@@ -1005,7 +1155,7 @@ fn error_name(error: &StoreError) -> String {
         StoreError::RepositoryUnavailable { .. } => "repository_unavailable".to_string(),
         StoreError::Redirected { through, .. } => format!("redirected:{through}"),
         StoreError::InvalidNamespace { .. } => "invalid_namespace".to_string(),
-        StoreError::InvalidRemote(_) => "invalid_remote".to_string(),
+        StoreError::InvalidRemote { .. } => "invalid_remote".to_string(),
         StoreError::ForeignRecord { .. } => "foreign_record".to_string(),
         StoreError::Predecessor { .. } => "predecessor".to_string(),
         StoreError::Record(_) => "record".to_string(),
@@ -1040,8 +1190,36 @@ fn open_within(
     work: WorkKey,
     timeout: Duration,
 ) -> Result<RecordStore, StoreError> {
+    open_with(
+        repository,
+        remote,
+        namespace,
+        work,
+        Path::new("git"),
+        timeout,
+    )
+}
+
+fn open_using(
+    repository: &Path,
+    remote: &str,
+    namespace: &str,
+    work: WorkKey,
+    program: &Path,
+) -> Result<RecordStore, StoreError> {
+    open_with(repository, remote, namespace, work, program, PATIENT)
+}
+
+fn open_with(
+    repository: &Path,
+    remote: &str,
+    namespace: &str,
+    work: WorkKey,
+    program: &Path,
+    timeout: Duration,
+) -> Result<RecordStore, StoreError> {
     let git = GitCli::new(
-        PathBuf::from("git"),
+        program.to_path_buf(),
         String::new(),
         "FIDDLE_GITHUB_TOKEN",
         timeout,
