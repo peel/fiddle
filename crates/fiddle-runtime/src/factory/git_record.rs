@@ -56,6 +56,10 @@ pub enum RemoteRule {
     Host,
     RelativePath,
     ScpPath,
+    ScpPathWithoutSlash,
+    QueryOrFragment,
+    UrlRewrite,
+    ConfiguredRemote,
 }
 
 impl std::fmt::Display for RemoteRule {
@@ -73,7 +77,19 @@ impl std::fmt::Display for RemoteRule {
             RemoteRule::UserName => "a user name holds only ASCII letters, digits, `.`, `_` and `-`",
             RemoteRule::Host => "a host holds only ASCII letters, digits, `.` and `-`, with an optional numeric port in a URL",
             RemoteRule::RelativePath => "a local repository path is absolute",
-            RemoteRule::ScpPath => "an scp-like path is not empty, does not begin with `/` and holds no `@`",
+            RemoteRule::ScpPath => "an scp-like path is not empty and holds no `@`",
+            RemoteRule::ScpPathWithoutSlash => {
+                "an scp-like path holds a `/`, so the remote cannot also be read as a remote name"
+            }
+            RemoteRule::QueryOrFragment => {
+                "an https or ssh path holds no `?` or `#`, which could carry a credential"
+            }
+            RemoteRule::UrlRewrite => {
+                "the repository configures url.*.insteadOf or url.*.pushInsteadOf, which can rewrite the remote"
+            }
+            RemoteRule::ConfiguredRemote => {
+                "the repository configures a remote of this name, whose settings would replace the remote"
+            }
         })
     }
 }
@@ -195,6 +211,7 @@ impl RecordStore {
             git,
         };
         store.refuse_redirects(cancel).await?;
+        store.refuse_rewrites(cancel).await?;
         Ok(store)
     }
 
@@ -560,6 +577,42 @@ impl RecordStore {
         }
     }
 
+    async fn refuse_rewrites(&self, cancel: &CancellationToken) -> Result<(), StoreError> {
+        let pattern = r"^(url\..*\.(push)?insteadof|remote\..*)$";
+        let output = self
+            .git(
+                "config",
+                &["config", "--name-only", "--get-regexp", pattern],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        match output.status.code() {
+            Some(1) if output.stderr.is_empty() => return Ok(()),
+            Some(0) => {}
+            _ => return Err(self.unavailable("config", &output)),
+        }
+        let refuse = |rule| StoreError::InvalidRemote {
+            remote: redacted_remote(&self.remote),
+            rule,
+        };
+        let names = String::from_utf8_lossy(&output.stdout);
+        for name in names.lines() {
+            if name.starts_with("url.") {
+                return Err(refuse(RemoteRule::UrlRewrite));
+            }
+            let configured = name
+                .strip_prefix("remote.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .map(|(section, _)| section);
+            if configured == Some(self.remote.as_str()) {
+                return Err(refuse(RemoteRule::ConfiguredRemote));
+            }
+        }
+        Ok(())
+    }
+
     async fn object(
         &self,
         operation: &'static str,
@@ -657,7 +710,7 @@ fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
     if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_control) {
         return Err(RemoteRule::Malformed);
     }
-    if remote.contains("::") {
+    if remote_helper(remote) {
         return Err(RemoteRule::RemoteHelper);
     }
     if remote.starts_with('/') {
@@ -672,6 +725,7 @@ fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
             return Err(RemoteRule::MissingPath);
         }
         return match scheme {
+            "https" | "ssh" if path.contains(['?', '#']) => Err(RemoteRule::QueryOrFragment),
             "file" if authority.is_empty() => Ok(()),
             "file" => Err(RemoteRule::FileAuthority),
             "https" if authority.contains('%') => Err(RemoteRule::PercentEncoding),
@@ -699,10 +753,21 @@ fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
         Some((user, host)) => user_name(user).and_then(|()| host_name(host))?,
         None => host_name(address)?,
     }
-    match path.is_empty() || path.starts_with('/') || path.contains('@') {
-        true => Err(RemoteRule::ScpPath),
-        false => Ok(()),
+    if path.is_empty() || path.contains('@') {
+        return Err(RemoteRule::ScpPath);
     }
+    match path.contains('/') {
+        true => Ok(()),
+        false => Err(RemoteRule::ScpPathWithoutSlash),
+    }
+}
+
+fn remote_helper(remote: &str) -> bool {
+    let scheme_character = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let end = remote
+        .find(|c: char| !scheme_character(c))
+        .unwrap_or(remote.len());
+    remote.starts_with(|c: char| c.is_ascii_alphabetic()) && remote[end..].starts_with("::")
 }
 
 fn user_name(user: &str) -> Result<(), RemoteRule> {
@@ -769,7 +834,11 @@ fn redact_userinfo(remote: &str, text: &str) -> String {
 }
 
 fn redacted_remote(remote: &str) -> String {
-    redact_userinfo(remote, remote)
+    let redacted = redact_userinfo(remote, remote);
+    match redacted.find(['?', '#']) {
+        Some(index) => format!("{}{REDACTED}", &redacted[..=index]),
+        None => redacted,
+    }
 }
 
 pub fn merge_disjoint(current: &WorkRecord, ours: &WorkRecord) -> Result<WorkRecord, StoreError> {
@@ -842,6 +911,22 @@ mod tests {
             redacted.matches("[redacted]@example.invalid").count(),
             2,
             "{redacted}"
+        );
+    }
+
+    #[test]
+    fn a_query_or_fragment_never_reaches_the_spelling_of_the_remote() {
+        assert_eq!(
+            redacted_remote("https://host/record.git?access_token=SECRET#more"),
+            "https://host/record.git?[redacted]"
+        );
+        assert_eq!(
+            redacted_remote("https://host/record.git#SECRET"),
+            "https://host/record.git#[redacted]"
+        );
+        assert_eq!(
+            redacted_remote("https://host/record.git"),
+            "https://host/record.git"
         );
     }
 

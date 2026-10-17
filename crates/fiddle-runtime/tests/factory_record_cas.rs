@@ -133,6 +133,22 @@ fn only_an_allowed_remote_form_opens_and_nothing_else_runs_git() {
 }
 
 #[test]
+fn a_config_rewrite_or_alias_of_the_remote_is_refused() {
+    assert_eq!(
+        exercise_config_rewrites(),
+        json!({
+            "insteadof": "invalid_remote:UrlRewrite",
+            "pushinsteadof": "invalid_remote:UrlRewrite",
+            "configured_remote_url": "invalid_remote:ConfiguredRemote",
+            "configured_remote_uploadpack": "invalid_remote:ConfiguredRemote",
+            "other_configured_remote": "opened",
+            "twin_without_rewrites": "opened",
+            "refusal_leaks": false,
+        })
+    );
+}
+
+#[test]
 fn a_leftover_ref_lock_is_never_read_as_a_conflict() {
     assert_eq!(
         exercise_locks(),
@@ -577,7 +593,7 @@ fn exercise_redirects() -> Value {
 const HANG: Duration = Duration::from_secs(20);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(3);
-const REFUSED_REMOTES: [(&str, &str, &str); 20] = [
+const REFUSED_REMOTES: [(&str, &str, &str); 25] = [
     (
         "https_password",
         "https://user:secret@127.0.0.1:1/record.git",
@@ -649,20 +665,45 @@ const REFUSED_REMOTES: [(&str, &str, &str); 20] = [
         "Host",
     ),
     (
-        "scp_absolute_path",
-        "example.invalid:/srv/record.git",
+        "https_query_token",
+        "https://127.0.0.1:1/record.git?access_token=tk9xq7",
+        "QueryOrFragment",
+    ),
+    (
+        "https_fragment_token",
+        "https://127.0.0.1:1/record.git#tk9xq7",
+        "QueryOrFragment",
+    ),
+    (
+        "ssh_query_token",
+        "ssh://example.invalid/record.git?tk9xq7",
+        "QueryOrFragment",
+    ),
+    (
+        "scp_remote_name",
+        "example.invalid:record.git",
+        "ScpPathWithoutSlash",
+    ),
+    ("ipv6_host", "ssh://[::1]/record.git", "Host"),
+    (
+        "scp_password_with_slash",
+        "user:secret@example.invalid:o/record.git",
         "ScpPath",
     ),
     ("url_without_path", "https://127.0.0.1:1", "MissingPath"),
 ];
-const ALLOWED_REMOTES: [(&str, &str); 7] = [
+const ALLOWED_REMOTES: [(&str, &str); 8] = [
     ("absolute_path", "/srv/git/record.git"),
     ("file_url", "file:///srv/git/record.git"),
     ("https", "https://127.0.0.1:1/record.git"),
     ("ssh_user", "ssh://user@example.invalid/record.git"),
     ("ssh_port", "ssh://example.invalid:2222/record.git"),
-    ("scp_user", "git@example.invalid:record.git"),
-    ("scp", "example.invalid:record.git"),
+    ("scp_user", "git@example.invalid:o/record.git"),
+    ("scp", "example.invalid:o/record.git"),
+    (
+        "scp_absolute_path",
+        "git@example.invalid:/srv/git/record.git",
+    ),
 ];
 
 fn leaks(text: &str) -> bool {
@@ -701,6 +742,14 @@ fn exercise_userinfo() -> Value {
     .unwrap();
     make_executable(&echo);
     git(&repository, &["config", "core.sshCommand", path(&echo)]);
+    git(
+        &repository,
+        &[
+            "config",
+            "remote.example.invalid:record.git.url",
+            "https://user:tk9xq7@127.0.0.1:1/record.git",
+        ],
+    );
     let recorded = || {
         std::fs::read_to_string(&calls)
             .map(|text| text.lines().count())
@@ -756,6 +805,57 @@ fn exercise_userinfo() -> Value {
             "git_user_redacted_as_token": git_user_text.contains("[redacted]@example.invalid")
                 && !git_user_text.contains("git@example.invalid"),
         },
+    })
+}
+
+fn exercise_config_rewrites() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let repository = dir.path().join("repository");
+    git(dir.path(), &["init", "-q", "-b", "main", path(&repository)]);
+    let https = "https://127.0.0.1:1/record.git";
+    let ssh = "ssh://example.invalid/o/record.git";
+    let mut text = String::new();
+    let mut attempt = |remote: &str, key: &str, value: &str| {
+        git(&repository, &["config", key, value]);
+        let result = open(&repository, remote, NAMESPACE, work_key("jira:ISP-11"));
+        git(&repository, &["config", "--unset", key]);
+        text.push_str(&rendered(&result));
+        open_outcome(result)
+    };
+    let insteadof = attempt(
+        https,
+        "url.https://user:tk9xq7@127.0.0.1:1/.insteadOf",
+        "https://127.0.0.1:1/",
+    );
+    let pushinsteadof = attempt(
+        https,
+        "url.https://user:tk9xq7@127.0.0.1:1/.pushInsteadOf",
+        "https://127.0.0.1:1/",
+    );
+    let configured_url = attempt(
+        https,
+        &format!("remote.{https}.url"),
+        "https://user:tk9xq7@127.0.0.1:1/record.git",
+    );
+    let configured_uploadpack = attempt(
+        ssh,
+        &format!("remote.{ssh}.uploadpack"),
+        "tk9xq7-upload-pack",
+    );
+    let other = attempt(
+        https,
+        &format!("remote.{ssh}.url"),
+        "https://user:tk9xq7@127.0.0.1:1/record.git",
+    );
+    let twin = open_outcome(open(&repository, https, NAMESPACE, work_key("jira:ISP-11")));
+    json!({
+        "insteadof": insteadof,
+        "pushinsteadof": pushinsteadof,
+        "configured_remote_url": configured_url,
+        "configured_remote_uploadpack": configured_uploadpack,
+        "other_configured_remote": other,
+        "twin_without_rewrites": twin,
+        "refusal_leaks": leaks(&text),
     })
 }
 
