@@ -1,0 +1,192 @@
+use std::collections::BTreeSet;
+
+use fiddle_core::{
+    Digest, FactBinding, GenerationId, NodeKey, ProducerDigest, RequestKey, WorkKey,
+};
+
+use super::artifact::ArtifactRef;
+
+pub const RECORD_SCHEMA: &str = "fiddle.record.v1";
+pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
+
+const OUTPUT_ENTRY: &str = "record.output";
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum RecordError {
+    #[error("the record holds {size} bytes; the limit is {limit} bytes")]
+    TooLarge { size: usize, limit: usize },
+
+    #[error("the record schema `{0}` is not supported; this runtime reads `{RECORD_SCHEMA}`")]
+    UnsupportedSchema(String),
+
+    #[error("the record is not a {RECORD_SCHEMA} document: {0}")]
+    Malformed(String),
+
+    #[error("the record holds the {collection} entry {id} more than once")]
+    DuplicateEntry {
+        collection: &'static str,
+        id: Digest,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationEntry {
+    pub id: GenerationId,
+    pub request: RequestKey,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputBinding {
+    pub key: NodeKey,
+    pub producer: ProducerDigest,
+    pub facts: Vec<FactBinding>,
+    pub artifacts: Vec<ArtifactRef>,
+    pub evidence: Vec<String>,
+}
+
+impl OutputBinding {
+    pub fn id(&self) -> Digest {
+        let key = &self.key;
+        Digest::of_fields(
+            OUTPUT_ENTRY,
+            &[
+                &key.generation.0 .0,
+                key.node.as_str().as_bytes(),
+                &key.definition.0 .0,
+                &key.input.0,
+            ],
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseEntry {
+    pub generation: GenerationId,
+    pub owner: String,
+    pub epoch: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReservationEntry {
+    pub id: Digest,
+    pub generation: GenerationId,
+    pub epoch: u64,
+    pub calls: u64,
+    pub processed_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimState {
+    Prepared,
+    Applying,
+    Committed,
+    ProvenNotSent,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimEntry {
+    pub id: Digest,
+    pub operation: String,
+    pub resource: String,
+    pub payload: Digest,
+    pub approval: Option<Digest>,
+    pub epoch: u64,
+    pub state: ClaimState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkRecord {
+    pub schema: String,
+    pub work: WorkKey,
+    pub generations: Vec<GenerationEntry>,
+    pub outputs: Vec<OutputBinding>,
+    pub leases: Vec<LeaseEntry>,
+    pub reservations: Vec<ReservationEntry>,
+    pub claims: Vec<ClaimEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct Envelope {
+    schema: String,
+}
+
+impl WorkRecord {
+    pub fn decode(bytes: &[u8]) -> Result<WorkRecord, RecordError> {
+        bounded(bytes.len())?;
+        let envelope: Envelope = serde_json::from_slice(bytes)
+            .map_err(|error| RecordError::Malformed(error.to_string()))?;
+        if envelope.schema != RECORD_SCHEMA {
+            return Err(RecordError::UnsupportedSchema(envelope.schema));
+        }
+        let record: WorkRecord = serde_json::from_slice(bytes)
+            .map_err(|error| RecordError::Malformed(error.to_string()))?;
+        record.validate()?;
+        Ok(record)
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, RecordError> {
+        if self.schema != RECORD_SCHEMA {
+            return Err(RecordError::UnsupportedSchema(self.schema.clone()));
+        }
+        self.validate()?;
+        let bytes =
+            serde_json::to_vec(self).map_err(|error| RecordError::Malformed(error.to_string()))?;
+        bounded(bytes.len())?;
+        Ok(bytes)
+    }
+
+    fn validate(&self) -> Result<(), RecordError> {
+        unique(
+            "generation",
+            self.generations.iter().map(|entry| entry.id.0),
+        )?;
+        unique("output", self.outputs.iter().map(OutputBinding::id))?;
+        unique("lease", self.leases.iter().map(|entry| entry.generation.0))?;
+        unique(
+            "reservation",
+            self.reservations.iter().map(|entry| entry.id),
+        )?;
+        unique("claim", self.claims.iter().map(|entry| entry.id))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecordHead {
+    pub revision: String,
+    pub record: WorkRecord,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CompareResult {
+    Stored(RecordHead),
+    Conflict { current: Option<String> },
+}
+
+fn bounded(size: usize) -> Result<(), RecordError> {
+    match size > MAX_RECORD_BYTES {
+        true => Err(RecordError::TooLarge {
+            size,
+            limit: MAX_RECORD_BYTES,
+        }),
+        false => Ok(()),
+    }
+}
+
+fn unique(collection: &'static str, ids: impl Iterator<Item = Digest>) -> Result<(), RecordError> {
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            return Err(RecordError::DuplicateEntry { collection, id });
+        }
+    }
+    Ok(())
+}
