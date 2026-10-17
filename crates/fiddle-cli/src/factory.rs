@@ -17,7 +17,7 @@ use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 use serde::Deserialize;
 
 use crate::cli;
-use crate::config::{self, Config, ConfigError, HumanDuration};
+use crate::config::{self, Config, ConfigError, HumanDuration, Rule};
 use crate::exit::Exit;
 use crate::render;
 
@@ -128,9 +128,9 @@ pub struct Context {
 }
 
 impl TryFrom<FactoryDocument> for Factory {
-    type Error = String;
+    type Error = Rule;
 
-    fn try_from(document: FactoryDocument) -> Result<Factory, String> {
+    fn try_from(document: FactoryDocument) -> Result<Factory, Rule> {
         let FactoryDocument {
             mode: Mode::Observed,
             record_prefix,
@@ -143,18 +143,16 @@ impl TryFrom<FactoryDocument> for Factory {
         } = document;
         ref_prefix(&record_prefix)?;
         if isolation_profile == IsolationProfile::Confined {
-            return Err(
+            return Err(Rule::from(
                 "factory.isolation_profile = \"confined\" is unavailable in this build: \
-                 confinement lands with its own feature, so name \"trusted-host\""
-                    .to_string(),
-            );
+                 confinement lands with its own feature, so name \"trusted-host\"",
+            ));
         }
         if budget.max_cost_micros.is_some() {
-            return Err(
+            return Err(Rule::from(
                 "factory.budget.max_cost_micros needs a price profile, and this build \
-                 offers none: remove the key"
-                    .to_string(),
-            );
+                 offers none: remove the key",
+            ));
         }
         for (key, limit) in [
             ("factory.budget.max_calls", budget.max_calls),
@@ -183,17 +181,17 @@ impl TryFrom<FactoryDocument> for Factory {
             ),
         ] {
             if limit == 0 {
-                return Err(format!(
+                return Err(Rule::from(format!(
                     "{key} is 0, a bound no work can satisfy: name a positive limit"
-                ));
+                )));
             }
         }
         if budget.verification_calls > budget.max_calls {
-            return Err(format!(
+            return Err(Rule::from(format!(
                 "factory.budget.verification_calls is {} and factory.budget.max_calls is {}: the \
                  verification allowance is withheld from the calls, so it cannot exceed them",
                 budget.verification_calls, budget.max_calls
-            ));
+            )));
         }
         Ok(Factory {
             record_prefix,
@@ -212,14 +210,14 @@ impl TryFrom<FactoryDocument> for Factory {
     }
 }
 
-fn ref_prefix(prefix: &str) -> Result<(), String> {
+fn ref_prefix(prefix: &str) -> Result<(), Rule> {
     let legal = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-');
     let segment = |s: &str| !s.is_empty() && s.chars().all(legal);
     match prefix.split('/').all(segment) {
         true => Ok(()),
-        false => Err(format!(
-            "factory.record_prefix {prefix:?} is not a ref namespace: write segments of \
-             lowercase ASCII letters, digits, `_` and `-`, separated by `/`"
+        false => Err(Rule::from(
+            "factory.record_prefix is not a ref namespace: write segments of lowercase ASCII \
+             letters, digits, `_` and `-`, separated by `/`",
         )),
     }
 }

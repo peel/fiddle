@@ -511,7 +511,7 @@ fn strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits() {
         (
             "unknown",
             base.replace("[factory]\n", "[factory]\nrecords = 1\n"),
-            "unknown field `records`",
+            "unknown field in `factory`",
         ),
         (
             "zero",
@@ -537,12 +537,12 @@ fn strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits() {
                 ),
                 "",
             ),
-            "missing field `context`",
+            "missing field `factory.context`",
         ),
         (
             "mode",
             base.replace("mode = \"observed\"", "mode = \"legacy\""),
-            "unknown variant `legacy`",
+            "unknown variant at `factory.mode`",
         ),
         (
             "confined",
@@ -571,17 +571,37 @@ fn strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits() {
             "factory.resources.commands is 0",
         ),
     ];
+    let mut misses = Vec::new();
     for (name, text, named) in cases {
         assert_ne!(text, base, "{name}: the variant must change the document");
         let path = world.s.write_config_variant(&format!("{name}.toml"), &text);
         let refused = world.s.config_check_raw(&path);
         let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert_eq!(refused.status.code(), Some(2), "{name}: stderr = {stderr}");
-        assert!(
-            stderr.contains(named),
-            "{name}: the refusal must name `{named}`, got {stderr}"
-        );
+        if refused.status.code() != Some(2) {
+            misses.push(format!(
+                "{name}: exit {:?}, stderr = {stderr}",
+                refused.status.code()
+            ));
+        }
+        if !stderr.contains(named) {
+            misses.push(format!(
+                "{name}: the refusal must name `{named}`, got {stderr}"
+            ));
+        }
+        for collapsed in ["does not fit the schema", "<key>", "\u{1f}"] {
+            if stderr.contains(collapsed) {
+                misses.push(format!(
+                    "{name}: the refusal must be fiddle's own rule, not `{collapsed}`, got {stderr}"
+                ));
+            }
+        }
+        if stderr.contains("fiddle/../meta") {
+            misses.push(format!(
+                "{name}: the refusal must not echo a value of the document, got {stderr}"
+            ));
+        }
     }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 #[test]
