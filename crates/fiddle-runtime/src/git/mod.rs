@@ -1,3 +1,26 @@
 pub mod publish;
 
+use std::path::Path;
+use std::process::Command;
+
 pub use publish::{GitCli, GitError, PublishedBranch};
+
+const SCRUBBED_ENVIRONMENT: [&str; 4] = [
+    "GIT_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+];
+
+pub(crate) fn repository_command(repository: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("--no-replace-objects").current_dir(repository);
+    for variable in SCRUBBED_ENVIRONMENT {
+        command.env_remove(variable);
+    }
+    command.env("GIT_NO_LAZY_FETCH", "1");
+    if let Some(parent) = repository.parent() {
+        command.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    command
+}

@@ -283,7 +283,7 @@ impl GitCli {
     }
 }
 
-fn validate_branch(branch: &str) -> Result<(), GitError> {
+pub(crate) fn validate_branch(branch: &str) -> Result<(), GitError> {
     let refuse = |reason: &str| {
         Err(GitError::InvalidBranch {
             branch: branch.to_string(),
@@ -315,7 +315,7 @@ pub(crate) fn is_object_name(text: &str) -> bool {
     text.len() == 40 && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn rejected_reason(stdout: &str) -> Option<String> {
+pub(crate) fn rejected_reason(stdout: &str) -> Option<String> {
     stdout
         .lines()
         .find(|line| line.starts_with('!'))

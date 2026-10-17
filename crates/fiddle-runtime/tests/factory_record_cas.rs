@@ -1,0 +1,1015 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use fiddle_runtime::core::{
+    DefinitionContract, DefinitionDigest, Digest, GenerationId, InvocationRef, NodeId, NodeKey,
+    ProducerDigest, ProducerProfile, RequestKey, WorkKey,
+};
+use fiddle_runtime::factory::artifact::{artifact_digest, ArtifactKind, ArtifactRef, ObjectId};
+use fiddle_runtime::factory::git_record::{merge_disjoint, RecordStore, StoreError};
+use fiddle_runtime::factory::record::{
+    ClaimEntry, ClaimState, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, WorkRecord,
+    RECORD_SCHEMA,
+};
+use serde_json::{json, Value};
+
+const WORKER: &str = "FIDDLE_RECORD_CAS_WORKER";
+const NAMESPACE: &str = "fiddle/meta";
+const FIRST_STORED: i32 = 0;
+const FIRST_CONFLICT: i32 = 3;
+const BARRIER_LIMIT: Duration = Duration::from_secs(60);
+
+#[test]
+fn conditionally_publish_one_git_metadata_ref() {
+    let measured =
+        exercise(json!({"workers":2,"same_expected_head":true,"also_test_absent_ref":true}));
+    assert_eq!(
+        measured["rounds"],
+        json!(["absent", "existing", "sequenced"]),
+        "{measured}"
+    );
+    assert_eq!(measured["same_expected_head"], json!(true), "{measured}");
+    assert_eq!(measured["stored_count"], json!(1), "{measured}");
+    assert_eq!(measured["conflict_count"], json!(1), "{measured}");
+    assert_eq!(
+        measured["unrelated_entries_preserved_on_retry"],
+        json!(true),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["artifact_parents_reachable"],
+        json!(true),
+        "{measured}"
+    );
+}
+
+#[test]
+fn a_redirected_repository_is_refused_and_its_corrected_twin_is_retained() {
+    let measured = exercise_redirects();
+    assert_eq!(
+        measured,
+        json!({
+            "resolves_through_redirect": {"alternates": true, "commondir": true, "gitfile": true},
+            "redirected": {
+                "alternates": "redirected:object alternates",
+                "commondir": "redirected:common directory",
+                "gitfile": "redirected:git directory",
+            },
+            "nothing_published": {"alternates": true, "commondir": true, "gitfile": true},
+            "corrected_twin": {"alternates": "stored", "commondir": "stored", "gitfile": "stored"},
+            "retained_after_prune": {"alternates": true, "commondir": true, "gitfile": true},
+        })
+    );
+}
+
+#[test]
+fn each_refusal_names_its_reason_and_its_corrected_twin_is_stored() {
+    let measured = exercise_refusals();
+    assert_eq!(
+        measured,
+        json!({
+            "foreign_work_store": ["foreign_record", "stored"],
+            "foreign_record_read": ["foreign_record", "read"],
+            "predecessor_not_a_record": ["predecessor", "stored"],
+            "stale_expectation": ["conflict", "stored"],
+            "conflict_names_current": true,
+            "identical_retry": ["stored", "conflict"],
+            "identical_retry_names_its_own_revision": true,
+            "remote_hook_rejection": ["rejected", "stored"],
+            "invalid_artifact": ["artifact", "stored"],
+            "entry_conflict": ["entry_conflict", "merged"],
+            "identical_entry_merged_once": true,
+            "invalid_remote": ["invalid_remote", "opened"],
+            "invalid_namespace": ["invalid_namespace", "opened"],
+            "remote_unchanged_by_refusals": true,
+        })
+    );
+}
+
+#[test]
+#[ignore = "runs only as a worker process that conditionally_publish_one_git_metadata_ref spawns"]
+fn record_worker() {
+    let order: Value = serde_json::from_str(
+        &std::env::var(WORKER).expect("this test runs only as a spawned worker process"),
+    )
+    .unwrap();
+    std::process::exit(work_as_worker(&order));
+}
+
+fn exercise(input: Value) -> Value {
+    assert_eq!(input["workers"], json!(2), "this driver races two workers");
+    assert_eq!(input["same_expected_head"], json!(true));
+    assert_eq!(input["also_test_absent_ref"], json!(true));
+
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let clones: Vec<PathBuf> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let clone = dir.path().join(name);
+            git(dir.path(), &["clone", "-q", path(&remote), path(&clone)]);
+            clone
+        })
+        .collect();
+    let work = work_key("jira:ISP-42");
+
+    let mut rounds = Vec::new();
+    let mut stored = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut same_head = true;
+    let mut preserved = true;
+    let mut created = Vec::new();
+    for label in ["absent", "existing", "sequenced"] {
+        let measured = race(dir.path(), &remote, &clones, label);
+        rounds.push(label);
+        stored.push(measured.stored);
+        conflicts.push(measured.conflicts);
+        same_head &= measured.same_head;
+        preserved &= measured.preserved;
+        created.extend(measured.created);
+    }
+
+    for clone in &clones {
+        std::fs::remove_dir_all(clone).unwrap();
+    }
+    let reachable = retained_in_remote(&remote, &work, &created, 7);
+
+    json!({
+        "rounds": rounds,
+        "same_expected_head": same_head,
+        "stored_count": agreed(&stored),
+        "conflict_count": agreed(&conflicts),
+        "per_round_stored": stored,
+        "per_round_conflicts": conflicts,
+        "unrelated_entries_preserved_on_retry": preserved,
+        "artifact_parents_reachable": reachable,
+    })
+}
+
+struct Round {
+    stored: usize,
+    conflicts: usize,
+    same_head: bool,
+    preserved: bool,
+    created: Vec<Created>,
+}
+
+#[derive(Clone, Debug)]
+struct Created {
+    candidate: String,
+    json: String,
+    claim: String,
+}
+
+fn race(dir: &Path, remote: &Path, clones: &[PathBuf], label: &str) -> Round {
+    let barrier = dir.join(format!("barrier-{label}"));
+    std::fs::create_dir_all(&barrier).unwrap();
+    let names: Vec<String> = ["a", "b"].iter().map(|n| format!("{label}-{n}")).collect();
+    let mut children: Vec<Child> = names
+        .iter()
+        .zip(clones)
+        .map(|(name, clone)| spawn_worker(name, clone, remote, &barrier))
+        .collect();
+
+    let deadline = Instant::now() + BARRIER_LIMIT;
+    while !names
+        .iter()
+        .all(|name| barrier.join(format!("ready-{name}")).exists())
+    {
+        if let Some(index) = children
+            .iter_mut()
+            .position(|child| child.try_wait().unwrap().is_some())
+        {
+            let output = children.remove(index).wait_with_output().unwrap();
+            panic!(
+                "worker {} left before the barrier with {}: {}",
+                names[index],
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the workers never reached the barrier"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let outputs: Vec<std::process::Output> = match label {
+        "sequenced" => children
+            .into_iter()
+            .zip(&names)
+            .map(|(child, name)| {
+                std::fs::write(barrier.join(format!("go-{name}")), b"go").unwrap();
+                child.wait_with_output().unwrap()
+            })
+            .collect(),
+        _ => {
+            for name in &names {
+                std::fs::write(barrier.join(format!("go-{name}")), b"go").unwrap();
+            }
+            children
+                .into_iter()
+                .map(|child| child.wait_with_output().unwrap())
+                .collect()
+        }
+    };
+
+    let statuses: Vec<Option<i32>> = outputs.iter().map(|output| output.status.code()).collect();
+    let reports: Vec<Value> = names
+        .iter()
+        .zip(&outputs)
+        .map(|(name, output)| {
+            let text = std::fs::read_to_string(barrier.join(format!("result-{name}.json")))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "worker {name} wrote no result; statuses {statuses:?}: {}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                });
+            serde_json::from_str(&text).unwrap()
+        })
+        .collect();
+
+    let stored = statuses
+        .iter()
+        .filter(|code| **code == Some(FIRST_STORED))
+        .count();
+    let conflicts = statuses
+        .iter()
+        .filter(|code| **code == Some(FIRST_CONFLICT))
+        .count();
+    let same_head = reports[0]["read"] == reports[1]["read"];
+
+    let verify = dir.join(format!("verify-{label}"));
+    git(dir, &["init", "-q", "-b", "main", path(&verify)]);
+    let record_ref = format!(
+        "refs/heads/{NAMESPACE}/{}",
+        work_key("jira:ISP-42").as_str()
+    );
+    git(
+        &verify,
+        &["fetch", "-q", "--no-tags", path(remote), &record_ref],
+    );
+    let head = git(&verify, &["rev-parse", "FETCH_HEAD"]);
+    let final_record = record_at(&verify, &head);
+
+    let winner = reports
+        .iter()
+        .zip(&statuses)
+        .find(|(_, code)| **code == Some(FIRST_STORED))
+        .map(|(report, _)| report.clone());
+    let loser = reports
+        .iter()
+        .zip(&statuses)
+        .find(|(_, code)| **code == Some(FIRST_CONFLICT))
+        .map(|(report, _)| report.clone());
+    let preserved = match (winner, loser) {
+        (Some(winner), Some(loser)) => {
+            let winner_revision = winner["revision"].as_str().unwrap().to_string();
+            let winner_record = record_at(&verify, &winner_revision);
+            let first_parent = git(&verify, &["rev-parse", &format!("{head}^1")]);
+            let claims: BTreeSet<String> = final_record
+                .claims
+                .iter()
+                .map(|claim| claim.id.to_string())
+                .collect();
+            loser["retry"] == json!("stored")
+                && loser["conflict_current"] == json!(winner_revision)
+                && loser["revision"] == json!(head)
+                && first_parent == winner_revision
+                && claims.contains(winner["claim"].as_str().unwrap())
+                && claims.contains(loser["claim"].as_str().unwrap())
+                && winner_record
+                    .outputs
+                    .iter()
+                    .all(|output| final_record.outputs.contains(output))
+                && winner_record
+                    .claims
+                    .iter()
+                    .all(|claim| final_record.claims.contains(claim))
+        }
+        _ => false,
+    };
+    std::fs::remove_dir_all(&verify).unwrap();
+
+    let created = reports
+        .iter()
+        .map(|report| Created {
+            candidate: report["candidate"].as_str().unwrap().to_string(),
+            json: report["json"].as_str().unwrap().to_string(),
+            claim: report["claim"].as_str().unwrap().to_string(),
+        })
+        .collect();
+    Round {
+        stored,
+        conflicts,
+        same_head,
+        preserved,
+        created,
+    }
+}
+
+fn spawn_worker(name: &str, clone: &Path, remote: &Path, barrier: &Path) -> Child {
+    let order = json!({
+        "name": name,
+        "clone": clone,
+        "remote": remote,
+        "barrier": barrier,
+    });
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "record_worker",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--quiet",
+            "--test-threads=1",
+        ])
+        .env(WORKER, order.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn work_as_worker(order: &Value) -> i32 {
+    let name = order["name"].as_str().unwrap();
+    let clone = PathBuf::from(order["clone"].as_str().unwrap());
+    let remote = order["remote"].as_str().unwrap();
+    let barrier = PathBuf::from(order["barrier"].as_str().unwrap());
+    let work = work_key("jira:ISP-42");
+    let store = RecordStore::open(&clone, remote, NAMESPACE, work.clone()).unwrap();
+
+    let head = store.read().unwrap();
+    let read = head.as_ref().map(|head| head.revision.clone());
+    let base = head
+        .map(|head| head.record)
+        .unwrap_or_else(|| empty_record(&work));
+    let (entry, created) = entry_for(&clone, &work, name);
+    let ours = merge_disjoint(&base, &entry).unwrap();
+
+    std::fs::write(barrier.join(format!("ready-{name}")), name).unwrap();
+    let deadline = Instant::now() + BARRIER_LIMIT;
+    while !barrier.join(format!("go-{name}")).exists() {
+        if Instant::now() > deadline {
+            return 2;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let first = store.compare_store(read.as_deref(), &ours).unwrap();
+    let (code, revision, retry, conflict_current) = match first {
+        CompareResult::Stored(head) => (FIRST_STORED, head.revision, Value::Null, Value::Null),
+        CompareResult::Conflict { current } => {
+            let current_head = store.read().unwrap().expect("a conflict leaves a head");
+            assert_eq!(Some(&current_head.revision), current.as_ref());
+            let merged = merge_disjoint(&current_head.record, &entry).unwrap();
+            match store
+                .compare_store(Some(&current_head.revision), &merged)
+                .unwrap()
+            {
+                CompareResult::Stored(head) => (
+                    FIRST_CONFLICT,
+                    head.revision,
+                    json!("stored"),
+                    json!(current),
+                ),
+                CompareResult::Conflict { current } => (
+                    FIRST_CONFLICT,
+                    String::new(),
+                    json!(format!("conflict:{current:?}")),
+                    json!(current),
+                ),
+            }
+        }
+    };
+    let report = json!({
+        "read": read,
+        "revision": revision,
+        "retry": retry,
+        "conflict_current": conflict_current,
+        "candidate": created.candidate,
+        "json": created.json,
+        "claim": created.claim,
+    });
+    std::fs::write(
+        barrier.join(format!("result-{name}.json")),
+        report.to_string(),
+    )
+    .unwrap();
+    code
+}
+
+fn exercise_redirects() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+
+    let mut resolves = BTreeMap::new();
+    let mut redirected = BTreeMap::new();
+    let mut nothing = BTreeMap::new();
+    let mut twins = BTreeMap::new();
+    let mut created = Vec::new();
+    for kind in ["alternates", "commondir", "gitfile"] {
+        let work = work_key(&format!("jira:ISP-{kind}"));
+        let other = dir.path().join(format!("other-{kind}"));
+        git(dir.path(), &["init", "-q", "-b", "main", path(&other)]);
+        let (entry, made) = entry_for(&other, &work, kind);
+        git(&other, &["update-ref", "refs/heads/main", &made.candidate]);
+
+        let named = dir.path().join(format!("named-{kind}"));
+        git(dir.path(), &["clone", "-q", path(&remote), path(&named)]);
+        let other_git = other.join(".git").canonicalize().unwrap();
+        match kind {
+            "alternates" => std::fs::write(
+                named.join(".git/objects/info/alternates"),
+                format!("{}\n", other_git.join("objects").display()),
+            )
+            .unwrap(),
+            "commondir" => std::fs::write(
+                named.join(".git/commondir"),
+                format!("{}\n", other_git.display()),
+            )
+            .unwrap(),
+            "gitfile" => {
+                std::fs::remove_dir_all(named.join(".git")).unwrap();
+                std::fs::write(
+                    named.join(".git"),
+                    format!("gitdir: {}\n", other_git.display()),
+                )
+                .unwrap();
+            }
+            other => panic!("no redirect is named {other}"),
+        }
+        let found = plain_git(&named, &["cat-file", "-e", &made.candidate]).success()
+            && plain_git(&named, &["cat-file", "-e", &made.json]).success();
+        resolves.insert(kind, json!(found));
+
+        let record = merge_disjoint(&empty_record(&work), &entry).unwrap();
+        let refused = match RecordStore::open(&named, path(&remote), NAMESPACE, work.clone()) {
+            Ok(store) => outcome(store.compare_store(None, &record)),
+            Err(error) => error_name(&error),
+        };
+        redirected.insert(kind, json!(refused));
+        nothing.insert(kind, json!(remote_head(&remote, &work).is_none()));
+
+        let twin = dir.path().join(format!("twin-{kind}"));
+        git(dir.path(), &["clone", "-q", path(&remote), path(&twin)]);
+        git(&twin, &["fetch", "-q", "--no-tags", path(&other), "main"]);
+        let content = git_bytes(&other, &["cat-file", "blob", &made.json], None);
+        let rewritten = git_with_input(&twin, &["hash-object", "-w", "--stdin"], &content);
+        assert_eq!(rewritten, made.json);
+        let store = RecordStore::open(&twin, path(&remote), NAMESPACE, work.clone()).unwrap();
+        twins.insert(kind, json!(outcome(store.compare_store(None, &record))));
+
+        std::fs::remove_dir_all(&other).unwrap();
+        std::fs::remove_dir_all(&named).unwrap();
+        std::fs::remove_dir_all(&twin).unwrap();
+        created.push((kind, work, made));
+    }
+
+    let mut retained = BTreeMap::new();
+    for (kind, work, made) in &created {
+        retained.insert(
+            *kind,
+            json!(retained_in_remote(
+                &remote,
+                work,
+                std::slice::from_ref(made),
+                2
+            )),
+        );
+    }
+
+    json!({
+        "resolves_through_redirect": resolves,
+        "redirected": redirected,
+        "nothing_published": nothing,
+        "corrected_twin": twins,
+        "retained_after_prune": retained,
+    })
+}
+
+fn exercise_refusals() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let clone = dir.path().join("clone");
+    git(dir.path(), &["clone", "-q", path(&remote), path(&clone)]);
+    let mut measured = serde_json::Map::new();
+
+    let work = work_key("jira:ISP-1");
+    let foreign = work_key("jira:ISP-2");
+    let store = RecordStore::open(&clone, path(&remote), NAMESPACE, work.clone()).unwrap();
+    let (entry, made) = entry_for(&clone, &work, "first");
+    let (foreign_entry, _) = entry_for(&clone, &foreign, "foreign");
+    let foreign_record = merge_disjoint(&empty_record(&foreign), &foreign_entry).unwrap();
+    let record = merge_disjoint(&empty_record(&work), &entry).unwrap();
+    let guarded_work = work_key("jira:ISP-5");
+    let guarded =
+        RecordStore::open(&clone, path(&remote), NAMESPACE, guarded_work.clone()).unwrap();
+    let (guarded_entry, _) = entry_for(&clone, &guarded_work, "guarded");
+    let guarded_record = merge_disjoint(&empty_record(&guarded_work), &guarded_entry).unwrap();
+    measured.insert(
+        "foreign_work_store".into(),
+        json!([
+            outcome(guarded.compare_store(None, &foreign_record)),
+            outcome(guarded.compare_store(None, &guarded_record)),
+        ]),
+    );
+    let first = match store.compare_store(None, &record).unwrap() {
+        CompareResult::Stored(head) => head.revision,
+        other => panic!("the first record was not stored: {other:?}"),
+    };
+
+    let foreign_store =
+        RecordStore::open(&clone, path(&remote), NAMESPACE, foreign.clone()).unwrap();
+    let stored_foreign = match foreign_store.compare_store(None, &foreign_record).unwrap() {
+        CompareResult::Stored(head) => head.revision,
+        other => panic!("the foreign work stored nothing: {other:?}"),
+    };
+    let hijacked = work_key("jira:ISP-3");
+    git(
+        &clone,
+        &[
+            "push",
+            "-q",
+            path(&remote),
+            &format!(
+                "{stored_foreign}:refs/heads/{NAMESPACE}/{}",
+                hijacked.as_str()
+            ),
+        ],
+    );
+    let hijacked_store =
+        RecordStore::open(&clone, path(&remote), NAMESPACE, hijacked.clone()).unwrap();
+    measured.insert(
+        "foreign_record_read".into(),
+        json!([
+            read_outcome(hijacked_store.read()),
+            read_outcome(foreign_store.read()),
+        ]),
+    );
+
+    let (second, _) = entry_for(&clone, &work, "second");
+    let next = merge_disjoint(&record, &second).unwrap();
+    let not_a_record = outcome(store.compare_store(Some(&made.candidate), &next));
+    let unchanged_after_predecessor = remote_head(&remote, &work) == Some(first.clone());
+    measured.insert(
+        "predecessor_not_a_record".into(),
+        json!([
+            not_a_record,
+            outcome(store.compare_store(Some(&first), &next))
+        ]),
+    );
+    let after_second = remote_head(&remote, &work).unwrap();
+
+    let (third, _) = entry_for(&clone, &work, "third");
+    let current = store.read().unwrap().unwrap();
+    let stale = store.compare_store(
+        Some(&first),
+        &merge_disjoint(&current.record, &third).unwrap(),
+    );
+    let names_current = matches!(
+        &stale,
+        Ok(CompareResult::Conflict { current: Some(current) }) if *current == after_second
+    );
+    measured.insert(
+        "stale_expectation".into(),
+        json!([
+            outcome(stale),
+            outcome(store.compare_store(
+                Some(&after_second),
+                &merge_disjoint(&current.record, &third).unwrap()
+            )),
+        ]),
+    );
+    measured.insert("conflict_names_current".into(), json!(names_current));
+
+    let (sixth, _) = entry_for(&clone, &work, "sixth");
+    let current = store.read().unwrap().unwrap();
+    let with_sixth = merge_disjoint(&current.record, &sixth).unwrap();
+    let first_try = store.compare_store(Some(&current.revision), &with_sixth);
+    let second_try = store.compare_store(Some(&current.revision), &with_sixth);
+    let names_own = match (&first_try, &second_try) {
+        (Ok(CompareResult::Stored(head)), Ok(CompareResult::Conflict { current })) => {
+            current.as_ref() == Some(&head.revision)
+        }
+        _ => false,
+    };
+    measured.insert(
+        "identical_retry".into(),
+        json!([outcome(first_try), outcome(second_try)]),
+    );
+    measured.insert(
+        "identical_retry_names_its_own_revision".into(),
+        json!(names_own),
+    );
+
+    let hook = remote.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\necho refused by policy >&2\nexit 1\n").unwrap();
+    make_executable(&hook);
+    let (fourth, _) = entry_for(&clone, &work, "fourth");
+    let current = store.read().unwrap().unwrap();
+    let with_fourth = merge_disjoint(&current.record, &fourth).unwrap();
+    let rejected = outcome(store.compare_store(Some(&current.revision), &with_fourth));
+    let unchanged_by_hook = remote_head(&remote, &work) == Some(current.revision.clone());
+    std::fs::remove_file(&hook).unwrap();
+    measured.insert(
+        "remote_hook_rejection".into(),
+        json!([
+            rejected,
+            outcome(store.compare_store(Some(&current.revision), &with_fourth)),
+        ]),
+    );
+
+    let (fifth, _) = entry_for(&clone, &work, "fifth");
+    let current = store.read().unwrap().unwrap();
+    let mut broken = fifth.clone();
+    broken.outputs[0].artifacts[1].digest = artifact_digest(ArtifactKind::Json, b"{}");
+    let broken_outcome = outcome(store.compare_store(
+        Some(&current.revision),
+        &merge_disjoint(&current.record, &broken).unwrap(),
+    ));
+    let unchanged_by_artifact = remote_head(&remote, &work) == Some(current.revision.clone());
+    measured.insert(
+        "invalid_artifact".into(),
+        json!([
+            broken_outcome,
+            outcome(store.compare_store(
+                Some(&current.revision),
+                &merge_disjoint(&current.record, &fifth).unwrap()
+            )),
+        ]),
+    );
+
+    let current = store.read().unwrap().unwrap();
+    let mut moved = current.record.clone();
+    moved.leases[0].epoch += 1;
+    let (disjoint, _) = entry_for(&clone, &work, "disjoint");
+    measured.insert(
+        "entry_conflict".into(),
+        json!([
+            merge_outcome(merge_disjoint(&current.record, &moved)),
+            merge_outcome(merge_disjoint(&current.record, &disjoint)),
+        ]),
+    );
+    let twice = merge_disjoint(&current.record, &current.record).unwrap();
+    measured.insert(
+        "identical_entry_merged_once".into(),
+        json!(twice == current.record),
+    );
+
+    measured.insert(
+        "invalid_remote".into(),
+        json!([
+            open_outcome(RecordStore::open(
+                &clone,
+                "--upload-pack=touch",
+                NAMESPACE,
+                work.clone()
+            )),
+            open_outcome(RecordStore::open(
+                &clone,
+                path(&remote),
+                NAMESPACE,
+                work.clone()
+            )),
+        ]),
+    );
+    measured.insert(
+        "invalid_namespace".into(),
+        json!([
+            open_outcome(RecordStore::open(
+                &clone,
+                path(&remote),
+                "fiddle/../meta",
+                work.clone()
+            )),
+            open_outcome(RecordStore::open(
+                &clone,
+                path(&remote),
+                "fiddle/meta",
+                work.clone()
+            )),
+        ]),
+    );
+    measured.insert(
+        "remote_unchanged_by_refusals".into(),
+        json!(unchanged_after_predecessor && unchanged_by_hook && unchanged_by_artifact),
+    );
+    Value::Object(measured)
+}
+
+fn retained_in_remote(remote: &Path, work: &WorkKey, created: &[Created], chain: usize) -> bool {
+    git(remote, &["gc", "-q", "--prune=now"]);
+    let Some(head) = remote_head(remote, work) else {
+        return false;
+    };
+    let revisions: Vec<String> = git(remote, &["rev-list", "--first-parent", &head])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let records_decode = revisions
+        .iter()
+        .all(|revision| record_at(remote, revision).work == *work);
+    let rooted = revisions.last().is_some_and(|root| {
+        git(remote, &["rev-list", "--parents", "--no-walk", root])
+            .split_whitespace()
+            .count()
+            == 1
+    });
+    let parents: BTreeSet<String> = git(remote, &["rev-list", "--parents", "--no-walk", &head])
+        .split_whitespace()
+        .skip(2)
+        .map(str::to_string)
+        .collect();
+    let tree: BTreeSet<String> = git(remote, &["ls-tree", &format!("{head}:artifacts")])
+        .lines()
+        .filter_map(|line| line.split('\t').nth(1))
+        .map(str::to_string)
+        .collect();
+    let claims: BTreeSet<String> = record_at(remote, &head)
+        .claims
+        .iter()
+        .map(|claim| claim.id.to_string())
+        .collect();
+    revisions.len() == chain
+        && records_decode
+        && rooted
+        && created.iter().all(|made| {
+            parents.contains(&made.candidate)
+                && tree.contains(&made.json)
+                && claims.contains(&made.claim)
+                && git(remote, &["cat-file", "-t", &made.candidate]) == "commit"
+                && git(remote, &["cat-file", "-t", &made.json]) == "blob"
+        })
+}
+
+fn agreed(counts: &[usize]) -> Value {
+    match counts.windows(2).all(|pair| pair[0] == pair[1]) {
+        true => json!(counts[0]),
+        false => json!(counts),
+    }
+}
+
+fn outcome(result: Result<CompareResult, StoreError>) -> String {
+    match result {
+        Ok(CompareResult::Stored(_)) => "stored".to_string(),
+        Ok(CompareResult::Conflict { .. }) => "conflict".to_string(),
+        Err(error) => error_name(&error),
+    }
+}
+
+fn read_outcome(result: Result<Option<impl Sized>, StoreError>) -> String {
+    match result {
+        Ok(Some(_)) => "read".to_string(),
+        Ok(None) => "absent".to_string(),
+        Err(error) => error_name(&error),
+    }
+}
+
+fn merge_outcome(result: Result<WorkRecord, StoreError>) -> String {
+    match result {
+        Ok(_) => "merged".to_string(),
+        Err(error) => error_name(&error),
+    }
+}
+
+fn open_outcome(result: Result<RecordStore, StoreError>) -> String {
+    match result {
+        Ok(_) => "opened".to_string(),
+        Err(error) => error_name(&error),
+    }
+}
+
+fn error_name(error: &StoreError) -> String {
+    match error {
+        StoreError::RepositoryUnavailable { .. } => "repository_unavailable".to_string(),
+        StoreError::Redirected { through, .. } => format!("redirected:{through}"),
+        StoreError::InvalidNamespace { .. } => "invalid_namespace".to_string(),
+        StoreError::InvalidRemote(_) => "invalid_remote".to_string(),
+        StoreError::ForeignRecord { .. } => "foreign_record".to_string(),
+        StoreError::Predecessor { .. } => "predecessor".to_string(),
+        StoreError::Record(_) => "record".to_string(),
+        StoreError::Artifact(_) => "artifact".to_string(),
+        StoreError::EntryConflict { .. } => "entry_conflict".to_string(),
+        StoreError::Rejected { .. } => "rejected".to_string(),
+        StoreError::Unavailable { .. } => format!("unavailable:{error}"),
+    }
+}
+
+fn work_key(invocation: &str) -> WorkKey {
+    let invocation = invocation.parse::<InvocationRef>().unwrap();
+    WorkKey::derive("fiddle", &invocation).unwrap()
+}
+
+fn empty_record(work: &WorkKey) -> WorkRecord {
+    WorkRecord {
+        schema: RECORD_SCHEMA.to_string(),
+        work: work.clone(),
+        generations: vec![],
+        outputs: vec![],
+        leases: vec![],
+        reservations: vec![],
+        claims: vec![],
+    }
+}
+
+fn entry_for(repository: &Path, work: &WorkKey, name: &str) -> (WorkRecord, Created) {
+    let empty_tree = git_with_input(repository, &["mktree"], b"");
+    let candidate = git(
+        repository,
+        &[
+            "commit-tree",
+            &empty_tree,
+            "-m",
+            &format!("candidate {name}"),
+        ],
+    );
+    let raw = git_bytes(repository, &["cat-file", "commit", &candidate], None);
+    let content = json!({"worker": name}).to_string();
+    let json_object = git_with_input(
+        repository,
+        &["hash-object", "-w", "--stdin"],
+        content.as_bytes(),
+    );
+
+    let request = RequestKey::derive(work, &format!("brief {name}"), &[], &[]).unwrap();
+    let generation = GenerationId::of(&request);
+    let definition = DefinitionDigest::derive(&DefinitionContract {
+        step_kind: "draft".into(),
+        input_schema: "brief.v1".into(),
+        output_schema: "draft.v1".into(),
+        required_facts: vec![],
+        minimum_authority: "Automatic".into(),
+        acceptance: "the draft answers every point".into(),
+    })
+    .unwrap();
+    let producer = ProducerDigest::derive(&ProducerProfile {
+        model: "model".into(),
+        reasoning: "medium".into(),
+        prompt: "draft".into(),
+        tools: vec![],
+        guides: vec![],
+        context_policy: "bounded".into(),
+        feedback: "none".into(),
+    })
+    .unwrap();
+    let claim = Digest::of_fields("test.claim", &[name.as_bytes()]);
+    let record = WorkRecord {
+        schema: RECORD_SCHEMA.to_string(),
+        work: work.clone(),
+        generations: vec![GenerationEntry {
+            id: generation,
+            request,
+        }],
+        outputs: vec![OutputBinding {
+            key: NodeKey {
+                generation,
+                node: NodeId::parse("draft").unwrap(),
+                definition,
+                input: Digest::of_fields("test.input", &[name.as_bytes()]),
+            },
+            producer,
+            facts: vec![],
+            artifacts: vec![
+                ArtifactRef {
+                    object: ObjectId::parse(&candidate).unwrap(),
+                    digest: artifact_digest(ArtifactKind::Candidate, &raw),
+                    kind: ArtifactKind::Candidate,
+                },
+                ArtifactRef {
+                    object: ObjectId::parse(&json_object).unwrap(),
+                    digest: artifact_digest(ArtifactKind::Json, content.as_bytes()),
+                    kind: ArtifactKind::Json,
+                },
+            ],
+            evidence: vec![],
+        }],
+        leases: vec![LeaseEntry {
+            generation,
+            owner: name.to_string(),
+            epoch: 1,
+            expires_at_ms: 60_000,
+        }],
+        reservations: vec![],
+        claims: vec![ClaimEntry {
+            id: claim,
+            operation: "tracker.issue_commented".into(),
+            resource: format!("issue-{name}"),
+            payload: Digest::of_fields("test.payload", &[name.as_bytes()]),
+            approval: None,
+            epoch: 1,
+            state: ClaimState::Prepared,
+        }],
+    };
+    (
+        record,
+        Created {
+            candidate,
+            json: json_object,
+            claim: claim.to_string(),
+        },
+    )
+}
+
+fn record_at(repository: &Path, revision: &str) -> WorkRecord {
+    let bytes = git_bytes(
+        repository,
+        &["cat-file", "blob", &format!("{revision}:record.json")],
+        None,
+    );
+    WorkRecord::decode(&bytes).unwrap()
+}
+
+fn remote_head(remote: &Path, work: &WorkKey) -> Option<String> {
+    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work.as_str());
+    let output = test_git(remote)
+        .args(["rev-parse", "--verify", "--quiet", &record_ref])
+        .output()
+        .unwrap();
+    match output.status.success() {
+        true => Some(String::from_utf8(output.stdout).unwrap().trim().to_string()),
+        false => None,
+    }
+}
+
+fn make_executable(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn test_git(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "fiddle test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fiddle test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+    command
+}
+
+fn plain_git(dir: &Path, args: &[&str]) -> std::process::ExitStatus {
+    test_git(dir)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(git_bytes(dir, args, None))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    String::from_utf8(git_bytes(dir, args, Some(input)))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn git_bytes(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
+    let mut child = test_git(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.unwrap_or_default()).unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}

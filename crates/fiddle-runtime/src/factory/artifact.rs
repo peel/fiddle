@@ -1,23 +1,17 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use fiddle_core::Digest;
 use serde_json::Value;
 
 use super::record::OutputBinding;
 use crate::git::publish::is_object_name;
+use crate::git::repository_command;
 
 pub const ARTIFACT_DOMAIN: &str = "artifact";
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_EVIDENCE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CANDIDATE_BYTES: usize = 64 * 1024;
-
-const SCRUBBED_ENVIRONMENT: [&str; 4] = [
-    "GIT_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -290,20 +284,9 @@ impl ObjectReader {
     }
 
     fn git(&self, object: &ObjectId, args: &[&str]) -> Result<Output, ArtifactError> {
-        let mut command = Command::new("git");
-        command
-            .arg("--no-replace-objects")
+        repository_command(&self.repository)
             .args(args)
             .arg(object.as_str())
-            .current_dir(&self.repository);
-        for variable in SCRUBBED_ENVIRONMENT {
-            command.env_remove(variable);
-        }
-        command.env("GIT_NO_LAZY_FETCH", "1");
-        if let Some(parent) = self.repository.parent() {
-            command.env("GIT_CEILING_DIRECTORIES", parent);
-        }
-        command
             .output()
             .map_err(|error| self.unreadable(object, &error.to_string()))
     }
