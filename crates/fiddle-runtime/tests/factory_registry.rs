@@ -100,9 +100,67 @@ mod linked_here {
             wrapped(input)
         }
     }
+
+    fn requiring(effects: &[(&'static str, HumanDecisionRequirement)]) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: effects
+                .iter()
+                .map(|(effect, minimum)| EffectAuthority {
+                    effect: EffectName::shipped(effect),
+                    minimum: *minimum,
+                })
+                .collect(),
+            resources: vec![],
+            acceptance: "the text is wrapped once".to_string(),
+        }
+    }
+
+    #[derive(Capability)]
+    #[capability(id = "fixture.half_backed", version = 1, input = EchoInput, output = Vec<String>)]
+    pub struct HalfBacked;
+
+    impl HalfBacked {
+        fn requirements() -> ContractRequirements {
+            requiring(&[
+                (
+                    capability_extension::PUBLISH,
+                    HumanDecisionRequirement::Human,
+                ),
+                (UNREGISTERED, HumanDecisionRequirement::Automatic),
+            ])
+        }
+
+        fn compose(&self, input: EchoInput) -> Result<Plan<Vec<String>>, PlanError> {
+            wrapped(input)
+        }
+    }
+
+    #[derive(Capability)]
+    #[capability(id = "fixture.twice_declared", version = 1, input = EchoInput, output = Vec<String>)]
+    pub struct TwiceDeclared;
+
+    impl TwiceDeclared {
+        fn requirements() -> ContractRequirements {
+            requiring(&[
+                (
+                    capability_extension::PUBLISH,
+                    HumanDecisionRequirement::Human,
+                ),
+                (
+                    capability_extension::PUBLISH,
+                    HumanDecisionRequirement::Automatic,
+                ),
+            ])
+        }
+
+        fn compose(&self, input: EchoInput) -> Result<Plan<Vec<String>>, PlanError> {
+            wrapped(input)
+        }
+    }
 }
 
-use linked_here::{Reply, ShadowEcho, Unbacked};
+use linked_here::{HalfBacked, Reply, ShadowEcho, TwiceDeclared, Unbacked};
 
 fn counted<C: CapabilityDefinition>(made: &Arc<AtomicUsize>, make: fn() -> C) -> Registration {
     let made = Arc::clone(made);
@@ -331,4 +389,43 @@ fn a_dispatch_refuses_a_boundary_input_its_capability_does_not_declare() {
         registry.compose("fixture.echo", json!({"text": 5})),
         Err(DispatchError::Compose(PlanError::BoundaryInput(_)))
     ));
+}
+
+#[test]
+fn an_unlinked_effect_after_a_linked_one_is_refused_by_the_assembly() {
+    let made = Arc::new(AtomicUsize::new(0));
+    let refused = CapabilityRegistry::assemble(
+        vec![counted(&made, || Echo), counted(&made, || HalfBacked)],
+        &effects(&[&PUBLISH_EFFECT]),
+    );
+    assert_eq!(
+        refused.err(),
+        Some(AssemblyError::UnknownEffect {
+            capability: "fixture.half_backed".to_string(),
+            effect: UNREGISTERED.to_string(),
+        })
+    );
+    let corrected = CapabilityRegistry::assemble(
+        vec![counted(&made, || Echo), counted(&made, || HalfBacked)],
+        &effects(&[&PUBLISH_EFFECT, &UNREGISTERED_EFFECT]),
+    );
+    assert!(corrected.is_ok());
+    assert_eq!(made.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_contract_that_does_not_derive_is_refused_by_the_assembly() {
+    let made = Arc::new(AtomicUsize::new(0));
+    let refused = CapabilityRegistry::assemble(
+        vec![counted(&made, || Echo), counted(&made, || TwiceDeclared)],
+        &effects(&[&PUBLISH_EFFECT]),
+    );
+    assert_eq!(
+        refused.err(),
+        Some(AssemblyError::Contract {
+            capability: "fixture.twice_declared".to_string(),
+            source: PlanError::DuplicateAuthority(capability_extension::PUBLISH.to_string()),
+        })
+    );
+    assert_eq!(made.load(Ordering::SeqCst), 0);
 }
