@@ -445,6 +445,20 @@ fn the_core_binary_does_not_link_the_extension() {
         "binary": "fiddle",
     }));
     assert_eq!(core["exit"], json!(2), "{core:#}");
+    let refusal = core["stderr"].as_str().unwrap();
+    assert!(
+        refusal.contains("fiddle::factory::dispatch")
+            && refusal.contains(&format!(
+                "no linked capability is named `{EXTENSION}`, and this application links no \
+                 factory capability"
+            )),
+        "the fiddle binary must refuse the id in factory dispatch, saying it links no factory \
+         capability, got {refusal}"
+    );
+    assert!(
+        !refusal.contains("unknown capability"),
+        "the legacy capability match must not gate a factory id, got {refusal}"
+    );
     assert_eq!(core["extension_plan_constructs"], json!(false), "{core:#}");
     assert_eq!(core["writes"], json!(0), "{core:#}");
     assert_eq!(core["paid_calls"], json!(0), "{core:#}");

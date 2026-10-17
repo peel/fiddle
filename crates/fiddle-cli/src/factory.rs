@@ -18,11 +18,12 @@ use serde::Deserialize;
 
 use crate::cli;
 use crate::config::{self, Config, ConfigError, HumanDuration};
+use crate::exit::Exit;
 use crate::render;
 
-const INVALID_INPUT: u8 = 2;
-
 const CAPABILITY: &str = "capability";
+
+const FACTORY_TABLE: &str = "factory";
 
 const STUB_SOURCE: &str = "stub";
 
@@ -284,10 +285,7 @@ pub enum FactoryError {
     #[error(
         "an observed inspection names its capability with --capability and its input with --input"
     )]
-    #[diagnostic(
-        code(fiddle::factory::unnamed),
-        help("this application links: {linked}")
-    )]
+    #[diagnostic(code(fiddle::factory::unnamed), help("this application {linked}"))]
     Unnamed { linked: String },
 
     #[error("--input is not one JSON value: {reason}")]
@@ -302,8 +300,8 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::assembly))]
     Assembly(AssemblyError),
 
-    #[error("{0}")]
-    #[diagnostic(code(fiddle::factory::dispatch), help("this application links: {1}"))]
+    #[error("{0}, and this application {1}")]
+    #[diagnostic(code(fiddle::factory::dispatch))]
     Dispatch(DispatchError, String),
 
     #[error("an identity of the inspected work does not derive: {0}")]
@@ -323,7 +321,7 @@ pub enum FactoryError {
 }
 
 impl FactoryError {
-    pub fn exit_code(&self) -> u8 {
+    pub fn exit(&self) -> Exit<'static> {
         match self {
             FactoryError::Config(_)
             | FactoryError::InvocationRef { .. }
@@ -336,7 +334,7 @@ impl FactoryError {
             | FactoryError::Dispatch(..)
             | FactoryError::Identity(_)
             | FactoryError::ExecutionUnavailable
-            | FactoryError::Unserved => INVALID_INPUT,
+            | FactoryError::Unserved => Exit::InvalidInput,
         }
     }
 }
@@ -394,13 +392,14 @@ pub fn minimum(requirement: HumanDecisionRequirement) -> &'static str {
 
 pub fn inspect(
     application: &Application,
-    factory: &Factory,
     config: &Config,
+    path: &Path,
     reference: &InvocationRef,
     capability: Option<&str>,
     input: Option<&str>,
     json: bool,
 ) -> Result<String, FactoryError> {
+    let factory = selected(config, path)?;
     let registry = application.assemble()?;
     let linked = linked(&registry);
     let (Some(id), Some(input)) = (capability, input) else {
@@ -468,8 +467,8 @@ fn linked(registry: &CapabilityRegistry) -> String {
         .map(|entry| entry.descriptor().id.0)
         .collect();
     match ids.is_empty() {
-        true => "no factory capability".to_string(),
-        false => ids.join(", "),
+        true => "links no factory capability".to_string(),
+        false => format!("links {}", ids.join(", ")),
     }
 }
 
@@ -533,6 +532,13 @@ fn selected<'a>(config: &'a Config, path: &Path) -> Result<&'a Factory, FactoryE
         })
 }
 
+pub fn selected_by(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .is_some_and(|document| document.contains_key(FACTORY_TABLE))
+}
+
 fn reference(argument: &str) -> Result<InvocationRef, FactoryError> {
     argument
         .parse()
@@ -551,7 +557,7 @@ pub fn main(application: &Application) -> ExitCode {
         }
         Err(error) => {
             eprintln!("{}", render::diagnostic(&error));
-            ExitCode::from(error.exit_code())
+            ExitCode::from(crate::exit::code(error.exit()))
         }
     }
 }
@@ -566,11 +572,10 @@ fn serve(cli: &cli::Cli, application: &Application) -> Result<String, FactoryErr
         } => {
             let reference = reference(invocation_ref)?;
             let config = config::load(&cli.config)?;
-            let factory = selected(&config, &cli.config)?;
             inspect(
                 application,
-                factory,
                 &config,
+                &cli.config,
                 &reference,
                 capability.as_deref(),
                 input.as_deref(),
