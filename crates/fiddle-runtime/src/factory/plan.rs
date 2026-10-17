@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::registry::ContractRequirements;
-use super::validate::{self, PreflightError, Validated};
+use super::validate::{self, PreflightError, SchemaError, Validated};
 
 pub const MAX_BOUND: u32 = 1024;
 
@@ -93,6 +93,9 @@ pub enum PlanError {
 
     #[error("the plan would expand to {reached} nodes; the limit is {limit}")]
     PlanTooLarge { limit: usize, reached: usize },
+
+    #[error("the schema cannot be compared: {0}")]
+    Schema(#[from] SchemaError),
 
     #[error("preflight refused the plan: {0}")]
     Preflight(#[from] PreflightError),

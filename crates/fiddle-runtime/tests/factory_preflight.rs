@@ -10,7 +10,8 @@ use fiddle_runtime::factory::plan::{
 };
 use fiddle_runtime::factory::registry::ContractRequirements;
 use fiddle_runtime::factory::validate::{
-    canonical_schema, preflight, ContractDigest, EdgeKind, PreflightError, Validated,
+    canonical_elements, canonical_schema, preflight, ContractDigest, EdgeKind, PreflightError,
+    Validated,
 };
 use serde_json::{json, Value};
 
@@ -898,7 +899,7 @@ fn a_recursive_payload_runs_through_a_fan_out_and_join() {
 fn mutually_recursive_shapes_that_differ_do_not_share_a_canonical_form() {
     let first = schema_of::<one::S>();
     let second = schema_of::<two::S>();
-    assert_ne!(canonical_schema(&first), canonical_schema(&second));
+    assert_ne!(canon(&first), canon(&second));
     assert_ne!(definition_of(first), definition_of(second));
 }
 
@@ -914,8 +915,8 @@ fn renaming_a_recursive_type_keeps_its_definition_digest() {
         definition_of(schema_of::<Arbor>())
     );
     assert_eq!(
-        canonical_schema(&schema_of::<Tree>()),
-        canonical_schema(&schema_of::<Vec<Tree>>())["items"]
+        Some(canon(&schema_of::<Tree>())),
+        canonical_elements(&schema_of::<Vec<Tree>>(), 1).unwrap()
     );
 }
 
@@ -928,10 +929,10 @@ fn the_canonical_form_orders_object_keys_by_name() {
         "properties".to_string(),
         json!({"b": {"type": "string"}, "a": {"type": "integer"}}),
     );
-    let text = canonical_schema(&Value::Object(reversed)).to_string();
+    let text = canon(&Value::Object(reversed)).to_string();
     assert_eq!(
         text,
-        r#"{"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"],"type":"object"}"#
+        r#"[{"edges":{"properties/a":1,"properties/b":2},"keywords":{"required":["a","b"],"type":"object"}},{"edges":{},"keywords":{"type":"integer"}},{"edges":{},"keywords":{"type":"string"}}]"#
     );
 }
 
@@ -951,10 +952,432 @@ fn a_named_reference_to_the_root_binds_like_the_root_reference() {
     unrelated["$defs"] = json!({
         "Other": {"type": "object", "properties": {"next": {"type": "string"}}}
     });
-    assert_eq!(canonical_schema(&named), canonical_schema(&anonymous));
-    assert_eq!(canonical_schema(&unrelated), canonical_schema(&anonymous));
+    assert_eq!(canon(&named), canon(&anonymous));
+    assert_eq!(canon(&unrelated), canon(&anonymous));
     assert_eq!(
-        canonical_schema(&anonymous)["properties"]["next"]["items"],
-        json!({"$ref": "#binder/0"})
+        canon(&anonymous),
+        json!([
+            {"edges": {"properties/next": 1}, "keywords": {"type": "object"}},
+            {"edges": {"items": 0}, "keywords": {"type": "array"}}
+        ])
+    );
+}
+
+fn canon(schema: &Value) -> Value {
+    canonical_schema(schema).unwrap()
+}
+
+fn definition_result(input: &Value) -> Result<String, PlanError> {
+    requirements(&[], "the payload is read")
+        .definition("pure", input, &schema_of::<u32>())
+        .map(|digest| digest.0.to_string())
+}
+
+mod nested {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct S {
+        pub a: Nest,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct Nest(pub Vec<Nest>);
+}
+
+mod flat {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct S2 {
+        pub a: Vec<S2>,
+    }
+}
+
+mod enum_named {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct S {
+        pub a: E,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub enum E {
+        V { b: Box<E> },
+    }
+}
+
+mod enum_inline {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct S2 {
+        pub a: E2,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    #[schemars(inline)]
+    pub enum E2 {
+        V { b: Box<S2> },
+    }
+}
+
+mod tuple_text {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct Foo {
+        pub x: String,
+    }
+}
+
+mod tuple_number {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct Foo {
+        pub x: u32,
+    }
+}
+
+mod tuple_renamed {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct Bar {
+        pub x: String,
+    }
+}
+
+mod component {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N0 {
+        pub f1: Vec<N1>,
+        pub f2: Vec<N2>,
+        pub f3: Vec<N3>,
+        pub f4: Vec<N4>,
+        pub f5: Vec<N5>,
+        pub f6: Vec<N6>,
+        pub f7: Vec<N7>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N1 {
+        pub f0: Vec<N0>,
+        pub f2: Vec<N2>,
+        pub f3: Vec<N3>,
+        pub f4: Vec<N4>,
+        pub f5: Vec<N5>,
+        pub f6: Vec<N6>,
+        pub f7: Vec<N7>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N2 {
+        pub f0: Vec<N0>,
+        pub f1: Vec<N1>,
+        pub f3: Vec<N3>,
+        pub f4: Vec<N4>,
+        pub f5: Vec<N5>,
+        pub f6: Vec<N6>,
+        pub f7: Vec<N7>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N3 {
+        pub f0: Vec<N0>,
+        pub f1: Vec<N1>,
+        pub f2: Vec<N2>,
+        pub f4: Vec<N4>,
+        pub f5: Vec<N5>,
+        pub f6: Vec<N6>,
+        pub f7: Vec<N7>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N4 {
+        pub f0: Vec<N0>,
+        pub f1: Vec<N1>,
+        pub f2: Vec<N2>,
+        pub f3: Vec<N3>,
+        pub f5: Vec<N5>,
+        pub f6: Vec<N6>,
+        pub f7: Vec<N7>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N5 {
+        pub f0: Vec<N0>,
+        pub f1: Vec<N1>,
+        pub f2: Vec<N2>,
+        pub f3: Vec<N3>,
+        pub f4: Vec<N4>,
+        pub f6: Vec<N6>,
+        pub f7: Vec<N7>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N6 {
+        pub f0: Vec<N0>,
+        pub f1: Vec<N1>,
+        pub f2: Vec<N2>,
+        pub f3: Vec<N3>,
+        pub f4: Vec<N4>,
+        pub f5: Vec<N5>,
+        pub f7: Vec<N7>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N7 {
+        pub f0: Vec<N0>,
+        pub f1: Vec<N1>,
+        pub f2: Vec<N2>,
+        pub f3: Vec<N3>,
+        pub f4: Vec<N4>,
+        pub f5: Vec<N5>,
+        pub f6: Vec<N6>,
+        pub f8: Vec<N8>,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct N8 {
+        pub f0: Vec<N0>,
+        pub f1: Vec<N1>,
+        pub f2: Vec<N2>,
+        pub f3: Vec<N3>,
+        pub f4: Vec<N4>,
+        pub f5: Vec<N5>,
+        pub f6: Vec<N6>,
+        pub f7: Vec<N7>,
+    }
+}
+
+mod shared {
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D0 {
+        pub a: D1,
+        pub b: D1,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D1 {
+        pub a: D2,
+        pub b: D2,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D2 {
+        pub a: D3,
+        pub b: D3,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D3 {
+        pub a: D4,
+        pub b: D4,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D4 {
+        pub a: D5,
+        pub b: D5,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D5 {
+        pub a: D6,
+        pub b: D6,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D6 {
+        pub a: D7,
+        pub b: D7,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D7 {
+        pub a: D8,
+        pub b: D8,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D8 {
+        pub a: D9,
+        pub b: D9,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D9 {
+        pub a: D10,
+        pub b: D10,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D10 {
+        pub a: D11,
+        pub b: D11,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D11 {
+        pub a: D12,
+        pub b: D12,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D12 {
+        pub a: D13,
+        pub b: D13,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D13 {
+        pub a: D14,
+        pub b: D14,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D14 {
+        pub a: D15,
+        pub b: D15,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    pub struct D15 {
+        pub x: String,
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Rows(Vec<(String, Box<Rows>)>);
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Grid(String, Box<Grid>);
+
+fn opened(cell: Grid) -> u32 {
+    cell.0.len() as u32
+}
+
+fn summed(lengths: Vec<u32>) -> u32 {
+    lengths.iter().sum()
+}
+
+#[test]
+fn a_struct_holding_a_recursive_list_differs_from_a_list_of_itself() {
+    assert_ne!(
+        definition_result(&schema_of::<nested::S>()).unwrap(),
+        definition_result(&schema_of::<flat::S2>()).unwrap()
+    );
+}
+
+#[test]
+fn an_inline_recursive_enum_differs_from_a_named_one() {
+    assert_ne!(
+        definition_result(&schema_of::<enum_named::S>()).unwrap(),
+        definition_result(&schema_of::<enum_inline::S2>()).unwrap()
+    );
+}
+
+#[test]
+fn a_tuple_element_moves_with_its_fields_and_holds_under_a_rename() {
+    let text = definition_result(&schema_of::<Vec<(String, tuple_text::Foo)>>()).unwrap();
+    let number = definition_result(&schema_of::<Vec<(String, tuple_number::Foo)>>()).unwrap();
+    let renamed = definition_result(&schema_of::<Vec<(String, tuple_renamed::Bar)>>()).unwrap();
+    assert_ne!(text, number);
+    assert_eq!(text, renamed);
+}
+
+#[test]
+fn an_element_edge_from_rows_to_a_cell_is_refused() {
+    let flow = fan_out(
+        "lanes",
+        2,
+        step("open", pure("a cell is opened", opened)).unwrap(),
+    )
+    .and_then(|lanes| lanes.join("sum", pure("the lengths are summed", summed)))
+    .unwrap();
+    let cells = Plan::new(Vec::<Grid>::new(), flow);
+    let facts = bound_facts();
+    assert!(preflight(cells.input_schema(), cells.nodes(), &facts).is_ok());
+    let refusal = preflight(&schema_of::<Rows>(), cells.nodes(), &facts)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refusal,
+        "the edge from `the plan input` to `lanes/0/open` is not supported: the element edge of depth 1 carries a schema the target does not read"
+    );
+}
+
+#[test]
+fn a_reference_preflight_cannot_resolve_refuses() {
+    let holder = json!({"type": "object", "properties": {"x": {"type": "string"}}});
+    let refusals: Vec<String> = [
+        json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": "#/$defs/H/properties/x", "$defs": {"H": holder.clone()}}),
+        json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "items": {"$ref": "#binder/0"}}),
+        json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "items": {"$ref": "#/$defs/Missing"}}),
+        json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "items": {"$ref": "https://example.com/other"}}),
+        json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string", "x-extra": 1}),
+    ]
+    .iter()
+    .map(|schema| match definition_result(schema) {
+        Ok(digest) => format!("accepted as {digest}"),
+        Err(refusal) => refusal.to_string(),
+    })
+    .collect();
+    assert_eq!(
+        refusals,
+        vec![
+            "the schema cannot be compared: the reference `#/$defs/H/properties/x` names neither `#` nor one whole entry of `$defs`".to_string(),
+            "the schema cannot be compared: the reference `#binder/0` names neither `#` nor one whole entry of `$defs`".to_string(),
+            "the schema cannot be compared: the reference `#/$defs/Missing` names no entry of `$defs`".to_string(),
+            "the schema cannot be compared: the reference `https://example.com/other` names neither `#` nor one whole entry of `$defs`".to_string(),
+            "the schema cannot be compared: the keyword `x-extra` is not one preflight can compare".to_string(),
+        ]
+    );
+    let escaped = json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "items": {"$ref": "#/$defs/A~1B%20C"}, "$defs": {"A/B C": holder.clone()}});
+    let plain = json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "items": {"$ref": "#/$defs/H"}, "$defs": {"H": holder}});
+    assert_eq!(
+        definition_result(&escaped).unwrap(),
+        definition_result(&plain).unwrap()
+    );
+}
+
+#[test]
+fn a_strongly_connected_component_and_a_shared_dag_stay_linear() {
+    let component = canon(&schema_of::<component::N0>());
+    assert_eq!(component.as_array().map(Vec::len), Some(18));
+    assert!(
+        component.to_string().len() < 4096,
+        "{}",
+        component.to_string().len()
+    );
+    let dag = canon(&schema_of::<shared::D0>());
+    assert_eq!(dag.as_array().map(Vec::len), Some(17));
+    assert!(dag.to_string().len() < 4096, "{}", dag.to_string().len());
+}
+
+#[test]
+fn a_titled_root_alias_matches_the_anonymous_root() {
+    let node = json!({
+        "type": "object",
+        "properties": {"next": {"type": "array", "items": {"$ref": "#/$defs/Node"}}}
+    });
+    let mut named = node.clone();
+    named["title"] = json!("Node");
+    named["$defs"] = json!({ "Node": node.clone() });
+    let anonymous = json!({
+        "type": "object",
+        "properties": {"next": {"type": "array", "items": {"$ref": "#"}}}
+    });
+    assert_eq!(canon(&named), canon(&anonymous));
+}
+
+#[test]
+fn the_canonical_numbering_follows_sorted_edge_labels() {
+    let schema = json!({
+        "type": "array",
+        "items": {"type": "string"},
+        "$ref": "#/$defs/A",
+        "$defs": {"A": {"type": "array", "minItems": 1}}
+    });
+    assert_eq!(
+        canon(&schema).to_string(),
+        r#"[{"edges":{"$ref":1,"items":2},"keywords":{"type":"array"}},{"edges":{},"keywords":{"minItems":1,"type":"array"}},{"edges":{},"keywords":{"type":"string"}}]"#
     );
 }

@@ -44,8 +44,8 @@ impl ContractRequirements {
     ) -> Result<DefinitionDigest, PlanError> {
         let contract = DefinitionContract {
             step_kind: step_kind.to_string(),
-            input_schema: canonical_schema(input_schema).to_string(),
-            output_schema: canonical_schema(output_schema).to_string(),
+            input_schema: canonical_schema(input_schema)?.to_string(),
+            output_schema: canonical_schema(output_schema)?.to_string(),
             required_facts: self.facts.clone(),
             minimum_authority: self.minimum_authority()?,
             acceptance: self.acceptance.clone(),

@@ -11,11 +11,47 @@ const PLAN_CONTRACT: &str = "plan_contract";
 const PLAN_INPUT: &str = "the plan input";
 const DEFINITION_REF: &str = "#/$defs/";
 const ROOT_REF: &str = "#";
-const BINDER_REF: &str = "#binder/";
-const ANNOTATIONS: [&str; 4] = ["$schema", "$defs", "title", "description"];
+const BOOLEAN: &str = "$boolean";
+const ROOT: usize = 0;
+const ANNOTATIONS: [&str; 9] = [
+    "$schema",
+    "$defs",
+    "$comment",
+    "title",
+    "description",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+];
+const SCALAR_KEYWORDS: [&str; 24] = [
+    "type",
+    "format",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "enum",
+    "const",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+    "dependentRequired",
+    "contentEncoding",
+    "contentMediaType",
+    "default",
+    "nullable",
+];
 const SCHEMA_KEYWORDS: [&str; 11] = [
     "items",
-    "prefixItems",
     "additionalProperties",
     "unevaluatedProperties",
     "unevaluatedItems",
@@ -25,8 +61,9 @@ const SCHEMA_KEYWORDS: [&str; 11] = [
     "if",
     "then",
     "else",
+    "contentSchema",
 ];
-const SCHEMA_LISTS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
+const SCHEMA_LISTS: [&str; 4] = ["prefixItems", "anyOf", "oneOf", "allOf"];
 const SCHEMA_MAPS: [&str; 3] = ["properties", "patternProperties", "dependentSchemas"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +162,16 @@ pub enum PreflightError {
         reason: String,
     },
 
+    #[error("the plan input schema cannot be compared: {0}")]
+    InputSchema(SchemaError),
+
+    #[error("the node `{path}` declares an {port} schema preflight cannot compare: {source}")]
+    Schema {
+        path: String,
+        port: &'static str,
+        source: SchemaError,
+    },
+
     #[error("the node `{path}` requires the fact `{fact}`, and preflight holds no binding for it")]
     MissingFact { path: String, fact: String },
 }
@@ -177,130 +224,373 @@ pub fn structure(
             });
         }
     }
+    let input = SchemaGraph::of(input_schema).map_err(PreflightError::InputSchema)?;
+    let ports = nodes
+        .iter()
+        .map(|node| Ok((port(node, "input")?, port(node, "output")?)))
+        .collect::<Result<Vec<_>, PreflightError>>()?;
     acyclic(nodes, &index)?;
-    let edges = edges(input_schema, nodes, &index)?;
+    let edges = edges(&input, nodes, &ports, &index)?;
     Ok(Validated {
         edges,
         alternatives: alternatives(nodes),
-        contract: contract(input_schema, nodes),
+        contract: contract(&input.serialized(input.root), nodes),
     })
 }
 
-pub fn canonical_schema(schema: &Value) -> Value {
-    let definitions = schema
-        .get("$defs")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let root = without(schema, &["$schema", "$defs"]);
-    let root_alias = definitions
-        .iter()
-        .find(|(_, definition)| without(definition, &["$schema", "$defs"]) == root)
-        .map(|(name, _)| name.clone());
-    let resolver = Resolver {
-        definitions: &definitions,
-        root_alias: root_alias.as_deref(),
-    };
-    resolver.canonical(schema, &mut vec![Scope::Root])
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SchemaError {
+    #[error("the reference `{0}` names neither `#` nor one whole entry of `$defs`")]
+    UnsupportedReference(String),
+
+    #[error("the reference `{0}` names no entry of `$defs`")]
+    UnresolvedReference(String),
+
+    #[error("the reference `{0}` reaches only other references")]
+    ReferenceLoop(String),
+
+    #[error("the keyword `{0}` is not one preflight can compare")]
+    UnknownKeyword(String),
+
+    #[error("the keyword `{keyword}` does not hold {expected}")]
+    MalformedKeyword {
+        keyword: String,
+        expected: &'static str,
+    },
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Scope<'a> {
-    Root,
-    Definition(&'a str),
+pub fn canonical_schema(schema: &Value) -> Result<Value, SchemaError> {
+    let graph = SchemaGraph::of(schema)?;
+    Ok(graph.serialized(graph.root))
 }
 
-struct Resolver<'a> {
-    definitions: &'a Map<String, Value>,
-    root_alias: Option<&'a str>,
+pub fn canonical_elements(schema: &Value, depth: usize) -> Result<Option<Value>, SchemaError> {
+    let graph = SchemaGraph::of(schema)?;
+    Ok(graph
+        .elements(graph.root, depth)
+        .map(|class| graph.serialized(class)))
 }
 
-impl<'a> Resolver<'a> {
-    fn scope(&self, reference: &'a str) -> Option<Scope<'a>> {
-        match reference {
-            ROOT_REF => Some(Scope::Root),
-            reference => {
-                let name = reference.strip_prefix(DEFINITION_REF)?;
-                match Some(name) == self.root_alias {
-                    true => Some(Scope::Root),
-                    false => Some(Scope::Definition(name)),
-                }
-            }
-        }
+enum Slot {
+    Open,
+    Alias(usize, String),
+    Schema {
+        keywords: BTreeMap<String, Value>,
+        edges: Vec<(String, usize)>,
+    },
+}
+
+struct Builder<'a> {
+    definitions: Option<&'a Map<String, Value>>,
+    slots: Vec<Slot>,
+    named: BTreeMap<String, usize>,
+    pending: Vec<(usize, &'a Value)>,
+}
+
+impl<'a> Builder<'a> {
+    fn reserve(&mut self) -> usize {
+        self.slots.push(Slot::Open);
+        self.slots.len() - 1
     }
 
-    fn canonical(&self, schema: &'a Value, open: &mut Vec<Scope<'a>>) -> Value {
-        let Value::Object(object) = schema else {
-            return schema.clone();
-        };
-        let target = object
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(|reference| self.scope(reference));
-        let mut out: BTreeMap<String, Value> = BTreeMap::new();
-        let mut resolved = false;
-        if let Some(target) = target {
-            if let Some(entered) = open.iter().rposition(|scope| *scope == target) {
-                let depth = open.len() - 1 - entered;
-                out.insert(
-                    "$ref".to_string(),
-                    Value::String(format!("{BINDER_REF}{depth}")),
-                );
-                resolved = true;
-            } else if let Scope::Definition(name) = target {
-                if let Some(definition) = self.definitions.get(name) {
-                    open.push(target);
-                    let inlined = self.canonical(definition, open);
-                    open.pop();
-                    match inlined {
-                        Value::Object(inlined) => out.extend(inlined),
-                        other => return other,
-                    }
-                    resolved = true;
-                }
+    fn node(&mut self, schema: &'a Value) -> Result<usize, SchemaError> {
+        let at = self.reserve();
+        self.fill(at, schema)?;
+        Ok(at)
+    }
+
+    fn fill(&mut self, at: usize, schema: &'a Value) -> Result<(), SchemaError> {
+        let object = match schema {
+            Value::Object(object) => object,
+            Value::Bool(accepts) => {
+                self.slots[at] = Slot::Schema {
+                    keywords: BTreeMap::from([(BOOLEAN.to_string(), Value::Bool(*accepts))]),
+                    edges: Vec::new(),
+                };
+                return Ok(());
             }
-        }
+            _ => {
+                return Err(SchemaError::MalformedKeyword {
+                    keyword: "schema".to_string(),
+                    expected: "an object or a boolean",
+                })
+            }
+        };
+        let mut keywords = BTreeMap::new();
+        let mut edges = Vec::new();
+        let mut reference = None;
         for (key, value) in object {
-            let key = key.as_str();
-            if ANNOTATIONS.contains(&key) || (key == "$ref" && resolved) {
+            let keyword = key.as_str();
+            if ANNOTATIONS.contains(&keyword) {
                 continue;
             }
-            let value = match (key, value) {
-                (key, value) if SCHEMA_KEYWORDS.contains(&key) => self.canonical(value, open),
-                (key, Value::Array(list)) if SCHEMA_LISTS.contains(&key) => {
-                    Value::Array(list.iter().map(|item| self.canonical(item, open)).collect())
+            if keyword == "$ref" {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| SchemaError::MalformedKeyword {
+                        keyword: key.clone(),
+                        expected: "a string",
+                    })?;
+                reference = Some((self.target(text)?, text.to_string()));
+            } else if keyword == "required" || (keyword == "type" && value.is_array()) {
+                keywords.insert(key.clone(), sorted(key, value)?);
+            } else if SCALAR_KEYWORDS.contains(&keyword) {
+                keywords.insert(key.clone(), value.clone());
+            } else if SCHEMA_KEYWORDS.contains(&keyword) {
+                edges.push((key.clone(), self.node(value)?));
+            } else if SCHEMA_LISTS.contains(&keyword) {
+                let list = value
+                    .as_array()
+                    .ok_or_else(|| SchemaError::MalformedKeyword {
+                        keyword: key.clone(),
+                        expected: "a list of schemas",
+                    })?;
+                for (position, item) in list.iter().enumerate() {
+                    edges.push((format!("{key}/{position}"), self.node(item)?));
                 }
-                (key, Value::Object(map)) if SCHEMA_MAPS.contains(&key) => Value::Object(
-                    map.iter()
-                        .map(|(name, item)| (name.clone(), self.canonical(item, open)))
-                        .collect::<BTreeMap<_, _>>()
-                        .into_iter()
-                        .collect(),
-                ),
-                ("required", Value::Array(names)) => {
-                    let mut names = names.clone();
-                    names.sort_by_key(Value::to_string);
-                    Value::Array(names)
+            } else if SCHEMA_MAPS.contains(&keyword) {
+                let map = value
+                    .as_object()
+                    .ok_or_else(|| SchemaError::MalformedKeyword {
+                        keyword: key.clone(),
+                        expected: "a map of schemas",
+                    })?;
+                for (name, item) in map {
+                    edges.push((format!("{key}/{name}"), self.node(item)?));
                 }
-                (_, value) => value.clone(),
-            };
-            out.insert(key.to_string(), value);
+            } else {
+                return Err(SchemaError::UnknownKeyword(key.clone()));
+            }
         }
-        Value::Object(out.into_iter().collect())
+        self.slots[at] = match (reference, keywords.is_empty() && edges.is_empty()) {
+            (Some((target, text)), true) => Slot::Alias(target, text),
+            (Some((target, _)), false) => {
+                edges.push(("$ref".to_string(), target));
+                Slot::Schema { keywords, edges }
+            }
+            (None, _) => Slot::Schema { keywords, edges },
+        };
+        Ok(())
+    }
+
+    fn target(&mut self, reference: &str) -> Result<usize, SchemaError> {
+        if reference == ROOT_REF {
+            return Ok(ROOT);
+        }
+        let unsupported = || SchemaError::UnsupportedReference(reference.to_string());
+        let token = reference
+            .strip_prefix(DEFINITION_REF)
+            .ok_or_else(unsupported)?;
+        let decoded = percent_decoded(token).ok_or_else(unsupported)?;
+        if decoded.contains('/') {
+            return Err(unsupported());
+        }
+        let name = decoded.replace("~1", "/").replace("~0", "~");
+        if let Some(&at) = self.named.get(&name) {
+            return Ok(at);
+        }
+        let definition = self
+            .definitions
+            .and_then(|definitions| definitions.get(&name))
+            .ok_or_else(|| SchemaError::UnresolvedReference(reference.to_string()))?;
+        let at = self.reserve();
+        self.named.insert(name, at);
+        self.pending.push((at, definition));
+        Ok(at)
     }
 }
 
-fn without(schema: &Value, keys: &[&str]) -> Value {
-    match schema {
-        Value::Object(object) => Value::Object(
-            object
-                .iter()
-                .filter(|(key, _)| !keys.contains(&key.as_str()))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        ),
-        other => other.clone(),
+struct SchemaGraph {
+    keywords: Vec<String>,
+    labels: Vec<Value>,
+    edges: Vec<Vec<(String, usize)>>,
+    class: Vec<usize>,
+    members: Vec<usize>,
+    root: usize,
+}
+
+impl SchemaGraph {
+    fn of(schema: &Value) -> Result<SchemaGraph, SchemaError> {
+        let mut builder = Builder {
+            definitions: schema.get("$defs").and_then(Value::as_object),
+            slots: Vec::new(),
+            named: BTreeMap::new(),
+            pending: Vec::new(),
+        };
+        builder.node(schema)?;
+        while let Some((at, definition)) = builder.pending.pop() {
+            builder.fill(at, definition)?;
+        }
+        let slots = builder.slots;
+        let resolve = |start: usize| -> Result<usize, SchemaError> {
+            let mut at = start;
+            for _ in 0..=slots.len() {
+                match &slots[at] {
+                    Slot::Alias(target, _) => at = *target,
+                    _ => return Ok(at),
+                }
+            }
+            match &slots[start] {
+                Slot::Alias(_, text) => Err(SchemaError::ReferenceLoop(text.clone())),
+                _ => Ok(start),
+            }
+        };
+        let root = resolve(ROOT)?;
+        let mut order = vec![root];
+        let mut dense = BTreeMap::from([(root, 0)]);
+        let mut keywords = Vec::new();
+        let mut labels = Vec::new();
+        let mut edges = Vec::new();
+        let mut cursor = 0;
+        while cursor < order.len() {
+            let Slot::Schema {
+                keywords: local,
+                edges: outgoing,
+            } = &slots[order[cursor]]
+            else {
+                unreachable!("an alias resolves to a schema before it is visited")
+            };
+            let mut resolved = Vec::with_capacity(outgoing.len());
+            for (label, target) in outgoing {
+                let target = resolve(*target)?;
+                let next = dense.len();
+                let id = *dense.entry(target).or_insert_with(|| {
+                    order.push(target);
+                    next
+                });
+                resolved.push((label.clone(), id));
+            }
+            resolved.sort();
+            let local: Map<String, Value> = local.clone().into_iter().collect();
+            keywords.push(Value::Object(local.clone()).to_string());
+            labels.push(Value::Object(local));
+            edges.push(resolved);
+            cursor += 1;
+        }
+        let mut graph = SchemaGraph {
+            keywords,
+            labels,
+            edges,
+            class: Vec::new(),
+            members: Vec::new(),
+            root: 0,
+        };
+        graph.minimize();
+        graph.root = graph.class[0];
+        Ok(graph)
     }
+
+    fn minimize(&mut self) {
+        let mut class = classify(self.keywords.iter().zip(&self.edges).map(|(local, out)| {
+            let labels: Vec<&str> = out.iter().map(|(label, _)| label.as_str()).collect();
+            (local.clone(), labels.join("\u{0}"))
+        }));
+        loop {
+            let count = class.iter().max().map_or(0, |top| top + 1);
+            let refined = classify(self.edges.iter().enumerate().map(|(node, out)| {
+                let targets: Vec<(&str, usize)> = out
+                    .iter()
+                    .map(|(label, target)| (label.as_str(), class[*target]))
+                    .collect();
+                (class[node], targets)
+            }));
+            let settled = refined.iter().max().map_or(0, |top| top + 1) == count;
+            class = refined;
+            if settled {
+                break;
+            }
+        }
+        let classes = class.iter().max().map_or(0, |top| top + 1);
+        let mut members = vec![usize::MAX; classes];
+        for (node, &id) in class.iter().enumerate() {
+            if members[id] == usize::MAX {
+                members[id] = node;
+            }
+        }
+        self.class = class;
+        self.members = members;
+    }
+
+    fn serialized(&self, from: usize) -> Value {
+        let mut number = BTreeMap::from([(from, 0usize)]);
+        let mut queue = vec![from];
+        let mut out = Vec::new();
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let node = self.members[queue[cursor]];
+            let mut edges = Map::new();
+            for (label, target) in &self.edges[node] {
+                let id = self.class[*target];
+                let next = number.len();
+                let at = *number.entry(id).or_insert_with(|| {
+                    queue.push(id);
+                    next
+                });
+                edges.insert(label.clone(), Value::from(at));
+            }
+            out.push(Value::Object(Map::from_iter([
+                ("edges".to_string(), Value::Object(edges)),
+                ("keywords".to_string(), self.labels[node].clone()),
+            ])));
+            cursor += 1;
+        }
+        Value::Array(out)
+    }
+
+    fn elements(&self, from: usize, depth: usize) -> Option<usize> {
+        (0..depth).try_fold(from, |class, _| {
+            let node = self.members[class];
+            match self.labels[node].get("type").and_then(Value::as_str) {
+                Some("array") => self.edges[node]
+                    .iter()
+                    .find(|(label, _)| label == "items")
+                    .map(|(_, target)| self.class[*target]),
+                _ => None,
+            }
+        })
+    }
+}
+
+fn classify<K: Ord>(signatures: impl Iterator<Item = K>) -> Vec<usize> {
+    let mut ids = BTreeMap::new();
+    signatures
+        .map(|signature| {
+            let next = ids.len();
+            *ids.entry(signature).or_insert(next)
+        })
+        .collect()
+}
+
+fn sorted(keyword: &str, value: &Value) -> Result<Value, SchemaError> {
+    let mut names = value
+        .as_array()
+        .cloned()
+        .ok_or_else(|| SchemaError::MalformedKeyword {
+            keyword: keyword.to_string(),
+            expected: "a list",
+        })?;
+    names.sort_by_key(Value::to_string);
+    Ok(Value::Array(names))
+}
+
+fn percent_decoded(token: &str) -> Option<String> {
+    let bytes = token.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' => {
+                let pair = token.get(at + 1..at + 3)?;
+                out.push(u8::from_str_radix(pair, 16).ok()?);
+                at += 3;
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn indexed(nodes: &[NodeDescriptor]) -> Result<BTreeMap<&str, usize>, PreflightError> {
@@ -415,20 +705,24 @@ fn acyclic(nodes: &[NodeDescriptor], index: &BTreeMap<&str, usize>) -> Result<()
     }
 }
 
+fn port(node: &NodeDescriptor, port: &'static str) -> Result<SchemaGraph, PreflightError> {
+    let schema = match port {
+        "input" => &node.input_schema,
+        _ => &node.output_schema,
+    };
+    SchemaGraph::of(schema).map_err(|source| PreflightError::Schema {
+        path: node.path.as_str().to_string(),
+        port,
+        source,
+    })
+}
+
 fn edges(
-    input_schema: &Value,
+    input: &SchemaGraph,
     nodes: &[NodeDescriptor],
+    ports: &[(SchemaGraph, SchemaGraph)],
     index: &BTreeMap<&str, usize>,
 ) -> Result<Vec<Edge>, PreflightError> {
-    let input = canonical_schema(input_schema);
-    let inputs: Vec<Value> = nodes
-        .iter()
-        .map(|node| canonical_schema(&node.input_schema))
-        .collect();
-    let outputs: Vec<Value> = nodes
-        .iter()
-        .map(|node| canonical_schema(&node.output_schema))
-        .collect();
     let mut edges = Vec::new();
     for (target, node) in nodes.iter().enumerate() {
         let sources: Vec<Option<usize>> = match node.depends_on.is_empty() {
@@ -444,9 +738,9 @@ fn edges(
                 Some(source) => (
                     Some(nodes[source].path.clone()),
                     nodes[source].within.as_slice(),
-                    &outputs[source],
+                    &ports[source].1,
                 ),
-                None => (None, [].as_slice(), &input),
+                None => (None, [].as_slice(), input),
             };
             let unsupported = |reason: String| PreflightError::UnsupportedEdge {
                 from: from.as_ref().map_or(PLAN_INPUT, NodeId::as_str).to_string(),
@@ -454,7 +748,7 @@ fn edges(
                 reason,
             };
             let kind = kind_of(within, &node.within).map_err(unsupported)?;
-            if !carries(kind, carried, &inputs[target]) {
+            if !carries(kind, carried, &ports[target].0) {
                 return Err(unsupported(format!(
                     "the {kind} carries a schema the target does not read"
                 )));
@@ -539,21 +833,18 @@ fn arm_name(arm: Arm) -> &'static str {
     }
 }
 
-fn carries(kind: EdgeKind, source: &Value, target: &Value) -> bool {
+fn carries(kind: EdgeKind, source: &SchemaGraph, target: &SchemaGraph) -> bool {
+    let whole = |graph: &SchemaGraph| graph.serialized(graph.root);
+    let elements = |graph: &SchemaGraph, depth| {
+        graph
+            .elements(graph.root, depth)
+            .map(|class| graph.serialized(class))
+    };
     match kind {
-        EdgeKind::Value => source == target,
-        EdgeKind::Element { depth } => elements(source, depth) == Some(target),
-        EdgeKind::Collect { depth } => elements(target, depth) == Some(source),
+        EdgeKind::Value => whole(source) == whole(target),
+        EdgeKind::Element { depth } => elements(source, depth) == Some(whole(target)),
+        EdgeKind::Collect { depth } => elements(target, depth) == Some(whole(source)),
     }
-}
-
-fn elements(schema: &Value, depth: usize) -> Option<&Value> {
-    (0..depth).try_fold(schema, |schema, _| {
-        match schema.get("type").and_then(Value::as_str) {
-            Some("array") => schema.get("items"),
-            _ => None,
-        }
-    })
 }
 
 fn alternatives(nodes: &[NodeDescriptor]) -> Vec<Alternative> {
@@ -579,11 +870,11 @@ fn alternatives(nodes: &[NodeDescriptor]) -> Vec<Alternative> {
         .collect()
 }
 
-fn contract(input_schema: &Value, nodes: &[NodeDescriptor]) -> ContractDigest {
+fn contract(input: &Value, nodes: &[NodeDescriptor]) -> ContractDigest {
     let mut ordered: Vec<&NodeDescriptor> = nodes.iter().collect();
     ordered.sort_by(|left, right| left.path.cmp(&right.path));
     let mut fields: Vec<Vec<u8>> = vec![
-        canonical_schema(input_schema).to_string().into_bytes(),
+        input.to_string().into_bytes(),
         (ordered.len() as u64).to_be_bytes().to_vec(),
     ];
     for node in ordered {
