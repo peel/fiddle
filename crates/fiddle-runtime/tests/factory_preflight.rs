@@ -218,6 +218,15 @@ fn review<I: Payload + Sync>(
     read: fn(I) -> String,
     acceptance: &'static str,
 ) -> Result<Flow<I, Verdict>, PlanError> {
+    review_split_at(model, read, acceptance, "split")
+}
+
+fn review_split_at<I: Payload + Sync>(
+    model: &FakeModel,
+    read: fn(I) -> String,
+    acceptance: &'static str,
+    split_at: &str,
+) -> Result<Flow<I, Verdict>, PlanError> {
     let draft = step(
         "draft",
         ModelStep {
@@ -232,7 +241,7 @@ fn review<I: Payload + Sync>(
         step("revise", pure("the draft is revised once", revise))?,
         revised,
     )?;
-    let split = step("split", pure("the draft is split into claims", claims))?;
+    let split = step(split_at, pure("the draft is split into claims", claims))?;
     let lanes = fan_out(
         "lanes",
         3,
@@ -696,4 +705,99 @@ fn a_valid_plan_passes_preflight_and_runs_its_model_once() {
         .executed
         .iter()
         .any(|path| path.as_str() == "route/then/accept"));
+}
+
+fn checks_first() -> Plan<Tally> {
+    let flow = fan_out(
+        "lanes",
+        3,
+        step("check", pure("a claim is checked", check)).unwrap(),
+    )
+    .and_then(|lanes| lanes.join("tally", pure("the notes are tallied", tally)))
+    .unwrap();
+    Plan::new(vec!["fast".to_string(), "safe".to_string()], flow)
+}
+
+#[test]
+fn the_contract_digest_moves_with_each_semantic_change_alone_and_holds_under_noise() {
+    let model = FakeModel::new("model-a");
+    let base = reviewed(&model, ACCEPTANCE);
+    let digest = |input: &Value, nodes: &[NodeDescriptor]| {
+        preflight(input, nodes, &bound_facts())
+            .map(|validated| validated.contract)
+            .unwrap_or_else(|refusal| panic!("a changed plan must still pass preflight: {refusal}"))
+    };
+    let baseline = digest(base.input_schema(), base.nodes());
+    assert_eq!(baseline, contract(&base));
+
+    let mut one_edge = base.nodes().to_vec();
+    node(&mut one_edge, "split")
+        .depends_on
+        .retain(|port| port.as_str() != "polish/0/revise");
+    assert_ne!(one_edge, base.nodes());
+
+    let mut wider_repeat = base.nodes().to_vec();
+    for descriptor in wider_repeat.iter_mut() {
+        for enclosure in descriptor.within.iter_mut() {
+            if let Construct::Repeat { bound, .. } = &mut enclosure.construct {
+                *bound = 3;
+            }
+        }
+    }
+    assert_ne!(wider_repeat, base.nodes());
+
+    let mut wider_fan_out = base.nodes().to_vec();
+    for descriptor in wider_fan_out.iter_mut() {
+        for enclosure in descriptor.within.iter_mut() {
+            if let Construct::FanOut { bound, .. } = &mut enclosure.construct {
+                *bound = 4;
+            }
+        }
+    }
+    assert_ne!(wider_fan_out, base.nodes());
+
+    let renamed_node = Plan::new(
+        brief(),
+        review_split_at(&model, read_brief, ACCEPTANCE, "divide").unwrap(),
+    );
+    assert_eq!(definitions(renamed_node.nodes()), definitions(base.nodes()));
+
+    let lanes = checks_first();
+    let list = digest(lanes.input_schema(), lanes.nodes());
+    let unique_input = schema_of::<BTreeSet<String>>();
+    assert_ne!(&unique_input, lanes.input_schema());
+
+    let moved = [
+        (
+            "one dependency edge",
+            digest(base.input_schema(), &one_edge),
+        ),
+        (
+            "the repeat bound",
+            digest(base.input_schema(), &wider_repeat),
+        ),
+        (
+            "the fan-out bound",
+            digest(base.input_schema(), &wider_fan_out),
+        ),
+        ("one node path", contract(&renamed_node)),
+    ];
+    for (change, changed) in moved {
+        assert_ne!(
+            changed, baseline,
+            "{change} left the contract digest unchanged"
+        );
+    }
+    assert_ne!(
+        digest(&unique_input, lanes.nodes()),
+        list,
+        "the plan input schema left the contract digest unchanged"
+    );
+
+    let producer_only = reviewed(&model.sharing("model-b"), ACCEPTANCE);
+    let renamed_type = Plan::new(ticket(), review(&model, read_ticket, ACCEPTANCE).unwrap());
+    assert_eq!(contract(&producer_only), baseline);
+    assert_eq!(contract(&renamed_type), baseline);
+    assert_eq!(digest(&schema_of::<Vec<String>>(), lanes.nodes()), list);
+    assert_eq!(model.requests(), 0);
 }
