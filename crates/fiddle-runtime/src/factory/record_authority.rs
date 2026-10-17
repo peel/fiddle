@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use fiddle_core::{CapabilityId, Digest, EffectId, EffectName, PayloadHash, WorkKey};
 use tokio_util::sync::CancellationToken;
 
+use super::artifact::ArtifactRef;
 use super::git_record::{RecordStore, StoreError};
 use super::record::{CompareResult, RecordError, RecordHead, WorkRecord};
 use crate::effect::{
@@ -325,6 +326,19 @@ impl RecordAuthority {
 
     pub fn record_ref(&self) -> String {
         self.store.record_ref()
+    }
+
+    pub fn work(&self) -> &WorkKey {
+        &self.work
+    }
+
+    pub async fn unretained(
+        &self,
+        revision: &str,
+        artifacts: &[ArtifactRef],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ArtifactRef>, StoreError> {
+        self.store.unretained(revision, artifacts, cancel).await
     }
 
     pub async fn read(&self, cancel: &CancellationToken) -> Result<Option<RecordHead>, StoreError> {

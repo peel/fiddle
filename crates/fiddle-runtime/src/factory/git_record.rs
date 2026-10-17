@@ -5,7 +5,7 @@ use std::process::Output;
 use fiddle_core::{Digest, WorkKey};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact::{ArtifactError, ArtifactKind, ObjectId, ObjectReader};
+use super::artifact::{ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader};
 use super::record::{
     CompareResult, OutputBinding, RecordError, RecordHead, WorkRecord, RECORD_SCHEMA,
 };
@@ -285,6 +285,64 @@ impl RecordStore {
             .record_commit(first_parent.as_ref(), &record.outputs, &encoded, cancel)
             .await?;
         self.publish(expected, &commit, record, cancel).await
+    }
+
+    pub(crate) async fn unretained(
+        &self,
+        revision: &str,
+        artifacts: &[ArtifactRef],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<ArtifactRef>, StoreError> {
+        let record = ObjectId::parse(revision)
+            .map_err(|error| self.failed("cat-file", error.to_string()))?;
+        let commit = self
+            .succeed(
+                "cat-file",
+                &["cat-file", "commit", record.as_str()],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        let commit = String::from_utf8_lossy(&commit);
+        let parents: BTreeSet<&str> = commit
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.strip_prefix("parent "))
+            .collect();
+        let directory = format!("{ARTIFACT_DIRECTORY}/");
+        let listing = self
+            .succeed(
+                "ls-tree",
+                &["ls-tree", record.as_str(), &directory],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        let listing = String::from_utf8_lossy(&listing);
+        let blobs: BTreeSet<&str> = listing
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(
+                |(entry, name)| match entry.split(' ').collect::<Vec<_>>()[..] {
+                    [_, "blob", object] if name.strip_prefix(&directory) == Some(object) => {
+                        Some(object)
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        Ok(artifacts
+            .iter()
+            .filter(|artifact| match artifact.kind {
+                ArtifactKind::Candidate => !parents.contains(artifact.object.as_str()),
+                ArtifactKind::Json | ArtifactKind::Evidence => {
+                    !blobs.contains(artifact.object.as_str())
+                }
+            })
+            .cloned()
+            .collect())
     }
 
     async fn genesis(&self, cancel: &CancellationToken) -> Result<ObjectId, StoreError> {
