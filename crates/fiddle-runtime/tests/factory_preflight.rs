@@ -789,10 +789,12 @@ fn the_contract_digest_moves_with_each_semantic_change_alone_and_holds_under_noi
             "{change} left the contract digest unchanged"
         );
     }
-    assert_ne!(
-        digest(&unique_input, lanes.nodes()),
-        list,
-        "the plan input schema left the contract digest unchanged"
+    assert_eq!(
+        preflight(&unique_input, lanes.nodes(), &bound_facts())
+            .map(|_| ())
+            .unwrap_err()
+            .to_string(),
+        "the edge from `the plan input` to `lanes/0/check` is not supported: the element edge of depth 1 meets an array that constrains more than its items"
     );
 
     let producer_only = reviewed(&model.sharing("model-b"), ACCEPTANCE);
@@ -1380,4 +1382,123 @@ fn the_canonical_numbering_follows_sorted_edge_labels() {
         canon(&schema).to_string(),
         r#"[{"edges":{"$ref":1,"items":2},"keywords":{"type":"array"}},{"edges":{},"keywords":{"minItems":1,"type":"array"}},{"edges":{},"keywords":{"type":"string"}}]"#
     );
+}
+
+const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[schemars(extend("x-extra" = 1))]
+struct Tagged {
+    name: String,
+}
+
+fn tag(tagged: Tagged) -> u32 {
+    tagged.name.len() as u32
+}
+
+fn refusal_of(nodes: &[NodeDescriptor], plan: &Plan<Verdict>) -> String {
+    checked(plan, nodes).map(|_| ()).unwrap_err().to_string()
+}
+
+fn chain(links: usize) -> Value {
+    let mut definitions = serde_json::Map::new();
+    for link in 0..links {
+        definitions.insert(
+            format!("D{link}"),
+            json!({"type": "array", "items": {"$ref": format!("#/$defs/D{}", link + 1)}}),
+        );
+    }
+    definitions.insert(format!("D{links}"), json!({"type": "string"}));
+    json!({"$schema": DIALECT, "$ref": "#/$defs/D0", "$defs": definitions})
+}
+
+#[test]
+fn a_typed_step_names_the_segment_and_port_of_a_schema_it_cannot_compare() {
+    let refusal = step("tag", pure("the tag is measured", tag))
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refusal,
+        "the step at `tag` declares an input schema that cannot be compared: the keyword `x-extra` is not one preflight can compare"
+    );
+}
+
+#[test]
+fn preflight_names_the_node_and_port_of_a_schema_it_cannot_compare() {
+    let model = FakeModel::new("model-a");
+    let base = reviewed(&model, ACCEPTANCE);
+    let mut nodes = base.nodes().to_vec();
+    node(&mut nodes, "split").output_schema = json!({
+        "$schema": DIALECT,
+        "type": "array",
+        "items": {"$ref": "#/$defs/Missing"}
+    });
+    assert_eq!(
+        refusal_of(&nodes, &base),
+        "the node `split` declares an output schema preflight cannot compare: the reference `#/$defs/Missing` names no entry of `$defs`"
+    );
+    assert!(checked(&base, base.nodes()).is_ok());
+}
+
+#[test]
+fn an_element_or_collect_edge_refuses_an_array_that_constrains_more_than_its_items() {
+    let model = FakeModel::new("model-a");
+    let base = reviewed(&model, ACCEPTANCE);
+    let collected = |extend: &dyn Fn(&mut Value)| {
+        let mut nodes = base.nodes().to_vec();
+        let mut schema = schema_of::<Vec<Note>>();
+        extend(&mut schema);
+        node(&mut nodes, "tally").input_schema = schema;
+        refusal_of(&nodes, &base)
+    };
+    let collect_refusal = "the edge from `lanes/0/check` to `tally` is not supported: the collect edge of depth 1 meets an array that constrains more than its items";
+    assert_eq!(
+        collected(&|schema| {
+            schema["minItems"] = json!(3);
+            schema["maxItems"] = json!(3);
+        }),
+        collect_refusal
+    );
+    assert_eq!(
+        collected(&|schema| schema["allOf"] = json!([{"maxItems": 0}])),
+        collect_refusal
+    );
+    assert_eq!(
+        collected(&|schema| {
+            schema["$ref"] = json!("#/$defs/I");
+            schema["$defs"]["I"] = json!({"items": {"type": "integer"}});
+        }),
+        collect_refusal
+    );
+    let mut nodes = base.nodes().to_vec();
+    let mut split = schema_of::<Vec<String>>();
+    split["prefixItems"] = json!([{"type": "integer"}]);
+    node(&mut nodes, "split").output_schema = split;
+    assert_eq!(
+        refusal_of(&nodes, &base),
+        "the edge from `split` to `lanes/0/check` is not supported: the element edge of depth 1 meets an array that constrains more than its items"
+    );
+    assert!(checked(&base, base.nodes()).is_ok());
+}
+
+#[test]
+fn a_malformed_keyword_names_the_keyword_that_holds_it() {
+    let refusal = definition_result(&json!({"$schema": DIALECT, "type": "array", "items": 3}))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refusal,
+        "the schema cannot be compared: the keyword `items` does not hold an object or a boolean"
+    );
+}
+
+#[test]
+fn a_schema_graph_past_its_node_limit_refuses_and_a_smaller_one_passes() {
+    let refusal = definition_result(&chain(2100)).unwrap_err().to_string();
+    assert_eq!(
+        refusal,
+        "the schema cannot be compared: the schema graph passes 4096 nodes"
+    );
+    assert!(definition_result(&chain(500)).is_ok());
 }

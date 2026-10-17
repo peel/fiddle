@@ -97,6 +97,13 @@ pub enum PlanError {
     #[error("the schema cannot be compared: {0}")]
     Schema(#[from] SchemaError),
 
+    #[error("the step at `{path}` declares an {port} schema that cannot be compared: {source}")]
+    PortSchema {
+        path: String,
+        port: &'static str,
+        source: SchemaError,
+    },
+
     #[error("preflight refused the plan: {0}")]
     Preflight(#[from] PreflightError),
 }
@@ -168,6 +175,13 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
     let path = segment_of(segment)?;
     let input_schema = schema_of::<S::Input>();
     let output_schema = schema_of::<S::Output>();
+    for (port, schema) in [("input", &input_schema), ("output", &output_schema)] {
+        validate::canonical_schema(schema).map_err(|source| PlanError::PortSchema {
+            path: segment.to_string(),
+            port,
+            source,
+        })?;
+    }
     let requirements = step.requirements();
     let definition = requirements.definition(PURE_STEP, &input_schema, &output_schema)?;
     let producer = step

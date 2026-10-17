@@ -7,12 +7,15 @@ use super::plan::{Arm, Construct, Enclosure, NodeDescriptor, MAX_BOUND, MAX_PLAN
 
 pub const SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
+pub const MAX_SCHEMA_NODES: usize = 4096;
+
 const PLAN_CONTRACT: &str = "plan_contract";
 const PLAN_INPUT: &str = "the plan input";
 const DEFINITION_REF: &str = "#/$defs/";
 const ROOT_REF: &str = "#";
 const BOOLEAN: &str = "$boolean";
 const ROOT: usize = 0;
+const ROOT_POSITION: &str = "(root)";
 const ANNOTATIONS: [&str; 9] = [
     "$schema",
     "$defs",
@@ -252,6 +255,9 @@ pub enum SchemaError {
     #[error("the keyword `{0}` is not one preflight can compare")]
     UnknownKeyword(String),
 
+    #[error("the schema graph passes {limit} nodes")]
+    TooLarge { limit: usize },
+
     #[error("the keyword `{keyword}` does not hold {expected}")]
     MalformedKeyword {
         keyword: String,
@@ -268,6 +274,7 @@ pub fn canonical_elements(schema: &Value, depth: usize) -> Result<Option<Value>,
     let graph = SchemaGraph::of(schema)?;
     Ok(graph
         .elements(graph.root, depth)
+        .ok()
         .map(|class| graph.serialized(class)))
 }
 
@@ -284,22 +291,27 @@ struct Builder<'a> {
     definitions: Option<&'a Map<String, Value>>,
     slots: Vec<Slot>,
     named: BTreeMap<String, usize>,
-    pending: Vec<(usize, &'a Value)>,
+    pending: Vec<(usize, String, &'a Value)>,
 }
 
 impl<'a> Builder<'a> {
-    fn reserve(&mut self) -> usize {
+    fn reserve(&mut self) -> Result<usize, SchemaError> {
+        if self.slots.len() >= MAX_SCHEMA_NODES {
+            return Err(SchemaError::TooLarge {
+                limit: MAX_SCHEMA_NODES,
+            });
+        }
         self.slots.push(Slot::Open);
-        self.slots.len() - 1
+        Ok(self.slots.len() - 1)
     }
 
-    fn node(&mut self, schema: &'a Value) -> Result<usize, SchemaError> {
-        let at = self.reserve();
-        self.fill(at, schema)?;
+    fn node(&mut self, position: &str, schema: &'a Value) -> Result<usize, SchemaError> {
+        let at = self.reserve()?;
+        self.fill(at, position, schema)?;
         Ok(at)
     }
 
-    fn fill(&mut self, at: usize, schema: &'a Value) -> Result<(), SchemaError> {
+    fn fill(&mut self, at: usize, position: &str, schema: &'a Value) -> Result<(), SchemaError> {
         let object = match schema {
             Value::Object(object) => object,
             Value::Bool(accepts) => {
@@ -311,7 +323,7 @@ impl<'a> Builder<'a> {
             }
             _ => {
                 return Err(SchemaError::MalformedKeyword {
-                    keyword: "schema".to_string(),
+                    keyword: position.to_string(),
                     expected: "an object or a boolean",
                 })
             }
@@ -337,7 +349,7 @@ impl<'a> Builder<'a> {
             } else if SCALAR_KEYWORDS.contains(&keyword) {
                 keywords.insert(key.clone(), value.clone());
             } else if SCHEMA_KEYWORDS.contains(&keyword) {
-                edges.push((key.clone(), self.node(value)?));
+                edges.push((key.clone(), self.node(key, value)?));
             } else if SCHEMA_LISTS.contains(&keyword) {
                 let list = value
                     .as_array()
@@ -346,7 +358,9 @@ impl<'a> Builder<'a> {
                         expected: "a list of schemas",
                     })?;
                 for (position, item) in list.iter().enumerate() {
-                    edges.push((format!("{key}/{position}"), self.node(item)?));
+                    let label = format!("{key}/{position}");
+                    let at = self.node(&label, item)?;
+                    edges.push((label, at));
                 }
             } else if SCHEMA_MAPS.contains(&keyword) {
                 let map = value
@@ -356,7 +370,9 @@ impl<'a> Builder<'a> {
                         expected: "a map of schemas",
                     })?;
                 for (name, item) in map {
-                    edges.push((format!("{key}/{name}"), self.node(item)?));
+                    let label = format!("{key}/{name}");
+                    let at = self.node(&label, item)?;
+                    edges.push((label, at));
                 }
             } else {
                 return Err(SchemaError::UnknownKeyword(key.clone()));
@@ -393,9 +409,9 @@ impl<'a> Builder<'a> {
             .definitions
             .and_then(|definitions| definitions.get(&name))
             .ok_or_else(|| SchemaError::UnresolvedReference(reference.to_string()))?;
-        let at = self.reserve();
-        self.named.insert(name, at);
-        self.pending.push((at, definition));
+        let at = self.reserve()?;
+        self.named.insert(name.clone(), at);
+        self.pending.push((at, name, definition));
         Ok(at)
     }
 }
@@ -417,9 +433,9 @@ impl SchemaGraph {
             named: BTreeMap::new(),
             pending: Vec::new(),
         };
-        builder.node(schema)?;
-        while let Some((at, definition)) = builder.pending.pop() {
-            builder.fill(at, definition)?;
+        builder.node(ROOT_POSITION, schema)?;
+        while let Some((at, name, definition)) = builder.pending.pop() {
+            builder.fill(at, &format!("$defs/{name}"), definition)?;
         }
         let slots = builder.slots;
         let resolve = |start: usize| -> Result<usize, SchemaError> {
@@ -483,7 +499,7 @@ impl SchemaGraph {
     fn minimize(&mut self) {
         let mut class = classify(self.keywords.iter().zip(&self.edges).map(|(local, out)| {
             let labels: Vec<&str> = out.iter().map(|(label, _)| label.as_str()).collect();
-            (local.clone(), labels.join("\u{0}"))
+            (local.as_str(), labels)
         }));
         loop {
             let count = class.iter().max().map_or(0, |top| top + 1);
@@ -537,18 +553,27 @@ impl SchemaGraph {
         Value::Array(out)
     }
 
-    fn elements(&self, from: usize, depth: usize) -> Option<usize> {
+    fn elements(&self, from: usize, depth: usize) -> Result<usize, Spread> {
         (0..depth).try_fold(from, |class, _| {
             let node = self.members[class];
-            match self.labels[node].get("type").and_then(Value::as_str) {
-                Some("array") => self.edges[node]
-                    .iter()
-                    .find(|(label, _)| label == "items")
-                    .map(|(_, target)| self.class[*target]),
-                _ => None,
+            let keywords = &self.labels[node];
+            if keywords.get("type").and_then(Value::as_str) != Some("array") {
+                return Err(Spread::NotArray);
+            }
+            match (
+                keywords.as_object().map(Map::len),
+                self.edges[node].as_slice(),
+            ) {
+                (Some(1), [(label, target)]) if label == "items" => Ok(self.class[*target]),
+                _ => Err(Spread::Constrained),
             }
         })
     }
+}
+
+enum Spread {
+    NotArray,
+    Constrained,
 }
 
 fn classify<K: Ord>(signatures: impl Iterator<Item = K>) -> Vec<usize> {
@@ -748,11 +773,7 @@ fn edges(
                 reason,
             };
             let kind = kind_of(within, &node.within).map_err(unsupported)?;
-            if !carries(kind, carried, &ports[target].0) {
-                return Err(unsupported(format!(
-                    "the {kind} carries a schema the target does not read"
-                )));
-            }
+            carries(kind, carried, &ports[target].0).map_err(unsupported)?;
             edges.push(Edge {
                 from,
                 to: node.path.clone(),
@@ -833,17 +854,38 @@ fn arm_name(arm: Arm) -> &'static str {
     }
 }
 
-fn carries(kind: EdgeKind, source: &SchemaGraph, target: &SchemaGraph) -> bool {
+fn carries(kind: EdgeKind, source: &SchemaGraph, target: &SchemaGraph) -> Result<(), String> {
     let whole = |graph: &SchemaGraph| graph.serialized(graph.root);
-    let elements = |graph: &SchemaGraph, depth| {
-        graph
-            .elements(graph.root, depth)
-            .map(|class| graph.serialized(class))
+    let (spread, whole_side) = match kind {
+        EdgeKind::Value => {
+            return match whole(source) == whole(target) {
+                true => Ok(()),
+                false => Err(format!(
+                    "the {kind} carries a schema the target does not read"
+                )),
+            }
+        }
+        EdgeKind::Element { depth } => (
+            source
+                .elements(source.root, depth)
+                .map(|c| source.serialized(c)),
+            target,
+        ),
+        EdgeKind::Collect { depth } => (
+            target
+                .elements(target.root, depth)
+                .map(|c| target.serialized(c)),
+            source,
+        ),
     };
-    match kind {
-        EdgeKind::Value => whole(source) == whole(target),
-        EdgeKind::Element { depth } => elements(source, depth) == Some(whole(target)),
-        EdgeKind::Collect { depth } => elements(target, depth) == Some(whole(source)),
+    match spread {
+        Ok(elements) if elements == whole(whole_side) => Ok(()),
+        Err(Spread::Constrained) => Err(format!(
+            "the {kind} meets an array that constrains more than its items"
+        )),
+        _ => Err(format!(
+            "the {kind} carries a schema the target does not read"
+        )),
     }
 }
 
