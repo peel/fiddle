@@ -9,9 +9,9 @@ use fiddle_runtime::factory::plan::{
     PlanError, PureStep, StepFailure,
 };
 use fiddle_runtime::factory::registry::ContractRequirements;
+use fiddle_runtime::factory::schema::{canonical_elements, canonical_schema};
 use fiddle_runtime::factory::validate::{
-    canonical_elements, canonical_schema, preflight, ContractDigest, EdgeKind, PreflightError,
-    Validated,
+    preflight, ContractDigest, EdgeKind, PreflightError, Validated,
 };
 use serde_json::{json, Value};
 

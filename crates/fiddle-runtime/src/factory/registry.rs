@@ -9,7 +9,7 @@ use serde_json::Value;
 pub use fiddle_macros::Capability;
 
 use super::plan::{schema_of, Payload, Plan, PlanError};
-use super::validate::canonical_schema;
+use super::schema::canonical_schema;
 use crate::effect::EffectDescriptor;
 
 const CAPABILITY: &str = "capability";

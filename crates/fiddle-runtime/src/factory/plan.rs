@@ -8,7 +8,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::registry::ContractRequirements;
-use super::validate::{self, PreflightError, SchemaError, Validated};
+use super::schema::{self, SchemaError};
+use super::validate::{self, PreflightError, Validated};
 
 pub const MAX_BOUND: u32 = 1024;
 
@@ -176,7 +177,7 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
     let input_schema = schema_of::<S::Input>();
     let output_schema = schema_of::<S::Output>();
     for (port, schema) in [("input", &input_schema), ("output", &output_schema)] {
-        validate::canonical_schema(schema).map_err(|source| PlanError::PortSchema {
+        schema::canonical_schema(schema).map_err(|source| PlanError::PortSchema {
             path: segment.to_string(),
             port,
             source,
