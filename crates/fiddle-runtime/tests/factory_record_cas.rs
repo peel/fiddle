@@ -86,7 +86,7 @@ fn each_refusal_names_its_reason_and_its_corrected_twin_is_stored() {
             "entry_conflict": ["entry_conflict", "merged"],
             "identical_entry_merged_once": true,
             "predecessor_unreadable": ["unavailable", "stored"],
-            "invalid_remote": ["invalid_remote", "opened"],
+            "invalid_remote": ["invalid_remote:Malformed", "opened"],
             "invalid_namespace": ["invalid_namespace", "opened"],
             "remote_unchanged_by_refusals": true,
         })
@@ -94,29 +94,34 @@ fn each_refusal_names_its_reason_and_its_corrected_twin_is_stored() {
 }
 
 #[test]
-fn a_remote_that_carries_a_credential_is_refused_before_git_runs() {
+fn only_an_allowed_remote_form_opens_and_nothing_else_runs_git() {
+    let measured = exercise_userinfo();
+    let expected_refusals: serde_json::Map<String, Value> = REFUSED_REMOTES
+        .iter()
+        .map(|(name, _, rule)| (name.to_string(), json!(format!("invalid_remote:{rule}"))))
+        .collect();
+    let expected_twins: serde_json::Map<String, Value> = ALLOWED_REMOTES
+        .iter()
+        .map(|(name, _)| (name.to_string(), json!("opened")))
+        .collect();
     assert_eq!(
-        exercise_userinfo(),
+        measured["refused"],
+        Value::Object(expected_refusals),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["twins"],
+        Value::Object(expected_twins),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["checks"],
         json!({
-            "refused": {
-                "https_password": "invalid_remote",
-                "https_user": "invalid_remote",
-                "http_token": "invalid_remote",
-                "ssh_password": "invalid_remote",
-                "scp_password": "invalid_remote",
-            },
+            "refused_cases": REFUSED_REMOTES.len(),
+            "allowed_cases": ALLOWED_REMOTES.len(),
             "refusal_leaks": false,
             "git_runs_for_refusals": 0,
-            "twins": {
-                "https_password": "opened",
-                "https_user": "opened",
-                "http_token": "opened",
-                "ssh_password": "opened",
-                "scp_password": "opened",
-            },
             "git_runs_for_twins": true,
-            "ssh_git_user": "opened",
-            "scp_git_user": "opened",
             "debug_leaks": false,
             "debug_names_host": true,
             "transport_error": "unavailable",
@@ -572,36 +577,98 @@ fn exercise_redirects() -> Value {
 const HANG: Duration = Duration::from_secs(20);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(3);
-const CREDENTIAL_REMOTES: [(&str, &str, &str); 5] = [
+const REFUSED_REMOTES: [(&str, &str, &str); 20] = [
     (
         "https_password",
         "https://user:secret@127.0.0.1:1/record.git",
-        "https://127.0.0.1:1/record.git",
+        "HttpsUserInfo",
     ),
     (
         "https_user",
         "https://user@127.0.0.1:1/record.git",
-        "https://127.0.0.1:1/record.git",
+        "HttpsUserInfo",
     ),
     (
         "http_token",
         "HTTP://secret@127.0.0.1:1/record.git",
-        "http://127.0.0.1:1/record.git",
+        "Scheme",
     ),
     (
         "ssh_password",
         "ssh://user:secret@example.invalid/record.git",
-        "ssh://user@example.invalid/record.git",
+        "UserName",
     ),
     (
         "scp_password",
         "user:secret@example.invalid:record.git",
-        "user@example.invalid:record.git",
+        "ScpPath",
     ),
+    (
+        "helper_https",
+        "https::https://tk9xq7@127.0.0.1:1/record.git",
+        "RemoteHelper",
+    ),
+    (
+        "ftps_token",
+        "ftps://tk9xq7@127.0.0.1:1/record.git",
+        "Scheme",
+    ),
+    ("ftp_token", "ftp://tk9xq7@127.0.0.1:1/record.git", "Scheme"),
+    (
+        "ssh_encoded_password",
+        "ssh://user%3ASECRET@example.invalid/record.git",
+        "PercentEncoding",
+    ),
+    ("http", "http://127.0.0.1:1/record.git", "Scheme"),
+    ("git_protocol", "git://127.0.0.1:1/record.git", "Scheme"),
+    (
+        "git_plus_ssh",
+        "git+ssh://example.invalid/record.git",
+        "Scheme",
+    ),
+    ("ext_helper", "ext::sh -c x", "RemoteHelper"),
+    (
+        "scp_encoded_password",
+        "user%3Asecret@example.invalid:record.git",
+        "PercentEncoding",
+    ),
+    ("relative_path", "record.git", "RelativePath"),
+    (
+        "relative_with_colon",
+        "repos/record.git:old",
+        "RelativePath",
+    ),
+    (
+        "file_authority",
+        "file://example.invalid/tmp/record.git",
+        "FileAuthority",
+    ),
+    (
+        "host_characters",
+        "https://exa_mple.invalid/record.git",
+        "Host",
+    ),
+    (
+        "scp_absolute_path",
+        "example.invalid:/srv/record.git",
+        "ScpPath",
+    ),
+    ("url_without_path", "https://127.0.0.1:1", "MissingPath"),
+];
+const ALLOWED_REMOTES: [(&str, &str); 7] = [
+    ("absolute_path", "/srv/git/record.git"),
+    ("file_url", "file:///srv/git/record.git"),
+    ("https", "https://127.0.0.1:1/record.git"),
+    ("ssh_user", "ssh://user@example.invalid/record.git"),
+    ("ssh_port", "ssh://example.invalid:2222/record.git"),
+    ("scp_user", "git@example.invalid:record.git"),
+    ("scp", "example.invalid:record.git"),
 ];
 
 fn leaks(text: &str) -> bool {
-    text.contains("secret") || text.contains("user:") || text.contains("user@")
+    ["secret", "SECRET", "tk9xq7", "user:", "user@", "user%3A"]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 fn rendered<T: std::fmt::Debug>(result: &Result<T, StoreError>) -> String {
@@ -651,7 +718,7 @@ fn exercise_userinfo() -> Value {
 
     let mut refused = serde_json::Map::new();
     let mut refusal_text = String::new();
-    for (name, remote, _) in CREDENTIAL_REMOTES {
+    for (name, remote, _) in REFUSED_REMOTES {
         let result = attempt(remote);
         refusal_text.push_str(&rendered(&result));
         refused.insert(name.into(), json!(open_outcome(result)));
@@ -660,35 +727,35 @@ fn exercise_userinfo() -> Value {
 
     let mut twins = serde_json::Map::new();
     let mut debug = String::new();
-    for (name, _, twin) in CREDENTIAL_REMOTES {
+    for (name, twin) in ALLOWED_REMOTES {
         let result = attempt(twin);
         debug.push_str(&rendered(&result));
         twins.insert(name.into(), json!(open_outcome(result)));
     }
     let runs_for_twins = recorded() > runs_for_refusals;
 
-    let ssh_git_user = attempt("ssh://git@example.invalid/record.git");
-    let scp_git_user = attempt("git@example.invalid:record.git");
     let transported = observe(&attempt("ssh://user@example.invalid/record.git").unwrap());
     let transport_text = rendered(&transported);
-    let git_user = observe(ssh_git_user.as_ref().unwrap());
+    let git_user = observe(&attempt("ssh://git@example.invalid/record.git").unwrap());
     let git_user_text = rendered(&git_user);
     json!({
         "refused": refused,
-        "refusal_leaks": leaks(&refusal_text),
-        "git_runs_for_refusals": runs_for_refusals,
         "twins": twins,
-        "git_runs_for_twins": runs_for_twins,
-        "ssh_git_user": open_outcome(ssh_git_user),
-        "scp_git_user": open_outcome(scp_git_user),
-        "debug_leaks": leaks(&debug),
-        "debug_names_host": debug.contains("127.0.0.1:1/record.git"),
-        "transport_error": read_outcome(transported),
-        "transport_error_redacted": transport_text.contains("[redacted]@example.invalid")
-            && !leaks(&transport_text),
-        "git_word_kept": git_user_text.contains("git-upload-pack"),
-        "git_user_redacted_as_token": git_user_text.contains("[redacted]@example.invalid")
-            && !git_user_text.contains("git@example.invalid"),
+        "checks": {
+            "refused_cases": REFUSED_REMOTES.len(),
+            "allowed_cases": ALLOWED_REMOTES.len(),
+            "refusal_leaks": leaks(&refusal_text),
+            "git_runs_for_refusals": runs_for_refusals,
+            "git_runs_for_twins": runs_for_twins,
+            "debug_leaks": leaks(&debug),
+            "debug_names_host": debug.contains("127.0.0.1:1/record.git"),
+            "transport_error": read_outcome(transported),
+            "transport_error_redacted": transport_text.contains("[redacted]@example.invalid")
+                && !leaks(&transport_text),
+            "git_word_kept": git_user_text.contains("git-upload-pack"),
+            "git_user_redacted_as_token": git_user_text.contains("[redacted]@example.invalid")
+                && !git_user_text.contains("git@example.invalid"),
+        },
     })
 }
 
@@ -1155,7 +1222,7 @@ fn error_name(error: &StoreError) -> String {
         StoreError::RepositoryUnavailable { .. } => "repository_unavailable".to_string(),
         StoreError::Redirected { through, .. } => format!("redirected:{through}"),
         StoreError::InvalidNamespace { .. } => "invalid_namespace".to_string(),
-        StoreError::InvalidRemote { .. } => "invalid_remote".to_string(),
+        StoreError::InvalidRemote { rule, .. } => format!("invalid_remote:{rule:?}"),
         StoreError::ForeignRecord { .. } => "foreign_record".to_string(),
         StoreError::Predecessor { .. } => "predecessor".to_string(),
         StoreError::Record(_) => "record".to_string(),

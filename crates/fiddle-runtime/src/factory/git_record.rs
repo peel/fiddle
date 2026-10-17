@@ -43,6 +43,41 @@ impl std::fmt::Display for Redirect {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemoteRule {
+    Malformed,
+    RemoteHelper,
+    Scheme,
+    MissingPath,
+    FileAuthority,
+    HttpsUserInfo,
+    PercentEncoding,
+    UserName,
+    Host,
+    RelativePath,
+    ScpPath,
+}
+
+impl std::fmt::Display for RemoteRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            RemoteRule::Malformed => "a remote is not empty, does not begin with `-` and holds no control character",
+            RemoteRule::RemoteHelper => "`::` selects a git remote helper, which the store does not run",
+            RemoteRule::Scheme => "only https, ssh and file URLs are accepted",
+            RemoteRule::MissingPath => "a URL names a repository path after its authority",
+            RemoteRule::FileAuthority => "a file URL has an empty authority and an absolute path",
+            RemoteRule::HttpsUserInfo => {
+                "an https authority holds no user information; offer the credential through the configured token"
+            }
+            RemoteRule::PercentEncoding => "percent-encoding in the authority or the user name is refused",
+            RemoteRule::UserName => "a user name holds only ASCII letters, digits, `.`, `_` and `-`",
+            RemoteRule::Host => "a host holds only ASCII letters, digits, `.` and `-`, with an optional numeric port in a URL",
+            RemoteRule::RelativePath => "a local repository path is absolute",
+            RemoteRule::ScpPath => "an scp-like path is not empty, does not begin with `/` and holds no `@`",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum StoreError {
     #[error("the record repository {repository} cannot be opened: {reason}")]
@@ -60,11 +95,8 @@ pub enum StoreError {
     #[error("the record namespace `{namespace}` was refused: {reason}")]
     InvalidNamespace { namespace: String, reason: String },
 
-    #[error("the remote `{remote}` was refused: {reason}")]
-    InvalidRemote {
-        remote: String,
-        reason: &'static str,
-    },
+    #[error("the remote `{remote}` was refused by rule {rule:?}: {rule}")]
+    InvalidRemote { remote: String, rule: RemoteRule },
 
     #[error(
         "a record of work {} cannot be read or stored as work {}",
@@ -141,19 +173,10 @@ impl RecordStore {
             namespace: namespace.to_string(),
             reason: error.to_string(),
         })?;
-        if remote.is_empty() || remote.starts_with('-') || remote.contains(['\0', '\n']) {
-            return Err(StoreError::InvalidRemote {
-                remote: redacted_remote(remote),
-                reason: "name a remote or a URL that does not begin with `-`",
-            });
-        }
-        if carries_credential(remote) {
-            return Err(StoreError::InvalidRemote {
-                remote: redacted_remote(remote),
-                reason: "a credential in the URL reaches the git command line; \
-                         remove it and offer the credential through the configured token",
-            });
-        }
+        allowed_remote(remote).map_err(|rule| StoreError::InvalidRemote {
+            remote: redacted_remote(remote),
+            rule,
+        })?;
         let unavailable = |reason: String| StoreError::RepositoryUnavailable {
             repository: repository.to_path_buf(),
             reason,
@@ -630,20 +653,118 @@ fn userinfo(remote: &str) -> Option<&str> {
     Some(userinfo).filter(|userinfo| !userinfo.is_empty())
 }
 
-fn carries_credential(remote: &str) -> bool {
-    let Some(userinfo) = userinfo(remote) else {
-        return false;
+fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
+    if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_control) {
+        return Err(RemoteRule::Malformed);
+    }
+    if remote.contains("::") {
+        return Err(RemoteRule::RemoteHelper);
+    }
+    if remote.starts_with('/') {
+        return Ok(());
+    }
+    if let Some((scheme, rest)) = remote.split_once("://") {
+        let Some(slash) = rest.find('/') else {
+            return Err(RemoteRule::MissingPath);
+        };
+        let (authority, path) = rest.split_at(slash);
+        if path.len() < 2 {
+            return Err(RemoteRule::MissingPath);
+        }
+        return match scheme {
+            "file" if authority.is_empty() => Ok(()),
+            "file" => Err(RemoteRule::FileAuthority),
+            "https" if authority.contains('%') => Err(RemoteRule::PercentEncoding),
+            "https" if authority.contains('@') => Err(RemoteRule::HttpsUserInfo),
+            "https" => host_and_port(authority),
+            "ssh" if authority.contains('%') => Err(RemoteRule::PercentEncoding),
+            "ssh" => match authority.rsplit_once('@') {
+                Some((user, host)) => user_name(user).and_then(|()| host_and_port(host)),
+                None => host_and_port(authority),
+            },
+            _ => Err(RemoteRule::Scheme),
+        };
+    }
+    let Some(colon) = remote.find(':') else {
+        return Err(RemoteRule::RelativePath);
     };
-    let scheme = remote
-        .split_once("://")
-        .map(|(scheme, _)| scheme.to_ascii_lowercase());
-    userinfo.contains(':') || matches!(scheme.as_deref(), Some("http" | "https"))
+    if remote.find('/').is_some_and(|slash| slash < colon) {
+        return Err(RemoteRule::RelativePath);
+    }
+    let (address, path) = (&remote[..colon], &remote[colon + 1..]);
+    if address.contains('%') {
+        return Err(RemoteRule::PercentEncoding);
+    }
+    match address.split_once('@') {
+        Some((user, host)) => user_name(user).and_then(|()| host_name(host))?,
+        None => host_name(address)?,
+    }
+    match path.is_empty() || path.starts_with('/') || path.contains('@') {
+        true => Err(RemoteRule::ScpPath),
+        false => Ok(()),
+    }
+}
+
+fn user_name(user: &str) -> Result<(), RemoteRule> {
+    let legal = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    match !user.is_empty() && user.bytes().all(legal) {
+        true => Ok(()),
+        false => Err(RemoteRule::UserName),
+    }
+}
+
+fn host_name(host: &str) -> Result<(), RemoteRule> {
+    let legal = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-');
+    match !host.is_empty() && !host.starts_with('-') && host.bytes().all(legal) {
+        true => Ok(()),
+        false => Err(RemoteRule::Host),
+    }
+}
+
+fn host_and_port(authority: &str) -> Result<(), RemoteRule> {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    host_name(host)?;
+    match port.is_some_and(|port| port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit())) {
+        true => Err(RemoteRule::Host),
+        false => Ok(()),
+    }
+}
+
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let pair = bytes.get(index + 1..index + 3).and_then(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        });
+        match (bytes[index], pair) {
+            (b'%', Some(byte)) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn redact_userinfo(remote: &str, text: &str) -> String {
     match userinfo(remote) {
         None => text.to_string(),
-        Some(userinfo) => text.replace(&format!("{userinfo}@"), &format!("{REDACTED}@")),
+        Some(userinfo) => [userinfo.to_string(), percent_decoded(userinfo)]
+            .iter()
+            .fold(text.to_string(), |text, userinfo| {
+                text.replace(&format!("{userinfo}@"), &format!("{REDACTED}@"))
+            }),
     }
 }
 
@@ -704,4 +825,28 @@ fn union<T: Clone + PartialEq>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_removes_the_encoded_and_the_decoded_user_information() {
+        let remote = "ssh://user%3ASECRET@example.invalid/record.git";
+        let text = "ssh: connect to user:SECRET@example.invalid refused; \
+                    the remote user%3ASECRET@example.invalid is unknown";
+        let redacted = redact_userinfo(remote, text);
+        assert!(!redacted.contains("SECRET"), "{redacted}");
+        assert_eq!(
+            redacted.matches("[redacted]@example.invalid").count(),
+            2,
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn percent_decoding_leaves_a_broken_escape_as_it_is() {
+        assert_eq!(percent_decoded("user%3Apass%zz%4"), "user:pass%zz%4");
+    }
 }
