@@ -28,6 +28,53 @@ only() {
   fi
 }
 
+people_ids() {
+  awk '
+    /^```/ { fence = !fence; inpeople = 0; next }
+    fence && /^people:$/ { inpeople = 1; next }
+    fence && inpeople && /^[^ ]/ { inpeople = 0 }
+    fence && inpeople && /^  - id: / { sub(/^  - id: /, ""); print }
+  ' "$1"
+}
+
+people() {
+  local file=$1 ids
+  ids=$(people_ids "$file")
+  if [ -z "$ids" ]; then
+    failures+=("the declaration declares no person")
+    return
+  fi
+  if printf '%s\n' "$ids" | rg -q -v -x -F -e 'APPROVER-TO-BE-NAMED'; then
+    failures+=("the declaration names a person the operator did not name")
+  fi
+}
+
+ledger_triggers() {
+  awk '
+    /^```/ { if (inledger && !manual) bad++; fence = !fence; inledger = 0; next }
+    fence && /^\[/ {
+      if (inledger && !manual) bad++
+      inledger = ($0 == "[ledger]"); manual = 0
+      if (inledger) tables++
+      next
+    }
+    fence && inledger && /^trigger *=/ {
+      if ($0 == "trigger = \"manual\"") manual = 1; else bad++
+    }
+    END { printf "%d %d\n", tables, bad }
+  ' "$1"
+}
+
+ledger() {
+  local file=$1 tables bad
+  read -r tables bad < <(ledger_triggers "$file")
+  if [ "$tables" -eq 0 ]; then
+    failures+=("the proposal has no [ledger] table")
+  elif [ "$bad" -ne 0 ]; then
+    failures+=("a [ledger] table does not write trigger = \"manual\"")
+  fi
+}
+
 check() {
   local file=$1
   failures=()
@@ -58,6 +105,8 @@ check() {
   forbid "$file" 'FACTORY_LEDGER_TOKEN *[=:] *[^ $<{]' "the proposal writes a FACTORY_LEDGER_TOKEN value"
   forbid "$file" '(ghp_|gho_|ghs_|github_pat_|xox[abp]-|sk-ant-|sk-[A-Za-z0-9]{20})' "the proposal holds a credential"
   only "$file" 'approver: ' 'APPROVER-TO-BE-NAMED' "the proposal names an approver the operator did not name"
+  people "$file"
+  ledger "$file"
 }
 
 report() {
@@ -121,6 +170,11 @@ controls=(
   "written-token|fails|s/\\z/\\nFACTORY_LEDGER_TOKEN=abc123\\n/"
   "pasted-credential|fails|s/\\z/\\nghp_0123456789abcdefghijklmnopqrstuvwxyz\\n/"
   "no-release-gate|fails|s/^kind: release\$/kind: work/m"
+  "guessed-person|fails|s/^  - id: APPROVER-TO-BE-NAMED\$/  - id: jane-doe/m"
+  "second-person|fails|s/^people:\$/people:\n  - id: jane-doe\n    role: Guessed.\n    reads: [review]/m"
+  "ledger-schedule-trigger|fails|s/^trigger = \"manual\"\$/trigger = \"schedule\"/m"
+  "ledger-event-trigger-last|fails|s/(.*)^trigger = \"manual\"\$/\$1trigger = \"event\"/ms"
+  "ledger-trigger-absent|fails|s/^trigger = \"manual\"\n//m"
 )
 
 passed=0

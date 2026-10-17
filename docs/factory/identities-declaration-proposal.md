@@ -33,17 +33,32 @@ Read on 2026-10-17 with `gh api`.
 | --- | --- | --- | --- |
 | `snowplow-incubator/snowplow-identities` at `main` (`c66d7b0`) | `cve-remediation.yml` | `cron: "0 3 * * *"` and `workflow_dispatch` | the Wiz scan and `anthropics/claude-code-action`. It does not run fiddle |
 | `snowplow-incubator/snowplow-identities` at `main` | `jira-quickfix.yml` | `repository_dispatch` and `workflow_dispatch` | `anthropics/claude-code-action` with the fiddle skills plugin. It does not run the fiddle binary |
-| `snowplow-incubator/snowplow-identities` at `fiddle/cve-remediation-runs-fiddle` (`4dc28f0`) | `cve-remediation.yml` | the same `cron` and `workflow_dispatch` | `fiddle run cve` from the release `v0.42.0`, pinned by sha256 |
-| `peel/fiddle` | `acceptance-repo.yml`, `github-effects.yml`, `release.yml`, `rust.yml`, `skill-quality.yml` | push, pull request, tag and dispatch | the gate, the acceptance lanes and the release. None of them runs fiddle against `identities` |
+| `snowplow-incubator/snowplow-identities` at `main` | `release.yml` | `push: tags: '*'` | builds the image `snowplow/icecube:<tag>`, scans it with Wiz and pushes it. A merge into `main` does not release |
+| `snowplow-incubator/snowplow-identities` at `fiddle/cve-remediation-runs-fiddle` (`4dc28f0`) | `cve-remediation.yml` | the same `cron` and `workflow_dispatch` | `fiddle run cve` from the release `v0.42.0`, pinned by sha256, with the document `fiddle.toml` |
+| `snowplow-incubator/snowplow-identities` at `fiddle-ai-trial` (`ada03f0`), an unmerged trial | `fiddle-toil-trial.yml` | `pull_request_review: submitted`, when an `OWNER`, `MEMBER` or `COLLABORATOR` writes `/fiddle jira:<KEY>` in the review body | `fiddle run jira:<KEY>` from `v0.45.0-pr.2`, pinned by sha256, with the document `.github/fiddle-ai/deployment.toml`, as the App |
+| `snowplow-incubator/snowplow-identities` at `fiddle-ai-trial` (`ada03f0`), an unmerged trial | `fiddle-ai.yml` | `issue_comment: created` and `pull_request_review: submitted`, when an `OWNER`, `MEMBER` or `COLLABORATOR` mentions `@` and the handle in the variable `FIDDLE_AI_HANDLE` | `fiddle run "pr:<owner>/<repo>#<n>"` from `v0.45.0-pr.2`, pinned by sha256, with the same document, as the App |
+| `peel/fiddle` at `feat/observation-runtime` (`d620090`) | `acceptance-repo.yml`, `github-effects.yml`, `release.yml`, `rust.yml`, `skill-quality.yml` | push, pull request, tag and dispatch | the gate, the acceptance lanes and the release. None of them runs fiddle against `identities` |
 
 GitHub runs a `schedule` trigger only from the default branch. The `cron` line
 on `fiddle/cve-remediation-runs-fiddle` therefore starts no fiddle run, and each
-fiddle run there is a manual dispatch. The toil route (`fiddle run jira:KEY`)
-and the pull request route (`fiddle run "pr:<owner>/<repo>#<n>"`) have no
-workflow in `snowplow-identities`. A person runs them by hand.
+fiddle run there is a manual dispatch.
+
+The branch `fiddle-ai-trial` is the head of pull request #311, "fiddle-ai trial
+(do not merge)", which is open. `fiddle-toil-trial.yml` begins "Trial only. Do
+not merge." GitHub runs a `pull_request_review` workflow from the pull request's
+merge ref, which holds the branch's workflow files, so the two trial workflows
+run while #311 stays open. `fiddle-toil-trial.yml` ran 3
+times and `fiddle-ai.yml` 4 times, all on `pull_request_review`, on 2026-10-15
+and 2026-10-16. Pull request #312, from the branch `fiddle/ISP-302`, was opened
+by `snowplow-identities-ai[bot]` on 2026-10-16 and is open. `fiddle-ai.yml` is
+the template `docs/technical/host-workflow-fiddle-ai.yml` of `peel/fiddle` (ADR
+093), with the tag, the digest, the checkout ref, a Go setup step and an upload
+step changed. These are event-triggered runs, not manual dispatches. Decision 3
+asks how they relate to the declared `trigger: manual`.
 
 No fiddle release holds the ledger export yet. `v0.45.0-pr.2`, the newest tag,
-has no `crates/fiddle-runtime/src/ledger/client.rs`.
+has no `crates/fiddle-runtime/src/ledger/client.rs`. Both pinned releases,
+`v0.42.0` and `v0.45.0-pr.2`, are older.
 
 ## Mapping
 
@@ -52,19 +67,24 @@ has no `crates/fiddle-runtime/src/ledger/client.rs`.
 | source | `jira` | the Jira project `ISP` at `https://snplow.atlassian.net`, where people file toil tickets and where the CVE workflow files the findings it cannot patch |
 | source | `github` | `snowplow-incubator/snowplow-identities`, its pull requests and its reviews |
 | source | `wiz` | the container-image scan that `cve-remediation.yml` runs with `wizcli` |
-| queue | `toil` | `ISP` tickets with the label `fiddle/toil`, of type `Task` or `Bug`, not done. The label is the `[jira.labels] toil_trigger` default in `docs/technical/RUNBOOKS.md` |
-| queue | `cve` | findings of the scan that have a fixed version |
+| queue | `toil` | `ISP` tickets with the label `fiddle/toil`, of type `Task` or `Bug`, not done. The label is the `[jira.labels] toil_trigger` default in `docs/technical/RUNBOOKS.md`, and the trial document writes it |
+| queue | `cve` | findings of the scan with severity `HIGH` or `CRITICAL`, or with a known exploit and a fixed version |
 | queue | `review` | open pull requests that fiddle opened in `snowplow-identities`. This is the gate's queue |
-| queue | `steer` | fiddle's open pull requests that a reviewer sent back with changes requested |
+| queue | `steer` | fiddle's open pull requests that a reviewer sent back with changes requested. A send-back starts a run only when the review or a comment mentions the App handle |
 | agent | `identities` | fiddle itself, on all three routes: `toil`, `cve` and the pull request route |
-| gate | `merge` | a person merges the pull request into `main`. It is the one release gate |
+| gate | `merge` | a person merges the pull request into `main`. The draft declares it the release gate. Decision 2 asks the operator to confirm or change that |
 | environment | `identities-actions` | the GitHub-hosted runners of `snowplow-identities` |
 | person | `APPROVER-TO-BE-NAMED` | not named. The operator names the approver. See "Operator approval" |
 
 The plan gate is passed at filing. A toil ticket carries its own plan, because
 the gate in `fiddle run jira:KEY` refuses a ticket that asks a question. A CVE
-finding carries its plan too: move the package to the fixed version. The work
-gate collapses into the release gate, because the merge is the release.
+finding with a fixed version carries its plan too: move the package to the
+fixed version.
+
+The merge is not the release in `snowplow-identities`. `release.yml` releases on
+a tag push. The draft still declares the merge gate as `kind: release`, which is
+correct only if the operator accepts the merge as the release and says so.
+Decision 2 records the choice.
 
 ## Proposed declaration
 
@@ -78,8 +98,8 @@ until the operator writes a real person id.
 name: identities
 description: >
   fiddle works requests against snowplow-incubator/snowplow-identities:
-  labelled Jira toil tickets, container-scan findings with a fixed version,
-  and pull requests a reviewer sent back. Each request ends at a pull
+  labelled Jira toil tickets, container-scan findings, and pull requests a
+  reviewer sent back. Each request ends at a pull
   request that a person merges.
 sources:
   - id: jira
@@ -120,9 +140,10 @@ id: cve
 source: wiz
 filter: wizcli scan container-image icecube:scan
 plainLanguage: >
-  Findings of the container-image scan that name a fixed version. The
-  workflow builds the image icecube:scan, scans it, and keeps the findings
-  with a non-empty fixedVersion.
+  Findings of the container-image scan with severity HIGH or CRITICAL, or
+  with a known exploit and a fixed version. The workflow builds the image
+  icecube:scan and scans it. It splits the findings into those with a fixed
+  version and those without, and runs fiddle when either list is not empty.
 yields: requests
 order: oldest-first
 ```
@@ -145,8 +166,10 @@ id: steer
 source: github
 filter: is:pr is:open repo:snowplow-incubator/snowplow-identities author:app/snowplow-identities-ai review:changes_requested
 plainLanguage: >
-  fiddle's open pull requests that a reviewer sent back. A person runs
-  fiddle on the pull request by hand, and fiddle answers the review.
+  fiddle's open pull requests that a reviewer sent back. On the trial branch,
+  fiddle-ai.yml runs fiddle when the review or a later comment mentions the
+  App handle. A review that does not mention the handle starts no run, and a
+  person runs fiddle on the pull request by hand.
 yields: requests
 order: oldest-first
 ```
@@ -159,7 +182,7 @@ kind: agent
 reads: [steer, cve, toil]
 trigger:
   kind: manual
-  detail: An operator dispatches cve-remediation.yml from the Actions tab of snowplow-identities, or runs fiddle by hand on a ticket or a pull request.
+  detail: An operator dispatches cve-remediation.yml from the Actions tab of snowplow-identities. A member starts a toil run with a review, and a pull request run with a review or a comment, that names fiddle. Decision 3 settles whether those count as manual.
   via: .github/workflows/cve-remediation.yml
   environment: identities-actions
 automation: none
@@ -206,12 +229,18 @@ maintained: By hand, in the workflows, secrets and variables of snowplow-incubat
 
 ### The `[ledger]` table in each host document
 
-fiddle reads one `[ledger]` table per deployment document. Each table names one
-queue, so the CVE document and the toil document each get their own. The
-endpoint comes from `FACTORY_LEDGER_URL`, the token from `FACTORY_LEDGER_TOKEN`
-and the spool from `FACTORY_LEDGER_SPOOL`, so no table writes them.
+fiddle reads one `[ledger]` table per deployment document, and each table names
+one queue. Three tables follow, one for each route. On the trial branch the toil
+route and the pull request route read one document,
+`.github/fiddle-ai/deployment.toml`. That document must split in two before
+export, or every pull request run is recorded on the `toil` queue. The split is
+a host change for separate review. The endpoint comes from
+`FACTORY_LEDGER_URL`, the token from `FACTORY_LEDGER_TOKEN` and the spool from
+`FACTORY_LEDGER_SPOOL`, so no table writes them. Every table writes
+`trigger = "manual"`. fiddle writes that value on each `run.started`; it does not
+read the event that started the run.
 
-The CVE document, `fiddle.toml` in `snowplow-identities`:
+The CVE document, `fiddle.toml` on `fiddle/cve-remediation-runs-fiddle`:
 
 ```toml
 [ledger]
@@ -243,7 +272,23 @@ handed_off = { outcome = "escalated" }
 broken = { outcome = "failed" }
 ```
 
-`waiting` has no row in either table. A legacy run that suspends maps to
+The pull request document:
+
+```toml
+[ledger]
+actor = "identities"
+queue = "steer"
+trigger = "manual"
+
+[ledger.outcomes]
+finished = { outcome = "done" }
+no_change = { outcome = "done" }
+nothing_selected = { outcome = "nothing-to-do" }
+handed_off = { outcome = "escalated" }
+broken = { outcome = "failed" }
+```
+
+`waiting` has no row in any table. A legacy run that suspends maps to
 `waiting` (`crates/fiddle-runtime/src/ledger/export.rs`), and a suspended run
 waits on a person or on CI. None of the four ledger outcomes says "waits on CI",
 and `nothing-to-do` is reserved for a run that selected no work. With no row,
@@ -251,7 +296,7 @@ the run reports `unexported` with an `unmapped_outcome` diagnostic, and it sends
 nothing. Decision 4 below asks the operator to choose.
 
 `DeclarationError` refuses a table that maps `nothing_selected` to any outcome
-but `nothing-to-do`, or gives it a queue move. Both tables keep that rule.
+but `nothing-to-do`, or gives it a queue move. All three tables keep that rule.
 
 ## Proposed home
 
@@ -260,7 +305,7 @@ The owner of that repository approves the declaration and every change to it.
 
 | candidate | for | against |
 | --- | --- | --- |
-| `snowplow-incubator/snowplow-identities` (proposed) | The host workflows, the secrets and the covered code are here. `via` and `workspace: declaration` resolve in this repository as written | Its owners have not agreed to hold a `.factory/` directory |
+| `snowplow-incubator/snowplow-identities` (proposed) | The host workflows, the secrets and the covered code are here. `via` and `workspace: declaration` resolve in this repository as written | Its owners have not agreed to hold a `.factory/` directory. It is in `snowplow-incubator`, so the private validate action does not reach it (see "Operator prerequisites") |
 | `peel/fiddle` | fiddle's code and its ledger configuration rules are here | fiddle serves more than one deployment. `identities` describes one deployment, not the program. `via` must change to `snowplow-incubator/snowplow-identities:.github/workflows/cve-remediation.yml`, and `workspace` must change |
 | `snowplow-devops/applied-ai` | It is the first running factory instance | It covers other work and other approvers. The `identities` owners do not own it |
 
@@ -270,26 +315,51 @@ The operator answers each item before anybody applies the declaration. This
 document records no answer.
 
 1. The home repository and its owner. See "Proposed home".
-2. The approver. Write the person id in `people` and in `gates/merge.yaml`. Add
-   more people, or `multiApprover`, if the owner wants them.
-3. The trigger stays `manual` and `automation` stays `none`. A promotion is a
-   later grant that a person makes from the ledger of manual runs.
+2. The release gate. `release.yml` in `snowplow-identities` releases on a tag
+   push, not on a merge. Choose one:
+   - Keep `merge` as `kind: release`, and record that the operator accepts the
+     merge as the release and why.
+   - Change `merge` to `kind: work`, and declare a release gate whose approver
+     pushes the tag. Its queue needs a source and a filter for "merged and not
+     yet tagged", which this draft does not have. Name them with the gate.
+
+   Then write the approver's person id in `people` and in each gate. Add more
+   people, or `multiApprover`, if the owner wants them.
+3. The trigger. The declaration says `kind: manual`, `automation: none`, and
+   every `[ledger]` table writes `trigger = "manual"`. The two trial workflows
+   start fiddle on a `pull_request_review` or `issue_comment` event that a
+   member writes. Choose one:
+   - The member's review or comment is the person launching the run by hand,
+     and `trigger` stays `manual`. Write that in the agent's `detail`.
+   - The runs are event-triggered. Then `trigger: event` is a promotion, which
+     a person grants from the ledger of manual runs and records as a decision.
+     Until then, the trial workflows do not export to the ledger.
+
+   `fiddle-ai.yml` also runs on a mention in any pull request, not only in
+   fiddle's own. No declared queue yields such a pull request. Decide whether
+   to add a queue for it or to limit the workflow to fiddle's pull requests.
 4. The `waiting` outcome. Choose one: keep it unmapped, so a suspended run is
    not exported; or map it to `escalated`, which also counts a wait on CI as a
    handoff to a person.
-5. The `cve` filter. The factory CLI evaluates filters for `linear` and `github`
-   only, and Wiz has no query language. The filter is the scan command. `factory
-   locate` cannot evaluate this queue.
+5. The `cve` and `toil` filters. The factory CLI ships source evaluators for
+   `linear` and `github` only (`cli/internal/source/` at the pinned revision).
+   `factory run` and `factory locate` cannot evaluate the `jira` queue `toil` or
+   the `wiz` queue `cve`. Wiz has no query language, so the `cve` filter is the
+   scan command.
 6. The `review` and `steer` filters select on `author:app/snowplow-identities-ai`.
    They select a pull request only when fiddle opened it with the App token. The
    CVE workflow mints that token only when `FIDDLE_APP_ID` is set. Confirm the
    App slug and that every route uses it.
-7. The writer of `run.*` records. `docs/declaring-a-factory.md` says that an
+7. The model. The agent declares `claude-opus-5`, the model in the CVE
+   document. The trial document `.github/fiddle-ai/deployment.toml` sets
+   `claude-sonnet-5`. One agent declares one model. Choose the model, or
+   declare one agent for each route.
+8. The writer of `run.*` records. `docs/declaring-a-factory.md` says that an
    agent's `run.started` and `run.finished` "come from `factory run`, never from
    anywhere else". fiddle writes them itself, over HTTP, as ADR 095 decides. The
    operator accepts this for the agent `identities`, or asks the ledger owners
    in `#applied-ai` first.
-8. The `[ledger.outcomes]` rows and queue moves above. They decide what the
+9. The `[ledger.outcomes]` rows and queue moves above. They decide what the
    ledger says about each run.
 
 ## Operator prerequisites
@@ -304,8 +374,9 @@ them and guesses none of them.
 | a factory token for the factory `identities` | the ledger owners, asked in `#applied-ai` | not minted |
 | the repository secret `FACTORY_LEDGER_TOKEN` and the variable `FACTORY_LEDGER_URL` in `snowplow-identities` | an admin of that repository | not set |
 | a host spool that survives the runner | the workflow owner | not designed into any workflow |
-| a fiddle release that holds the ledger export | the fiddle maintainer | no release holds it; the host pins `v0.42.0` |
-| access for the validate action, if the home repository is outside `snowplow-devops` | the owner of `snowplow-devops/factory` | not requested |
+| a fiddle release that holds the ledger export | the fiddle maintainer | no release holds it; the host pins `v0.42.0` and the trial pins `v0.45.0-pr.2` |
+| access to the private `snowplow-devops/factory` validate action from the home repository | the owner of `snowplow-devops/factory` | not available. Its access switch, "Accessible from repositories in the snowplow-devops organization", reaches only `snowplow-devops` repositories, and `snowplow-identities` is in `snowplow-incubator`. Without other access, or a home in `snowplow-devops`, the CI step of step 1 cannot run |
+| read access to `snowplow-devops/factory` for the person who installs the CLI | the owner of `snowplow-devops/factory` | not checked for the operator |
 
 ## Operator steps
 
@@ -349,7 +420,35 @@ gh variable list --repo snowplow-incubator/snowplow-identities
 argument list or the shell history. Never paste the token into a ticket, a
 pull request or a log.
 
-### 3. Keep the spool on the host
+### 3. Add the `[ledger]` table to each deployment document
+
+This is a host change for separate review. This task does not make it.
+
+- Add the CVE table above to `fiddle.toml` on `fiddle/cve-remediation-runs-fiddle`.
+- Split `.github/fiddle-ai/deployment.toml` on `fiddle-ai-trial` into a toil
+  document and a pull request document. Point `FIDDLE_CONFIG` in
+  `fiddle-toil-trial.yml` and `fiddle-ai.yml` at the matching one. Add the toil
+  table and the pull request table.
+- Move each pinned `FIDDLE_TAG` and `FIDDLE_SHA256` to a release that holds the
+  ledger export. An older release refuses the unknown `[ledger]` key.
+
+### 4. Wire the token and the URL into each step that runs fiddle
+
+This is a workflow change for separate review. This task does not make it.
+
+Add these lines to the `env` of the step that runs fiddle: "Run fiddle for CVE
+remediation" in `cve-remediation.yml`, "Run fiddle on the ticket" in
+`fiddle-toil-trial.yml` and "Run fiddle on the pull request" in `fiddle-ai.yml`.
+
+```yaml
+FACTORY_LEDGER_TOKEN: ${{ secrets.FACTORY_LEDGER_TOKEN }}
+FACTORY_LEDGER_URL: ${{ vars.FACTORY_LEDGER_URL }}
+```
+
+Add `FACTORY_LEDGER_SPOOL` in the same place, as step 5 says. Give the token to
+no other step.
+
+### 5. Keep the spool on the host
 
 fiddle spools a batch when the ledger cannot answer. A GitHub-hosted runner is
 deleted after the job, and the spool goes with it. fiddle has no default spool
@@ -365,29 +464,36 @@ The proposed host change, for separate review with the workflow owner:
   `fiddle-ledger-spool-`.
 - After that step, with `if: always()`, save the directory with
   `actions/cache/save` under the same key.
-- The workflow's `concurrency: group: cve-remediation` already runs one sweep
-  at a time, so two runs do not write one spool.
+- Use a different key prefix in each workflow.
+- `cve-remediation.yml` has `concurrency: group: cve-remediation`, and
+  `fiddle-toil-trial.yml` has `group: fiddle-toil-trial`, so each runs one job
+  at a time. `fiddle-ai.yml` groups by pull request number, so two of its runs
+  on different pull requests can overlap. The later save then holds only its
+  own run's spool, and a batch that only the earlier run spooled is lost.
+  Give `fiddle-ai.yml` one group for the whole workflow, or accept that loss.
 
 A cache entry that nobody reads for seven days is evicted, and a spooled batch
 in it is lost. Read `export.status` in each run report. Each `spooled` status
 needs a later run that flushes the spool.
 
-### 4. Check the identity before the first run
+### 6. Check the identity before the first run
 
-The CVE workflow already runs `fiddle config check --capability cve_mitigate
---json` under `set -euo pipefail`. With a `[ledger]` table, that command asks
-`GET /v1/whoami`. A person token or a refused token exits 2. An unreachable
-ledger exits 11. Either fails the step before fiddle runs. Run the same command
-once from a manual dispatch, read `ledger.identity`, and confirm the subject is
-the factory `identities`.
+The CVE workflow runs `fiddle config check --capability cve_mitigate --json`,
+and both trial workflows run `fiddle config check --config "$FIDDLE_CONFIG"`,
+each under `set -euo pipefail` before fiddle runs. With a `[ledger]` table, that
+command asks `GET /v1/whoami`. A person token or a refused token exits 2. An
+unreachable ledger exits 11. Either fails the step before fiddle runs. Run
+`fiddle config check --json` once with each document, read
+`ledger.identity.factory`, and confirm it is `identities`.
 
-### 5. Keep the manual trigger
+### 7. Keep the manual trigger
 
-Dispatch each run by hand from the Actions tab. Do not merge a `cron` line that
-runs fiddle into `main`, and do not change `[ledger] trigger` from `manual`. A
-person changes either one only after a promotion recorded as a decision.
+Dispatch each CVE run by hand from the Actions tab. Do not merge a `cron` line
+that runs fiddle into `main`, and do not change `[ledger] trigger` from
+`manual`. Do not merge `fiddle-ai-trial` before decision 3 is taken. A person
+changes any of these only after a promotion recorded as a decision.
 
-### 6. Hand over to task 1.g
+### 8. Hand over to task 1.g
 
-When steps 1 to 5 are done, task 1.g runs one approved activation, replays its
+When steps 1 to 7 are done, task 1.g runs one approved activation, replays its
 batch, and reads the run back under the factory `identities`.
