@@ -3,6 +3,9 @@ name = "fiddle-cli"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "fiddle"
 path = "src/main.rs"

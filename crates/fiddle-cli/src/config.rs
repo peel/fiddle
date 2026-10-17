@@ -26,6 +26,8 @@ pub struct Config {
     pub orchestration: Option<Orchestration>,
     #[serde(default)]
     pub ledger: Option<Ledger>,
+    #[serde(default)]
+    pub factory: Option<crate::factory::Factory>,
 }
 
 pub const LEDGER_URL_ENV: &str = "FACTORY_LEDGER_URL";

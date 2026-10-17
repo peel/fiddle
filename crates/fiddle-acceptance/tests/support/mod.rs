@@ -97,6 +97,126 @@ pub fn check_stub_binary() -> &'static Path {
     BINARY.get_or_init(|| runtime_fixture("check_stub", "check-stub"))
 }
 
+pub fn capability_extension_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build
+            .current_dir(repo_root())
+            .args([
+                "build",
+                "-p",
+                "capability-extension",
+                "--bin",
+                "capability-extension",
+                "--message-format",
+                "json-render-diagnostics",
+            ])
+            .args(profile_args(
+                &std::env::current_exe().expect("could not locate this test binary"),
+            ));
+        let out = build
+            .output()
+            .expect("could not run cargo to build the capability-extension application");
+        assert!(
+            out.status.success(),
+            "building the capability-extension application failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        executable_from(&out.stdout, "capability-extension").unwrap_or_else(|| {
+            panic!(
+                "cargo built no `capability-extension` executable: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+    })
+}
+
+pub const CORE_FORBIDDEN: &[&str] = &[
+    "tokio",
+    "rig-core",
+    "rig-agent",
+    "reqwest",
+    "hyper",
+    "mio",
+    "fiddle-runtime",
+    "fiddle-cli",
+    "capability-extension",
+];
+
+pub fn cargo_metadata() -> serde_json::Value {
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version", "1", "--all-features"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Edges {
+    Every,
+    Linked,
+}
+
+pub fn resolved_closure(
+    meta: &serde_json::Value,
+    root_name: &str,
+    edges: Edges,
+) -> std::collections::HashSet<String> {
+    let nodes = meta["resolve"]["nodes"].as_array().unwrap();
+    let packages = meta["packages"].as_array().unwrap();
+    let id_of = |name: &str| {
+        packages
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("no package {name}"))["id"]
+            .clone()
+    };
+    let name_of = |id: &serde_json::Value| {
+        packages
+            .iter()
+            .find(|p| &p["id"] == id)
+            .unwrap_or_else(|| panic!("no package with id {id}"))["name"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let followed = |dep: &serde_json::Value| match edges {
+        Edges::Every => true,
+        Edges::Linked => dep["dep_kinds"]
+            .as_array()
+            .unwrap_or_else(|| panic!("cargo metadata names no dep_kinds for {dep}"))
+            .iter()
+            .any(|kind| kind["kind"].is_null()),
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![id_of(root_name)];
+    while let Some(id) = stack.pop() {
+        let node = nodes
+            .iter()
+            .find(|n| n["id"] == id)
+            .unwrap_or_else(|| panic!("no resolve node for id {id}"));
+        for dep in node["deps"].as_array().unwrap() {
+            if !followed(dep) {
+                continue;
+            }
+            let dep_id = dep["pkg"].clone();
+            let dep_name = name_of(&dep_id);
+            if seen.insert(dep_name) {
+                stack.push(dep_id);
+            }
+        }
+    }
+    seen
+}
+
 fn runtime_fixture(name: &str, feature: &str) -> PathBuf {
     let mut build = std::process::Command::new(env!("CARGO"));
     build

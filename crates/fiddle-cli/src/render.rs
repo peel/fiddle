@@ -1,10 +1,13 @@
 use crate::config::{Config, WrittenOrNamed};
+use crate::factory::{minimum, Fact, Factory, Inspection, Observed, EXECUTION_UNAVAILABLE};
 use fiddle_core::{
     CapabilityAssessment, CapabilityExecution, InvocationRef, NextAction, Observation,
     ProgressEntry, ReportBundle, WorkItemState, WorkState, WorkStateView, CONFIG_CHECK_SCHEMA,
     INSPECT_SCHEMA, RUN_SCHEMA,
 };
 use fiddle_runtime::agent::transcript;
+use fiddle_runtime::factory::plan::{Arm, Construct, MAX_BOUND, MAX_PLAN_NODES};
+use fiddle_runtime::factory::validate::EdgeKind;
 use fiddle_runtime::ledger::{ActivationReport, ExportReport, FactoryIdentity};
 use fiddle_runtime::{EvidenceError, Transcripts};
 use std::path::Path;
@@ -208,7 +211,84 @@ pub fn config_check_json(config: &Config, identity: Option<&FactoryIdentity>) ->
             })),
         });
     }
+    if let Some(factory) = &config.factory {
+        body["factory"] = serde_json::json!({
+            "mode": "observed",
+            "record_prefix": factory.record_prefix,
+            "lease": factory.lease.to_string(),
+            "isolation_profile": factory.isolation_profile.as_str(),
+            "agent_profile": factory.agent_profile.as_str(),
+            "budget": budget_json(factory),
+            "resources": resources_json(factory),
+            "context": context_json(factory),
+            "execution": EXECUTION_UNAVAILABLE,
+        });
+    }
     payload(CONFIG_CHECK_SCHEMA, body)
+}
+
+fn budget_json(factory: &Factory) -> serde_json::Value {
+    serde_json::json!({
+        "max_calls": factory.budget.max_calls,
+        "max_processed_tokens": factory.budget.max_processed_tokens,
+        "deadline": factory.budget.deadline.to_string(),
+        "verification_calls": factory.budget.verification_calls,
+    })
+}
+
+fn resources_json(factory: &Factory) -> serde_json::Value {
+    serde_json::json!({
+        "model_requests": factory.resources.model_requests,
+        "commands": factory.resources.commands,
+        "provider_requests": factory.resources.provider_requests,
+    })
+}
+
+fn context_json(factory: &Factory) -> serde_json::Value {
+    serde_json::json!({
+        "max_prompt_tokens": factory.context.max_prompt_tokens,
+        "max_result_bytes": factory.context.max_result_bytes,
+        "max_repeated_queries": factory.context.max_repeated_queries,
+    })
+}
+
+fn factory_rows(factory: &Factory) -> [(&'static str, String); 6] {
+    [
+        (
+            "budget",
+            format!(
+                "{} calls, {} processed tokens, {} deadline, {} verification calls",
+                factory.budget.max_calls,
+                factory.budget.max_processed_tokens,
+                factory.budget.deadline,
+                factory.budget.verification_calls,
+            ),
+        ),
+        (
+            "resources",
+            format!(
+                "{} model requests, {} commands, {} provider requests",
+                factory.resources.model_requests,
+                factory.resources.commands,
+                factory.resources.provider_requests,
+            ),
+        ),
+        (
+            "context",
+            format!(
+                "{} prompt tokens, {} result bytes, {} repeated queries",
+                factory.context.max_prompt_tokens,
+                factory.context.max_result_bytes,
+                factory.context.max_repeated_queries,
+            ),
+        ),
+        ("lease", factory.lease.to_string()),
+        (
+            "isolation_profile",
+            factory.isolation_profile.as_str().to_string(),
+        ),
+        ("agent_profile", factory.agent_profile.as_str().to_string()),
+    ]
 }
 
 fn reports_toil(config: &Config) -> bool {
@@ -561,6 +641,16 @@ pub fn config_check_human(config: &Config, identity: Option<&FactoryIdentity>) -
                 .unwrap_or_else(|| "not asked".to_string()),
         ));
     }
+    if let Some(factory) = &config.factory {
+        out.push_str(&format!(
+            "\n  factory.mode = observed\n  factory.record_prefix = {}",
+            factory.record_prefix
+        ));
+        for (name, value) in factory_rows(factory) {
+            out.push_str(&format!("\n  factory.{name} = {value}"));
+        }
+        out.push_str(&format!("\n  factory.execution = {EXECUTION_UNAVAILABLE}"));
+    }
     out
 }
 
@@ -644,6 +734,238 @@ pub fn inspect_human(
     if let Some(refusal) = would_refuse {
         out.push_str(&format!("\n  would refuse = {refusal}"));
     }
+    out
+}
+
+pub const FACTORY_INSPECT_SCHEMA: &str = "fiddle.inspect.v1";
+
+fn construct_json(construct: Construct) -> serde_json::Value {
+    match construct {
+        Construct::Branch { arm } => serde_json::json!({
+            "construct": "branch",
+            "arm": match arm {
+                Arm::Then => "then",
+                Arm::Else => "else",
+            },
+        }),
+        Construct::Repeat { iteration, bound } => serde_json::json!({
+            "construct": "repeat",
+            "position": iteration,
+            "bound": bound,
+        }),
+        Construct::FanOut { lane, bound } => serde_json::json!({
+            "construct": "fan_out",
+            "position": lane,
+            "bound": bound,
+        }),
+    }
+}
+
+fn edge_kind(kind: EdgeKind) -> serde_json::Value {
+    match kind {
+        EdgeKind::Value => serde_json::json!({"kind": "value"}),
+        EdgeKind::Element { depth } => serde_json::json!({"kind": "element", "depth": depth}),
+        EdgeKind::Collect { depth } => serde_json::json!({"kind": "collect", "depth": depth}),
+    }
+}
+
+fn fact_json(fact: &Fact) -> serde_json::Value {
+    let (state, binding, reason) = match &fact.observed {
+        Observed::Bound(binding) => ("bound", serde_json::json!(binding), None),
+        Observed::Unavailable(reason) => ("unavailable", serde_json::Value::Null, Some(reason)),
+    };
+    serde_json::json!({
+        "fact": fact.fact,
+        "required_by": fact.required_by,
+        "state": state,
+        "binding": binding,
+        "reason": reason,
+    })
+}
+
+pub fn factory_inspect_json(inspection: &Inspection<'_>) -> String {
+    let factory = inspection.factory;
+    let requirements = inspection.requirements();
+    let nodes: Vec<serde_json::Value> = inspection
+        .nodes
+        .iter()
+        .map(|node| {
+            serde_json::json!({
+                "path": node.path,
+                "depends_on": node.depends_on,
+                "within": node
+                    .within
+                    .iter()
+                    .map(|enclosure| {
+                        let mut within = construct_json(enclosure.construct);
+                        within["at"] = serde_json::json!(enclosure.path);
+                        within
+                    })
+                    .collect::<Vec<_>>(),
+                "definition": node.definition,
+                "producer": node.producer,
+                "facts": node.requirements.facts,
+                "acceptance": node.requirements.acceptance,
+            })
+        })
+        .collect();
+    let (edges, alternatives, plan_contract) = match &inspection.structure {
+        Ok(validated) => (
+            validated
+                .edges
+                .iter()
+                .map(|edge| {
+                    let mut entry = edge_kind(edge.kind);
+                    entry["from"] = serde_json::json!(edge.from);
+                    entry["to"] = serde_json::json!(edge.to);
+                    entry
+                })
+                .collect::<Vec<_>>(),
+            validated
+                .alternatives
+                .iter()
+                .map(|alternative| {
+                    serde_json::json!({
+                        "at": alternative.at,
+                        "then": alternative.then,
+                        "otherwise": alternative.otherwise,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            Some(validated.contract.0.to_string()),
+        ),
+        Err(_) => (Vec::new(), Vec::new(), None),
+    };
+    let authority: Vec<serde_json::Value> = requirements
+        .iter()
+        .flat_map(|requirement| {
+            requirement.requirements.authority.iter().map(|entry| {
+                serde_json::json!({
+                    "effect": entry.effect.as_str(),
+                    "minimum": minimum(entry.minimum),
+                    "required_by": requirement.required_by,
+                })
+            })
+        })
+        .collect();
+    let claims: Vec<serde_json::Value> = requirements
+        .iter()
+        .flat_map(|requirement| {
+            requirement.requirements.resources.iter().map(|claim| {
+                serde_json::json!({
+                    "resource": claim.resource,
+                    "units": claim.units,
+                    "required_by": requirement.required_by,
+                })
+            })
+        })
+        .collect();
+    let capability = inspection.capability;
+    payload(
+        FACTORY_INSPECT_SCHEMA,
+        serde_json::json!({
+            "invocation_ref": inspection.reference.as_str(),
+            "capability": {
+                "id": capability.id.0,
+                "revision": capability.revision,
+                "contract": inspection.capability_contract,
+                "acceptance": capability.requirements.acceptance,
+                "input_schema": capability.input_schema,
+                "output_schema": capability.output_schema,
+            },
+            "identities": {
+                "work": inspection.work,
+                "request": inspection.request,
+                "generation": inspection.generation,
+                "plan_contract": plan_contract,
+            },
+            "plan": {
+                "nodes": nodes,
+                "edges": edges,
+                "alternatives": alternatives,
+            },
+            "facts": inspection.facts.iter().map(fact_json).collect::<Vec<_>>(),
+            "validity": {
+                "state": match inspection.reasons.is_empty() {
+                    true => "valid",
+                    false => "invalid",
+                },
+                "reasons": inspection.reasons,
+            },
+            "authority": authority,
+            "bounds": {
+                "plan": {
+                    "nodes": inspection.nodes.len(),
+                    "max_nodes": MAX_PLAN_NODES,
+                    "max_bound": MAX_BOUND,
+                },
+                "budget": budget_json(factory),
+                "resources": resources_json(factory),
+                "context": context_json(factory),
+                "lease": factory.lease.to_string(),
+                "claims": claims,
+            },
+            "profiles": {
+                "isolation": factory.isolation_profile.as_str(),
+                "agent": factory.agent_profile.as_str(),
+            },
+            "record_prefix": factory.record_prefix,
+            "execution": {
+                "available": false,
+                "reason": EXECUTION_UNAVAILABLE,
+            },
+        }),
+    )
+}
+
+pub fn factory_inspect_human(inspection: &Inspection<'_>) -> String {
+    let factory = inspection.factory;
+    let capability = inspection.capability;
+    let mut out = format!(
+        "invocation {}\n  capability  = {} revision {} contract {}\n  work        = {}\n  generation  = {}",
+        inspection.reference.as_str(),
+        capability.id.0,
+        capability.revision,
+        inspection.capability_contract.0,
+        inspection.work.as_str(),
+        inspection.generation.0,
+    );
+    for node in inspection.nodes {
+        out.push_str(&format!(
+            "\n  node        = {} definition {}",
+            node.path.as_str(),
+            node.definition.0
+        ));
+    }
+    for fact in &inspection.facts {
+        let state = match &fact.observed {
+            Observed::Bound(binding) => format!("bound {} at {}", binding.source, binding.digest),
+            Observed::Unavailable(reason) => format!("unavailable: {reason}"),
+        };
+        out.push_str(&format!("\n  fact        = {} {state}", fact.fact));
+    }
+    for requirement in inspection.requirements() {
+        for entry in &requirement.requirements.authority {
+            out.push_str(&format!(
+                "\n  authority   = {} needs {} ({})",
+                entry.effect.as_str(),
+                minimum(entry.minimum),
+                requirement.required_by
+            ));
+        }
+    }
+    for (name, value) in factory_rows(factory) {
+        out.push_str(&format!("\n  {name:<11} = {value}"));
+    }
+    match inspection.reasons.is_empty() {
+        true => out.push_str("\n  validity    = valid"),
+        false => {
+            for reason in &inspection.reasons {
+                out.push_str(&format!("\n  invalid     = {reason}"));
+            }
+        }
+    }
+    out.push_str(&format!("\n  execution   = {EXECUTION_UNAVAILABLE}"));
     out
 }
 

@@ -1,9 +1,6 @@
-mod cli;
-mod config;
-mod render;
-
 use clap::Parser;
 use config::ConfigError;
+use fiddle_cli::{cli, config, factory, render};
 use fiddle_core::{
     CapabilityId, FiddleBuild, InvocationRef, InvocationRefError, InvocationScheme, ProposedEffect,
     RunOutcome, WorkStateView,
@@ -144,6 +141,10 @@ enum CliError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     LedgerIdentity(#[from] LedgerIdentity),
+
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Factory(#[from] factory::FactoryError),
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -606,6 +607,7 @@ fn exit_code_for(termination: &Termination) -> u8 {
             true => EXIT_RETRYABLE,
             false => EXIT_INVALID_INPUT,
         },
+        Termination::Rejected(CliError::Factory(refusal)) => refusal.exit_code(),
         Termination::Rejected(
             CliError::Config(
                 ConfigError::NotFound(_)
@@ -1976,12 +1978,34 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
         cli::Command::Inspect {
             invocation_ref,
             capability,
+            input,
             json,
         } => {
             let reference = reference_from(invocation_ref)?;
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;
             let config = config::load(&cli.config)?;
+            if let Some(selected) = &config.factory {
+                println!(
+                    "{}",
+                    factory::inspect(
+                        &factory::BUILT_IN,
+                        selected,
+                        &config,
+                        &reference,
+                        capability.as_deref(),
+                        input.as_deref(),
+                        *json,
+                    )?
+                );
+                return Ok(RunOutcome::Completed);
+            }
+            if input.is_some() {
+                return Err(factory::FactoryError::InputWithoutFactory {
+                    path: cli.config.display().to_string(),
+                }
+                .into());
+            }
             let cancel = CancellationToken::new();
             cancel_on_interrupt(&cancel);
             let observed = observe(&config, &cli.config, &reference, &cancel).await?;
@@ -2027,6 +2051,9 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;
             let config = config::load(&cli.config)?;
+            if config.factory.is_some() {
+                return Err(factory::FactoryError::ExecutionUnavailable.into());
+            }
             let named = served_pull_request(&config, &cli.config, selection, &reference)?;
             let document = selected_workflow(selection, &cli.config)?;
 

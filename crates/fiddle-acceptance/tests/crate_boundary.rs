@@ -1,24 +1,16 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod support;
 
-const FORBIDDEN: &[&str] = &["tokio", "rig-core", "rig-agent", "reqwest", "hyper", "mio"];
+use std::path::{Path, PathBuf};
+
+use support::{cargo_metadata, resolved_closure, Edges, CORE_FORBIDDEN};
+
+const FORBIDDEN: &[&str] = CORE_FORBIDDEN;
 
 const THE_LIBRARY_UNDER_TEST: &[&str] = &["fiddle-core", "fiddle-runtime"];
 
-fn cargo_metadata() -> serde_json::Value {
-    let out = Command::new(env!("CARGO"))
-        .args(["metadata", "--format-version", "1", "--all-features"])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "cargo metadata failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
+const THE_EXTENSION: &str = "capability-extension";
+
+const THE_ROUTING_PATH: &[&str] = &["fiddle-core", "fiddle-runtime", "fiddle-cli"];
 
 fn walkdir_rs_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -31,44 +23,6 @@ fn walkdir_rs_files(root: &Path) -> Vec<PathBuf> {
         }
     }
     files
-}
-
-fn resolved_closure(meta: &serde_json::Value, root_name: &str) -> HashSet<String> {
-    let nodes = meta["resolve"]["nodes"].as_array().unwrap();
-    let packages = meta["packages"].as_array().unwrap();
-    let id_of = |name: &str| {
-        packages
-            .iter()
-            .find(|p| p["name"] == name)
-            .unwrap_or_else(|| panic!("no package {name}"))["id"]
-            .clone()
-    };
-    let name_of = |id: &serde_json::Value| {
-        packages
-            .iter()
-            .find(|p| &p["id"] == id)
-            .unwrap_or_else(|| panic!("no package with id {id}"))["name"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-
-    let mut seen = HashSet::new();
-    let mut stack = vec![id_of(root_name)];
-    while let Some(id) = stack.pop() {
-        let node = nodes
-            .iter()
-            .find(|n| n["id"] == id)
-            .unwrap_or_else(|| panic!("no resolve node for id {id}"));
-        for dep in node["deps"].as_array().unwrap() {
-            let dep_id = dep["pkg"].clone();
-            let dep_name = name_of(&dep_id);
-            if seen.insert(dep_name) {
-                stack.push(dep_id);
-            }
-        }
-    }
-    seen
 }
 
 #[test]
@@ -86,11 +40,24 @@ fn the_denylist_names_every_agent_crate() {
         FORBIDDEN.contains(&"tokio"),
         "denylist lost tokio; FORBIDDEN = {FORBIDDEN:?}"
     );
+    for above in ["fiddle-runtime", "fiddle-cli", THE_EXTENSION] {
+        assert!(
+            FORBIDDEN.contains(&above),
+            "denylist lost {above}, a crate that sits above core; FORBIDDEN = {FORBIDDEN:?}"
+        );
+    }
 }
 
 #[test]
 fn fiddle_core_has_no_runtime_or_io_dependencies_anywhere_in_its_closure() {
-    let closure = resolved_closure(&cargo_metadata(), "fiddle-core");
+    let closure = resolved_closure(&cargo_metadata(), "fiddle-core", Edges::Every);
+    for reachable in ["fiddle-macros", "blake3", "serde_json"] {
+        assert!(
+            closure.contains(reachable),
+            "{reachable} must be reachable from fiddle-core and is not, so this walk does not \
+             see core's edges and the boundary below would pass vacuously; closure = {closure:?}"
+        );
+    }
     for banned in FORBIDDEN {
         assert!(
             !closure.contains(*banned),
@@ -109,7 +76,7 @@ fn fiddle_acceptance_depends_on_neither_library_crate_anywhere_in_its_closure() 
         );
     }
 
-    let closure = resolved_closure(&cargo_metadata(), "fiddle-acceptance");
+    let closure = resolved_closure(&cargo_metadata(), "fiddle-acceptance", Edges::Every);
 
     for permitted in ["blake3", "regex", "serde_json"] {
         assert!(
@@ -171,7 +138,7 @@ fn fiddle_core_performs_no_process_or_filesystem_access() {
 fn no_workspace_crate_pulls_openssl_into_its_closure() {
     let meta = cargo_metadata();
     for root in ["fiddle-runtime", "fiddle-cli"] {
-        let closure = resolved_closure(&meta, root);
+        let closure = resolved_closure(&meta, root, Edges::Every);
 
         for reachable in ["reqwest", "rustls"] {
             assert!(
@@ -193,5 +160,37 @@ fn no_workspace_crate_pulls_openssl_into_its_closure() {
                  closure = {closure:?}"
             );
         }
+    }
+}
+
+#[test]
+fn no_crate_on_the_routing_path_links_the_extension() {
+    let meta = cargo_metadata();
+
+    let extension = resolved_closure(&meta, THE_EXTENSION, Edges::Linked);
+    for linked in ["fiddle-runtime", "fiddle-cli"] {
+        assert!(
+            extension.contains(linked),
+            "the extension must link {linked} and its linked closure does not hold it, so \
+             this walk does not follow linked edges and the boundary below would pass \
+             vacuously; closure = {extension:?}"
+        );
+    }
+    let runtime_with_tests = resolved_closure(&meta, "fiddle-runtime", Edges::Every);
+    assert!(
+        runtime_with_tests.contains(THE_EXTENSION),
+        "fiddle-runtime's tests reach {THE_EXTENSION} through a dev-dependency, and the walk \
+         over every edge does not see it, so the linked walk below cannot be told apart from \
+         a walk that sees nothing; closure = {runtime_with_tests:?}"
+    );
+
+    for krate in THE_ROUTING_PATH {
+        let closure = resolved_closure(&meta, krate, Edges::Linked);
+        assert!(
+            !closure.contains(THE_EXTENSION),
+            "{krate} links {THE_EXTENSION}: an extension reaches the CLI through its own \
+             application assembly, never through an edge from core, runtime or the CLI; \
+             closure = {closure:?}"
+        );
     }
 }
