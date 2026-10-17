@@ -6,6 +6,16 @@ proposal="$root/docs/factory/identities-declaration-proposal.md"
 
 command -v rg >/dev/null 2>&1 || { echo "CANNOT RUN: rg is not on the PATH" >&2; exit 2; }
 command -v mktemp >/dev/null 2>&1 || { echo "CANNOT RUN: mktemp is not on the PATH" >&2; exit 2; }
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  sha256=(shasum -a 256)
+else
+  echo "CANNOT RUN: neither sha256sum nor shasum is on the PATH" >&2
+  exit 2
+fi
+
+pinned_digest=1922ecd928e607160ed2af6555fa7e9a7e5b05654514618a3b3aa6af6718e8f9
 
 failures=()
 
@@ -33,7 +43,8 @@ layout() {
     function refuse(reason) { if (!(reason in seen)) { seen[reason] = 1; print reason } }
     function close_ledger() {
       if (inledger && manual != 1) refuse("a [ledger] table does not write trigger = \"manual\" exactly once")
-      inledger = 0; manual = 0; inoutcomes = 0
+      if (inledger && actor != 1) refuse("a [ledger] table does not write actor = \"identities\" exactly once")
+      inledger = 0; manual = 0; actor = 0; inoutcomes = 0
     }
     function allow_keys(section, allowed,    key) {
       if ($0 ~ /^[ \t]*$/) return
@@ -87,8 +98,10 @@ layout() {
         refuse("a YAML line names an approver outside the canonical layout: " $0)
       if ($0 ~ /(^|[^A-Za-z0-9_])["\047]?automation["\047]?[ \t]*:/ && $0 != "automation: none")
         refuse("a YAML line declares automation other than none: " $0)
-      if ($0 ~ /kind[ \t]*:[ \t]*["\047]?(schedule|event)/)
-        refuse("a YAML line declares a trigger that is not manual: " $0)
+      if ($0 ~ /[Kk][Ii][Nn][Dd]["\047]?[ \t]*:/ && $0 != "kind: agent" && $0 != "kind: release" && $0 != "  kind: manual" && $0 != "    kind: jira" && $0 != "    kind: github" && $0 != "    kind: wiz")
+        refuse("a YAML line writes a kind outside the reviewed list: " $0)
+      if ($0 ~ /(^|[^A-Za-z0-9_])["\047]?[Pp][Oo][Ww][Ee][Rr]["\047]?[ \t]*:/)
+        refuse("a YAML line grants a power: " $0)
       next
     }
     lang == "toml" {
@@ -103,6 +116,10 @@ layout() {
         next
       }
       if (inledger) allow_keys("[ledger]", "actor queue trigger")
+      if (inledger && $0 ~ /^[ \t]*actor[ \t]*=/) {
+        if ($0 == "actor = \"identities\"") actor++
+        else refuse("a [ledger] table does not write actor = \"identities\" exactly once")
+      }
       if (inoutcomes) allow_keys("[ledger.outcomes]", "finished no_change nothing_selected handed_off broken")
       if ($0 ~ /[Ll][Ee][Dd][Gg][Ee][Rr][^=]*=/)
         refuse("a TOML key names ledger outside the exact [ledger] layout: " $0)
@@ -119,6 +136,23 @@ layout() {
   ' "$1"
 }
 
+declaration_digest() {
+  awk '
+    !fence && /^```(yaml|toml)$/ { fence = 1; keep = 1; print; next }
+    !fence && /^```/ { fence = 1; keep = 0; next }
+    fence && /^```$/ { if (keep) print; fence = 0; keep = 0; next }
+    fence && keep { print }
+  ' "$1" | "${sha256[@]}" | awk '{ print $1 }'
+}
+
+pinned() {
+  local file=$1 measured
+  measured=$(declaration_digest "$file")
+  if [ "$measured" != "$pinned_digest" ]; then
+    failures+=("a declaration block differs from the reviewed text pinned in this check; review the change and re-pin the digest in the same commit (measured $measured)")
+  fi
+}
+
 structure() {
   local file=$1 reason
   while IFS= read -r reason; do
@@ -133,10 +167,8 @@ check() {
     failures+=("the proposal is absent or empty")
     return
   fi
-  require "$file" "identities" "the proposal does not name identities"
   require "$file" '^name: identities$' "the declaration does not name the factory identities"
   require "$file" '^id: identities$' "the declaration does not declare the agent identities"
-  require "$file" 'actor = "identities"' "the ledger table does not write the actor identities"
   require "$file" '^## Operator approval' "the proposal has no Operator approval section"
   require "$file" '^## Operator prerequisites' "the proposal has no Operator prerequisites section"
   require "$file" '^## Proposed home' "the proposal has no Proposed home section"
@@ -146,16 +178,15 @@ check() {
   require "$file" 'FACTORY_LEDGER_TOKEN' "the proposal does not name FACTORY_LEDGER_TOKEN"
   require "$file" 'FACTORY_LEDGER_SPOOL' "the proposal does not name the host spool"
   require "$file" 'factory validate' "the proposal has no validation step"
-  require "$file" 'manual' "the proposal does not keep the manual trigger"
   require "$file" '^  kind: manual$' "the agent trigger is not manual"
-  require "$file" '^automation: none$' "the agent declares automation"
+  require "$file" '^automation: none$' "the agent does not declare automation: none"
   require "$file" '^kind: release$' "the declaration has no release gate"
   require "$file" 'APPROVER-TO-BE-NAMED' "the approver is not left for the operator to name"
-  only "$file" 'automation: ' 'none' "the agent declares automation"
   forbid "$file" 'FACTORY_LEDGER_TOKEN *[=:] *[^ $<{]' "the proposal writes a FACTORY_LEDGER_TOKEN value"
   forbid "$file" '(ghp_|gho_|ghs_|github_pat_|xox[abp]-|sk-ant-|sk-[A-Za-z0-9]{20})' "the proposal holds a credential"
   only "$file" 'approver: ' 'APPROVER-TO-BE-NAMED' "the proposal names an approver the operator did not name"
   structure "$file"
+  pinned "$file"
 }
 
 report() {
@@ -199,6 +230,15 @@ control() {
     printf '  - %s\n' "${failures[@]}"
     return 1
   fi
+  if [ "$expected" = repin ]; then
+    if [ "${#failures[@]}" -eq 1 ] && [[ "${failures[0]}" == "a declaration block differs from the reviewed text"* ]]; then
+      echo "control $name: fails only on the pinned digest (${failures[0]})"
+      return 0
+    fi
+    echo "control $name: expected only the pinned digest to fail, got ${#failures[@]} failures"
+    [ "${#failures[@]}" -eq 0 ] || printf '  - %s\n' "${failures[@]}"
+    return 1
+  fi
   local failure
   for failure in "${failures[@]}"; do
     if [[ "$failure" == *"$reason"* ]]; then
@@ -217,7 +257,7 @@ controls=(
   "unchanged|holds||s/\\A//"
   "empty|fails|the proposal is absent or empty|s/.*//s"
   "other-factory|fails|does not name the factory identities|s/^name: identities\$/name: other/m"
-  "other-actor|fails|does not write the actor identities|s/actor = \"identities\"/actor = \"other\"/g"
+  "other-actor|fails|does not write actor = \"identities\" exactly once|s/actor = \"identities\"/actor = \"other\"/g"
   "no-approval-section|fails|has no Operator approval section|s/^## Operator approval/## Approval/m"
   "no-prerequisites-section|fails|has no Operator prerequisites section|s/^## Operator prerequisites/## Prerequisites/m"
   "no-home|fails|has no Proposed home section|s/^## Proposed home/## Home/m"
@@ -225,7 +265,7 @@ controls=(
   "no-token-name|fails|does not name FACTORY_LEDGER_TOKEN|s/FACTORY_LEDGER_TOKEN/LEDGER_SECRET/g"
   "no-spool|fails|does not name the host spool|s/FACTORY_LEDGER_SPOOL/LEDGER_FILE/g"
   "scheduled-trigger|fails|the agent trigger is not manual|s/^  kind: manual\$/  kind: schedule/m"
-  "event-trigger-beside-manual|fails|declares a trigger that is not manual|s/^  kind: manual\$/  kind: manual\\n  kind: event/m"
+  "event-trigger-beside-manual|fails|writes a kind outside the reviewed list|s/^  kind: manual\$/  kind: manual\\n  kind: event/m"
   "granted-automation|fails|declares automation other than none|s/^automation: none\$/automation: full/m"
   "guessed-approver|fails|names an approver the operator did not name|s/^approver: APPROVER-TO-BE-NAMED\$/approver: jane/m"
   "written-token|fails|writes a FACTORY_LEDGER_TOKEN value|s/\\z/\\nFACTORY_LEDGER_TOKEN=abc123\\n/"
@@ -255,7 +295,7 @@ controls=(
   "md-tilde-toil|fails|a fence does not start at column 0|s/^\`\`\`toml\n(\$toil)trigger = \"manual\"\n((?:.*\n)*?)\`\`\`\n/~~~toml\n\$1trigger = \"schedule\"\n\$2~~~\n/m"
   "md-indent-toil|fails|a fence does not start at column 0|s/^\`\`\`toml\n(\$toil)trigger = \"manual\"\n((?:.*\n)*?)\`\`\`\n/   \`\`\`toml\n\$1trigger = \"schedule\"\n\$2   \`\`\`\n/m"
   "t-escaped-table|fails|a TOML line quotes a key|s/^\[ledger\]\n(actor = \"identities\"\nqueue = \"toil\"\n)trigger = \"manual\"/[\"l\\\\u0065dger\"]\n\$1\"t\\\\u0072igger\" = \"schedule\"/m"
-  "toml-toil-trigger-legit|holds||s/^(\$toil)trigger = \"manual\"\n\n/\$1trigger = \"manual\"\n\n[jira.labels]\ntoil_trigger = \"fiddle\/toil\"\n\n/m"
+  "toml-toil-trigger-legit|repin||s/^(\$toil)trigger = \"manual\"\n\n/\$1trigger = \"manual\"\n\n[jira.labels]\ntoil_trigger = \"fiddle\/toil\"\n\n/m"
   "y-escaped-person|fails|a YAML line quotes a key|s/^(people:\n)/\$1  - \"i\\\\x64\": jane-doe\n    role: Guessed.\n    reads: [review]\n/m"
   "y-complex-person|fails|a YAML line writes a complex key|s/^(people:\n)/\$1  - ? id\n    : jane-doe\n    role: Guessed.\n    reads: [review]\n/m"
   "y-tagged-kind|fails|a YAML line tags a value|s/^  kind: manual\$/  kind: !!str event/m; s/\\z/\\n  kind: manual\\n/"
@@ -263,6 +303,13 @@ controls=(
   "outcomes-waiting-key|fails|a [ledger.outcomes] table holds the key waiting,|s/^(\[ledger.outcomes\]\n)/\$1waiting = { outcome = \"escalated\" }\n/m"
   "ledger-not-a-key|fails|a [ledger] line is not a bare key|s/^(\$toil)/\$1fct0123456789abcdef\n/m"
   "a1-escaped-kind|fails|a YAML or TOML line contains a backslash|s/^(\`\.factory\/gates\/merge\.yaml\`\n)/\`.factory\/agents\/sweep.yaml\`\n\n\`\`\`yaml\nid: sweep\nkind: agent\nreads: [cve]\ntrigger:\n  kind: \"sch\\\\x65dule\"\nautomation: none\n\`\`\`\n\n\$1/m"
+  "actor-person-steer|fails|does not write actor = \"identities\" exactly once|s/^\[ledger\]\nactor = \"identities\"\n(queue = \"steer\"\n)/[ledger]\nactor = \"jane-doe\"\n\$1/m"
+  "actor-app-steer|fails|does not write actor = \"identities\" exactly once|s/^\[ledger\]\nactor = \"identities\"\n(queue = \"steer\"\n)/[ledger]\nactor = \"snowplow-identities-ai\"\n\$1/m"
+  "actor-absent-steer|fails|does not write actor = \"identities\" exactly once|s/^\[ledger\]\nactor = \"identities\"\n(queue = \"steer\"\n)/[ledger]\n\$1/m"
+  "power-grant|fails|a YAML line grants a power|s/^(automation: none\n)/\$1power: send-back\n/m"
+  "no-automation|fails|the agent does not declare automation: none|s/^automation: none\n//m"
+  "pinned-digest|repin||s/^(\$toil(?:.*\n)*?broken = .*\n)/\$1\n/m"
+  "unclosed-fence|fails|a fenced block is not closed|s/(.*)^\`\`\`\n/\$1/ms"
   "workflow-step-id|fails|names an id outside the canonical layout|s/^(\`\`\`yaml\n)(FACTORY_LEDGER_TOKEN: )/\$1- id: run\n\$2/m"
 )
 
