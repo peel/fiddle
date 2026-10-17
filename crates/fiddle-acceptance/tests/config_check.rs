@@ -642,9 +642,10 @@ fn config_check_reports_the_github_table_it_accepted() {
     assert_eq!(github["policy"]["jira.issue_transitioned"], "allow");
     assert_eq!(github["policy"]["jira.pull_request_linked"], "allow");
     assert_eq!(github["policy"]["ledger.records_appended"], "allow");
+    assert_eq!(github["policy"]["factory.record_updated"], "allow");
     assert_eq!(
         github["policy"].as_object().unwrap().len(),
-        12,
+        13,
         "one row per effect this build performs, and no more: {github}"
     );
     assert_eq!(github["decision"], serde_json::Value::Null, "{github}");

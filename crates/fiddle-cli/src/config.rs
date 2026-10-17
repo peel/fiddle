@@ -3262,7 +3262,7 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
         );
     }
 
-    const RULE_KEYS: [&str; 12] = [
+    const RULE_KEYS: [&str; 13] = [
         ENSURE_BRANCH_PUBLISHED,
         ENSURE_PULL_REQUEST,
         ENSURE_CHECK_REQUESTED,
@@ -3275,6 +3275,7 @@ token = { env = "FIDDLE_GITHUB_TOKEN" }
         JIRA_ISSUE_TRANSITIONED,
         JIRA_PULL_REQUEST_LINKED,
         fiddle_runtime::ledger::RECORDS_APPENDED,
+        fiddle_runtime::factory::record_authority::RECORD_UPDATED,
     ];
 
     fn row(key: &str, rule: &str) -> String {

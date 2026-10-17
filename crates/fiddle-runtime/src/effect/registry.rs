@@ -1,4 +1,5 @@
 use crate::effect::{build, DynEffect, EffectError, Executor, StepParams};
+use crate::factory::record_authority::UpdateRecord;
 use crate::github::{
     EnsureBranchPublished, EnsureCheckRequested, EnsurePullRequest, EnsurePullRequestBody,
     EnsurePullRequestReady,
@@ -80,6 +81,7 @@ pub const BUILT_IN: &[EffectDescriptor] = &[
     TransitionIssue::descriptor(),
     LinkPullRequest::descriptor(),
     AppendRecords::descriptor(),
+    UpdateRecord::descriptor(),
 ];
 
 static EXTRA: OnceLock<&'static [EffectDescriptor]> = OnceLock::new();
@@ -252,6 +254,21 @@ mod tests {
         .unwrap()
     }
 
+    fn record_op() -> UpdateRecord {
+        let invocation = "jira:ACME-7"
+            .parse::<fiddle_core::InvocationRef>()
+            .expect("the fixture invocation parses");
+        let work = fiddle_core::WorkKey::derive("acme", &invocation)
+            .expect("the fixture work key derives");
+        UpdateRecord::bound(
+            format!("refs/heads/fiddle/meta/{}", work.as_str()),
+            &work,
+            None,
+            "0".repeat(64),
+            "fiddle/meta",
+        )
+    }
+
     const OBSERVED_REVISION: &str = "2026-08-26T09:15:00Z";
 
     fn verdict_op() -> FileVerdict {
@@ -348,6 +365,10 @@ mod tests {
             "ledger.records_appended",
             HumanDecisionRequirement::Automatic,
         ),
+        (
+            "factory.record_updated",
+            HumanDecisionRequirement::Automatic,
+        ),
     ];
 
     fn pinned(name: &str) -> HumanDecisionRequirement {
@@ -359,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn the_registry_holds_exactly_the_twelve_this_build_ships() {
+    fn the_registry_holds_exactly_the_thirteen_this_build_ships() {
         let held: Vec<(&str, HumanDecisionRequirement)> =
             BUILT_IN.iter().map(|d| (d.name, d.minimum)).collect();
         assert_eq!(
@@ -480,6 +501,10 @@ mod tests {
             (JIRA_ISSUE_TRANSITIONED, transition_op().minimum()),
             (JIRA_PULL_REQUEST_LINKED, link_op().minimum()),
             (crate::ledger::RECORDS_APPENDED, append_op().minimum()),
+            (
+                crate::factory::record_authority::RECORD_UPDATED,
+                record_op().minimum(),
+            ),
         ];
         assert_eq!(
             cases.len(),
