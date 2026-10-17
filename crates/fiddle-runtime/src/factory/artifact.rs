@@ -12,13 +12,11 @@ pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_EVIDENCE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CANDIDATE_BYTES: usize = 64 * 1024;
 
-const SCRUBBED_ENVIRONMENT: [&str; 6] = [
+const SCRUBBED_ENVIRONMENT: [&str; 4] = [
     "GIT_DIR",
-    "GIT_WORK_TREE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
