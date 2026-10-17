@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use fiddle_core::{
     DefinitionDigest, Digest, FactBinding, GenerationId, HumanDecisionRequirement, IdentityError,
-    InvocationRef, InvocationRefError, RequestKey, WorkKey,
+    InvocationRef, InvocationRefError, RequestKey, RunOutcome, WorkKey,
 };
 use fiddle_runtime::effect::{install, registered, EffectDescriptor, RegistryError};
 use fiddle_runtime::factory::plan::NodeDescriptor;
@@ -532,11 +532,22 @@ fn selected<'a>(config: &'a Config, path: &Path) -> Result<&'a Factory, FactoryE
         })
 }
 
-pub fn selected_by(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .is_some_and(|document| document.contains_key(FACTORY_TABLE))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    Factory,
+    Legacy,
+    Unparsed,
+}
+
+pub fn route(path: &Path) -> Route {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Route::Legacy;
+    };
+    match text.parse::<toml::Table>() {
+        Ok(document) if document.contains_key(FACTORY_TABLE) => Route::Factory,
+        Ok(_) => Route::Legacy,
+        Err(_) => Route::Unparsed,
+    }
 }
 
 fn reference(argument: &str) -> Result<InvocationRef, FactoryError> {
@@ -553,7 +564,7 @@ pub fn main(application: &Application) -> ExitCode {
     match serve(&cli, application) {
         Ok(answer) => {
             println!("{answer}");
-            ExitCode::SUCCESS
+            ExitCode::from(crate::exit::code(Exit::Ran(&RunOutcome::Completed)))
         }
         Err(error) => {
             eprintln!("{}", render::diagnostic(&error));
@@ -625,6 +636,48 @@ mod tests {
         toml::from_str::<Selected>(text)
             .map(|selected| selected.factory)
             .map_err(|error| error.message().to_string())
+    }
+
+    fn routed(text: Option<&str>) -> Route {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fiddle.toml");
+        if let Some(text) = text {
+            std::fs::write(&path, text).unwrap();
+        }
+        route(&path)
+    }
+
+    #[test]
+    fn a_top_level_factory_table_routes_to_the_factory() {
+        assert_eq!(routed(Some(DOCUMENT)), Route::Factory);
+    }
+
+    #[test]
+    fn a_factory_table_nested_under_another_table_routes_to_legacy() {
+        assert_eq!(
+            routed(Some("[orchestration.factory]\nmode = \"observed\"\n")),
+            Route::Legacy
+        );
+    }
+
+    #[test]
+    fn a_document_without_a_factory_table_routes_to_legacy() {
+        assert_eq!(
+            routed(Some("[project]\nname = \"icecube\"\n")),
+            Route::Legacy
+        );
+    }
+
+    #[test]
+    fn a_document_holding_a_factory_table_that_does_not_parse_is_unparsed() {
+        let malformed = format!("{DOCUMENT}\n[factory\n");
+        assert!(malformed.contains("[factory]\n"));
+        assert_eq!(routed(Some(&malformed)), Route::Unparsed);
+    }
+
+    #[test]
+    fn an_unreadable_path_routes_to_legacy_which_reports_it() {
+        assert_eq!(routed(None), Route::Legacy);
     }
 
     #[test]

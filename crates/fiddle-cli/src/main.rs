@@ -1935,6 +1935,17 @@ fn unrunnable_cve(config: &config::Config) -> Option<&'static str> {
     None
 }
 
+fn routed(path: &Path) -> Result<bool, CliError> {
+    match factory::route(path) {
+        factory::Route::Factory => Ok(true),
+        factory::Route::Legacy => Ok(false),
+        factory::Route::Unparsed => {
+            config::load(path)?;
+            Ok(false)
+        }
+    }
+}
+
 async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
     match &cli.command {
         cli::Command::Config { action } => match action {
@@ -1975,7 +1986,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             json,
         } => {
             let reference = reference_from(invocation_ref)?;
-            if factory::selected_by(&cli.config) {
+            if routed(&cli.config)? {
                 let config = config::load(&cli.config)?;
                 println!(
                     "{}",
@@ -2042,7 +2053,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             json,
         } => {
             let reference = reference_from(invocation_ref)?;
-            if factory::selected_by(&cli.config) {
+            if routed(&cli.config)? {
                 config::load(&cli.config)?;
                 return Err(factory::FactoryError::ExecutionUnavailable.into());
             }

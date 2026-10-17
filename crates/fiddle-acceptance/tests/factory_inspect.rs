@@ -612,3 +612,31 @@ fn routes_without_a_factory_table_keep_their_legacy_contract() {
         extension.stderr
     );
 }
+
+#[test]
+fn a_document_that_does_not_parse_reports_its_parse_error_before_any_capability_id() {
+    let world = World::new(true, true);
+    let malformed = format!("{}\n[factory\n", world.s.config_text());
+    std::fs::write(world.s.config_path(), malformed).unwrap();
+
+    for (command, launched) in [
+        (
+            "inspect",
+            world.inspect(fiddle_binary(), EXTENSION, &echo_input()),
+        ),
+        ("run", world.run(fiddle_binary(), EXTENSION)),
+    ] {
+        assert_eq!(launched.code, Some(2), "{command}: {}", launched.stderr);
+        assert!(
+            launched.stderr.contains("the TOML is malformed"),
+            "{command}: a document that does not parse must report its parse error, got {}",
+            launched.stderr
+        );
+        assert!(
+            !launched.stderr.contains("unknown capability"),
+            "{command}: the legacy capability match must not answer for a document that does \
+             not parse, got {}",
+            launched.stderr
+        );
+    }
+}
