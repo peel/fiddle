@@ -1,0 +1,5 @@
+error: `Echo`: `version` reads `4294967296`; a revision is an unsigned 32-bit integer
+  --> tests/compile_fail/capability_version_out_of_range.rs:15:45
+   |
+15 | #[capability(id = "fixture.echo", version = 4294967296, input = EchoInput, output = EchoOutput)]
+   |                                             ^^^^^^^^^^

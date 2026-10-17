@@ -1,0 +1,5 @@
+error: `Echo` derives Capability and carries no `#[capability(...)]`
+  --> tests/compile_fail/capability_without_attribute.rs:15:8
+   |
+15 | struct Echo;
+   |        ^^^^

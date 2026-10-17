@@ -1,0 +1,5 @@
+error: `Echo`: `#[capability(...)]` states `input` without a value; write `input = ...`
+  --> tests/compile_fail/capability_bare_known_key.rs:15:48
+   |
+15 | #[capability(id = "fixture.echo", version = 1, input, output = EchoOutput)]
+   |                                                ^^^^^

@@ -84,3 +84,4 @@ fiddle-runtime = { path = ".", features = [
   "check-stub",
 ] }
 boon = "0.6"
+capability-extension = { path = "../fiddle-acceptance/fixtures/capability-extension" }

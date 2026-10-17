@@ -1,0 +1,5 @@
+error: `Echo` carries `#[capability(...)]` twice; declare `id`, `version`, `input` and `output` once, in one attribute
+  --> tests/compile_fail/capability_attribute_twice.rs:16:1
+   |
+16 | #[capability(id = "fixture.echo", version = 2, input = EchoInput, output = EchoOutput)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

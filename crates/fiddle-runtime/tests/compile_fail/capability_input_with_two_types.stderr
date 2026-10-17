@@ -1,0 +1,5 @@
+error: `input` takes one value; put `,` before the next key
+  --> tests/compile_fail/capability_input_with_two_types.rs:15:66
+   |
+15 | #[capability(id = "fixture.echo", version = 1, input = EchoInput EchoOutput, output = EchoOutput)]
+   |                                                                  ^^^^^^^^^^

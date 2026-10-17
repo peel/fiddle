@@ -1,0 +1,5 @@
+error: `Echo`: `#[capability(...)]` knows no key `fallback`; it reads `id`, `version`, `input` and `output`
+  --> tests/compile_fail/capability_unknown_key_with_a_generic_value.rs:20:5
+   |
+20 |     fallback = Either<u32, &'static str>
+   |     ^^^^^^^^

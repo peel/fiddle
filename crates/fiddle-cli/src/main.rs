@@ -1,9 +1,7 @@
-mod cli;
-mod config;
-mod render;
-
 use clap::Parser;
 use config::ConfigError;
+use fiddle_cli::exit::{self, Exit};
+use fiddle_cli::{cli, config, factory, render};
 use fiddle_core::{
     CapabilityId, FiddleBuild, InvocationRef, InvocationRefError, InvocationScheme, ProposedEffect,
     RunOutcome, WorkStateView,
@@ -34,10 +32,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
-
-const EXIT_INVALID_INPUT: u8 = 2;
-
-const EXIT_RETRYABLE: u8 = 11;
 
 const EXIT_INTERRUPTED: i32 = 130;
 
@@ -144,6 +138,10 @@ enum CliError {
     #[error(transparent)]
     #[diagnostic(transparent)]
     LedgerIdentity(#[from] LedgerIdentity),
+
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Factory(#[from] factory::FactoryError),
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -591,21 +589,18 @@ fn reference_from(argument: &str) -> Result<InvocationRef, CliError> {
 }
 
 fn exit_code_for(termination: &Termination) -> u8 {
-    match termination {
-        Termination::Ran(RunOutcome::Completed) => 0,
-        Termination::Ran(RunOutcome::Suspended { .. }) => 10,
-        Termination::Ran(RunOutcome::Retryable { .. }) => EXIT_RETRYABLE,
-        Termination::Ran(RunOutcome::Rejected { .. }) => 12,
-        Termination::Ran(RunOutcome::Failed { .. }) => 20,
+    exit::code(match termination {
+        Termination::Ran(outcome) => Exit::Ran(outcome),
         Termination::Rejected(
             CliError::TicketUnread(_)
             | CliError::ReviewUnreachable(_)
             | CliError::PullRequestUnread(_),
-        ) => EXIT_RETRYABLE,
+        ) => Exit::Retryable,
         Termination::Rejected(CliError::LedgerIdentity(identity)) => match identity.retryable {
-            true => EXIT_RETRYABLE,
-            false => EXIT_INVALID_INPUT,
+            true => Exit::Retryable,
+            false => Exit::InvalidInput,
         },
+        Termination::Rejected(CliError::Factory(refusal)) => refusal.exit(),
         Termination::Rejected(
             CliError::Config(
                 ConfigError::NotFound(_)
@@ -628,8 +623,8 @@ fn exit_code_for(termination: &Termination) -> u8 {
             | CliError::ForeignPullRequest(_)
             | CliError::PullRequestRefused(_)
             | CliError::CapabilityOverAPullRequest(_),
-        ) => EXIT_INVALID_INPUT,
-    }
+        ) => Exit::InvalidInput,
+    })
 }
 
 const OBSERVE: CapabilityId = CapabilityId("observe");
@@ -1939,6 +1934,17 @@ fn unrunnable_cve(config: &config::Config) -> Option<&'static str> {
     None
 }
 
+fn routed(path: &Path) -> Result<bool, CliError> {
+    match factory::route(path) {
+        factory::Route::Factory => Ok(true),
+        factory::Route::Legacy => Ok(false),
+        factory::Route::Unparsed => {
+            config::load(path)?;
+            Ok(false)
+        }
+    }
+}
+
 async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
     match &cli.command {
         cli::Command::Config { action } => match action {
@@ -1975,12 +1981,35 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
         cli::Command::Inspect {
             invocation_ref,
             capability,
+            input,
             json,
         } => {
             let reference = reference_from(invocation_ref)?;
+            if routed(&cli.config)? {
+                let config = config::load(&cli.config)?;
+                println!(
+                    "{}",
+                    factory::inspect(
+                        &factory::BUILT_IN,
+                        &config,
+                        &cli.config,
+                        &reference,
+                        capability.as_deref(),
+                        input.as_deref(),
+                        *json,
+                    )?
+                );
+                return Ok(RunOutcome::Completed);
+            }
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;
             let config = config::load(&cli.config)?;
+            if input.is_some() {
+                return Err(factory::FactoryError::InputWithoutFactory {
+                    path: cli.config.display().to_string(),
+                }
+                .into());
+            }
             let cancel = CancellationToken::new();
             cancel_on_interrupt(&cancel);
             let observed = observe(&config, &cli.config, &reference, &cancel).await?;
@@ -2023,6 +2052,10 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             json,
         } => {
             let reference = reference_from(invocation_ref)?;
+            if routed(&cli.config)? {
+                config::load(&cli.config)?;
+                return Err(factory::FactoryError::ExecutionUnavailable.into());
+            }
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;
             let config = config::load(&cli.config)?;
@@ -2163,6 +2196,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fiddle_cli::exit::{INVALID_INPUT as EXIT_INVALID_INPUT, RETRYABLE as EXIT_RETRYABLE};
     use fiddle_core::{ChangeSetState, NextAction, Observation, Published};
     use fiddle_runtime::ChangePort;
     use std::path::PathBuf;

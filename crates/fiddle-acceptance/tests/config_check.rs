@@ -1044,10 +1044,35 @@ fn check_with_env(text: &str, extra: &[&str], env: &[(&str, &str)]) -> std::proc
 fn every_table() -> String {
     let forge = FORGE.split_once("[github]").expect("FORGE names a forge").1;
     format!(
-        "{AGENTIC}{CHECK_LIST}{COMMAND_LIST}\n[github]{forge}{SWEEP}{TRACKER}{TRACKER_FILING}{}",
+        "{AGENTIC}{CHECK_LIST}{COMMAND_LIST}\n[github]{forge}{SWEEP}{TRACKER}{TRACKER_FILING}{}{FACTORY}",
         ledger_table()
     )
 }
+
+const FACTORY: &str = r#"
+[factory]
+mode = "observed"
+record_prefix = "fiddle/meta"
+lease = "5m"
+isolation_profile = "trusted-host"
+agent_profile = "current"
+
+[factory.budget]
+max_calls = 64
+max_processed_tokens = 2000000
+deadline = "2h"
+verification_calls = 8
+
+[factory.resources]
+model_requests = 3
+commands = 2
+provider_requests = 3
+
+[factory.context]
+max_prompt_tokens = 32000
+max_result_bytes = 16384
+max_repeated_queries = 3
+"#;
 
 const LEDGER_TOKEN_VARIABLE: &str = "FIDDLE_CONFIG_CHECK_LEDGER_TOKEN";
 
