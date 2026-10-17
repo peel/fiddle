@@ -52,3 +52,10 @@ fn a_malformed_capability_declaration_does_not_compile() {
     cases.compile_fail("tests/compile_fail/capability_bare_known_key.rs");
     cases.compile_fail("tests/compile_fail/capability_input_with_two_types.rs");
 }
+
+#[test]
+fn an_external_crate_cannot_write_a_record_without_a_grant() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/compile_fail/record_store_is_private.rs");
+    cases.compile_fail("tests/compile_fail/record_grant_is_unforgeable.rs");
+}

@@ -5,15 +5,18 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use fiddle_runtime::core::{
-    DefinitionContract, DefinitionDigest, Digest, GenerationId, InvocationRef, NodeId, NodeKey,
-    ProducerDigest, ProducerProfile, RequestKey, WorkKey,
+    CapabilityId, DefinitionContract, DefinitionDigest, DeploymentRule, Digest, EffectName,
+    GenerationId, InvocationRef, NodeId, NodeKey, ProducerDigest, ProducerProfile, RequestKey,
+    WorkKey,
 };
+use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::artifact::{artifact_digest, ArtifactKind, ArtifactRef, ObjectId};
-use fiddle_runtime::factory::git_record::{merge_disjoint, RecordStore, StoreError};
+use fiddle_runtime::factory::git_record::{merge_disjoint, StoreError};
 use fiddle_runtime::factory::record::{
     ClaimEntry, ClaimState, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, RecordHead,
     WorkRecord, RECORD_SCHEMA,
 };
+use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 use fiddle_runtime::git::GitCli;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -1310,7 +1313,7 @@ fn merge_outcome(result: Result<WorkRecord, StoreError>) -> String {
     }
 }
 
-fn open_outcome(result: Result<RecordStore, StoreError>) -> String {
+fn open_outcome(result: Result<RecordAuthority, StoreError>) -> String {
     match result {
         Ok(_) => "opened".to_string(),
         Err(error) => error_name(&error),
@@ -1346,7 +1349,7 @@ fn open(
     remote: &str,
     namespace: &str,
     work: WorkKey,
-) -> Result<RecordStore, StoreError> {
+) -> Result<RecordAuthority, StoreError> {
     open_within(repository, remote, namespace, work, PATIENT)
 }
 
@@ -1356,7 +1359,7 @@ fn open_within(
     namespace: &str,
     work: WorkKey,
     timeout: Duration,
-) -> Result<RecordStore, StoreError> {
+) -> Result<RecordAuthority, StoreError> {
     open_with(
         repository,
         remote,
@@ -1373,7 +1376,7 @@ fn open_using(
     namespace: &str,
     work: WorkKey,
     program: &Path,
-) -> Result<RecordStore, StoreError> {
+) -> Result<RecordAuthority, StoreError> {
     open_with(repository, remote, namespace, work, program, PATIENT)
 }
 
@@ -1384,14 +1387,14 @@ fn open_with(
     work: WorkKey,
     program: &Path,
     timeout: Duration,
-) -> Result<RecordStore, StoreError> {
+) -> Result<RecordAuthority, StoreError> {
     let git = GitCli::new(
         program.to_path_buf(),
         String::new(),
         "FIDDLE_GITHUB_TOKEN",
         timeout,
     );
-    block(RecordStore::open(
+    block(RecordAuthority::open(
         repository,
         remote,
         namespace,
@@ -1401,16 +1404,37 @@ fn open_with(
     ))
 }
 
-fn observe(store: &RecordStore) -> Result<Option<RecordHead>, StoreError> {
+fn observe(store: &RecordAuthority) -> Result<Option<RecordHead>, StoreError> {
     block(store.read(&CancellationToken::new()))
 }
 
 fn put(
-    store: &RecordStore,
+    store: &RecordAuthority,
     expected: Option<&str>,
     record: &WorkRecord,
 ) -> Result<CompareResult, StoreError> {
-    block(store.compare_store(expected, record, &CancellationToken::new()))
+    let cancel = CancellationToken::new();
+    let scope = RecordScope {
+        capability: CapabilityId("record.cas"),
+        project: "fiddle",
+        invocation_ref: "jira:ISP-42",
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    match block(store.update(&scope, expected, record)) {
+        Ok(result) => Ok(result),
+        Err(RecordUpdateError::Store(error)) => Err(error),
+        Err(RecordUpdateError::Record(error)) => Err(StoreError::Record(error)),
+        Err(other) => panic!("an Allow policy grants every update this test asks for: {other}"),
+    }
+}
+
+struct Allowed;
+
+impl DeploymentPolicy for Allowed {
+    fn rule_for(&self, _kind: &EffectName) -> DeploymentRule {
+        DeploymentRule::Allow
+    }
 }
 
 fn work_key(invocation: &str) -> WorkKey {

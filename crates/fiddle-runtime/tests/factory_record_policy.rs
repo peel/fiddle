@@ -210,8 +210,8 @@ fn run_policy(policy: &str) -> Value {
         "outcome": outcome,
         "store_writes": world.writes(),
         "policy_asked": deployment.asked(RECORD_UPDATED),
-        "paid": stubs.paid.load(Ordering::SeqCst),
-        "effects": stubs.effects.load(Ordering::SeqCst),
+        "paid": stubs.model.requests(),
+        "effects": stubs.effect.applied(),
         "self_claims": self_claims,
     })
 }
@@ -365,8 +365,8 @@ fn exercise_unavailable() -> Value {
             Err(error) => refusal(error),
             Ok(_) => "proceeded".to_string(),
         },
-        "paid": stubs.paid.load(Ordering::SeqCst),
-        "effects": stubs.effects.load(Ordering::SeqCst),
+        "paid": stubs.model.requests(),
+        "effects": stubs.effect.applied(),
         "policy_asked": deployment.asked(RECORD_UPDATED),
     });
 
@@ -392,8 +392,8 @@ fn attempt(authority: &RecordAuthority, world: &World, work: &WorkKey) -> Value 
             Err(error) => refusal(&error),
             Ok(_) => "proceeded".to_string(),
         },
-        "paid": stubs.paid.load(Ordering::SeqCst),
-        "effects": stubs.effects.load(Ordering::SeqCst),
+        "paid": stubs.model.requests(),
+        "effects": stubs.effect.applied(),
         "policy_asked": deployment.asked(RECORD_UPDATED),
     })
 }
@@ -465,15 +465,46 @@ impl DeploymentPolicy for Counted {
 }
 
 #[derive(Default)]
+struct PaidModel {
+    requests: AtomicUsize,
+}
+
+impl PaidModel {
+    async fn request(&self, prompt: &str) -> String {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        format!("an answer about {prompt}")
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct DomainEffect {
+    applied: Mutex<Vec<String>>,
+}
+
+impl DomainEffect {
+    async fn apply(&self, change: String) {
+        self.applied.lock().unwrap().push(change);
+    }
+
+    fn applied(&self) -> usize {
+        self.applied.lock().unwrap().len()
+    }
+}
+
+#[derive(Default)]
 struct Stubs {
-    paid: AtomicUsize,
-    effects: AtomicUsize,
+    model: PaidModel,
+    effect: DomainEffect,
 }
 
 impl Stubs {
     async fn observe(&self, revision: String) -> String {
-        self.paid.fetch_add(1, Ordering::SeqCst);
-        self.effects.fetch_add(1, Ordering::SeqCst);
+        let answer = self.model.request(&revision).await;
+        self.effect.apply(answer).await;
         revision
     }
 }

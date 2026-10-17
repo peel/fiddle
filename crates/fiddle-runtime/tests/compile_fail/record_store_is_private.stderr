@@ -1,0 +1,11 @@
+error[E0603]: struct `RecordStore` is private
+ --> tests/compile_fail/record_store_is_private.rs:1:42
+  |
+1 | use fiddle_runtime::factory::git_record::RecordStore;
+  |                                          ^^^^^^^^^^^ private struct
+  |
+note: the struct `RecordStore` is defined here
+ --> src/factory/git_record.rs
+  |
+  | pub(crate) struct RecordStore {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

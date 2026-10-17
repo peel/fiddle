@@ -327,7 +327,8 @@ async fn every_registered_descriptor_builds_the_operation_its_name_means_or_refu
             "factory.record_updated",
         ],
         "each of these carries something a step cannot name: an observed issue revision, a \
-         scan verdict, or the reply a workflow writes when a steered run changed nothing. It \
+         scan verdict, the reply a workflow writes when a steered run changed nothing, a \
+         ledger batch projected from a run, or a work record the record authority binds. It \
          is registered because the executor refuses an unregistered name and not because a \
          step can name it; an effect that moved into the list above gained a constructor made \
          of defaults"

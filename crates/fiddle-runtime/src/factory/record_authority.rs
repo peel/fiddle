@@ -295,6 +295,10 @@ impl RecordAuthority {
         })
     }
 
+    pub fn record_ref(&self) -> String {
+        self.store.record_ref()
+    }
+
     pub async fn read(&self, cancel: &CancellationToken) -> Result<Option<RecordHead>, StoreError> {
         self.store.read(cancel).await
     }

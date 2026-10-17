@@ -149,7 +149,7 @@ pub enum StoreError {
     },
 }
 
-pub struct RecordStore {
+pub(crate) struct RecordStore {
     repository: PathBuf,
     remote: String,
     namespace: String,
