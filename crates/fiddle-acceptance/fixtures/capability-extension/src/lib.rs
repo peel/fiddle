@@ -111,6 +111,8 @@ pub const MODEL_URL: &str = "CAPABILITY_EXTENSION_MODEL";
 
 pub const REVIEWER_URL: &str = "CAPABILITY_EXTENSION_REVIEWER";
 
+pub const TOKEN: &str = "CAPABILITY_EXTENSION_TOKEN";
+
 pub const ORACLE_ROOT: &str = "tests/acceptance";
 
 pub const ORACLE_CHECK: &str = "tests/acceptance/check.sh";
@@ -379,12 +381,14 @@ fn ask(variable: &str, request: &serde_json::Value) -> Result<String, String> {
         .strip_prefix("http://")
         .ok_or_else(|| format!("{variable} is not an http endpoint"))?;
     let (authority, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+    let token = std::env::var(TOKEN).map_err(|_| format!("{TOKEN} holds no token"))?;
     let body = request.to_string();
     let mut stream = std::net::TcpStream::connect(authority).map_err(unreachable)?;
     write!(
         stream,
         "POST /{prefix}/chat/completions HTTP/1.1\r\nhost: {authority}\r\n\
-         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+         authorization: Bearer {token}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
     .map_err(unreachable)?;

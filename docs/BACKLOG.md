@@ -2345,3 +2345,31 @@ the published head, before a route declares `Milestone::Verified`.
 
 Origin: implementation (bean `fiddle-y1e6`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #checks
+
+### 2026-10-18 — a linked Gate runs agent steps with no budget, and a deployment cannot deny an extension tail effect
+
+`run` in `crates/fiddle-cli/src/factory.rs` passes a linked gate's acceptance and tail to
+`runner::run`, and the runner then executes agent steps. In `crates/fiddle-cli/src`,
+outside the tests and `TryFrom<FactoryDocument> for Factory`, which builds the budget,
+only `budget_json` (line 235) and `factory_rows` (line 260) in `render.rs` read
+`factory.budget`, and both print it. No code compares a call or a token count with it.
+
+`run_policy` gives each linked tail effect this rule (line 384):
+
+```rust
+.map(|step| (step.kind.clone(), strictest(config, None, &step.kind)))
+```
+
+`strictest` (line 389) returns `DeploymentRule::Allow` when `[github.policy]` names no
+rule for the effect. `governed` in `crates/fiddle-cli/src/config.rs` (line 957) keeps a
+`[github.policy]` key only when `registry::describe` finds the effect, and
+`PolicyTable::try_from` (line 925) refuses the document otherwise. `serve` calls
+`config::load` (lines 1464 and 1484) before `inspect` and `run` call
+`application.assemble()` (lines 1152 and 1241), which installs the extension's effects
+(line 659). So no document can name an extension effect there.
+
+Action: enforce `factory.budget` before a gated run dispatches a paid request, and give
+the factory route a rule table that can name an extension effect.
+
+Origin: implementation (bean `fiddle-rq7e`, read off the source 2026-10-18)
+Tags: #debt #cli #factory #budget #policy

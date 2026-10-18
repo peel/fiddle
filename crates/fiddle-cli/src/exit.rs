@@ -9,6 +9,7 @@ pub enum Exit<'a> {
     InvalidInput,
     Retryable,
     Waiting,
+    Rejected,
     Failed,
 }
 
@@ -17,7 +18,7 @@ pub fn code(exit: Exit<'_>) -> u8 {
         Exit::Ran(RunOutcome::Completed) => 0,
         Exit::Ran(RunOutcome::Suspended { .. }) | Exit::Waiting => 10,
         Exit::Ran(RunOutcome::Retryable { .. }) | Exit::Retryable => RETRYABLE,
-        Exit::Ran(RunOutcome::Rejected { .. }) => 12,
+        Exit::Ran(RunOutcome::Rejected { .. }) | Exit::Rejected => 12,
         Exit::Ran(RunOutcome::Failed { .. }) | Exit::Failed => 20,
         Exit::InvalidInput => INVALID_INPUT,
     }

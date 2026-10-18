@@ -967,6 +967,7 @@ pub struct StubGateway {
     port: u16,
     served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    heads: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl StubGateway {
@@ -984,14 +985,20 @@ impl StubGateway {
         let counter = Arc::clone(&served);
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&bodies);
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let head_recorder = Arc::clone(&heads);
         std::thread::spawn(move || {
             for answering in script {
                 let Ok((stream, _)) = listener.accept() else {
                     return;
                 };
-                let Ok(body) = answer(stream, &answering) else {
+                let Ok((head, body)) = answer(stream, &answering) else {
                     return;
                 };
+                head_recorder
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(String::from_utf8_lossy(&head).into_owned());
                 recorder
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1003,6 +1010,7 @@ impl StubGateway {
             port,
             served,
             bodies,
+            heads,
         }
     }
 
@@ -1020,9 +1028,18 @@ impl StubGateway {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    pub fn request_heads(&self) -> Vec<String> {
+        self.heads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
-fn answer(mut stream: std::net::TcpStream, answering: &Answering) -> std::io::Result<Vec<u8>> {
+type Received = (Vec<u8>, Vec<u8>);
+
+fn answer(mut stream: std::net::TcpStream, answering: &Answering) -> std::io::Result<Received> {
     use std::io::{Read, Write};
 
     let mut request = Vec::new();
@@ -1034,7 +1051,7 @@ fn answer(mut stream: std::net::TcpStream, answering: &Answering) -> std::io::Re
         }
         let read = stream.read(&mut chunk)?;
         if read == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         request.extend_from_slice(&chunk[..read]);
     };
@@ -1063,7 +1080,7 @@ fn answer(mut stream: std::net::TcpStream, answering: &Answering) -> std::io::Re
     )?;
     stream.flush()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    Ok(received)
+    Ok((request[..head].to_vec(), received))
 }
 
 fn content_length(head: &[u8]) -> usize {

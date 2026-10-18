@@ -273,6 +273,7 @@ impl RecordSettings {
                 cause: Blocking::Lost,
                 ..
             } => FactoryError::RecordCorrupt { reason },
+            RunError::Rejected(_) => FactoryError::Rejected { reason },
             RunError::Effect { source, .. } => match source.recurrence() {
                 Recurrence::Correctable => FactoryError::TailIncomplete { reason },
                 Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
@@ -292,7 +293,6 @@ impl RecordSettings {
             | RunError::Hydrate { .. }
             | RunError::Unserializable(..)
             | RunError::Acceptance(_)
-            | RunError::Rejected(_)
             | RunError::Write(_)
             | RunError::Identity(_) => FactoryError::Failed { reason },
         }
@@ -635,25 +635,43 @@ pub const BUILT_IN: Application = Application {
     gates: &[],
 };
 
+struct LinkedGate {
+    gate: &'static Gate,
+    root: WorkspacePath,
+}
+
+struct Assembled {
+    registry: CapabilityRegistry,
+    gates: Vec<LinkedGate>,
+}
+
+impl Assembled {
+    fn gate(&self, capability: &str) -> Option<&LinkedGate> {
+        self.gates
+            .iter()
+            .find(|linked| linked.gate.capability == capability)
+    }
+}
+
 impl Application {
-    fn assemble(&self) -> Result<CapabilityRegistry, FactoryError> {
+    fn assemble(&self) -> Result<Assembled, FactoryError> {
         if !self.effects.is_empty() {
             install(self.effects).map_err(FactoryError::Effects)?;
         }
         let registry = CapabilityRegistry::assemble((self.registrations)(), &registered())
             .map_err(FactoryError::Assembly)?;
         let mut gated = BTreeSet::new();
+        let mut gates = Vec::with_capacity(self.gates.len());
         for gate in self.gates {
             let refused = |reason: &str| FactoryError::Gate {
                 capability: gate.capability.to_string(),
                 reason: reason.to_string(),
             };
-            if WorkspacePath::parse(gate.root).is_err() {
-                return Err(refused(UNROOTED));
-            }
+            let root = WorkspacePath::parse(gate.root).map_err(|_| refused(UNROOTED))?;
             if !gated.insert(gate.capability) {
                 return Err(refused("the application links a second gate for it"));
             }
+            gates.push(LinkedGate { gate, root });
         }
         if let Some(unlinked) = gated
             .into_iter()
@@ -664,11 +682,7 @@ impl Application {
                 reason: "the application links no capability of that id".to_string(),
             });
         }
-        Ok(registry)
-    }
-
-    fn gate(&self, capability: &str) -> Option<&'static Gate> {
-        self.gates.iter().find(|gate| gate.capability == capability)
+        Ok(Assembled { registry, gates })
     }
 }
 
@@ -814,6 +828,17 @@ pub enum FactoryError {
         current: Option<String>,
     },
 
+    #[error("independent acceptance rejected the candidate: {reason}")]
+    #[diagnostic(code(fiddle::factory::rejected))]
+    Rejected { reason: String },
+
+    #[error("the acceptance scratch directory under [report] dir cannot be created: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::scratch_unavailable),
+        help("make [report] dir writable and run again")
+    )]
+    ScratchUnavailable { reason: String },
+
     #[error("the effect tail did not complete: {reason}")]
     #[diagnostic(
         code(fiddle::factory::tail_incomplete),
@@ -854,7 +879,9 @@ impl FactoryError {
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
             | FactoryError::FactsUnavailable { .. }
-            | FactoryError::TailIncomplete { .. } => Exit::Retryable,
+            | FactoryError::TailIncomplete { .. }
+            | FactoryError::ScratchUnavailable { .. } => Exit::Retryable,
+            FactoryError::Rejected { .. } => Exit::Rejected,
             FactoryError::RecordAwaiting { .. } | FactoryError::TailAwaiting { .. } => {
                 Exit::Waiting
             }
@@ -1045,7 +1072,7 @@ fn unready(composed: &Composed<'_>, bound: &BTreeSet<String>) -> Vec<String> {
 fn unexecutable(
     factory: &Factory,
     capability: &str,
-    gate: Option<&Gate>,
+    gate: Option<&LinkedGate>,
     nodes: &[NodeDescriptor],
 ) -> Option<String> {
     if factory.record.is_none() {
@@ -1071,7 +1098,7 @@ fn unexecutable(
 fn approved_base(
     factory: &Factory,
     capability: &str,
-    gate: Option<&Gate>,
+    gate: Option<&LinkedGate>,
 ) -> Result<Option<ObjectId>, FactoryError> {
     match (gate, &factory.acceptance) {
         (None, _) => Ok(None),
@@ -1084,23 +1111,20 @@ fn approved_base(
 
 fn gated(
     config: &Config,
-    gate: &'static Gate,
+    linked: &LinkedGate,
     base: ObjectId,
     cancel: &CancellationToken,
 ) -> Result<Gated, FactoryError> {
-    let root = WorkspacePath::parse(gate.root).map_err(|_| FactoryError::Gate {
-        capability: gate.capability.to_string(),
-        reason: UNROOTED.to_string(),
-    })?;
+    let gate = linked.gate;
     let scratch = config.report.dir.join(ACCEPTANCE_SCRATCH);
-    std::fs::create_dir_all(&scratch).map_err(|error| FactoryError::Failed {
-        reason: format!(
-            "the acceptance scratch directory under [report] dir cannot be created: {}",
-            error.kind()
-        ),
+    std::fs::create_dir_all(&scratch).map_err(|error| FactoryError::ScratchUnavailable {
+        reason: error.kind().to_string(),
     })?;
     Ok(Gated {
-        oracle: Oracle { base, root },
+        oracle: Oracle {
+            base,
+            root: linked.root.clone(),
+        },
         validator: (gate.validator)(),
         host: TrustedHost::new(&scratch, ACCEPTANCE_TIMEOUT, cancel.clone()),
         reviewer: gate.reviewer,
@@ -1125,8 +1149,9 @@ pub async fn inspect(
     json: bool,
 ) -> Result<String, FactoryError> {
     let factory = selected(config, path)?;
-    let registry = application.assemble()?;
-    let composed = composed(&registry, config, reference, capability, input)?;
+    let assembled = application.assemble()?;
+    let registry = &assembled.registry;
+    let composed = composed(registry, config, reference, capability, input)?;
     let nodes = composed.plan.nodes();
     let facts = observed(
         application.facts,
@@ -1154,7 +1179,7 @@ pub async fn inspect(
         execution: unexecutable(
             factory,
             composed.entry.descriptor().id.0,
-            application.gate(composed.entry.descriptor().id.0),
+            assembled.gate(composed.entry.descriptor().id.0),
             nodes,
         ),
     };
@@ -1213,8 +1238,9 @@ pub async fn run(
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let registry = application.assemble()?;
-    let composed = composed(&registry, config, reference, capability, input)?;
+    let assembled = application.assemble()?;
+    let registry = &assembled.registry;
+    let composed = composed(registry, config, reference, capability, input)?;
     let descriptor = composed.entry.descriptor();
     let facts = observed(
         application.facts,
@@ -1229,7 +1255,7 @@ pub async fn run(
             false => FactoryError::Unready { reasons },
         });
     }
-    let gate = application.gate(descriptor.id.0);
+    let gate = assembled.gate(descriptor.id.0);
     let base = approved_base(factory, descriptor.id.0, gate)?;
     let Composed {
         entry: _,
@@ -1595,6 +1621,33 @@ mod tests {
                 ("tail_awaiting", 10),
                 ("failed", 20),
             ]
+        );
+    }
+
+    #[test]
+    fn a_rejected_candidate_exits_12_and_an_unwritable_scratch_exits_11() {
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let rejected = store.run_refusal(RunError::Rejected("\"unsatisfied\"".to_string()));
+        let unscratched = FactoryError::ScratchUnavailable {
+            reason: "not a directory".to_string(),
+        };
+        assert_eq!(
+            [
+                matches!(rejected, FactoryError::Rejected { .. }),
+                matches!(unscratched, FactoryError::ScratchUnavailable { .. }),
+            ],
+            [true, true]
+        );
+        assert_eq!(
+            [
+                crate::exit::code(rejected.exit()),
+                crate::exit::code(unscratched.exit())
+            ],
+            [12, 11]
         );
     }
 

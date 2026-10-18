@@ -23,11 +23,13 @@ const TRACKER_ATTEMPTS: &str = "attempts";
 const TRACKER_DOWN: &str = "down";
 const TRACKER_HOLD: &str = "hold";
 
-const CREDENTIAL: &str = "LITELLM_API_KEY";
+const TOKEN: &str = "CAPABILITY_EXTENSION_TOKEN";
 const SENTINEL: &str = "sk-sentinel-tail-recovery-must-never-be-printed-4d7a";
 const REMOTE_MARK: &str = "remote-mark-tail-recovery-8e3b";
 const CHECKOUT_MARK: &str = "checkout-mark-tail-recovery-2c6f";
-const MARKS: [&str; 3] = [SENTINEL, REMOTE_MARK, CHECKOUT_MARK];
+const REPORT_MARK: &str = "report-mark-tail-recovery-71d0";
+const STUB_MARK: &str = "stub-mark-tail-recovery-a95c";
+const MARKS: [&str; 5] = [SENTINEL, REMOTE_MARK, CHECKOUT_MARK, REPORT_MARK, STUB_MARK];
 
 const IDENTITY_VERSION: &str = "fiddle.identity.v1";
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -110,8 +112,12 @@ impl Calls {
 
 impl World {
     fn new() -> World {
+        World::judged("satisfied")
+    }
+
+    fn judged(judgment: &str) -> World {
         let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("stub");
+        let stub = dir.path().join(STUB_MARK);
         std::fs::create_dir_all(stub.join(TRACKER)).unwrap();
         let checks = dir.path().join("logs").join("checks.log");
         std::fs::create_dir_all(checks.parent().unwrap()).unwrap();
@@ -120,9 +126,7 @@ impl World {
             stub,
             checks,
             model: StubGateway::serving(vec![answered("42"), answered("43")]),
-            reviewer: StubGateway::serving(
-                (0..4).map(|_| answered("satisfied")).collect::<Vec<_>>(),
-            ),
+            reviewer: StubGateway::serving((0..4).map(|_| answered(judgment)).collect::<Vec<_>>()),
             base: String::new(),
         };
         let remote = world.remote();
@@ -258,20 +262,10 @@ impl Checkout {
         let config = dir.path().join("fiddle.toml");
         let document = format!(
             "[project]\nname = \"icecube\"\n\n[stub]\nroot = {}\n\n[report]\ndir = {}\n\n\
-             [agent]\n\
-             model = \"a-model\"\n\
-             base_url = \"{}\"\n\
-             api_key = {{ env = \"{CREDENTIAL}\" }}\n\
-             max_turns = 4\n\
-             max_tokens = 512\n\
-             max_changed_files = 4\n\
-             deadline = \"300s\"\n\
-             tool_timeout = \"300s\"\n\n\
              {}\n\
              [factory.record]\nrepository = {}\nremote = {:?}\n\n{}",
             toml_string(&world.stub),
-            toml_string(reports.unwrap_or(&dir.path().join("reports"))),
-            world.model.base_url(),
+            toml_string(reports.unwrap_or(&dir.path().join(REPORT_MARK))),
             factory_table(),
             toml_string(&clone),
             world.remote().display().to_string(),
@@ -303,7 +297,7 @@ impl Checkout {
                 "--config",
                 self.config.to_str().unwrap(),
             ])
-            .env(CREDENTIAL, SENTINEL)
+            .env(TOKEN, SENTINEL)
             .env(MODEL_URL, world.model.base_url())
             .env(REVIEWER_URL, world.reviewer.base_url());
         command
@@ -547,7 +541,18 @@ fn exercise(input: Value) -> Value {
         "reanswered": reanswered.stages(),
     });
     launched.extend([failed, recovered, settled, rechecked, reanswered]);
-    let credential_printed = launched.iter().any(Launched::leaked);
+    let marks_printed = launched.iter().any(Launched::leaked);
+    let bearer = format!("authorization: Bearer {SENTINEL}\r\n");
+    let heads: Vec<String> = world
+        .model
+        .request_heads()
+        .into_iter()
+        .chain(world.reviewer.request_heads())
+        .collect();
+    let token_sent = json!([
+        heads.len(),
+        heads.iter().filter(|head| head.contains(&bearer)).count()
+    ]);
 
     json!({
         "candidate_identical": candidate_identical,
@@ -556,8 +561,9 @@ fn exercise(input: Value) -> Value {
             + restart["reviews"].as_u64().unwrap_or(u64::MAX),
         "tail_once_completed": tail_once_completed,
         "changed_binding_rechecks": rule_rechecks && candidate_rechecks,
-        "credential_printed": credential_printed,
+        "marks_printed": marks_printed,
         "remote_objects_leak": world.objects_leak(),
+        "token_sent": token_sent,
         "kill": kill,
         "first_paid": at_kill.since(before),
         "failure_calls": after_failure.since(at_kill),
@@ -614,12 +620,13 @@ fn prove_artifact_reuse_and_tail_recovery_from_the_public_cli() {
         ],
         "{measured:#}"
     );
-    assert_eq!(measured["credential_printed"], json!(false), "{measured:#}");
+    assert_eq!(measured["marks_printed"], json!(false), "{measured:#}");
     assert_eq!(
         measured["remote_objects_leak"],
         json!(false),
         "{measured:#}"
     );
+    assert_eq!(measured["token_sent"], json!([5, 5]), "{measured:#}");
 }
 
 #[test]
@@ -631,7 +638,7 @@ fn a_gated_capability_is_refused_before_any_request_without_its_approved_base_or
     let refused = unapproved.run(&world, "answer the brief");
     let approved = Checkout::of(&world, &world.base);
     let available = approved.inspect(&world, "answer the brief");
-    let occupied = world.dir.path().join("occupied");
+    let occupied = world.dir.path().join(REPORT_MARK);
     std::fs::write(&occupied, "a file, not a directory\n").unwrap();
     let scratchless = Checkout::with(&world, Some(&world.base), Some(&occupied.join("reports")));
     let unscratched = scratchless.run(&world, "answer the brief");
@@ -657,12 +664,47 @@ fn a_gated_capability_is_refused_before_any_request_without_its_approved_base_or
             },
             "refused": [2, true],
             "available": {"available": true, "reason": null},
-            "unscratched": [20, true],
+            "unscratched": [11, true],
             "calls": {"model": 0, "reviews": 0, "checks": 0, "attempts": 0, "links": 0},
             "record": null,
             "leaked": false,
         }),
         "{:#}",
         json!(launched.iter().map(|run| run.summary()).collect::<Vec<_>>())
+    );
+}
+
+#[test]
+fn a_candidate_the_reviewer_does_not_accept_is_rejected_and_reaches_no_tail() {
+    let world = World::judged("unsatisfied");
+    let before = world.calls();
+    let checkout = Checkout::of(&world, &world.base);
+    let rejected = checkout.run(&world, "answer the brief");
+    let after_rejection = world.calls();
+    let again = checkout.run(&world, "answer the brief");
+    let record = world.record().unwrap_or(Value::Null);
+    assert_eq!(
+        json!({
+            "rejected": rejected.code,
+            "named": rejected.stderr.contains("fiddle::factory::rejected"),
+            "calls": after_rejection.since(before),
+            "evaluation_recorded": holds(&record, ACCEPTANCE_NODE),
+            "tail_recorded": holds(&record, TAIL_NODE),
+            "again": again.code,
+            "again_calls": world.calls().since(after_rejection),
+            "leaked": rejected.leaked() || again.leaked(),
+        }),
+        json!({
+            "rejected": 12,
+            "named": true,
+            "calls": {"model": 1, "reviews": 1, "checks": 1, "attempts": 0, "links": 0},
+            "evaluation_recorded": true,
+            "tail_recorded": false,
+            "again": 12,
+            "again_calls": {"model": 0, "reviews": 0, "checks": 0, "attempts": 0, "links": 0},
+            "leaked": false,
+        }),
+        "{:#}",
+        json!([rejected.summary(), again.summary()])
     );
 }
