@@ -2283,3 +2283,24 @@ Argued, not measured:
 Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #credentials
 Status: narrowed 2026-10-18. At 598e3ea the note was added in `store_refusal` (`crates/fiddle-cli/src/factory.rs:195-197`) and not in the `RunError::Repository` arm of `run_refusal` (`crates/fiddle-cli/src/factory.rs:212`); the clause "The first two are wrong" rests on the argued ssh and https lines of "correction: what the record store's missing credential path stops".
+
+### 2026-10-18 — the TrustedHost acceptance worker runs its checks in the workspace that holds the installed oracle
+
+`TrustedHost::run` in `crates/fiddle-runtime/src/factory/evaluation.rs` installs the
+oracle, runs the checks, and then compares the installed files (lines 616, 619 and 622):
+
+```rust
+let installed = install(workspace.root(), job.root, job.oracle)?;
+let evaluation = evaluate::evaluate(&Contract::of(job.checks.to_vec()), &tree)
+unchanged(&installed, job.oracle)?;
+```
+
+`install` writes each oracle file with `.mode(mode)`, where `mode` is `0o755` or
+`0o644`. `Workspace::run_dated` in `crates/fiddle-runtime/src/workspace/command.rs`
+starts each check with `.current_dir(&self.root)`. `unchanged` reads each installed file
+after `evaluate::evaluate` returns.
+
+Action: run the checks of a Confined evaluation over a read-only oracle (F6).
+
+Origin: implementation (bean `fiddle-kabn`, read off the source 2026-10-18)
+Tags: #debt #runtime #factory #acceptance

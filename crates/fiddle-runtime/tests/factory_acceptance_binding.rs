@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -56,6 +57,7 @@ fn each_change_moves_only_its_own_bound_field() {
             "environment": ["environment"],
             "candidate-edits-expected-results": ["candidate"],
             "second-check": ["validator"],
+            "program-bytes": ["environment"],
         }),
         "{measured}"
     );
@@ -71,6 +73,7 @@ fn each_change_moves_only_its_own_bound_field() {
             "environment": "accepted",
             "candidate-edits-expected-results": "rejected",
             "second-check": "accepted",
+            "program-bytes": "accepted",
         }),
         "{measured}"
     );
@@ -121,6 +124,10 @@ fn refuse_an_evaluation_that_cannot_bind_its_oracle() {
             "no-checks-twin": "accepted",
             "reviewer-unavailable": "review",
             "reviewer-unavailable-twin": "accepted",
+            "candidate-program": "candidate_program",
+            "candidate-program-twin": "accepted",
+            "oracle-rewritten-at-run-time": "oracle_changed",
+            "oracle-rewritten-at-run-time-twin": "accepted",
         }),
         "{measured}"
     );
@@ -420,6 +427,30 @@ fn exercise(input: Value) -> Value {
     changed.insert("second-check".to_string(), json!(moved));
     verdicts.insert("second-check".to_string(), verdict(&second_changed));
 
+    let tools = tempfile::tempdir_in(&world.scratch).unwrap();
+    let tool = tools.path().join("gate");
+    let host_gate = |script: &str| {
+        std::fs::write(&tool, script).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut run = Run::of(&world, &world.good);
+        run.validator.checks = vec![Check {
+            program: tool.to_string_lossy().to_string(),
+            args: vec![],
+            success: Success::ExitZero,
+        }];
+        run.go(&reviewer).unwrap()
+    };
+    let before = host_gate("#!/bin/sh\nexec sh tests/acceptance/check.sh\n");
+    let after = host_gate("#!/bin/sh\n# rebuilt\nexec sh tests/acceptance/check.sh\n");
+    let moved: Vec<&str> = before
+        .binding
+        .changed(&after.binding)
+        .into_iter()
+        .map(field)
+        .collect();
+    changed.insert("program-bytes".to_string(), json!(moved));
+    verdicts.insert("program-bytes".to_string(), verdict(&after));
+
     let reviewed_reviewer = Reviewer::answering(Some(Conclusion::Satisfied));
     let mut reviewed_run = Run::of(&world, &world.good);
     reviewed_run.validator = reviewed();
@@ -442,6 +473,7 @@ fn exercise(input: Value) -> Value {
         "environment",
     ];
     let invalidate = changed["unchanged"] == json!([])
+        && changed["program-bytes"] == json!(["environment"])
         && changed["unrelated-base-file"] == json!([])
         && semantic
             .iter()
@@ -688,6 +720,45 @@ fn exercise_refusals() -> Value {
     run.validator = reviewed();
     record("reviewer-unavailable-twin", run.go(&reviewer));
 
+    let gated = |program: &str| Check {
+        program: program.to_string(),
+        args: vec![],
+        success: Success::ExitZero,
+    };
+    let mut run = Run::of(&world, &world.good);
+    run.validator.checks = vec![gated("src/gate.sh")];
+    record("candidate-program", run.go(&reviewer));
+    let mut run = Run::of(&world, &world.good);
+    run.validator.checks = vec![gated("./tests/acceptance/check.sh")];
+    record("candidate-program-twin", run.go(&reviewer));
+
+    let tamper = commit(
+        &world.repository,
+        Some(&world.base),
+        &[
+            (ANSWER, Some("40\n")),
+            (
+                "src/build.sh",
+                Some("echo 40 > tests/acceptance/expected.txt\n"),
+            ),
+        ],
+        "rewrite the expectation while the gate runs",
+    );
+    let benign = commit(
+        &world.repository,
+        Some(&world.base),
+        &[(ANSWER, Some("42\n")), ("src/build.sh", Some("true\n"))],
+        "build without touching the oracle",
+    );
+    for (name, candidate) in [
+        ("oracle-rewritten-at-run-time", &tamper),
+        ("oracle-rewritten-at-run-time-twin", &benign),
+    ] {
+        let mut run = Run::of(&world, candidate);
+        run.validator.checks = vec![check(&["src/build.sh"]), check(&[CHECK])];
+        record(name, run.go(&reviewer));
+    }
+
     let local = world._dir.path().to_string_lossy().to_string();
     let canonical = world._dir.path().canonicalize().unwrap();
     let canonical = canonical.to_string_lossy().to_string();
@@ -710,6 +781,8 @@ fn refusal(error: &AcceptanceError) -> String {
         AcceptanceError::Shadowed(_) => "shadowed".to_string(),
         AcceptanceError::NoChecks => "no_checks".to_string(),
         AcceptanceError::Review(_) => "review".to_string(),
+        AcceptanceError::CandidateProgram(_) => "candidate_program".to_string(),
+        AcceptanceError::OracleChanged(_) => "oracle_changed".to_string(),
         other => format!("unexpected: {other}"),
     }
 }
@@ -812,6 +885,10 @@ fn commit(
             Some(content) => {
                 std::fs::create_dir_all(full.parent().unwrap()).unwrap();
                 std::fs::write(&full, content).unwrap();
+                if path.ends_with(".sh") {
+                    std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
             }
             None => std::fs::remove_file(&full).unwrap(),
         }

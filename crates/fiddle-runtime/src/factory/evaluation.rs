@@ -274,6 +274,15 @@ pub enum AcceptanceError {
     #[error("the validator declares no check, so nothing independent accepts the candidate")]
     NoChecks,
 
+    #[error(
+        "the check program `{0}` is a path in the candidate tree outside the oracle root; \
+         a check runs a host program or a program of the approved oracle"
+    )]
+    CandidateProgram(String),
+
+    #[error("a check changed the installed acceptance file `{0}` while the gate ran")]
+    OracleChanged(String),
+
     #[error("git {operation} did not answer for the repository (exit {status:?})")]
     Git {
         operation: &'static str,
@@ -307,6 +316,9 @@ pub async fn accept(
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Evaluated, AcceptanceError> {
     let validator = request.validator.digest()?;
+    for check in &request.validator.checks {
+        approved_program(&check.program, &request.oracle.root)?;
+    }
     let candidate = resolved_candidate(request.repository, request.candidate)?;
     let oracle = read_oracle(request.repository, request.oracle)?;
     let rules = rules_digest(&request.oracle.root, &oracle);
@@ -503,6 +515,16 @@ fn changed_files(
     Ok(files)
 }
 
+fn approved_program(program: &str, root: &WorkspacePath) -> Result<(), AcceptanceError> {
+    if program.starts_with('/') || !program.contains('/') {
+        return Ok(());
+    }
+    match WorkspacePath::parse(program) {
+        Ok(path) if beneath(path.as_str(), root) => Ok(()),
+        _ => Err(AcceptanceError::CandidateProgram(program.to_string())),
+    }
+}
+
 fn beneath(path: &str, root: &WorkspacePath) -> bool {
     let root = root.as_str();
     path == root
@@ -550,9 +572,10 @@ impl TrustedHost {
     fn environment(&self, workspace: &Workspace, checks: &[Check]) -> Digest {
         let mut programs = BTreeMap::new();
         for check in checks {
-            let resolved = match check.program.contains('/') {
-                true => "candidate".to_string(),
-                false => match workspace.locate(&check.program) {
+            let host = check.program.starts_with('/') || !check.program.contains('/');
+            let resolved = match host {
+                false => "oracle".to_string(),
+                true => match workspace.locate(&check.program) {
                     Ok(path) => match std::fs::read(&path) {
                         Ok(bytes) => {
                             Digest::of_fields(PROGRAM, &[check.program.as_bytes(), &bytes])
@@ -590,12 +613,13 @@ impl AcceptanceWorker for TrustedHost {
             self.cancel.clone(),
         )
         .map_err(unprepared)?;
-        install(workspace.root(), job.root, job.oracle)?;
+        let installed = install(workspace.root(), job.root, job.oracle)?;
         let environment = self.environment(&workspace, job.checks);
         let tree = InWorkspace::checks_only(&workspace, self.timeout);
         let evaluation = evaluate::evaluate(&Contract::of(job.checks.to_vec()), &tree)
             .await
             .map_err(|_| AcceptanceError::Cancelled)?;
+        unchanged(&installed, job.oracle)?;
         let checks = evaluation
             .checks()
             .iter()
@@ -640,7 +664,7 @@ fn install(
     workspace: &Path,
     root: &WorkspacePath,
     oracle: &[OracleFile],
-) -> Result<(), AcceptanceError> {
+) -> Result<Vec<PathBuf>, AcceptanceError> {
     let failed =
         |error: std::io::Error| AcceptanceError::Workspace(format!("oracle: {}", error.kind()));
     let shadowed = || AcceptanceError::Shadowed(root.as_str().to_string());
@@ -667,6 +691,7 @@ fn install(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(failed(error)),
     }
+    let mut installed = Vec::with_capacity(oracle.len());
     for file in oracle {
         let within = file
             .path
@@ -691,6 +716,20 @@ fn install(
             .open(&path)
             .and_then(|mut handle| handle.write_all(&file.content))
             .map_err(failed)?;
+        installed.push(path);
+    }
+    Ok(installed)
+}
+
+fn unchanged(installed: &[PathBuf], oracle: &[OracleFile]) -> Result<(), AcceptanceError> {
+    for (path, file) in installed.iter().zip(oracle) {
+        let regular = path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_file());
+        let held = regular && std::fs::read(path).is_ok_and(|bytes| bytes == file.content);
+        if !held {
+            return Err(AcceptanceError::OracleChanged(file.path.clone()));
+        }
     }
     Ok(())
 }
