@@ -38,7 +38,7 @@ pub enum RetainError {
 
     #[error(
         "the output {output} cannot be superseded: the observed record does not hold it, \
-         or no offered output takes its identity"
+         or no offered output takes its node in its generation"
     )]
     NotSuperseded { output: Digest },
 
@@ -181,7 +181,9 @@ pub async fn supersede(
 ) -> Result<Retention, RetainError> {
     for old in superseded {
         let held = observed.record.outputs.contains(old);
-        let replaced = outputs.iter().any(|output| output.id() == old.id());
+        let replaced = outputs.iter().any(|output| {
+            output.key.generation == old.key.generation && output.key.node == old.key.node
+        });
         if !held || !replaced {
             return Err(RetainError::NotSuperseded { output: old.id() });
         }

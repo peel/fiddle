@@ -21,7 +21,7 @@ use super::record::{OutputBinding, RecordHead, WorkRecord, RECORD_SCHEMA};
 use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::CapabilityDescriptor;
 use super::retain::{retain, supersede, RetainError, Retention};
-use super::reuse::{assess, ArtifactChecks, Current, Reuse, ReuseError};
+use super::reuse::{assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
     StepParams,
@@ -95,6 +95,13 @@ pub struct Work<'a> {
     pub tail: Option<Tail<'a>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Blocking {
+    Facts,
+    Lost,
+    Unreadable,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Stage {
     pub node: NodeId,
@@ -161,8 +168,11 @@ pub enum RunError {
         built: EffectName,
     },
 
-    #[error("the run can neither reuse nor mutate: {}", .0.join("; "))]
-    Blocked(Vec<String>),
+    #[error("the run can neither reuse nor mutate: {}", .reasons.join("; "))]
+    Blocked {
+        cause: Blocking,
+        reasons: Vec<String>,
+    },
 
     #[error(transparent)]
     Reuse(#[from] ReuseError),
@@ -264,9 +274,11 @@ impl Session<'_, '_> {
             .outputs()
             .iter()
             .filter(|held| {
-                bindings
-                    .iter()
-                    .any(|binding| binding.id() == held.id() && binding != *held)
+                bindings.iter().any(|binding| {
+                    binding.key.generation == held.key.generation
+                        && binding.key.node == held.key.node
+                        && binding != *held
+                })
             })
             .cloned()
             .collect();
@@ -303,6 +315,7 @@ pub async fn run(
 ) -> Result<Ran, RunError> {
     let nodes = work.plan.nodes().to_vec();
     supported(&work, &nodes)?;
+    unobserved(&work, &nodes)?;
     let head = authority.read(scope.cancel).await?;
     let held = head.as_ref().map(|head| head.revision.clone());
     let current = head
@@ -351,10 +364,16 @@ pub async fn run(
         let checks = ArtifactChecks::inspect(&session.reader, &outputs);
         let assessment = assess(&work.plan, &observed, &outputs, &checks)?;
         if !assessment.permits_mutation() {
-            return Err(RunError::Blocked(assessment.blocking().to_vec()));
+            return Err(blocked(&assessment));
         }
         let retained = hydrated(&session, &keys, assessment.nodes())?;
-        let advanced = work.plan.advance(&retained).map_err(RunError::Step)?;
+        let changes = |fresh: &[(NodeId, Value)]| {
+            changes_the_record(&nodes, generation, &boundary, &outputs, fresh)
+        };
+        let advanced = work
+            .plan
+            .advance(&retained, &changes)
+            .map_err(RunError::Step)?;
         executed.extend(advanced.executed.iter().cloned());
         let keys = keyed(&nodes, generation, &boundary, &outputs, &advanced.fresh)?;
         let mut bindings = Vec::with_capacity(advanced.fresh.len());
@@ -556,16 +575,7 @@ fn keyed(
                         })?;
                         Some(artifact_digest(ArtifactKind::Json, &bytes))
                     }
-                    None => outputs
-                        .iter()
-                        .find(|output| output.key == keys[dependency])
-                        .and_then(|output| {
-                            output
-                                .artifacts
-                                .iter()
-                                .find(|artifact| artifact.kind == ArtifactKind::Json)
-                        })
-                        .map(|json| json.digest),
+                    None => json_under(outputs, &keys[dependency]).map(|json| json.digest),
                 };
                 upstream.push(dependency.as_str().as_bytes().to_vec());
                 upstream.push(match produced {
@@ -590,6 +600,83 @@ fn keyed(
     Ok(keys)
 }
 
+fn changes_the_record(
+    nodes: &[NodeDescriptor],
+    generation: GenerationId,
+    boundary: &str,
+    outputs: &[OutputBinding],
+    fresh: &[(NodeId, Value)],
+) -> bool {
+    let Some((node, value)) = fresh.last() else {
+        return false;
+    };
+    let Ok(keys) = keyed(nodes, generation, boundary, outputs, fresh) else {
+        return true;
+    };
+    let Ok(bytes) = serde_json::to_vec(value) else {
+        return true;
+    };
+    json_under(outputs, &keys[node]).map(|json| json.digest)
+        != Some(artifact_digest(ArtifactKind::Json, &bytes))
+}
+
+fn json_under<'a>(outputs: &'a [OutputBinding], key: &NodeKey) -> Option<&'a ArtifactRef> {
+    outputs
+        .iter()
+        .find(|output| output.key == *key)?
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.kind == ArtifactKind::Json)
+}
+
+fn blocked(assessment: &Assessment) -> RunError {
+    let unreadable: BTreeSet<&String> = assessment
+        .nodes()
+        .values()
+        .flat_map(|reuse| match reuse {
+            Reuse::Unavailable { sources } => sources.iter().collect(),
+            Reuse::Valid | Reuse::Invalid { .. } => Vec::new(),
+        })
+        .collect();
+    let lost: Vec<String> = assessment
+        .blocking()
+        .iter()
+        .filter(|reason| !unreadable.contains(reason))
+        .cloned()
+        .collect();
+    match lost.is_empty() {
+        true => RunError::Blocked {
+            cause: Blocking::Unreadable,
+            reasons: assessment.blocking().to_vec(),
+        },
+        false => RunError::Blocked {
+            cause: Blocking::Lost,
+            reasons: lost,
+        },
+    }
+}
+
+fn unobserved(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> {
+    let observed: BTreeSet<&str> = work.facts.iter().map(|fact| fact.source.as_str()).collect();
+    let missing: BTreeSet<String> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.requirements
+                .facts
+                .iter()
+                .filter(|fact| !observed.contains(fact.as_str()))
+                .map(move |fact| format!("fact `{fact}` required by node `{}`", node.path.as_str()))
+        })
+        .collect();
+    match missing.is_empty() {
+        true => Ok(()),
+        false => Err(RunError::Blocked {
+            cause: Blocking::Facts,
+            reasons: missing.into_iter().collect(),
+        }),
+    }
+}
+
 fn hydrated(
     session: &Session<'_, '_>,
     keys: &BTreeMap<NodeId, NodeKey>,
@@ -604,16 +691,9 @@ fn hydrated(
             node: node.as_str().to_string(),
             reason,
         };
-        let binding = session
-            .outputs()
-            .iter()
-            .find(|output| output.key == keys[node])
-            .ok_or_else(|| unreadable("the record holds no output under its key".to_string()))?;
-        let json = binding
-            .artifacts
-            .iter()
-            .find(|artifact| artifact.kind == ArtifactKind::Json)
-            .ok_or_else(|| unreadable("its output names no json artifact".to_string()))?;
+        let json = json_under(session.outputs(), &keys[node]).ok_or_else(|| {
+            unreadable("the record holds no json output under its key".to_string())
+        })?;
         match session.reader.resolve(json) {
             Ok(ResolvedArtifact::Json(value)) => {
                 retained.insert(node.clone(), value);

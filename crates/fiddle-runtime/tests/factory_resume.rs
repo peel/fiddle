@@ -18,7 +18,9 @@ use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, Oracle, ReviewRequest, ReviewUnavailable, SemanticReview,
     SemanticReviewer, TrustedHost, Validator,
 };
-use fiddle_runtime::factory::plan::{branch, step, Plan, PlanError, PureStep, StepFailure};
+use fiddle_runtime::factory::plan::{
+    branch, fan_out, step, Plan, PlanError, PureStep, StepFailure,
+};
 use fiddle_runtime::factory::record::{LeaseEntry, OutputBinding, WorkRecord, RECORD_SCHEMA};
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{
@@ -26,7 +28,8 @@ use fiddle_runtime::factory::registry::{
 };
 use fiddle_runtime::factory::retain::{retain, supersede, RetainError, Retention};
 use fiddle_runtime::factory::runner::{
-    self, Acceptance, BuildEffect, Delivered, DeliveryClass, Ran, RunError, Tail, TailStep, Work,
+    self, Acceptance, Blocking, BuildEffect, Delivered, DeliveryClass, Ran, RunError, Tail,
+    TailStep, Work,
 };
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
@@ -404,8 +407,197 @@ fn rerun_a_dependent_node_when_its_upstream_output_changes() {
     );
 }
 
+fn retried_after_a_fact_change(plan: &dyn Fn(&Model) -> Result<Plan<Value>, PlanError>) -> Value {
+    let world = World::new();
+    let order = |attempt, fact: FactBinding| Order {
+        world: &world,
+        attempt,
+        requirement: REQUIREMENT,
+        plan: plan(&world.model(attempt, Mode::Numbered)),
+        accepted: true,
+        tail: vec![],
+        declared: vec![],
+        labelled: None,
+        facts: vec![fact],
+    };
+    let first_attempt = world.attempt("first");
+    let first = go(order(
+        &first_attempt,
+        issue_at("r1", "the issue asks for 42"),
+    ));
+    let before = world.calls();
+    let retry_attempt = world.attempt("retry");
+    let retry = go(order(
+        &retry_attempt,
+        issue_at("r2", "the issue asks for 42 in words"),
+    ));
+    let mut outputs = serde_json::Map::new();
+    for output in retry
+        .as_ref()
+        .map(|ran| ran.outputs.clone())
+        .unwrap_or_default()
+    {
+        if let Some(json) = output
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == ArtifactKind::Json)
+        {
+            let bytes = git_bytes(
+                &retry_attempt.clone,
+                &["cat-file", "blob", json.object.as_str()],
+            );
+            outputs.insert(
+                output.key.node.as_str().to_string(),
+                serde_json::from_slice(&bytes).unwrap(),
+            );
+        }
+    }
+    let mut bindings = serde_json::Map::new();
+    let current = generation(REQUIREMENT);
+    for output in retained_bindings(&world, &retry_attempt.clone) {
+        if output.key.generation == current {
+            let count = bindings
+                .entry(output.key.node.as_str().to_string())
+                .or_insert(json!(0));
+            *count = json!(count.as_u64().unwrap() + 1);
+        }
+    }
+    json!({
+        "first": outcome(&first),
+        "retry": outcome(&retry),
+        "retry_model": world.calls().model - before.model,
+        "retry_executed": retry.as_ref().map(|ran| names(&ran.executed)).unwrap_or_default(),
+        "retry_reused": retry.as_ref().map(|ran| names(&ran.reused)).unwrap_or_default(),
+        "outputs": outputs,
+        "bindings": bindings,
+    })
+}
+
 #[test]
-fn supersede_only_a_held_output_under_its_own_identity() {
+fn rerun_every_hop_after_an_upstream_change_and_stop_where_an_output_holds() {
+    let chain = retried_after_a_fact_change(&|model: &Model| chained(model));
+    assert_eq!(
+        chain,
+        json!({
+            "first": "ran",
+            "retry": "ran",
+            "retry_model": 1,
+            "retry_executed": ["implement", "derive", "finish"],
+            "retry_reused": [],
+            "outputs": {
+                "implement": {"answer": "42 draft 2"},
+                "derive": {"answer": "42", "from": "42 draft 2"},
+                "finish": {"answer": "42", "from": "42 draft 2 finished"},
+            },
+            "bindings": {"implement": 1, "derive": 1, "finish": 1, "finish/acceptance": 1},
+        }),
+        "{chain:#}"
+    );
+    let cutoff = retried_after_a_fact_change(&|model: &Model| cut_off(model));
+    assert_eq!(
+        cutoff,
+        json!({
+            "first": "ran",
+            "retry": "ran",
+            "retry_model": 1,
+            "retry_executed": ["implement", "settle"],
+            "retry_reused": ["finish"],
+            "outputs": {
+                "implement": {"answer": "42 draft 2"},
+                "settle": {"answer": "42", "from": "settled"},
+                "finish": {"answer": "42", "from": "settled finished"},
+            },
+            "bindings": {"implement": 1, "settle": 1, "finish": 1, "finish/acceptance": 1},
+        }),
+        "{cutoff:#}"
+    );
+}
+
+#[test]
+fn rerun_fan_out_lanes_and_their_join_after_an_upstream_change() {
+    let fan = retried_after_a_fact_change(&|model: &Model| fanned(model));
+    assert_eq!(
+        fan,
+        json!({
+            "first": "ran",
+            "retry": "ran",
+            "retry_model": 1,
+            "retry_executed": ["implement", "lanes/0/polish", "lanes/1/polish", "join"],
+            "retry_reused": [],
+            "outputs": {
+                "implement": [{"answer": "42 draft 2"}, {"answer": "42 fixed"}],
+                "lanes/0/polish": {"answer": "42 draft 2 polished"},
+                "lanes/1/polish": {"answer": "42 fixed polished"},
+                "join": {"answer": "42", "from": "42 draft 2 polished | 42 fixed polished"},
+            },
+            "bindings": {
+                "implement": 1,
+                "lanes/0/polish": 1,
+                "lanes/1/polish": 1,
+                "join": 1,
+                "join/acceptance": 1,
+            },
+        }),
+        "{fan:#}"
+    );
+}
+
+#[test]
+fn name_whether_a_lost_or_an_unreadable_artifact_blocks_the_run() {
+    let blocked = |damage: &str| {
+        let world = World::new();
+        let attempt = world.attempt("first");
+        let order = || Order {
+            world: &world,
+            attempt: &attempt,
+            requirement: REQUIREMENT,
+            plan: echoed(),
+            accepted: false,
+            tail: vec![],
+            declared: vec![],
+            labelled: None,
+            facts: vec![],
+        };
+        let first = go(order());
+        let json = retained_bindings(&world, &attempt.clone)
+            .into_iter()
+            .flat_map(|output| output.artifacts)
+            .find(|artifact| artifact.kind == ArtifactKind::Json)
+            .unwrap();
+        let object = json.object.as_str();
+        let loose = attempt
+            .clone
+            .join(".git/objects")
+            .join(&object[..2])
+            .join(&object[2..]);
+        match damage {
+            "lost" => std::fs::remove_file(&loose).unwrap(),
+            "unreadable" => {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+                std::fs::write(&loose, b"not a git object").unwrap();
+            }
+            _ => {}
+        }
+        let retry = go(order());
+        json!({"first": outcome(&first), "retry": outcome(&retry)})
+    };
+    assert_eq!(
+        json!({
+            "lost": blocked("lost"),
+            "unreadable": blocked("unreadable"),
+            "intact": blocked("intact"),
+        }),
+        json!({
+            "lost": {"first": "ran", "retry": "blocked:lost"},
+            "unreadable": {"first": "ran", "retry": "blocked:unreadable"},
+            "intact": {"first": "ran", "retry": "ran"},
+        })
+    );
+}
+
+#[test]
+fn supersede_only_a_held_output_of_an_offered_node() {
     let world = World::new();
     let attempt = world.attempt("first");
     let first = go(Order {
@@ -627,7 +819,7 @@ fn refuse_unsupported_execution_forms_before_dispatch() {
             "unleased-record-twin": "ran",
             "undeclared-effect": "undeclared",
             "declared-effect-twin": "ran",
-            "unobserved-fact": "blocked",
+            "unobserved-fact": "blocked:facts",
             "observed-fact-twin": "ran",
             "rejected-candidate": "rejected",
             "diverged-effect": "diverged",
@@ -819,6 +1011,126 @@ impl PureStep for Derive {
             from: input.answer,
         })
     }
+}
+
+struct Finish;
+
+impl PureStep for Finish {
+    type Input = Derived;
+    type Output = Derived;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the derived answer is finished")
+    }
+
+    fn run(&self, input: Derived) -> Result<Derived, StepFailure> {
+        Ok(Derived {
+            answer: ANSWER.to_string(),
+            from: format!("{} finished", input.from),
+        })
+    }
+}
+
+struct Settle;
+
+impl PureStep for Settle {
+    type Input = Draft;
+    type Output = Derived;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft settles on the brief answer")
+    }
+
+    fn run(&self, _input: Draft) -> Result<Derived, StepFailure> {
+        Ok(Derived {
+            answer: ANSWER.to_string(),
+            from: "settled".to_string(),
+        })
+    }
+}
+
+struct ImplementPair(Model);
+
+impl PureStep for ImplementPair {
+    type Input = Brief;
+    type Output = Vec<Draft>;
+
+    fn requirements(&self) -> ContractRequirements {
+        ImplementIssue(self.0.clone()).requirements()
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Implement(self.0.clone()).producer()
+    }
+
+    fn run(&self, input: Brief) -> Result<Vec<Draft>, StepFailure> {
+        let first = self.0.call(&input)?;
+        Ok(vec![
+            first,
+            Draft {
+                answer: format!("{ANSWER} fixed"),
+            },
+        ])
+    }
+}
+
+struct Polish;
+
+impl PureStep for Polish {
+    type Input = Draft;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the lane polishes its draft")
+    }
+
+    fn run(&self, input: Draft) -> Result<Draft, StepFailure> {
+        Ok(Draft {
+            answer: format!("{} polished", input.answer),
+        })
+    }
+}
+
+struct Join;
+
+impl PureStep for Join {
+    type Input = Vec<Draft>;
+    type Output = Derived;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the lanes join into one answer")
+    }
+
+    fn run(&self, input: Vec<Draft>) -> Result<Derived, StepFailure> {
+        Ok(Derived {
+            answer: ANSWER.to_string(),
+            from: input
+                .into_iter()
+                .map(|draft| draft.answer)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        })
+    }
+}
+
+fn chained(model: &Model) -> Result<Plan<Value>, PlanError> {
+    let flow = step("implement", ImplementIssue(model.clone()))?
+        .then("derive", Derive)?
+        .then("finish", Finish)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+fn cut_off(model: &Model) -> Result<Plan<Value>, PlanError> {
+    let flow = step("implement", ImplementIssue(model.clone()))?
+        .then("settle", Settle)?
+        .then("finish", Finish)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+fn fanned(model: &Model) -> Result<Plan<Value>, PlanError> {
+    let lanes = fan_out("lanes", 2, step("polish", Polish)?)?.join("join", Join)?;
+    let flow = step("implement", ImplementPair(model.clone()))?.sequence(lanes)?;
+    Ok(Plan::new(brief(), flow).erase())
 }
 
 fn implemented_then_derived(model: &Model) -> Result<Plan<Value>, PlanError> {
@@ -1839,7 +2151,14 @@ fn outcome(ran: &Result<Ran, RunError>) -> String {
         Err(RunError::Delivery { .. }) => "delivery".to_string(),
         Err(RunError::Segment(_)) => "segment".to_string(),
         Err(RunError::Diverged { .. }) => "diverged".to_string(),
-        Err(RunError::Blocked(_)) => "blocked".to_string(),
+        Err(RunError::Blocked { cause, .. }) => format!(
+            "blocked:{}",
+            match cause {
+                Blocking::Facts => "facts",
+                Blocking::Lost => "lost",
+                Blocking::Unreadable => "unreadable",
+            }
+        ),
         Err(RunError::Rejected(_)) => "rejected".to_string(),
         Err(RunError::Admission { .. }) => "admission".to_string(),
         Err(RunError::Undeclared { .. }) => "undeclared".to_string(),

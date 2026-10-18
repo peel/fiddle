@@ -1003,9 +1003,10 @@ fn record_human(record: &RecordView) -> String {
                     Some(reason) => format!("invalid: {reason}"),
                 };
                 text.push_str(&format!(
-                    "\n  output      = {} node {} {validity}",
+                    "\n  output      = {} node {} generation {} {validity}",
                     view.binding.id(),
-                    view.binding.key.node.as_str()
+                    view.binding.key.node.as_str(),
+                    view.binding.key.generation.0
                 ));
             }
             text
@@ -1422,6 +1423,50 @@ mod tests {
     use fiddle_core::{ProjectedStatus, SourceRef};
 
     const SOURCE: &str = "jira:IDENT-1";
+
+    #[test]
+    fn a_record_names_the_generation_of_each_output_it_lists() {
+        use fiddle_core::{
+            DefinitionDigest, Digest, GenerationId, NodeId, NodeKey, ProducerDigest,
+        };
+        use fiddle_runtime::factory::record::OutputBinding;
+        let output = |generation: &[u8]| OutputView {
+            binding: OutputBinding {
+                key: NodeKey {
+                    generation: GenerationId(Digest::of_fields("test.generation", &[generation])),
+                    node: NodeId::parse("implement").unwrap(),
+                    definition: DefinitionDigest(Digest::of_fields("test.definition", &[])),
+                    input: Digest::of_fields("test.input", &[]),
+                },
+                producer: ProducerDigest(Digest::of_fields("test.producer", &[])),
+                facts: vec![],
+                artifacts: vec![],
+                evidence: vec![],
+            },
+            invalid: None,
+        };
+        let outputs = vec![output(b"first"), output(b"second")];
+        let generations: Vec<String> = outputs
+            .iter()
+            .map(|view| view.binding.key.generation.0.to_string())
+            .collect();
+        let text = record_human(&RecordView::Present {
+            record_ref: "refs/heads/fiddle/meta/work".to_string(),
+            revision: "0".repeat(40),
+            outputs,
+        });
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("node implement"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        for (line, generation) in lines.iter().zip(&generations) {
+            assert!(
+                line.contains(&format!("generation {generation} valid")),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn each_fact_state_renders_its_own_name() {

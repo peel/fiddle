@@ -159,9 +159,11 @@ struct Execution<'a> {
     visited: Vec<NodeId>,
     executed: Vec<NodeId>,
     fresh: Vec<(NodeId, Value)>,
-    pause_after_producer: bool,
+    pause: Option<&'a Pause<'a>>,
     paused: bool,
 }
+
+pub type Pause<'a> = dyn Fn(&[(NodeId, Value)]) -> bool + Sync + 'a;
 
 type Runner<I, O> = Arc<dyn Fn(&mut Execution<'_>, &str, I) -> Result<O, Halt> + Send + Sync>;
 
@@ -254,7 +256,9 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
         let value =
             serde_json::to_value(&output).map_err(|error| PlanError::Output(error.to_string()))?;
         trace.fresh.push((path, value));
-        trace.paused = produced && trace.pause_after_producer;
+        trace.paused = trace
+            .pause
+            .is_some_and(|pause| produced || pause(&trace.fresh));
         Ok(output)
     });
     Ok(Flow {
@@ -497,7 +501,7 @@ impl<T: Payload> Plan<T> {
 
     pub fn run(&self) -> Result<Ran<T>, PlanError> {
         let retained = BTreeMap::new();
-        let advanced = self.execute(&retained, false)?;
+        let advanced = self.execute(&retained, None)?;
         match advanced.output {
             Some(output) => Ok(Ran {
                 output,
@@ -507,14 +511,18 @@ impl<T: Payload> Plan<T> {
         }
     }
 
-    pub fn advance(&self, retained: &BTreeMap<NodeId, Value>) -> Result<Advanced<T>, PlanError> {
-        self.execute(retained, true)
+    pub fn advance(
+        &self,
+        retained: &BTreeMap<NodeId, Value>,
+        pause: &Pause<'_>,
+    ) -> Result<Advanced<T>, PlanError> {
+        self.execute(retained, Some(pause))
     }
 
     fn execute(
         &self,
         retained: &BTreeMap<NodeId, Value>,
-        pause_after_producer: bool,
+        pause: Option<&Pause<'_>>,
     ) -> Result<Advanced<T>, PlanError> {
         validate::structure(&self.input_schema, &self.nodes)?;
         let mut trace = Execution {
@@ -522,7 +530,7 @@ impl<T: Payload> Plan<T> {
             visited: Vec::new(),
             executed: Vec::new(),
             fresh: Vec::new(),
-            pause_after_producer,
+            pause,
             paused: false,
         };
         let output = match (self.run)(&mut trace) {

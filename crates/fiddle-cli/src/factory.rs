@@ -23,7 +23,7 @@ use fiddle_runtime::factory::registry::{
     Registered, Registration,
 };
 use fiddle_runtime::factory::retain::RetainError;
-use fiddle_runtime::factory::runner::{self, RunError, Work};
+use fiddle_runtime::factory::runner::{self, Blocking, RunError, Work};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 use fiddle_runtime::git::GitCli;
 use serde::Deserialize;
@@ -217,9 +217,20 @@ impl RecordSettings {
             RunError::Retain(retain) => self.retain_refusal(retain),
             RunError::Moved { held, current } => FactoryError::RecordMoved { held, current },
             RunError::Repository(_) => FactoryError::RecordUnavailable { reason },
-            RunError::Blocked(_) => FactoryError::FactsUnavailable {
+            RunError::Blocked {
+                cause: Blocking::Facts,
+                ..
+            } => FactoryError::FactsUnavailable {
                 reasons: vec![reason],
             },
+            RunError::Blocked {
+                cause: Blocking::Unreadable,
+                ..
+            } => FactoryError::RecordUnavailable { reason },
+            RunError::Blocked {
+                cause: Blocking::Lost,
+                ..
+            } => FactoryError::RecordCorrupt { reason },
             RunError::AgentAfterConstruct(_)
             | RunError::Delivery { .. }
             | RunError::Segment(_)
@@ -1259,6 +1270,40 @@ mod tests {
             std::fs::write(&path, text).unwrap();
         }
         route(&path)
+    }
+
+    #[test]
+    fn each_blocking_cause_maps_to_its_own_error_and_exit() {
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let mapped = |cause| {
+            let error = store.run_refusal(RunError::Blocked {
+                cause,
+                reasons: vec!["a reason".to_string()],
+            });
+            let named = match &error {
+                FactoryError::FactsUnavailable { .. } => "facts_unavailable",
+                FactoryError::RecordUnavailable { .. } => "record_unavailable",
+                FactoryError::RecordCorrupt { .. } => "record_corrupt",
+                _ => "other",
+            };
+            (named, crate::exit::code(error.exit()))
+        };
+        assert_eq!(
+            [
+                mapped(Blocking::Facts),
+                mapped(Blocking::Unreadable),
+                mapped(Blocking::Lost),
+            ],
+            [
+                ("facts_unavailable", 11),
+                ("record_unavailable", 11),
+                ("record_corrupt", 20),
+            ]
+        );
     }
 
     #[test]
