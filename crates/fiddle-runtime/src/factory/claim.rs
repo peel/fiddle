@@ -93,6 +93,17 @@ pub enum ClaimError {
     },
 
     #[error(
+        "the claim {id} was claimed again at epoch {current}, so the {settling:?} result \
+         from epoch {held} is not written"
+    )]
+    Reclaimed {
+        id: Digest,
+        held: u64,
+        current: u64,
+        settling: ClaimPhase,
+    },
+
+    #[error(
         "the record no longer holds the claim {id}, so the {settling:?} result is not written"
     )]
     Vanished { id: Digest, settling: ClaimPhase },
@@ -152,7 +163,14 @@ async fn dispatch_once(
     effect: &impl ClaimedEffect,
 ) -> Result<Proceeded<Claimed>, ClaimError> {
     lease.current(head.record(), clock)?;
-    let record = advanced(head, id, ClaimPhase::Applying, None, Some(lease.epoch()))?;
+    let record = advanced(
+        head,
+        id,
+        None,
+        ClaimPhase::Applying,
+        None,
+        Some(lease.epoch()),
+    )?;
     let applying = match authority
         .update(scope, Some(head.revision()), &record)
         .await?
@@ -173,7 +191,16 @@ async fn dispatch_once(
         ),
         Delivery::Unknown { reason } => (ClaimPhase::Unknown, None, Outcome::Suspended(reason)),
     };
-    let head = settle(authority, scope, applying, id, phase, receipt).await?;
+    let head = settle(
+        authority,
+        scope,
+        applying,
+        id,
+        lease.epoch(),
+        phase,
+        receipt,
+    )
+    .await?;
     Ok(Proceeded::Ran(outcome.claimed(authority, id, head)))
 }
 
@@ -188,50 +215,26 @@ async fn recover_without_redispatch(
 ) -> Result<Proceeded<Claimed>, ClaimError> {
     lease.current(observed.record(), clock)?;
     let id = request.id;
-    match effect.inspect().await {
-        Inspection::Committed { receipt } => {
-            let head = settle(
-                authority,
-                scope,
-                observed.clone(),
-                id,
-                ClaimPhase::Committed,
-                Some(receipt.clone()),
-            )
-            .await?;
-            Ok(Proceeded::Ran(Claimed {
-                outcome: ClaimOutcome::Observed {
-                    receipt: Some(receipt),
-                },
-                head,
-            }))
-        }
-        Inspection::NotSent { .. } => {
-            let head = settle(
-                authority,
-                scope,
-                observed.clone(),
-                id,
-                ClaimPhase::ProvenNotSent,
-                None,
-            )
-            .await?;
-            dispatch_once(authority, scope, clock, &head, lease, id, effect).await
-        }
+    let (settling, receipt, outcome) = match effect.inspect().await {
+        Inspection::Committed { receipt } => (
+            ClaimPhase::Committed,
+            Some(receipt.clone()),
+            Some(Outcome::Ready(ClaimOutcome::Observed {
+                receipt: Some(receipt),
+            })),
+        ),
+        Inspection::NotSent { .. } => (ClaimPhase::ProvenNotSent, None, None),
         Inspection::Unresolved { reason } => {
-            let head = settle(
-                authority,
-                scope,
-                observed.clone(),
-                id,
-                ClaimPhase::Unknown,
-                None,
-            )
-            .await?;
-            Ok(Proceeded::Ran(
-                Outcome::Suspended(reason).claimed(authority, id, head),
-            ))
+            (ClaimPhase::Unknown, None, Some(Outcome::Suspended(reason)))
         }
+    };
+    let head = match record_once(authority, scope, observed, id, settling, receipt).await? {
+        Proceeded::Ran(head) => head,
+        Proceeded::Conflict { current } => return Ok(Proceeded::Conflict { current }),
+    };
+    match outcome {
+        None => dispatch_once(authority, scope, clock, &head, lease, id, effect).await,
+        Some(outcome) => Ok(Proceeded::Ran(outcome.claimed(authority, id, head))),
     }
 }
 
@@ -257,20 +260,41 @@ impl Outcome {
     }
 }
 
+async fn record_once(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    observed: &RecordHead,
+    id: Digest,
+    settling: ClaimPhase,
+    receipt: Option<String>,
+) -> Result<Proceeded<RecordHead>, ClaimError> {
+    if settled(observed, id, settling, &receipt) {
+        return Ok(Proceeded::Ran(observed.clone()));
+    }
+    let record = advanced(observed, id, None, settling, receipt, None)?;
+    match authority
+        .update(scope, Some(observed.revision()), &record)
+        .await?
+    {
+        CompareResult::Stored(head) => Ok(Proceeded::Ran(head)),
+        CompareResult::Conflict { current } => Ok(Proceeded::Conflict { current }),
+    }
+}
+
 async fn settle(
     authority: &RecordAuthority,
     scope: &RecordScope<'_>,
     mut head: RecordHead,
     id: Digest,
+    held: u64,
     settling: ClaimPhase,
     receipt: Option<String>,
 ) -> Result<RecordHead, ClaimError> {
     loop {
-        if entry(&head, id).is_some_and(|entry| entry.phase == settling && entry.receipt == receipt)
-        {
+        if settled(&head, id, settling, &receipt) {
             return Ok(head);
         }
-        let record = advanced(&head, id, settling, receipt.clone(), None)?;
+        let record = advanced(&head, id, Some(held), settling, receipt.clone(), None)?;
         match authority
             .update(scope, Some(head.revision()), &record)
             .await?
@@ -290,9 +314,14 @@ async fn settle(
     }
 }
 
+fn settled(head: &RecordHead, id: Digest, settling: ClaimPhase, receipt: &Option<String>) -> bool {
+    entry(head, id).is_some_and(|entry| entry.phase == settling && &entry.receipt == receipt)
+}
+
 fn advanced(
     head: &RecordHead,
     id: Digest,
+    held: Option<u64>,
     settling: ClaimPhase,
     receipt: Option<String>,
     epoch: Option<u64>,
@@ -301,6 +330,14 @@ fn advanced(
     let Some(entry) = record.claims.iter_mut().find(|entry| entry.id == id) else {
         return Err(ClaimError::Vanished { id, settling });
     };
+    if let Some(held) = held.filter(|held| *held != entry.epoch) {
+        return Err(ClaimError::Reclaimed {
+            id,
+            held,
+            current: entry.epoch,
+            settling,
+        });
+    }
     if !entry.phase.precedes(settling) {
         return Err(ClaimError::Contested {
             id,

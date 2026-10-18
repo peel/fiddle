@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 use fiddle_runtime::core::{
     CapabilityId, DeploymentRule, Digest, EffectName, GenerationId, InvocationRef, RequestKey,
@@ -383,6 +385,307 @@ fn a_superseded_worker_neither_retries_nor_recovers_a_claim() {
             "successor_retry": "dispatched",
             "sink_dispatches": 1,
             "remote": ["committed", "applying"],
+        })
+    );
+}
+
+#[test]
+fn a_stale_inspection_that_lands_after_a_successor_claimed_again_writes_nothing() {
+    let world = World::new("jira:ISP-A");
+    let old = world.authority("a");
+    let new = world.authority("b");
+    let old_clock = TestClock::at(ACQUIRED_AT);
+    let new_clock = TestClock::at(SUCCEEDED_AT);
+    let first = admit(&old, &old_clock, "old");
+    let sink = Sink::start(Answer::Receipt, Some(world.probe()));
+    let claim = request(&world.work, "effect", PAYLOAD, None);
+    let applying = write_applying(&old, &first.head, &claim, first.lease.epoch());
+    let (paused, reclaimed, finished) = (Notify::new(), Notify::new(), Notify::new());
+    let old_effect = Gated {
+        inner: HttpEffect::new(sink.address, PAYLOAD),
+        inspected: Some(Gate {
+            tell: &paused,
+            wait: &reclaimed,
+        }),
+        dispatching: None,
+    };
+    let new_effect = Gated {
+        inner: HttpEffect::new(sink.address, PAYLOAD),
+        inspected: None,
+        dispatching: Some(Gate {
+            tell: &reclaimed,
+            wait: &finished,
+        }),
+    };
+    let cancel = CancellationToken::new();
+    let (stale, successor) = block(async {
+        tokio::join!(
+            async {
+                let outcome = run(
+                    &old,
+                    &scope(&cancel),
+                    &old_clock,
+                    &applying,
+                    &first.lease,
+                    &claim,
+                    &old_effect,
+                )
+                .await;
+                finished.notify_one();
+                settle(outcome)
+            },
+            async {
+                paused.notified().await;
+                let admitted = admit_async(&new, &new_clock, "new").await;
+                let outcome = run(
+                    &new,
+                    &scope(&cancel),
+                    &new_clock,
+                    &admitted.head,
+                    &admitted.lease,
+                    &claim,
+                    &new_effect,
+                )
+                .await;
+                (settle(outcome), admitted)
+            }
+        )
+    });
+    let (successor, admitted) = successor;
+    let again = settle(block(run(
+        &new,
+        &scope(&cancel),
+        &new_clock,
+        &observe(&new),
+        &admitted.lease,
+        &claim,
+        &HttpEffect::new(sink.address, PAYLOAD),
+    )));
+    assert_eq!(
+        json!({
+            "stale": stale["outcome"],
+            "successor": successor["outcome"],
+            "receipt": successor["receipt"],
+            "again": again["outcome"],
+            "history": world.claim_epochs(),
+            "sink_dispatches": sink.dispatches(),
+        }),
+        json!({
+            "stale": "conflict",
+            "successor": "dispatched",
+            "receipt": "receipt-1",
+            "again": "observed",
+            "history": [
+                [],
+                [["applying", 1]],
+                [["applying", 1]],
+                [["proven_not_sent", 1]],
+                [["applying", 2]],
+                [["committed", 2]],
+            ],
+            "sink_dispatches": 1,
+        })
+    );
+}
+
+#[test]
+fn a_stale_refused_connection_that_lands_after_a_successor_claimed_again_writes_nothing() {
+    let world = World::new("jira:ISP-B");
+    let old = world.authority("a");
+    let new = world.authority("b");
+    let old_clock = TestClock::at(ACQUIRED_AT);
+    let new_clock = TestClock::at(SUCCEEDED_AT);
+    let first = admit(&old, &old_clock, "old");
+    let sink = Sink::start(Answer::Receipt, Some(world.probe()));
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreachable = closed.local_addr().unwrap();
+    drop(closed);
+    let claim = request(&world.work, "effect", PAYLOAD, None);
+    let (paused, reclaimed, finished) = (Notify::new(), Notify::new(), Notify::new());
+    let old_effect = Gated {
+        inner: HttpEffect::new(unreachable, PAYLOAD),
+        inspected: None,
+        dispatching: Some(Gate {
+            tell: &paused,
+            wait: &reclaimed,
+        }),
+    };
+    let new_effect = Gated {
+        inner: HttpEffect::new(sink.address, PAYLOAD),
+        inspected: None,
+        dispatching: Some(Gate {
+            tell: &reclaimed,
+            wait: &finished,
+        }),
+    };
+    let cancel = CancellationToken::new();
+    let (stale, successor) = block(async {
+        tokio::join!(
+            async {
+                let outcome = run(
+                    &old,
+                    &scope(&cancel),
+                    &old_clock,
+                    &first.head,
+                    &first.lease,
+                    &claim,
+                    &old_effect,
+                )
+                .await;
+                finished.notify_one();
+                settle(outcome)
+            },
+            async {
+                paused.notified().await;
+                let admitted = admit_async(&new, &new_clock, "new").await;
+                let outcome = run(
+                    &new,
+                    &scope(&cancel),
+                    &new_clock,
+                    &admitted.head,
+                    &admitted.lease,
+                    &claim,
+                    &new_effect,
+                )
+                .await;
+                (settle(outcome), admitted)
+            }
+        )
+    });
+    let (successor, admitted) = successor;
+    let again = settle(block(run(
+        &new,
+        &scope(&cancel),
+        &new_clock,
+        &observe(&new),
+        &admitted.lease,
+        &claim,
+        &HttpEffect::new(sink.address, PAYLOAD),
+    )));
+    assert_eq!(
+        json!({
+            "stale": stale["outcome"],
+            "successor": successor["outcome"],
+            "receipt": successor["receipt"],
+            "again": again["outcome"],
+            "history": world.claim_epochs(),
+            "sink_dispatches": sink.dispatches(),
+        }),
+        json!({
+            "stale": "reclaimed",
+            "successor": "dispatched",
+            "receipt": "receipt-1",
+            "again": "observed",
+            "history": [
+                [],
+                [["prepared", 1]],
+                [["applying", 1]],
+                [["applying", 1]],
+                [["proven_not_sent", 1]],
+                [["applying", 2]],
+                [["committed", 2]],
+            ],
+            "sink_dispatches": 1,
+        })
+    );
+}
+
+#[test]
+fn a_stale_worker_records_the_result_of_its_own_dispatch_after_supersession() {
+    let finish = |answer: Answer| {
+        let world = World::new("jira:ISP-F");
+        let old = world.authority("a");
+        let new = world.authority("b");
+        let old_clock = TestClock::at(ACQUIRED_AT);
+        let new_clock = TestClock::at(SUCCEEDED_AT);
+        let first = admit(&old, &old_clock, "old");
+        let sink = Sink::start(answer, Some(world.probe()));
+        let claim = request(&world.work, "effect", PAYLOAD, None);
+        let (paused, recovered) = (Notify::new(), Notify::new());
+        let old_effect = Gated {
+            inner: HttpEffect::new(sink.address, PAYLOAD),
+            inspected: None,
+            dispatching: Some(Gate {
+                tell: &paused,
+                wait: &recovered,
+            }),
+        };
+        let cancel = CancellationToken::new();
+        let (stale, successor) = block(async {
+            tokio::join!(
+                async {
+                    settle(
+                        run(
+                            &old,
+                            &scope(&cancel),
+                            &old_clock,
+                            &first.head,
+                            &first.lease,
+                            &claim,
+                            &old_effect,
+                        )
+                        .await,
+                    )
+                },
+                async {
+                    paused.notified().await;
+                    let admitted = admit_async(&new, &new_clock, "new").await;
+                    let outcome = run(
+                        &new,
+                        &scope(&cancel),
+                        &new_clock,
+                        &admitted.head,
+                        &admitted.lease,
+                        &claim,
+                        &HttpEffect::new(sink.address, PAYLOAD),
+                    )
+                    .await;
+                    recovered.notify_one();
+                    (settle(outcome), admitted)
+                }
+            )
+        });
+        let (successor, admitted) = successor;
+        let again = settle(block(run(
+            &new,
+            &scope(&cancel),
+            &new_clock,
+            &observe(&new),
+            &admitted.lease,
+            &claim,
+            &HttpEffect::new(sink.address, PAYLOAD),
+        )));
+        json!({
+            "stale": stale["outcome"],
+            "receipt": stale["receipt"],
+            "successor": successor["outcome"],
+            "again": again["outcome"],
+            "final": world.claim_epochs().pop(),
+            "sink_dispatches": sink.dispatches(),
+        })
+    };
+    assert_eq!(
+        json!({
+            "answered": finish(Answer::Uninspectable),
+            "unanswered": finish(Answer::Close),
+        }),
+        json!({
+            "answered": {
+                "stale": "dispatched",
+                "receipt": "receipt-1",
+                "successor": "suspended",
+                "again": "observed",
+                "final": [["committed", 1]],
+                "sink_dispatches": 1,
+            },
+            "unanswered": {
+                "stale": "suspended",
+                "receipt": null,
+                "successor": "suspended",
+                "again": "suspended",
+                "final": [["unknown", 1]],
+                "sink_dispatches": 1,
+            },
         })
     );
 }
@@ -805,6 +1108,36 @@ impl ClaimedEffect for HttpEffect {
     }
 }
 
+struct Gate<'a> {
+    tell: &'a Notify,
+    wait: &'a Notify,
+}
+
+struct Gated<'a> {
+    inner: HttpEffect,
+    inspected: Option<Gate<'a>>,
+    dispatching: Option<Gate<'a>>,
+}
+
+impl ClaimedEffect for Gated<'_> {
+    async fn dispatch(&self) -> Delivery {
+        if let Some(gate) = &self.dispatching {
+            gate.tell.notify_one();
+            gate.wait.notified().await;
+        }
+        self.inner.dispatch().await
+    }
+
+    async fn inspect(&self) -> Inspection {
+        let inspection = self.inner.inspect().await;
+        if let Some(gate) = &self.inspected {
+            gate.tell.notify_one();
+            gate.wait.notified().await;
+        }
+        inspection
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Rival {
     Unrelated,
@@ -880,6 +1213,7 @@ fn parsed(response: &[u8]) -> Option<(u16, String)> {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Answer {
     Receipt,
+    Uninspectable,
     Hold,
     HoldInspectable,
     Close,
@@ -957,7 +1291,10 @@ fn serve(mut stream: TcpStream, answer: Answer, probe: Option<&Probe>, received:
                 Answer::Hold | Answer::HoldInspectable if ordinal == 1 => {
                     received.lock().unwrap().held.push(stream)
                 }
-                Answer::Receipt | Answer::Hold | Answer::HoldInspectable => {
+                Answer::Receipt
+                | Answer::Uninspectable
+                | Answer::Hold
+                | Answer::HoldInspectable => {
                     respond(&mut stream, 200, &format!("receipt-{ordinal}"))
                 }
                 Answer::Close => {
@@ -975,7 +1312,9 @@ fn serve(mut stream: TcpStream, answer: Answer, probe: Option<&Probe>, received:
                 .position(|held| held == payload)
                 .map(|index| format!("receipt-{}", index + 1));
             match (answer, found) {
-                (Answer::Hold | Answer::Close, _) => respond(&mut stream, 501, "no inspection"),
+                (Answer::Uninspectable | Answer::Hold | Answer::Close, _) => {
+                    respond(&mut stream, 501, "no inspection")
+                }
                 (_, Some(receipt)) => respond(&mut stream, 200, &receipt),
                 (_, None) => respond(&mut stream, 404, "absent"),
             }
@@ -1061,6 +1400,7 @@ fn settle(outcome: Result<Proceeded<Claimed>, ClaimError>) -> Value {
             json!({"outcome": format!("contested:{}", phase_name(recorded))})
         }
         Err(ClaimError::Vanished { .. }) => json!({"outcome": "vanished"}),
+        Err(ClaimError::Reclaimed { .. }) => json!({"outcome": "reclaimed"}),
         Err(ClaimError::Lease(LeaseError::Superseded { .. })) => json!({"outcome": "superseded"}),
         Err(ClaimError::Lease(LeaseError::Expired { .. })) => json!({"outcome": "expired"}),
         Err(other) => json!({"outcome": format!("error: {other}")}),
@@ -1215,6 +1555,19 @@ impl World {
             .unwrap_or_default()
     }
 
+    fn claim_epochs(&self) -> Vec<Vec<(String, u64)>> {
+        self.remote_chain()
+            .iter()
+            .map(|(_, record)| {
+                record
+                    .claims
+                    .iter()
+                    .map(|claim| (phase_name(claim.phase), claim.epoch))
+                    .collect()
+            })
+            .collect()
+    }
+
     fn claim_history(&self) -> Vec<Vec<String>> {
         self.remote_chain()
             .iter()
@@ -1268,6 +1621,26 @@ fn admit(authority: &RecordAuthority, clock: &TestClock, owner: &str) -> Admitte
         owner,
         TERM_MS,
     )) {
+        Ok(Proceeded::Ran(admitted)) => admitted,
+        Ok(Proceeded::Conflict { .. }) => panic!("the admission of {owner} races nothing"),
+        Err(error) => panic!("the admission of {owner} was refused: {error}"),
+    }
+}
+
+async fn admit_async(authority: &RecordAuthority, clock: &TestClock, owner: &str) -> Admitted {
+    let cancel = CancellationToken::new();
+    let observed = authority.read(&cancel).await.unwrap();
+    match acquire(
+        authority,
+        &scope(&cancel),
+        clock,
+        observed.as_ref(),
+        generation_of(authority.work()),
+        owner,
+        TERM_MS,
+    )
+    .await
+    {
         Ok(Proceeded::Ran(admitted)) => admitted,
         Ok(Proceeded::Conflict { .. }) => panic!("the admission of {owner} races nothing"),
         Err(error) => panic!("the admission of {owner} was refused: {error}"),
