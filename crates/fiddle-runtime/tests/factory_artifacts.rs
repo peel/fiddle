@@ -486,6 +486,7 @@ fn record_with(repo: &Repo, artifacts: Vec<ArtifactRef>) -> WorkRecord {
             epoch: 1,
             phase: ClaimPhase::Prepared,
             receipt: None,
+            bar: None,
         }],
     }
 }

@@ -10,18 +10,21 @@ use std::time::Duration;
 
 use fiddle_runtime::core::{
     effect_id, payload_hash, CapabilityId, DecisionBinding, DecisionRequestId, DeploymentRule,
-    EffectId, EffectName, GenerationId, HumanDecisionRequirement, InterpretedHumanDecision,
+    Digest, EffectId, EffectName, GenerationId, HumanDecisionRequirement, InterpretedHumanDecision,
     InvocationRef, RequestKey, WorkKey,
 };
 use fiddle_runtime::effect::{registered, DeploymentPolicy, ResolvedDecision};
-use fiddle_runtime::factory::claim::{ClaimError, ClaimOutcome, ClaimPhase, Delivery};
-use fiddle_runtime::factory::effect_delivery::{
-    ArrivalBarred, ByClaim, ByKey, ByRevision, ByValue, ClaimedAdapter, ClaimedInspection,
-    ConditionalAdapter, Conditioned, Converged, ConvergentAdapter, DeliveryClass,
-    DeliveryDescriptor, DeliveryEffects, DeliveryError, DeliveryExecutor, DeliveryProposal,
-    DeliveryRequest, Grant, KeyedAdapter, LinkError, StepAuthority,
+use fiddle_runtime::factory::claim::{
+    run, ArrivalBarred, ClaimError, ClaimOutcome, ClaimPhase, ClaimedEffect, Delivery, DispatchBar,
+    Inspection,
 };
-use fiddle_runtime::factory::lease::{acquire, Admitted, Clock, LeaseError};
+use fiddle_runtime::factory::effect_delivery::{
+    Barrier, ByClaim, ByKey, ByRevision, ByValue, ClaimedAdapter, ConditionalAdapter, Conditioned,
+    Converged, ConvergentAdapter, DeliveryClass, DeliveryDescriptor, DeliveryEffects,
+    DeliveryError, DeliveryExecutor, DeliveryProposal, DeliveryRequest, DestinationError, Fault,
+    Grant, KeyedAdapter, LinkError, StepAuthority,
+};
+use fiddle_runtime::factory::lease::{acquire, Admitted, ClaimRequest, Clock, LeaseError};
 use fiddle_runtime::factory::record::WorkRecord;
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{ContractRequirements, EffectAuthority};
@@ -224,7 +227,7 @@ fn exercise(input: Value) -> Value {
     let authority = world.authority("a");
     let clock = TestClock::at(ACQUIRED_AT);
     let admitted = admit(&authority, &clock, "worker");
-    let adapters = Adapters::start(&world);
+    let adapters = Adapters::start(&world, &clock);
     let effects = DeliveryEffects::link(LINKED).unwrap();
     let requirements = requirements(&[CONVERGENT, KEYED, CONDITIONAL, CLAIMED]);
     let cancel = CancellationToken::new();
@@ -466,6 +469,15 @@ fn deliver(
     }
 }
 
+fn fault_name(fault: Fault) -> String {
+    match fault {
+        Fault::Unreachable => "unreachable".to_string(),
+        Fault::Interrupted => "interrupted".to_string(),
+        Fault::Rejected { status } => format!("rejected_{status}"),
+        Fault::Unreadable => "unreadable".to_string(),
+    }
+}
+
 fn refusal(error: DeliveryError) -> Value {
     let outcome = match &error {
         DeliveryError::Unlinked { .. } => "unlinked".to_string(),
@@ -483,6 +495,8 @@ fn refusal(error: DeliveryError) -> Value {
         DeliveryError::Claim(ClaimError::IdentityConflict { part, .. }) => {
             format!("identity_conflict:{part}")
         }
+        DeliveryError::Claim(ClaimError::Unbound { bar, .. }) => format!("unbound:{bar}"),
+        DeliveryError::Destination { fault, .. } => format!("destination:{}", fault_name(*fault)),
         other => format!("error: {other}"),
     };
     json!({"outcome": outcome, "message": error.to_string()})
@@ -494,7 +508,7 @@ fn every_refusal_comes_before_the_destination_hears_anything() {
     let authority = world.authority("a");
     let clock = TestClock::at(ACQUIRED_AT);
     let admitted = admit(&authority, &clock, "worker");
-    let adapters = Adapters::start(&world);
+    let adapters = Adapters::start(&world, &clock);
     let effects = DeliveryEffects::link(LINKED).unwrap();
     let cancel = CancellationToken::new();
     let precondition = adapters.revision.destination.current_revision();
@@ -845,7 +859,7 @@ fn a_convergent_write_the_destination_does_not_keep_is_unconverged() {
     let authority = world.authority("a");
     let clock = TestClock::at(ACQUIRED_AT);
     let admitted = admit(&authority, &clock, "worker");
-    let adapters = Adapters::start(&world);
+    let adapters = Adapters::start(&world, &clock);
     adapters.value.destination.set_mode(Mode::Lossy);
     let effects = DeliveryEffects::link(LINKED).unwrap();
     let requirements = requirements(&[CONVERGENT]);
@@ -882,69 +896,462 @@ fn a_convergent_write_the_destination_does_not_keep_is_unconverged() {
 }
 
 #[test]
-fn a_claimed_inspection_redispatches_only_behind_a_named_arrival_bar() {
-    let run = |fenced: bool| {
-        let world = World::new("jira:ISP-C");
-        let authority = world.authority("a");
-        let clock = TestClock::at(ACQUIRED_AT);
-        let admitted = admit(&authority, &clock, "worker");
-        let adapters = Adapters::start(&world);
-        let effects = DeliveryEffects::link(LINKED).unwrap();
-        let requirements = requirements(&[CLAIMED]);
-        let cancel = CancellationToken::new();
-        let deployment = Rule(DeploymentRule::Allow);
-        let scope = scope(&deployment, &cancel);
-        let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
-        let step = step(&[CLAIMED]);
-        let proposal = proposal("claimed", PAYLOAD, admitted.lease.epoch(), "");
+fn a_claimed_dispatch_is_proven_unsent_only_behind_a_bar_it_carried() {
+    assert_eq!(
+        json!({
+            "deadline": bar_case(Barrier::Deadline { window_ms: 500 }),
+            "precondition": bar_case(Barrier::Precondition),
+            "fence": bar_case(Barrier::Fence),
+            "unbarred": bar_case(Barrier::Unbarred),
+        }),
+        json!({
+            "deadline": {
+                "outcomes": ["suspended", "suspended", "dispatched"],
+                "posts": 2,
+                "applied": 1,
+                "late_arrival": 408,
+                "recorded": {"deadline": {"at_ms": 2500}},
+            },
+            "precondition": {
+                "outcomes": ["suspended", "suspended", "dispatched"],
+                "posts": 2,
+                "applied": 1,
+                "late_arrival": 412,
+                "recorded": {"precondition": {"revision": "r2"}},
+            },
+            "fence": {
+                "outcomes": ["suspended", "suspended", "dispatched"],
+                "posts": 2,
+                "applied": 1,
+                "late_arrival": 409,
+                "recorded": {"fence": {"token": 2}},
+            },
+            "unbarred": {
+                "outcomes": ["suspended", "suspended", "suspended"],
+                "posts": 1,
+                "applied": 0,
+                "late_arrival": null,
+                "recorded": null,
+            },
+        })
+    );
+}
+
+fn bar_case(barrier: Barrier) -> Value {
+    let world = World::new("jira:ISP-B");
+    let first = world.authority("a");
+    let second = world.authority("b");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let admitted = admit(&first, &clock, "first");
+    let adapters = Adapters::start(&world, &clock);
+    adapters.claim.set_barrier(barrier);
+    let effects = DeliveryEffects::link(LINKED).unwrap();
+    let requirements = requirements(&[CLAIMED]);
+    let cancel = CancellationToken::new();
+    let deployment = Rule(DeploymentRule::Allow);
+    let scope = scope(&deployment, &cancel);
+    let step = step(&[CLAIMED]);
+    let destination = &adapters.claim.destination;
+    let claimed = |authority: &RecordAuthority, lease: &Admitted| {
+        let executor = DeliveryExecutor::new(&effects, &requirements, authority, &scope, &clock);
+        let proposal = DeliveryProposal {
+            effect: EffectName::parse(CLAIMED).unwrap(),
+            resource: RESOURCE.to_string(),
+            payload: PAYLOAD.to_string(),
+            epoch: lease.lease.epoch(),
+            precondition: (barrier == Barrier::Precondition)
+                .then(|| destination.current_revision()),
+        };
+        let request = DeliveryRequest {
+            lease: &lease.lease,
+            step: &step,
+            proposal: &proposal,
+            decision: None,
+        };
+        deliver(&executor, "claimed", &request, &adapters)["outcome"].clone()
+    };
+
+    destination.set_mode(Mode::Close);
+    let lost = claimed(&first, &admitted);
+    let stale = world
+        .remote_record()
+        .and_then(|record| record.claims.first().and_then(|claim| claim.bar.clone()));
+    destination.set_mode(Mode::Normal);
+    clock.set(ACQUIRED_AT + 200);
+    let early = claimed(&first, &admitted);
+    let late = match barrier {
+        Barrier::Deadline { .. } | Barrier::Unbarred => {
+            clock.set(ACQUIRED_AT + 1_000);
+            claimed(&first, &admitted)
+        }
+        Barrier::Precondition => {
+            destination.written_elsewhere();
+            claimed(&first, &admitted)
+        }
+        Barrier::Fence => {
+            clock.set(SUCCEEDED_AT);
+            let successor = admit(&second, &clock, "second");
+            claimed(&second, &successor)
+        }
+    };
+    let late_arrival = stale.as_ref().map(|bar| {
+        let mut headers = vec![("Authorization", format!("Bearer {TOKEN}"))];
+        headers.extend(bar_headers(Some(bar)));
+        match destination.client().exchange(
+            "POST",
+            &format!("/claimed/{RESOURCE}"),
+            &headers,
+            "late",
+        ) {
+            Ok((status, _)) => status,
+            Err(_) => 0,
+        }
+    });
+    let posts = destination
+        .arrivals()
+        .iter()
+        .filter(|arrival| arrival.method == "POST" && arrival.body == PAYLOAD)
+        .count();
+    json!({
+        "outcomes": [lost, early, late],
+        "posts": posts,
+        "applied": destination.held().applied,
+        "late_arrival": late_arrival,
+        "recorded": world
+            .remote_record()
+            .and_then(|record| record.claims.first().and_then(|claim| claim.bar.clone())),
+    })
+}
+
+#[test]
+fn a_claimed_precondition_is_taken_exactly_behind_a_precondition_barrier() {
+    let world = World::new("jira:ISP-P");
+    let authority = world.authority("a");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let admitted = admit(&authority, &clock, "worker");
+    let adapters = Adapters::start(&world, &clock);
+    let effects = DeliveryEffects::link(LINKED).unwrap();
+    let requirements = requirements(&[CLAIMED]);
+    let cancel = CancellationToken::new();
+    let deployment = Rule(DeploymentRule::Allow);
+    let scope = scope(&deployment, &cancel);
+    let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
+    let step = step(&[CLAIMED]);
+    let attempt = |barrier: Barrier, precondition: Option<String>| {
+        adapters.claim.set_barrier(barrier);
+        let proposal = DeliveryProposal {
+            effect: EffectName::parse(CLAIMED).unwrap(),
+            resource: RESOURCE.to_string(),
+            payload: PAYLOAD.to_string(),
+            epoch: admitted.lease.epoch(),
+            precondition,
+        };
         let request = DeliveryRequest {
             lease: &admitted.lease,
             step: &step,
             proposal: &proposal,
             decision: None,
         };
-        adapters.claim.destination.set_mode(Mode::Close);
-        let lost = deliver(&executor, "claimed", &request, &adapters);
-        adapters.claim.destination.set_mode(match fenced {
-            true => Mode::Fenced,
-            false => Mode::Normal,
-        });
-        let recovered = deliver(&executor, "claimed", &request, &adapters);
-        let posts = adapters
-            .claim
-            .destination
-            .arrivals()
-            .iter()
-            .filter(|arrival| arrival.method == "POST")
-            .count();
+        let before = adapters.claim.destination.arrivals().len();
+        let outcome = deliver(&executor, "claimed", &request, &adapters)["outcome"].clone();
+        json!([
+            outcome,
+            adapters.claim.destination.arrivals().len() - before
+        ])
+    };
+    let current = adapters.claim.destination.current_revision();
+    assert_eq!(
+        json!({
+            "barred_without_a_revision": attempt(Barrier::Precondition, None),
+            "unbarred_with_a_revision": attempt(Barrier::Unbarred, Some(current.clone())),
+            "barred_with_a_revision": attempt(Barrier::Precondition, Some(current)),
+            "sent_preconditions": adapters
+                .claim
+                .destination
+                .arrivals()
+                .iter()
+                .map(|arrival| arrival.precondition.clone())
+                .collect::<Vec<_>>(),
+        }),
+        json!({
+            "barred_without_a_revision": ["precondition", 0],
+            "unbarred_with_a_revision": ["precondition", 0],
+            "barred_with_a_revision": ["dispatched", 1],
+            "sent_preconditions": ["r1"],
+        })
+    );
+}
+
+#[test]
+fn a_deadline_that_passes_before_dispatch_dispatches_nothing() {
+    let world = World::new("jira:ISP-W");
+    let authority = world.authority("a");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let admitted = admit(&authority, &clock, "worker");
+    let adapters = Adapters::start(&world, &clock);
+    adapters
+        .claim
+        .set_barrier(Barrier::Deadline { window_ms: 0 });
+    let effects = DeliveryEffects::link(LINKED).unwrap();
+    let requirements = requirements(&[CLAIMED]);
+    let cancel = CancellationToken::new();
+    let deployment = Rule(DeploymentRule::Allow);
+    let scope = scope(&deployment, &cancel);
+    let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
+    let step = step(&[CLAIMED]);
+    let proposal = proposal("claimed", PAYLOAD, admitted.lease.epoch(), "");
+    let request = DeliveryRequest {
+        lease: &admitted.lease,
+        step: &step,
+        proposal: &proposal,
+        decision: None,
+    };
+    let outcome = deliver(&executor, "claimed", &request, &adapters);
+    adapters
+        .claim
+        .set_barrier(Barrier::Deadline { window_ms: 1 });
+    let corrected = deliver(&executor, "claimed", &request, &adapters);
+    assert_eq!(
+        json!({
+            "outcome": outcome["outcome"],
+            "corrected": corrected["outcome"],
+            "posts": adapters.claim.destination.arrivals().len(),
+        }),
+        json!({"outcome": "unbound:deadline", "corrected": "dispatched", "posts": 1})
+    );
+}
+
+struct RawEffect {
+    destination: SocketAddr,
+    bar: Option<DispatchBar>,
+    claims: ArrivalBarred,
+}
+
+impl ClaimedEffect for RawEffect {
+    fn bar(&self) -> Option<DispatchBar> {
+        self.bar.clone()
+    }
+
+    fn dispatch(&self) -> impl Future<Output = Delivery> {
+        let mut headers = vec![("Authorization", format!("Bearer {TOKEN}"))];
+        headers.extend(bar_headers(self.bar.as_ref()));
+        let answer = Client {
+            address: self.destination,
+        }
+        .exchange("POST", &format!("/claimed/{RESOURCE}"), &headers, PAYLOAD);
+        async move { delivered(answer) }
+    }
+
+    fn inspect(&self) -> impl Future<Output = Inspection> {
+        let barred = self.claims.clone();
+        async move {
+            Inspection::NotSent {
+                barred,
+                proof: "the effect says so".to_string(),
+            }
+        }
+    }
+}
+
+#[test]
+fn the_raw_claim_route_dispatches_only_behind_a_bar_that_binds_it() {
+    let world = World::new("jira:ISP-X");
+    let authority = world.authority("a");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let admitted = admit(&authority, &clock, "worker");
+    let adapters = Adapters::start(&world, &clock);
+    let destination = &adapters.claim.destination;
+    let cancel = CancellationToken::new();
+    let deployment = Rule(DeploymentRule::Allow);
+    let scope = scope(&deployment, &cancel);
+    let request = |operation: &str| ClaimRequest {
+        id: Digest::of_fields("test.raw", &[operation.as_bytes()]),
+        operation: operation.to_string(),
+        resource: RESOURCE.to_string(),
+        payload: Digest::of_fields("test.payload", &[PAYLOAD.as_bytes()]),
+        approval: None,
+    };
+    let raw = |operation: &str, effect: &RawEffect| {
+        let observed = block(authority.read(&cancel)).unwrap().unwrap();
+        match block(run(
+            &authority,
+            &scope,
+            &clock,
+            &observed,
+            &admitted.lease,
+            &request(operation),
+            effect,
+        )) {
+            Ok(Proceeded::Ran(claimed)) => match claimed.outcome {
+                ClaimOutcome::Dispatched { .. } => "dispatched".to_string(),
+                ClaimOutcome::Suspended { .. } => "suspended".to_string(),
+                ClaimOutcome::Observed { .. } => "observed".to_string(),
+                ClaimOutcome::NotSent { .. } => "not_sent".to_string(),
+            },
+            Ok(Proceeded::Conflict { .. }) => "conflict".to_string(),
+            Err(ClaimError::Unbound { bar, .. }) => format!("unbound:{bar}"),
+            Err(other) => format!("error: {other}"),
+        }
+    };
+    let effect = |bar: Option<DispatchBar>, claims: ArrivalBarred| RawEffect {
+        destination: destination.address,
+        bar,
+        claims,
+    };
+    let borrowed_fence = raw(
+        "raw.borrowed_fence",
+        &effect(
+            Some(DispatchBar::Fence { token: 7 }),
+            ArrivalBarred::DispatchDeadline,
+        ),
+    );
+    let posts_after_borrowed_fence = destination.arrivals().len();
+    destination.set_mode(Mode::Close);
+    let unbarred = effect(None, ArrivalBarred::DestinationFence { token: 99 });
+    let lost = raw("raw.unbarred", &unbarred);
+    destination.set_mode(Mode::Normal);
+    let claimed_without_a_bar = raw("raw.unbarred", &unbarred);
+    assert_eq!(
+        json!({
+            "borrowed_fence": borrowed_fence,
+            "posts_after_borrowed_fence": posts_after_borrowed_fence,
+            "lost": lost,
+            "claimed_without_a_bar": claimed_without_a_bar,
+            "posts": destination.arrivals().len(),
+        }),
+        json!({
+            "borrowed_fence": "unbound:fence",
+            "posts_after_borrowed_fence": 0,
+            "lost": "suspended",
+            "claimed_without_a_bar": "suspended",
+            "posts": 1,
+        })
+    );
+}
+
+const USERINFO: &str = "bot:hunter2";
+const BEARER: &str = "s3cr3t-bearer-token";
+
+struct Leaky {
+    message: String,
+}
+
+impl std::fmt::Display for Leaky {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl DestinationError for Leaky {
+    fn fault(&self) -> Fault {
+        Fault::Unreachable
+    }
+}
+
+struct LeakyAdapter;
+
+impl ConvergentAdapter for LeakyAdapter {
+    type Error = Leaky;
+
+    async fn observe(&self, _grant: &Grant<ByValue>) -> Result<Option<String>, Leaky> {
+        Err(Leaky {
+            message: format!(
+                "GET https://{USERINFO}@destination.invalid/value failed with \
+                 Authorization: Bearer {BEARER}"
+            ),
+        })
+    }
+
+    async fn converge(&self, _grant: &Grant<ByValue>) -> Result<(), Leaky> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_destination_failure_carries_its_category_and_never_the_adapter_text() {
+    let world = World::new("jira:ISP-Y");
+    let authority = world.authority("a");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let admitted = admit(&authority, &clock, "worker");
+    let effects = DeliveryEffects::link(LINKED).unwrap();
+    let requirements = requirements(&[CONVERGENT]);
+    let cancel = CancellationToken::new();
+    let deployment = Rule(DeploymentRule::Allow);
+    let scope = scope(&deployment, &cancel);
+    let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
+    let step = step(&[CONVERGENT]);
+    let proposal = proposal("convergent", PAYLOAD, admitted.lease.epoch(), "");
+    let request = DeliveryRequest {
+        lease: &admitted.lease,
+        step: &step,
+        proposal: &proposal,
+        decision: None,
+    };
+    let error = block(executor.converge(&request, &LeakyAdapter))
+        .expect_err("an unreachable destination settles nothing");
+    let spelled = format!("{error} {error:?}");
+    let secrets: Vec<&str> = [USERINFO, "hunter2", BEARER, "Bearer", "destination.invalid"]
+        .into_iter()
+        .filter(|secret| spelled.contains(secret))
+        .collect();
+    assert_eq!(
+        json!({
+            "category": refusal(error)["outcome"],
+            "names_the_effect": spelled.contains(CONVERGENT),
+            "secrets": secrets,
+        }),
+        json!({
+            "category": "destination:unreachable",
+            "names_the_effect": true,
+            "secrets": [],
+        })
+    );
+}
+
+#[test]
+fn a_conditional_write_whose_answer_was_lost_is_kept_as_stale() {
+    let world = World::new("jira:ISP-Z");
+    let authority = world.authority("a");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let admitted = admit(&authority, &clock, "worker");
+    let adapters = Adapters::start(&world, &clock);
+    let effects = DeliveryEffects::link(LINKED).unwrap();
+    let requirements = requirements(&[CONDITIONAL]);
+    let cancel = CancellationToken::new();
+    let deployment = Rule(DeploymentRule::Allow);
+    let scope = scope(&deployment, &cancel);
+    let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
+    let step = step(&[CONDITIONAL]);
+    let precondition = adapters.revision.destination.current_revision();
+    let proposal = proposal(
+        "conditional",
+        PAYLOAD,
+        admitted.lease.epoch(),
+        &precondition,
+    );
+    let request = DeliveryRequest {
+        lease: &admitted.lease,
+        step: &step,
+        proposal: &proposal,
+        decision: None,
+    };
+    adapters.revision.destination.set_mode(Mode::Close);
+    let lost = deliver(&executor, "conditional", &request, &adapters);
+    adapters.revision.destination.set_mode(Mode::Normal);
+    let retried = deliver(&executor, "conditional", &request, &adapters);
+    let held = adapters.revision.destination.held();
+    assert_eq!(
         json!({
             "lost": lost["outcome"],
-            "recovered": recovered["outcome"],
-            "posts": posts,
-            "applied": adapters.claim.destination.held().applied,
-            "phases": world
-                .remote_record()
-                .map(|record| record.claims.iter().map(|claim| phase_name(claim.phase)).collect::<Vec<_>>())
-                .unwrap_or_default(),
-        })
-    };
-    assert_eq!(
-        json!({"fenced": run(true), "unfenced": run(false)}),
+            "retried": retried["outcome"],
+            "applied": held.applied,
+            "value": held.value.get(RESOURCE),
+        }),
         json!({
-            "fenced": {
-                "lost": "suspended",
-                "recovered": "dispatched",
-                "posts": 2,
-                "applied": 1,
-                "phases": ["committed"],
-            },
-            "unfenced": {
-                "lost": "suspended",
-                "recovered": "suspended",
-                "posts": 1,
-                "applied": 0,
-                "phases": ["unknown"],
-            },
+            "lost": "destination:interrupted",
+            "retried": "stale",
+            "applied": 1,
+            "value": PAYLOAD,
         })
     );
 }
@@ -955,7 +1362,7 @@ fn a_claimed_effect_answered_by_another_decision_is_an_identity_conflict() {
     let authority = world.authority("a");
     let clock = TestClock::at(ACQUIRED_AT);
     let admitted = admit(&authority, &clock, "worker");
-    let adapters = Adapters::start(&world);
+    let adapters = Adapters::start(&world, &clock);
     let effects = DeliveryEffects::link(LINKED).unwrap();
     let requirements = requirements(&[CLAIMED]);
     let cancel = CancellationToken::new();
@@ -996,7 +1403,7 @@ fn a_native_key_names_the_payload_it_was_granted_for() {
     let authority = world.authority("a");
     let clock = TestClock::at(ACQUIRED_AT);
     let admitted = admit(&authority, &clock, "worker");
-    let adapters = Adapters::start(&world);
+    let adapters = Adapters::start(&world, &clock);
     let effects = DeliveryEffects::link(LINKED).unwrap();
     let requirements = requirements(&[KEYED]);
     let cancel = CancellationToken::new();
@@ -1064,10 +1471,16 @@ fn legacy_id(effect: &str) -> String {
 }
 
 const CONTROL_PROBE: &str = "\
-use fiddle_runtime::factory::effect_delivery::{ByKey, Grant, KeyedAdapter};
+use fiddle_runtime::factory::effect_delivery::{ByKey, DestinationError, Fault, Grant, KeyedAdapter};
 pub struct Probe;
+pub struct Lost;
+impl DestinationError for Lost {
+    fn fault(&self) -> Fault {
+        Fault::Interrupted
+    }
+}
 impl KeyedAdapter for Probe {
-    type Error = std::io::Error;
+    type Error = Lost;
     fn send(&self, grant: &Grant<ByKey>) -> impl std::future::Future<Output = Result<String, Self::Error>> {
         let sent = format!(\"{} {} {} {}\", grant.key(), grant.payload(), grant.resource(), grant.epoch());
         async move { Ok(sent) }
@@ -1284,7 +1697,6 @@ enum Mode {
     Normal,
     Lossy,
     Close,
-    Fenced,
 }
 
 #[derive(Clone, Debug)]
@@ -1314,6 +1726,7 @@ struct Held {
     applied: u64,
     replayed: u64,
     refused: u64,
+    fence: u64,
 }
 
 struct Destination {
@@ -1323,7 +1736,7 @@ struct Destination {
 }
 
 impl Destination {
-    fn start(protocol: Protocol, probe: Option<Probe>) -> Destination {
+    fn start(protocol: Protocol, probe: Option<Probe>, now: Arc<AtomicU64>) -> Destination {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let held = Arc::new(Mutex::new(Held {
@@ -1335,7 +1748,15 @@ impl Destination {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mode = *moded.lock().unwrap();
-                serve(stream.unwrap(), protocol, mode, probe.as_ref(), &shared);
+                let now = now.load(Ordering::SeqCst);
+                serve(
+                    stream.unwrap(),
+                    protocol,
+                    mode,
+                    now,
+                    probe.as_ref(),
+                    &shared,
+                );
             }
         });
         Destination {
@@ -1366,12 +1787,17 @@ impl Destination {
     fn current_revision(&self) -> String {
         format!("r{}", self.held.lock().unwrap().revision)
     }
+
+    fn written_elsewhere(&self) {
+        self.held.lock().unwrap().revision += 1;
+    }
 }
 
 fn serve(
     mut stream: TcpStream,
     protocol: Protocol,
     mode: Mode,
+    now: u64,
     probe: Option<&Probe>,
     shared: &Mutex<Held>,
 ) {
@@ -1448,28 +1874,66 @@ fn serve(
                     held.value.insert(resource, request.body.clone());
                     held.revision += 1;
                     held.applied += 1;
+                    if mode == Mode::Close {
+                        drop(held);
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return;
+                    }
                     (200, format!("r{}", held.revision))
                 }
             }
         }
-        (Protocol::Claim, "POST") => match mode {
-            Mode::Close => {
-                drop(held);
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-            _ => {
+        (Protocol::Claim, "POST") => {
+            let token = request
+                .header("fence-token")
+                .map(|token| token.parse::<u64>().unwrap());
+            let deadline = request
+                .header("dispatch-deadline")
+                .map(|deadline| deadline.parse::<u64>().unwrap());
+            let current = format!("r{}", held.revision);
+            if token.is_some_and(|token| token < held.fence) {
+                held.refused += 1;
+                (409, "fenced".to_string())
+            } else if deadline.is_some_and(|deadline| now > deadline) {
+                held.refused += 1;
+                (408, "past its dispatch deadline".to_string())
+            } else if arrival
+                .precondition
+                .as_ref()
+                .is_some_and(|sent| *sent != current)
+            {
+                held.refused += 1;
+                (412, current)
+            } else {
+                held.fence = held.fence.max(token.unwrap_or(0));
+                if mode == Mode::Close {
+                    drop(held);
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return;
+                }
                 held.applied += 1;
+                held.revision += 1;
                 let receipt = format!("receipt-{}", held.applied);
                 held.posted.insert(request.body.clone(), receipt.clone());
                 (200, receipt)
             }
-        },
-        (Protocol::Claim, "GET") => match (held.posted.get(&resource).cloned(), mode) {
-            (Some(receipt), _) => (200, receipt),
-            (None, Mode::Fenced) => (410, "fenced".to_string()),
-            (None, _) => (404, "absent".to_string()),
-        },
+        }
+        (Protocol::Claim, "GET") => {
+            if let Some(token) = request.header("fence-token") {
+                held.fence = held.fence.max(token.parse().unwrap());
+            }
+            match held.posted.get(&resource).cloned() {
+                Some(receipt) => (200, receipt),
+                None => {
+                    let headers = format!(
+                        "Fence-Token: {}\r\nRevision: r{}\r\n",
+                        held.fence, held.revision
+                    );
+                    drop(held);
+                    return respond_with(&mut stream, 404, &headers, "absent");
+                }
+            }
+        }
         _ => (405, "unsupported".to_string()),
     };
     drop(held);
@@ -1535,23 +1999,32 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
 }
 
 fn respond(stream: &mut TcpStream, status: u16, body: &str) {
+    respond_with(stream, status, "", body)
+}
+
+fn respond_with(stream: &mut TcpStream, status: u16, headers: &str, body: &str) {
     let _ = write!(
         stream,
-        "HTTP/1.1 {status} Destination\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} Destination\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }
 
-#[derive(Debug)]
-struct Unanswered(String);
+struct Transport(Fault);
 
-impl std::fmt::Display for Unanswered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+impl DestinationError for Transport {
+    fn fault(&self) -> Fault {
+        self.0
     }
 }
 
-impl std::error::Error for Unanswered {}
+fn transport(answer: Result<(u16, String), Exchange>) -> Transport {
+    Transport(match answer {
+        Err(Exchange::Unconnected) => Fault::Unreachable,
+        Err(Exchange::Interrupted) => Fault::Interrupted,
+        Ok((status, _)) => Fault::Rejected { status },
+    })
+}
 
 enum Exchange {
     Unconnected,
@@ -1589,6 +2062,28 @@ impl Client {
         parsed(&response).ok_or(Exchange::Interrupted)
     }
 
+    fn raw(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &str,
+    ) -> Option<Vec<u8>> {
+        let mut stream = TcpStream::connect(self.address).ok()?;
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: destination\r\n");
+        for (name, value) in headers {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        request.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        stream.write_all(request.as_bytes()).ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).ok()?;
+        Some(response)
+    }
+
     fn write<C>(
         &self,
         method: &str,
@@ -1612,23 +2107,17 @@ fn parsed(response: &[u8]) -> Option<(u16, String)> {
     Some((status, body.to_string()))
 }
 
-fn unanswered(what: &str) -> Unanswered {
-    Unanswered(format!(
-        "the destination gave no usable answer to the {what}"
-    ))
-}
-
 struct ValueAdapter {
     destination: Destination,
 }
 
 impl ConvergentAdapter for ValueAdapter {
-    type Error = Unanswered;
+    type Error = Transport;
 
     fn observe(
         &self,
         grant: &Grant<ByValue>,
-    ) -> impl Future<Output = Result<Option<String>, Unanswered>> {
+    ) -> impl Future<Output = Result<Option<String>, Transport>> {
         let answer = self.destination.client().exchange(
             "GET",
             &format!("/value/{}", grant.resource()),
@@ -1639,12 +2128,12 @@ impl ConvergentAdapter for ValueAdapter {
             match answer {
                 Ok((200, value)) => Ok(Some(value)),
                 Ok((404, _)) => Ok(None),
-                _ => Err(unanswered("read")),
+                other => Err(transport(other)),
             }
         }
     }
 
-    fn converge(&self, grant: &Grant<ByValue>) -> impl Future<Output = Result<(), Unanswered>> {
+    fn converge(&self, grant: &Grant<ByValue>) -> impl Future<Output = Result<(), Transport>> {
         let answer = self.destination.client().write(
             "PUT",
             &format!("/value/{}", grant.resource()),
@@ -1654,7 +2143,7 @@ impl ConvergentAdapter for ValueAdapter {
         async move {
             match answer {
                 Ok((200, _)) => Ok(()),
-                _ => Err(unanswered("write")),
+                other => Err(transport(other)),
             }
         }
     }
@@ -1665,9 +2154,9 @@ struct KeyAdapter {
 }
 
 impl KeyedAdapter for KeyAdapter {
-    type Error = Unanswered;
+    type Error = Transport;
 
-    fn send(&self, grant: &Grant<ByKey>) -> impl Future<Output = Result<String, Unanswered>> {
+    fn send(&self, grant: &Grant<ByKey>) -> impl Future<Output = Result<String, Transport>> {
         let answer = self.destination.client().write(
             "POST",
             &format!("/keyed/{}", grant.resource()),
@@ -1677,7 +2166,7 @@ impl KeyedAdapter for KeyAdapter {
         async move {
             match answer {
                 Ok((200, receipt)) => Ok(receipt),
-                _ => Err(unanswered("send")),
+                other => Err(transport(other)),
             }
         }
     }
@@ -1688,12 +2177,12 @@ struct RevisionAdapter {
 }
 
 impl ConditionalAdapter for RevisionAdapter {
-    type Error = Unanswered;
+    type Error = Transport;
 
     fn write(
         &self,
         grant: &Grant<ByRevision>,
-    ) -> impl Future<Output = Result<Conditioned, Unanswered>> {
+    ) -> impl Future<Output = Result<Conditioned, Transport>> {
         let answer = self.destination.client().write(
             "PUT",
             &format!("/doc/{}", grant.resource()),
@@ -1704,7 +2193,7 @@ impl ConditionalAdapter for RevisionAdapter {
             match answer {
                 Ok((200, revision)) => Ok(Conditioned::Written { revision }),
                 Ok((412, _)) => Ok(Conditioned::PreconditionFailed),
-                _ => Err(unanswered("conditional write")),
+                other => Err(transport(other)),
             }
         }
     }
@@ -1712,48 +2201,111 @@ impl ConditionalAdapter for RevisionAdapter {
 
 struct ClaimAdapter {
     destination: Destination,
+    barrier: Mutex<Barrier>,
+}
+
+impl ClaimAdapter {
+    fn set_barrier(&self, barrier: Barrier) {
+        *self.barrier.lock().unwrap() = barrier;
+    }
+}
+
+fn bar_headers(bar: Option<&DispatchBar>) -> Vec<(&'static str, String)> {
+    match bar {
+        None => vec![],
+        Some(DispatchBar::Deadline { at_ms }) => vec![("Dispatch-Deadline", at_ms.to_string())],
+        Some(DispatchBar::Precondition { revision }) => vec![("If-Match", revision.clone())],
+        Some(DispatchBar::Fence { token }) => vec![("Fence-Token", token.to_string())],
+    }
+}
+
+fn delivered(answer: Result<(u16, String), Exchange>) -> Delivery {
+    match answer {
+        Err(Exchange::Unconnected) => Delivery::NotSent {
+            proof: "the connection failed before any byte was written".to_string(),
+        },
+        Ok((200, receipt)) => Delivery::Delivered { receipt },
+        Ok((408 | 409 | 412, _)) => Delivery::NotSent {
+            proof: "the destination refused this dispatch before applying it".to_string(),
+        },
+        _ => Delivery::Unknown {
+            reason: "the destination closed the exchange without an answer".to_string(),
+        },
+    }
+}
+
+fn header_of(response: &[u8], name: &str) -> Option<String> {
+    let text = std::str::from_utf8(response).ok()?;
+    let (head, _) = text.split_once("\r\n\r\n")?;
+    head.lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(held, _)| held.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_string())
 }
 
 impl ClaimedAdapter for ClaimAdapter {
-    fn dispatch(&self, grant: &Grant<ByClaim>) -> impl Future<Output = Delivery> {
-        let answer = self.destination.client().write(
-            "POST",
-            &format!("/claimed/{}", grant.resource()),
-            grant,
-            None,
-        );
-        async move {
-            match answer {
-                Err(Exchange::Unconnected) => Delivery::NotSent {
-                    proof: "the connection failed before any byte was written".to_string(),
-                },
-                Ok((200, receipt)) => Delivery::Delivered { receipt },
-                _ => Delivery::Unknown {
-                    reason: "the destination closed the exchange without an answer".to_string(),
-                },
-            }
-        }
+    fn barrier(&self) -> Barrier {
+        *self.barrier.lock().unwrap()
     }
 
-    fn inspect(&self, grant: &Grant<ByClaim>) -> impl Future<Output = ClaimedInspection> {
+    fn dispatch(&self, grant: &Grant<ByClaim>) -> impl Future<Output = Delivery> {
+        let mut headers = vec![
+            ("Authorization", format!("Bearer {TOKEN}")),
+            ("Fiddle-Effect", grant.effect_id().0.clone()),
+        ];
+        headers.extend(bar_headers(grant.bar()));
         let answer = self.destination.client().exchange(
+            "POST",
+            &format!("/claimed/{}", grant.resource()),
+            &headers,
+            grant.payload(),
+        );
+        async move { delivered(answer) }
+    }
+
+    fn inspect(&self, grant: &Grant<ByClaim>) -> impl Future<Output = Inspection> {
+        let barrier = self.barrier();
+        let headers = match barrier {
+            Barrier::Fence => vec![("Fence-Token", grant.epoch().to_string())],
+            _ => vec![],
+        };
+        let answer = self.destination.client().raw(
             "GET",
             &format!("/claimed/{}", grant.payload()),
-            &[],
+            &headers,
             "",
         );
-        async move {
-            match answer {
-                Ok((200, receipt)) => ClaimedInspection::Committed { receipt },
-                Ok((410, _)) => ClaimedInspection::NotSent {
-                    barred: ArrivalBarred::DestinationFence,
-                    proof: "the destination fenced the resource against earlier sends".to_string(),
+        async move { inspected(barrier, answer) }
+    }
+}
+
+fn inspected(barrier: Barrier, answer: Option<Vec<u8>>) -> Inspection {
+    let Some(response) = answer else {
+        return Inspection::Unresolved {
+            reason: "the destination did not answer the inspection".to_string(),
+        };
+    };
+    match parsed(&response) {
+        Some((200, receipt)) => Inspection::Committed { receipt },
+        Some((404, _)) => {
+            let proof = "the destination holds no request for the payload".to_string();
+            let barred = match barrier {
+                Barrier::Fence => ArrivalBarred::DestinationFence {
+                    token: header_of(&response, "fence-token")
+                        .unwrap()
+                        .parse()
+                        .unwrap(),
                 },
-                _ => ClaimedInspection::Unresolved {
-                    reason: "the destination cannot say whether the request arrived".to_string(),
+                Barrier::Precondition => ArrivalBarred::FailedPrecondition {
+                    current: header_of(&response, "revision").unwrap(),
                 },
-            }
+                Barrier::Deadline { .. } | Barrier::Unbarred => ArrivalBarred::DispatchDeadline,
+            };
+            Inspection::NotSent { barred, proof }
         }
+        _ => Inspection::Unresolved {
+            reason: "the destination cannot say whether the request arrived".to_string(),
+        },
     }
 }
 
@@ -1765,19 +2317,24 @@ struct Adapters {
 }
 
 impl Adapters {
-    fn start(world: &World) -> Adapters {
+    fn start(world: &World, clock: &TestClock) -> Adapters {
         Adapters {
             value: ValueAdapter {
-                destination: Destination::start(Protocol::Value, None),
+                destination: Destination::start(Protocol::Value, None, clock.handle()),
             },
             key: KeyAdapter {
-                destination: Destination::start(Protocol::Key, None),
+                destination: Destination::start(Protocol::Key, None, clock.handle()),
             },
             revision: RevisionAdapter {
-                destination: Destination::start(Protocol::Revision, None),
+                destination: Destination::start(Protocol::Revision, None, clock.handle()),
             },
             claim: ClaimAdapter {
-                destination: Destination::start(Protocol::Claim, Some(world.probe())),
+                destination: Destination::start(
+                    Protocol::Claim,
+                    Some(world.probe()),
+                    clock.handle(),
+                ),
+                barrier: Mutex::new(Barrier::Unbarred),
             },
         }
     }
@@ -1836,11 +2393,15 @@ fn phase_name(phase: ClaimPhase) -> String {
         .to_string()
 }
 
-struct TestClock(AtomicU64);
+struct TestClock(Arc<AtomicU64>);
 
 impl TestClock {
     fn at(now_ms: u64) -> TestClock {
-        TestClock(AtomicU64::new(now_ms))
+        TestClock(Arc::new(AtomicU64::new(now_ms)))
+    }
+
+    fn handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.0)
     }
 
     fn set(&self, now_ms: u64) {

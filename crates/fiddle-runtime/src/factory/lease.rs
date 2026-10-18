@@ -223,6 +223,7 @@ pub async fn claim(
         epoch: lease.epoch,
         phase: ClaimPhase::Prepared,
         receipt: None,
+        bar: None,
     });
     match authority
         .update(scope, Some(observed.revision()), &record)

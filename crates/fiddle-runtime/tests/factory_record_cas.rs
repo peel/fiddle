@@ -1539,6 +1539,7 @@ fn entry_for(repository: &Path, work: &WorkKey, name: &str) -> (WorkRecord, Crea
             epoch: 1,
             phase: ClaimPhase::Prepared,
             receipt: None,
+            bar: None,
         }],
     };
     (

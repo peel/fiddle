@@ -36,6 +36,58 @@ impl ClaimPhase {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum DispatchBar {
+    Deadline { at_ms: u64 },
+    Precondition { revision: String },
+    Fence { token: u64 },
+}
+
+impl DispatchBar {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            DispatchBar::Deadline { .. } => "deadline",
+            DispatchBar::Precondition { .. } => "precondition",
+            DispatchBar::Fence { .. } => "fence",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ArrivalBarred {
+    DispatchDeadline,
+    FailedPrecondition { current: String },
+    DestinationFence { token: u64 },
+}
+
+impl ArrivalBarred {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ArrivalBarred::DispatchDeadline => "deadline",
+            ArrivalBarred::FailedPrecondition { .. } => "precondition",
+            ArrivalBarred::DestinationFence { .. } => "fence",
+        }
+    }
+
+    fn holds(&self, carried: Option<&DispatchBar>, now_ms: u64) -> bool {
+        match (carried, self) {
+            (Some(DispatchBar::Deadline { at_ms }), ArrivalBarred::DispatchDeadline) => {
+                now_ms > *at_ms
+            }
+            (
+                Some(DispatchBar::Precondition { revision }),
+                ArrivalBarred::FailedPrecondition { current },
+            ) => current != revision,
+            (
+                Some(DispatchBar::Fence { token }),
+                ArrivalBarred::DestinationFence { token: held },
+            ) => held > token,
+            _ => false,
+        }
+    }
+}
+
 pub enum Delivery {
     Delivered { receipt: String },
     NotSent { proof: String },
@@ -43,12 +95,21 @@ pub enum Delivery {
 }
 
 pub enum Inspection {
-    Committed { receipt: String },
-    NotSent { proof: String },
-    Unresolved { reason: String },
+    Committed {
+        receipt: String,
+    },
+    NotSent {
+        barred: ArrivalBarred,
+        proof: String,
+    },
+    Unresolved {
+        reason: String,
+    },
 }
 
 pub trait ClaimedEffect {
+    fn bar(&self) -> Option<DispatchBar>;
+
     fn dispatch(&self) -> impl Future<Output = Delivery>;
 
     fn inspect(&self) -> impl Future<Output = Inspection>;
@@ -108,6 +169,9 @@ pub enum ClaimError {
     )]
     Vanished { id: Digest, settling: ClaimPhase },
 
+    #[error("the claim {id} would dispatch behind a {bar} bar that does not bind this dispatch")]
+    Unbound { id: Digest, bar: &'static str },
+
     #[error(transparent)]
     Lease(#[from] LeaseError),
 
@@ -163,13 +227,25 @@ async fn dispatch_once(
     effect: &impl ClaimedEffect,
 ) -> Result<Proceeded<Claimed>, ClaimError> {
     lease.current(head.record(), clock)?;
+    let bar = effect.bar();
+    let unbound = match &bar {
+        Some(DispatchBar::Fence { token }) => *token != lease.epoch(),
+        Some(DispatchBar::Deadline { at_ms }) => *at_ms <= clock.now_ms(),
+        Some(DispatchBar::Precondition { .. }) | None => false,
+    };
+    if let Some(bar) = bar.as_ref().filter(|_| unbound) {
+        return Err(ClaimError::Unbound {
+            id,
+            bar: bar.kind(),
+        });
+    }
     let record = advanced(
         head,
         id,
         None,
         ClaimPhase::Applying,
         None,
-        Some(lease.epoch()),
+        Some((lease.epoch(), bar)),
     )?;
     let applying = match authority
         .update(scope, Some(head.revision()), &record)
@@ -215,6 +291,7 @@ async fn recover_without_redispatch(
 ) -> Result<Proceeded<Claimed>, ClaimError> {
     lease.current(observed.record(), clock)?;
     let id = request.id;
+    let carried = entry(observed, id).and_then(|entry| entry.bar.clone());
     let (settling, receipt, outcome) = match effect.inspect().await {
         Inspection::Committed { receipt } => (
             ClaimPhase::Committed,
@@ -223,7 +300,18 @@ async fn recover_without_redispatch(
                 receipt: Some(receipt),
             })),
         ),
-        Inspection::NotSent { .. } => (ClaimPhase::ProvenNotSent, None, None),
+        Inspection::NotSent { barred, .. } if barred.holds(carried.as_ref(), clock.now_ms()) => {
+            (ClaimPhase::ProvenNotSent, None, None)
+        }
+        Inspection::NotSent { barred, .. } => (
+            ClaimPhase::Unknown,
+            None,
+            Some(Outcome::Suspended(format!(
+                "the inspection names a {} bar, and the claimed dispatch carried {}",
+                barred.kind(),
+                carried.as_ref().map_or("no bar", DispatchBar::kind)
+            ))),
+        ),
         Inspection::Unresolved { reason } => {
             (ClaimPhase::Unknown, None, Some(Outcome::Suspended(reason)))
         }
@@ -324,7 +412,7 @@ fn advanced(
     held: Option<u64>,
     settling: ClaimPhase,
     receipt: Option<String>,
-    epoch: Option<u64>,
+    claimed: Option<(u64, Option<DispatchBar>)>,
 ) -> Result<WorkRecord, ClaimError> {
     let mut record = head.record().clone();
     let Some(entry) = record.claims.iter_mut().find(|entry| entry.id == id) else {
@@ -347,8 +435,9 @@ fn advanced(
     }
     entry.phase = settling;
     entry.receipt = receipt;
-    if let Some(epoch) = epoch {
+    if let Some((epoch, bar)) = claimed {
         entry.epoch = epoch;
+        entry.bar = bar;
     }
     Ok(record)
 }

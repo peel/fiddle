@@ -16,7 +16,8 @@ use fiddle_runtime::core::{
 };
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::claim::{
-    run, ClaimError, ClaimOutcome, ClaimPhase, Claimed, ClaimedEffect, Delivery, Inspection,
+    run, ArrivalBarred, ClaimError, ClaimOutcome, ClaimPhase, Claimed, ClaimedEffect, Delivery,
+    DispatchBar, Inspection,
 };
 use fiddle_runtime::factory::lease::{acquire, Admitted, ClaimRequest, Clock, LeaseError};
 use fiddle_runtime::factory::record::{CompareResult, RecordHead, WorkRecord};
@@ -214,29 +215,29 @@ fn an_answer_that_never_arrives_is_unknown_and_is_never_redispatched() {
 
 #[test]
 fn a_destination_that_proves_no_request_arrived_lets_recovery_dispatch_once() {
-    let world = World::new("jira:ISP-R");
-    let authority = world.authority("a");
-    let clock = TestClock::at(ACQUIRED_AT);
-    let admitted = admit(&authority, &clock, "worker");
-    let sink = Sink::start(Answer::Receipt, Some(world.probe()));
-    let effect = HttpEffect::new(sink.address, PAYLOAD);
-    let applying = write_applying(
-        &authority,
-        &admitted.head,
-        &request(&world.work, "effect", PAYLOAD, None),
-        admitted.lease.epoch(),
-    );
-
-    let recovered = settle(block(run(
-        &authority,
-        &scope(&CancellationToken::new()),
-        &clock,
-        &applying,
-        &admitted.lease,
-        &request(&world.work, "effect", PAYLOAD, None),
-        &effect,
-    )));
-    assert_eq!(
+    let recover = |bar: Option<DispatchBar>| {
+        let world = World::new("jira:ISP-R");
+        let authority = world.authority("a");
+        let clock = TestClock::at(ACQUIRED_AT);
+        let admitted = admit(&authority, &clock, "worker");
+        let sink = Sink::start(Answer::Receipt, Some(world.probe()));
+        let effect = HttpEffect::new(sink.address, PAYLOAD);
+        let applying = write_applying(
+            &authority,
+            &admitted.head,
+            &request(&world.work, "effect", PAYLOAD, None),
+            admitted.lease.epoch(),
+            bar,
+        );
+        let recovered = settle(block(run(
+            &authority,
+            &scope(&CancellationToken::new()),
+            &clock,
+            &applying,
+            &admitted.lease,
+            &request(&world.work, "effect", PAYLOAD, None),
+            &effect,
+        )));
         json!({
             "recovered": recovered["outcome"],
             "receipt": recovered["receipt"],
@@ -244,14 +245,32 @@ fn a_destination_that_proves_no_request_arrived_lets_recovery_dispatch_once() {
             "sink_dispatches": sink.dispatches(),
             "phase_at_dispatch": sink.phases(),
             "history": world.claim_history(),
+        })
+    };
+    assert_eq!(
+        json!({
+            "past_its_deadline": recover(Some(DispatchBar::Deadline {
+                at_ms: ACQUIRED_AT - 1,
+            })),
+            "unbarred": recover(None),
         }),
         json!({
-            "recovered": "dispatched",
-            "receipt": "receipt-1",
-            "inspections": 1,
-            "sink_dispatches": 1,
-            "phase_at_dispatch": ["applying"],
-            "history": [[], ["applying"], ["proven_not_sent"], ["applying"], ["committed"]],
+            "past_its_deadline": {
+                "recovered": "dispatched",
+                "receipt": "receipt-1",
+                "inspections": 1,
+                "sink_dispatches": 1,
+                "phase_at_dispatch": ["applying"],
+                "history": [[], ["applying"], ["proven_not_sent"], ["applying"], ["committed"]],
+            },
+            "unbarred": {
+                "recovered": "suspended",
+                "receipt": null,
+                "inspections": 1,
+                "sink_dispatches": 0,
+                "phase_at_dispatch": [],
+                "history": [[], ["applying"], ["unknown"]],
+            },
         })
     );
 }
@@ -330,6 +349,7 @@ fn a_superseded_worker_neither_retries_nor_recovers_a_claim() {
         &recorded,
         &in_flight(&world.work),
         first.lease.epoch(),
+        None,
     );
     clock.set(SUCCEEDED_AT);
     let successor = admit(&new, &clock, "new");
@@ -399,7 +419,15 @@ fn a_stale_inspection_that_lands_after_a_successor_claimed_again_writes_nothing(
     let first = admit(&old, &old_clock, "old");
     let sink = Sink::start(Answer::Receipt, Some(world.probe()));
     let claim = request(&world.work, "effect", PAYLOAD, None);
-    let applying = write_applying(&old, &first.head, &claim, first.lease.epoch());
+    let applying = write_applying(
+        &old,
+        &first.head,
+        &claim,
+        first.lease.epoch(),
+        Some(DispatchBar::Deadline {
+            at_ms: ACQUIRED_AT + TERM_MS,
+        }),
+    );
     let (paused, reclaimed, finished) = (Notify::new(), Notify::new(), Notify::new());
     let old_effect = Gated {
         inner: HttpEffect::new(sink.address, PAYLOAD),
@@ -503,7 +531,13 @@ fn a_stale_refused_connection_that_lands_after_a_successor_claimed_again_writes_
     let claim = request(&world.work, "effect", PAYLOAD, None);
     let (paused, reclaimed, finished) = (Notify::new(), Notify::new(), Notify::new());
     let old_effect = Gated {
-        inner: HttpEffect::new(unreachable, PAYLOAD),
+        inner: HttpEffect::barred(
+            unreachable,
+            PAYLOAD,
+            Some(DispatchBar::Deadline {
+                at_ms: ACQUIRED_AT + TERM_MS,
+            }),
+        ),
         inspected: None,
         dispatching: Some(Gate {
             tell: &paused,
@@ -1034,13 +1068,19 @@ fn work_as_worker(order: &Value) {
 struct HttpEffect {
     sink: SocketAddr,
     payload: String,
+    bar: Option<DispatchBar>,
 }
 
 impl HttpEffect {
     fn new(sink: SocketAddr, payload: &str) -> HttpEffect {
+        HttpEffect::barred(sink, payload, None)
+    }
+
+    fn barred(sink: SocketAddr, payload: &str, bar: Option<DispatchBar>) -> HttpEffect {
         HttpEffect {
             sink,
             payload: payload.to_string(),
+            bar,
         }
     }
 
@@ -1063,6 +1103,10 @@ enum Exchange {
 }
 
 impl ClaimedEffect for HttpEffect {
+    fn bar(&self) -> Option<DispatchBar> {
+        self.bar.clone()
+    }
+
     fn dispatch(&self) -> impl Future<Output = Delivery> {
         let request = format!(
             "POST /effect HTTP/1.1\r\nHost: sink\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1098,6 +1142,7 @@ impl ClaimedEffect for HttpEffect {
             match answer.ok().as_deref().and_then(parsed) {
                 Some((200, receipt)) => Inspection::Committed { receipt },
                 Some((404, _)) => Inspection::NotSent {
+                    barred: ArrivalBarred::DispatchDeadline,
                     proof: "the sink holds no request for the payload".to_string(),
                 },
                 _ => Inspection::Unresolved {
@@ -1120,6 +1165,10 @@ struct Gated<'a> {
 }
 
 impl ClaimedEffect for Gated<'_> {
+    fn bar(&self) -> Option<DispatchBar> {
+        self.inner.bar()
+    }
+
     async fn dispatch(&self) -> Delivery {
         if let Some(gate) = &self.dispatching {
             gate.tell.notify_one();
@@ -1153,6 +1202,10 @@ struct Interleaved<'a> {
 }
 
 impl ClaimedEffect for Interleaved<'_> {
+    fn bar(&self) -> Option<DispatchBar> {
+        self.inner.bar()
+    }
+
     async fn dispatch(&self) -> Delivery {
         let current = self
             .rival
@@ -1428,6 +1481,7 @@ fn write_applying(
     head: &RecordHead,
     request: &ClaimRequest,
     epoch: u64,
+    bar: Option<DispatchBar>,
 ) -> RecordHead {
     let cancel = CancellationToken::new();
     let mut record = head.record().clone();
@@ -1442,6 +1496,7 @@ fn write_applying(
             epoch,
             phase: ClaimPhase::Applying,
             receipt: None,
+            bar,
         });
     match block(authority.update(&scope(&cancel), Some(head.revision()), &record)).unwrap() {
         CompareResult::Stored(head) => head,

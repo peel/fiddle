@@ -5,7 +5,7 @@ use fiddle_core::{
     PayloadHash, PolicyDecision,
 };
 
-use super::claim::{self, ClaimError, Claimed, ClaimedEffect, Delivery, Inspection};
+use super::claim::{self, ClaimError, Claimed, ClaimedEffect, Delivery, DispatchBar, Inspection};
 use super::git_record::StoreError;
 use super::lease::{AdmissionLease, ClaimRequest, Clock, LeaseError};
 use super::record::RecordHead;
@@ -118,6 +118,7 @@ pub struct ByRevision {
 
 pub struct ByClaim {
     claim: Digest,
+    bar: Option<DispatchBar>,
 }
 
 impl<C> Grant<C> {
@@ -158,10 +159,37 @@ impl Grant<ByClaim> {
     pub fn claim(&self) -> Digest {
         self.class.claim
     }
+
+    pub fn bar(&self) -> Option<&DispatchBar> {
+        self.class.bar.as_ref()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    Unreachable,
+    Interrupted,
+    Rejected { status: u16 },
+    Unreadable,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::Unreachable => f.write_str("the destination could not be reached"),
+            Fault::Interrupted => f.write_str("the exchange broke before an answer arrived"),
+            Fault::Rejected { status } => write!(f, "the destination answered status {status}"),
+            Fault::Unreadable => f.write_str("the destination answer could not be read"),
+        }
+    }
+}
+
+pub trait DestinationError {
+    fn fault(&self) -> Fault;
 }
 
 pub trait ConvergentAdapter {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: DestinationError;
 
     fn observe(
         &self,
@@ -172,7 +200,7 @@ pub trait ConvergentAdapter {
 }
 
 pub trait KeyedAdapter {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: DestinationError;
 
     fn send(&self, grant: &Grant<ByKey>) -> impl Future<Output = Result<String, Self::Error>>;
 }
@@ -183,7 +211,7 @@ pub enum Conditioned {
 }
 
 pub trait ConditionalAdapter {
-    type Error: std::error::Error + Send + Sync + 'static;
+    type Error: DestinationError;
 
     fn write(
         &self,
@@ -192,39 +220,19 @@ pub trait ConditionalAdapter {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ArrivalBarred {
-    DestinationFence,
-    FailedPrecondition,
-    DispatchDeadline,
-}
-
-impl ArrivalBarred {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ArrivalBarred::DestinationFence => "destination_fence",
-            ArrivalBarred::FailedPrecondition => "failed_precondition",
-            ArrivalBarred::DispatchDeadline => "dispatch_deadline",
-        }
-    }
-}
-
-pub enum ClaimedInspection {
-    Committed {
-        receipt: String,
-    },
-    NotSent {
-        barred: ArrivalBarred,
-        proof: String,
-    },
-    Unresolved {
-        reason: String,
-    },
+pub enum Barrier {
+    Unbarred,
+    Deadline { window_ms: u64 },
+    Precondition,
+    Fence,
 }
 
 pub trait ClaimedAdapter {
+    fn barrier(&self) -> Barrier;
+
     fn dispatch(&self, grant: &Grant<ByClaim>) -> impl Future<Output = Delivery>;
 
-    fn inspect(&self, grant: &Grant<ByClaim>) -> impl Future<Output = ClaimedInspection>;
+    fn inspect(&self, grant: &Grant<ByClaim>) -> impl Future<Output = Inspection>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -282,13 +290,17 @@ pub enum DeliveryError {
         held: u64,
     },
 
-    #[error("`{effect}` is {} delivery and {}", .delivery.as_str(), precondition_rule(*.delivery))]
+    #[error("`{effect}` is {} delivery and {}", .delivery.as_str(), precondition_rule(*.needed))]
     Precondition {
         effect: EffectName,
         delivery: DeliveryClass,
+        needed: bool,
     },
 
-    #[error("the destination refused `{effect}` because its revision is no longer `{expected}`")]
+    #[error(
+        "the destination refused `{effect}` because its revision is no longer `{expected}`; \
+         an earlier write of this effect and another writer's write both read this way"
+    )]
     Stale {
         effect: EffectName,
         expected: String,
@@ -297,11 +309,8 @@ pub enum DeliveryError {
     #[error("`{effect}` was written, and the destination does not hold its payload")]
     Unconverged { effect: EffectName },
 
-    #[error("the destination did not settle `{effect}`: {source}")]
-    Destination {
-        effect: EffectName,
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
+    #[error("the destination did not settle `{effect}`: {fault}")]
+    Destination { effect: EffectName, fault: Fault },
 
     #[error(transparent)]
     Lease(#[from] LeaseError),
@@ -313,10 +322,10 @@ pub enum DeliveryError {
     Store(#[from] StoreError),
 }
 
-fn precondition_rule(delivery: DeliveryClass) -> &'static str {
-    match delivery {
-        DeliveryClass::Conditional => "needs the destination revision it was proposed against",
-        _ => "takes no destination revision",
+fn precondition_rule(needed: bool) -> &'static str {
+    match needed {
+        true => "needs the destination revision it was proposed against",
+        false => "takes no destination revision",
     }
 }
 
@@ -347,18 +356,16 @@ struct Granted<'g, A> {
 }
 
 impl<A: ClaimedAdapter> ClaimedEffect for Granted<'_, A> {
+    fn bar(&self) -> Option<DispatchBar> {
+        self.grant.class.bar.clone()
+    }
+
     fn dispatch(&self) -> impl Future<Output = Delivery> {
         self.adapter.dispatch(self.grant)
     }
 
-    async fn inspect(&self) -> Inspection {
-        match self.adapter.inspect(self.grant).await {
-            ClaimedInspection::Committed { receipt } => Inspection::Committed { receipt },
-            ClaimedInspection::NotSent { barred, proof } => Inspection::NotSent {
-                proof: format!("{}: {proof}", barred.as_str()),
-            },
-            ClaimedInspection::Unresolved { reason } => Inspection::Unresolved { reason },
-        }
+    fn inspect(&self) -> impl Future<Output = Inspection> {
+        self.adapter.inspect(self.grant)
     }
 }
 
@@ -392,7 +399,9 @@ impl<'a> DeliveryExecutor<'a> {
         request: &DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<Converged, DeliveryError> {
-        let authorized = self.authorize(request, DeliveryClass::Convergent).await?;
+        let authorized = self
+            .authorize(request, DeliveryClass::Convergent, false)
+            .await?;
         let grant = authorized.grant(request.proposal, ByValue(()));
         if holds(adapter, &grant).await? {
             return Ok(Converged::Held);
@@ -414,7 +423,9 @@ impl<'a> DeliveryExecutor<'a> {
         request: &DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<String, DeliveryError> {
-        let authorized = self.authorize(request, DeliveryClass::NativeKey).await?;
+        let authorized = self
+            .authorize(request, DeliveryClass::NativeKey, false)
+            .await?;
         let key = Digest::of_fields(
             NATIVE_KEY,
             &[authorized.effect_id.0.as_bytes(), &authorized.payload.0],
@@ -436,9 +447,12 @@ impl<'a> DeliveryExecutor<'a> {
             return Err(DeliveryError::Precondition {
                 effect: request.proposal.effect.clone(),
                 delivery: DeliveryClass::Conditional,
+                needed: true,
             });
         };
-        let authorized = self.authorize(request, DeliveryClass::Conditional).await?;
+        let authorized = self
+            .authorize(request, DeliveryClass::Conditional, true)
+            .await?;
         let grant = authorized.grant(request.proposal, ByRevision { expected });
         match adapter
             .write(&grant)
@@ -458,9 +472,33 @@ impl<'a> DeliveryExecutor<'a> {
         request: &DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<Proceeded<Claimed>, DeliveryError> {
-        let authorized = self.authorize(request, DeliveryClass::Claimed).await?;
+        let barrier = adapter.barrier();
+        let conditioned = barrier == Barrier::Precondition;
+        let precondition = request.proposal.precondition.clone();
+        if conditioned && precondition.is_none() {
+            return Err(DeliveryError::Precondition {
+                effect: request.proposal.effect.clone(),
+                delivery: DeliveryClass::Claimed,
+                needed: true,
+            });
+        }
+        let authorized = self
+            .authorize(request, DeliveryClass::Claimed, conditioned)
+            .await?;
         let claim = Digest::of_fields(CLAIM_ID, &[authorized.effect_id.0.as_bytes()]);
-        let grant = authorized.grant(request.proposal, ByClaim { claim });
+        let bar = match barrier {
+            Barrier::Unbarred => None,
+            Barrier::Deadline { window_ms } => Some(DispatchBar::Deadline {
+                at_ms: self.clock.now_ms().saturating_add(window_ms),
+            }),
+            Barrier::Precondition => {
+                precondition.map(|revision| DispatchBar::Precondition { revision })
+            }
+            Barrier::Fence => Some(DispatchBar::Fence {
+                token: request.lease.epoch(),
+            }),
+        };
+        let grant = authorized.grant(request.proposal, ByClaim { claim, bar });
         let claimed = ClaimRequest {
             id: claim,
             operation: authorized.effect.to_string(),
@@ -488,6 +526,7 @@ impl<'a> DeliveryExecutor<'a> {
         &self,
         request: &DeliveryRequest<'_>,
         adapter: DeliveryClass,
+        conditioned: bool,
     ) -> Result<Authorized, DeliveryError> {
         let proposal = request.proposal;
         let effect = proposal.effect.clone();
@@ -518,10 +557,11 @@ impl<'a> DeliveryExecutor<'a> {
                 authority: "capability",
             });
         };
-        if proposal.precondition.is_some() && adapter != DeliveryClass::Conditional {
+        if proposal.precondition.is_some() && !conditioned {
             return Err(DeliveryError::Precondition {
                 effect,
                 delivery: adapter,
+                needed: false,
             });
         }
         if proposal.epoch != request.lease.epoch() {
@@ -607,13 +647,10 @@ async fn holds<A: ConvergentAdapter>(
     Ok(observed.as_deref() == Some(grant.payload()))
 }
 
-fn unsettled<C>(
-    grant: &Grant<C>,
-    source: impl std::error::Error + Send + Sync + 'static,
-) -> DeliveryError {
+fn unsettled<C>(grant: &Grant<C>, error: impl DestinationError) -> DeliveryError {
     DeliveryError::Destination {
         effect: grant.effect.clone(),
-        source: Box::new(source),
+        fault: error.fault(),
     }
 }
 

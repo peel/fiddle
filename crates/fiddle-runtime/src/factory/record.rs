@@ -5,7 +5,7 @@ use fiddle_core::{
 };
 
 use super::artifact::ArtifactRef;
-use super::claim::ClaimPhase;
+use super::claim::{ClaimPhase, DispatchBar};
 
 pub const RECORD_SCHEMA: &str = "fiddle.record.v1";
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -98,6 +98,8 @@ pub struct ClaimEntry {
     pub epoch: u64,
     pub phase: ClaimPhase,
     pub receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar: Option<DispatchBar>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
