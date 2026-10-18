@@ -2282,3 +2282,4 @@ Argued, not measured:
 
 Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #credentials
+Status: narrowed 2026-10-18. At 598e3ea the note was added in `store_refusal` (`crates/fiddle-cli/src/factory.rs:195-197`) and not in the `RunError::Repository` arm of `run_refusal` (`crates/fiddle-cli/src/factory.rs:212`); the clause "The first two are wrong" rests on the argued ssh and https lines of "correction: what the record store's missing credential path stops".
