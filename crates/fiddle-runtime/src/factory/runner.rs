@@ -17,7 +17,7 @@ use super::evaluation::{
 };
 use super::git_record::StoreError;
 use super::plan::{NodeDescriptor, Plan, PlanError};
-use super::record::{OutputBinding, RecordHead, WorkRecord, RECORD_SCHEMA};
+use super::record::{OutputBinding, RecordHead, WorkRecord};
 use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::CapabilityDescriptor;
 use super::retain::{retain, supersede, RetainError, Retention};
@@ -259,7 +259,7 @@ impl Session<'_, '_> {
     fn outputs(&self) -> &[OutputBinding] {
         self.head
             .as_ref()
-            .map_or(&[][..], |head| head.record.outputs.as_slice())
+            .map_or(&[][..], |head| head.record().outputs.as_slice())
     }
 
     fn intact(&self, key: &NodeKey) -> Option<&OutputBinding> {
@@ -317,19 +317,11 @@ pub async fn run(
     supported(&work, &nodes)?;
     unobserved(&work, &nodes)?;
     let head = authority.read(scope.cancel).await?;
-    let held = head.as_ref().map(|head| head.revision.clone());
+    let held = head.as_ref().map(|head| head.revision().to_string());
     let current = head
         .as_ref()
-        .map(|head| head.record.clone())
-        .unwrap_or_else(|| WorkRecord {
-            schema: RECORD_SCHEMA.to_string(),
-            work: authority.work().clone(),
-            generations: vec![],
-            outputs: vec![],
-            leases: vec![],
-            reservations: vec![],
-            claims: vec![],
-        });
+        .map(|head| head.record().clone())
+        .unwrap_or_else(|| WorkRecord::empty(authority.work().clone()));
     admitted(&current)?;
     authority
         .authorize(scope, held.as_deref(), &current)
@@ -454,7 +446,7 @@ pub async fn run(
     let revision = session
         .head
         .as_ref()
-        .map(|head| head.revision.clone())
+        .map(|head| head.revision().to_string())
         .ok_or(RunError::Empty)?;
     Ok(Ran {
         revision,

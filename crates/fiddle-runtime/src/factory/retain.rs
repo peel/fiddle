@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 use super::artifact::ArtifactKind;
 use super::git_record::{merge_disjoint, StoreError};
 use super::lease::{AdmissionLease, Clock, LeaseError};
-use super::record::{CompareResult, OutputBinding, RecordHead, WorkRecord, RECORD_SCHEMA};
+use super::record::{CompareResult, OutputBinding, RecordHead, WorkRecord};
 use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 
 #[derive(Debug, thiserror::Error)]
@@ -195,27 +195,20 @@ async fn retained(
     for output in outputs {
         selectable(output)?;
     }
-    let empty = WorkRecord {
-        schema: RECORD_SCHEMA.to_string(),
-        work: authority.work().clone(),
-        generations: vec![],
-        outputs: vec![],
-        leases: vec![],
-        reservations: vec![],
-        claims: vec![],
-    };
+    let empty = WorkRecord::empty(authority.work().clone());
     let offered = WorkRecord {
         outputs: outputs.to_vec(),
         ..empty.clone()
     };
-    let base = observed.map_or(&empty, |head| &head.record);
+    let base = observed.map_or(&empty, RecordHead::record);
     admissible(base, outputs, admission)?;
     let merged = merge_disjoint(base, &offered).map_err(|error| match error {
         StoreError::EntryConflict { id, .. } => RetainError::ConflictingOutput { output: id },
         other => RetainError::Store(other),
     })?;
-    if observed.map(|head| &head.record) != Some(&merged) {
-        let expected = observed.map(|head| head.revision.as_str());
+    let unchanged = observed.map(RecordHead::record) == Some(&merged);
+    if !unchanged || matches!(admission, Admission::Leased(..)) {
+        let expected = observed.map(RecordHead::revision);
         if let CompareResult::Conflict { current } =
             authority.update(scope, expected, &merged).await?
         {
@@ -235,7 +228,7 @@ pub async fn supersede(
     outputs: &[OutputBinding],
 ) -> Result<Retention, RetainError> {
     for old in superseded {
-        let held = observed.record.outputs.contains(old);
+        let held = observed.record().outputs.contains(old);
         let replaced = outputs.iter().any(|output| {
             output.key.generation == old.key.generation && output.key.node == old.key.node
         });
@@ -243,19 +236,19 @@ pub async fn supersede(
             return Err(RetainError::NotSuperseded { output: old.id() });
         }
     }
-    let kept = RecordHead {
-        revision: observed.revision.clone(),
-        record: WorkRecord {
+    let kept = RecordHead::new(
+        observed.revision().to_string(),
+        WorkRecord {
             outputs: observed
-                .record
+                .record()
                 .outputs
                 .iter()
                 .filter(|output| !superseded.contains(output))
                 .cloned()
                 .collect(),
-            ..observed.record.clone()
+            ..observed.record().clone()
         },
-    };
+    );
     retain(authority, scope, Some(&kept), outputs).await
 }
 
@@ -332,7 +325,7 @@ async fn verified(
     };
     let mut missing: Vec<String> = outputs
         .iter()
-        .filter(|output| !head.record.outputs.contains(output))
+        .filter(|output| !head.record().outputs.contains(output))
         .map(|output| format!("output {}", output.id()))
         .collect();
     let artifacts: Vec<_> = outputs
@@ -341,18 +334,18 @@ async fn verified(
         .collect();
     missing.extend(
         authority
-            .unretained(&head.revision, &artifacts, cancel)
+            .unretained(head.revision(), &artifacts, cancel)
             .await?
             .iter()
             .map(|artifact| format!("{} {}", artifact.kind.as_str(), artifact.object)),
     );
     match missing.is_empty() {
         true => Ok(Retained {
-            revision: head.revision,
+            revision: head.revision().to_string(),
             outputs: outputs.to_vec(),
         }),
         false => Err(RetainError::NotRetained {
-            revision: Some(head.revision),
+            revision: Some(head.revision().to_string()),
             missing,
         }),
     }

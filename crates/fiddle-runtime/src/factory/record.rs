@@ -126,6 +126,18 @@ struct Envelope {
 }
 
 impl WorkRecord {
+    pub fn empty(work: WorkKey) -> WorkRecord {
+        WorkRecord {
+            schema: RECORD_SCHEMA.to_string(),
+            work,
+            generations: vec![],
+            outputs: vec![],
+            leases: vec![],
+            reservations: vec![],
+            claims: vec![],
+        }
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<WorkRecord, RecordError> {
         bounded(bytes.len())?;
         let envelope: Envelope = serde_json::from_slice(bytes)
@@ -176,8 +188,26 @@ impl WorkRecord {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordHead {
-    pub revision: String,
-    pub record: WorkRecord,
+    revision: String,
+    record: WorkRecord,
+}
+
+impl RecordHead {
+    pub(crate) fn new(revision: String, record: WorkRecord) -> RecordHead {
+        RecordHead { revision, record }
+    }
+
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    pub fn record(&self) -> &WorkRecord {
+        &self.record
+    }
+
+    pub fn into_record(self) -> WorkRecord {
+        self.record
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

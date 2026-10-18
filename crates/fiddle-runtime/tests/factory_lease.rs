@@ -15,7 +15,7 @@ use fiddle_runtime::factory::lease::{
     acquire, claim, renew, AdmissionLease, Admitted, ClaimRequest, Clock, LeaseError,
 };
 use fiddle_runtime::factory::record::{
-    ClaimState, CompareResult, LeaseEntry, OutputBinding, RecordHead, WorkRecord, RECORD_SCHEMA,
+    ClaimState, CompareResult, LeaseEntry, OutputBinding, RecordHead, WorkRecord,
 };
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use fiddle_runtime::factory::retain::{retain, retain_under, RetainError, Retention};
@@ -201,7 +201,79 @@ fn an_acquisition_from_a_moved_head_conflicts_and_writes_nothing() {
         json!({
             "rival": "conflict",
             "remote_lease": {"owner": "old", "epoch": 1, "expires_at_ms": 100},
-            "remote_revisions": [first.head.revision],
+            "remote_revisions": [first.head.revision()],
+        })
+    );
+}
+
+#[test]
+fn a_superseded_owner_that_re_offers_an_output_its_head_holds_is_not_retained() {
+    let world = World::new();
+    let old = world.authority("a");
+    let new = world.authority("b");
+    let clock = TestClock::at(0);
+    let generation = world.generation();
+    let first = admitted(block(acquire(
+        &old,
+        &scope(&CancellationToken::new()),
+        &clock,
+        None,
+        generation,
+        "old",
+        100,
+    )));
+    let output = output_for(&world.clone_of("a"), &world.work, generation, "held");
+    let offered = retain_outcome(block(retain_under(
+        &old,
+        &scope(&CancellationToken::new()),
+        &clock,
+        &first.lease,
+        &first.head,
+        std::slice::from_ref(&output),
+    )));
+    let held = observe(&old);
+    let again = retain_outcome(block(retain_under(
+        &old,
+        &scope(&CancellationToken::new()),
+        &clock,
+        &first.lease,
+        &held,
+        std::slice::from_ref(&output),
+    )));
+    clock.set(200);
+    let successor = admitted(block(acquire(
+        &new,
+        &scope(&CancellationToken::new()),
+        &clock,
+        Some(&observe(&new)),
+        generation,
+        "new",
+        100,
+    )));
+    clock.set(50);
+    let late = retain_outcome(block(retain_under(
+        &old,
+        &scope(&CancellationToken::new()),
+        &clock,
+        &first.lease,
+        &held,
+        std::slice::from_ref(&output),
+    )));
+    let record = world.remote_record().unwrap();
+    assert_eq!(
+        json!({
+            "offered": offered,
+            "re_offered_while_current": again,
+            "re_offered_after_supersession": late,
+            "remote_lease": lease_of(&record, generation),
+            "successor_epoch": successor.lease.epoch(),
+        }),
+        json!({
+            "offered": "retained",
+            "re_offered_while_current": "retained",
+            "re_offered_after_supersession": "conflict",
+            "remote_lease": {"owner": "new", "epoch": 2, "expires_at_ms": 300},
+            "successor_epoch": 2,
         })
     );
 }
@@ -325,7 +397,7 @@ fn a_claim_identity_is_never_reused_and_an_exhausted_epoch_is_refused() {
         let world = World::new();
         let authority = world.authority("a");
         let generation = world.generation();
-        let mut record = empty_record(&world.work);
+        let mut record = WorkRecord::empty(world.work.clone());
         record.leases.push(LeaseEntry {
             generation,
             owner: "old".into(),
@@ -811,14 +883,14 @@ impl WorkerState {
             "applying" => {
                 let label = command["label"].as_str().unwrap();
                 let current = block(self.authority.read(&cancel)).unwrap().unwrap();
-                let mut record = current.record.clone();
+                let mut record = current.record().clone();
                 let id = claim_request(label).id;
                 for entry in record.claims.iter_mut().filter(|entry| entry.id == id) {
                     entry.state = ClaimState::Applying;
                 }
                 let outcome = block(self.authority.update(
                     &scope(&cancel),
-                    Some(&current.revision),
+                    Some(current.revision()),
                     &record,
                 ))
                 .unwrap();
@@ -1078,18 +1150,6 @@ fn work_key(invocation: &str) -> WorkKey {
 
 fn generation_of(work: &WorkKey) -> GenerationId {
     GenerationId::of(&RequestKey::derive(work, "answer the brief", &[], &[]).unwrap())
-}
-
-fn empty_record(work: &WorkKey) -> WorkRecord {
-    WorkRecord {
-        schema: RECORD_SCHEMA.to_string(),
-        work: work.clone(),
-        generations: vec![],
-        outputs: vec![],
-        leases: vec![],
-        reservations: vec![],
-        claims: vec![],
-    }
 }
 
 fn output_for(

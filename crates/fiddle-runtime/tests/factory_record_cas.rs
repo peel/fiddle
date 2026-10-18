@@ -444,9 +444,9 @@ fn work_as_worker(order: &Value) -> i32 {
     let store = open(&clone, remote, NAMESPACE, work.clone()).unwrap();
 
     let head = observe(&store).unwrap();
-    let read = head.as_ref().map(|head| head.revision.clone());
+    let read = head.as_ref().map(|head| head.revision().to_string());
     let base = head
-        .map(|head| head.record)
+        .map(|head| head.into_record())
         .unwrap_or_else(|| empty_record(&work));
     let (entry, created) = entry_for(&clone, &work, name);
     let ours = merge_disjoint(&base, &entry).unwrap();
@@ -462,15 +462,20 @@ fn work_as_worker(order: &Value) -> i32 {
 
     let first = put(&store, read.as_deref(), &ours).unwrap();
     let (code, revision, retry, conflict_current) = match first {
-        CompareResult::Stored(head) => (FIRST_STORED, head.revision, Value::Null, Value::Null),
+        CompareResult::Stored(head) => (
+            FIRST_STORED,
+            head.revision().to_string(),
+            Value::Null,
+            Value::Null,
+        ),
         CompareResult::Conflict { current } => {
             let current_head = observe(&store).unwrap().expect("a conflict leaves a head");
-            assert_eq!(Some(&current_head.revision), current.as_ref());
-            let merged = merge_disjoint(&current_head.record, &entry).unwrap();
-            match put(&store, Some(&current_head.revision), &merged).unwrap() {
+            assert_eq!(Some(current_head.revision()), current.as_deref());
+            let merged = merge_disjoint(current_head.record(), &entry).unwrap();
+            match put(&store, Some(current_head.revision()), &merged).unwrap() {
                 CompareResult::Stored(head) => (
                     FIRST_CONFLICT,
-                    head.revision,
+                    head.revision().to_string(),
                     json!("stored"),
                     json!(current),
                 ),
@@ -892,11 +897,11 @@ fn exercise_locks() -> Value {
         other => panic!("the first record was not stored: {other:?}"),
     };
     let (second, _) = entry_for(&clone, &work, "second");
-    let next = merge_disjoint(&head.record, &second).unwrap();
+    let next = merge_disjoint(head.record(), &second).unwrap();
     let held = lock(&remote, &store.record_ref());
-    let locked = outcome(put(&store, Some(&head.revision), &next));
+    let locked = outcome(put(&store, Some(head.revision()), &next));
     std::fs::remove_file(&held).unwrap();
-    let existing = json!([locked, outcome(put(&store, Some(&head.revision), &next))]);
+    let existing = json!([locked, outcome(put(&store, Some(head.revision()), &next))]);
 
     let absent_work = work_key("jira:ISP-locked-absent");
     let absent = open(&clone, path(&remote), NAMESPACE, absent_work.clone()).unwrap();
@@ -1061,13 +1066,13 @@ fn exercise_refusals() -> Value {
         ]),
     );
     let first = match put(&store, None, &record).unwrap() {
-        CompareResult::Stored(head) => head.revision,
+        CompareResult::Stored(head) => head.revision().to_string(),
         other => panic!("the first record was not stored: {other:?}"),
     };
 
     let foreign_store = open(&clone, path(&remote), NAMESPACE, foreign.clone()).unwrap();
     let stored_foreign = match put(&foreign_store, None, &foreign_record).unwrap() {
-        CompareResult::Stored(head) => head.revision,
+        CompareResult::Stored(head) => head.revision().to_string(),
         other => panic!("the foreign work stored nothing: {other:?}"),
     };
     let hijacked = work_key("jira:ISP-3");
@@ -1107,7 +1112,7 @@ fn exercise_refusals() -> Value {
     let stale = put(
         &store,
         Some(&first),
-        &merge_disjoint(&current.record, &third).unwrap(),
+        &merge_disjoint(current.record(), &third).unwrap(),
     );
     let names_current = matches!(
         &stale,
@@ -1120,7 +1125,7 @@ fn exercise_refusals() -> Value {
             outcome(put(
                 &store,
                 Some(&after_second),
-                &merge_disjoint(&current.record, &third).unwrap()
+                &merge_disjoint(current.record(), &third).unwrap()
             )),
         ]),
     );
@@ -1128,12 +1133,12 @@ fn exercise_refusals() -> Value {
 
     let (sixth, _) = entry_for(&clone, &work, "sixth");
     let current = observe(&store).unwrap().unwrap();
-    let with_sixth = merge_disjoint(&current.record, &sixth).unwrap();
-    let first_try = put(&store, Some(&current.revision), &with_sixth);
-    let second_try = put(&store, Some(&current.revision), &with_sixth);
+    let with_sixth = merge_disjoint(current.record(), &sixth).unwrap();
+    let first_try = put(&store, Some(current.revision()), &with_sixth);
+    let second_try = put(&store, Some(current.revision()), &with_sixth);
     let names_own = match (&first_try, &second_try) {
         (Ok(CompareResult::Stored(head)), Ok(CompareResult::Conflict { current })) => {
-            current.as_ref() == Some(&head.revision)
+            current.as_deref() == Some(head.revision())
         }
         _ => false,
     };
@@ -1151,15 +1156,15 @@ fn exercise_refusals() -> Value {
     make_executable(&hook);
     let (fourth, _) = entry_for(&clone, &work, "fourth");
     let current = observe(&store).unwrap().unwrap();
-    let with_fourth = merge_disjoint(&current.record, &fourth).unwrap();
-    let rejected = outcome(put(&store, Some(&current.revision), &with_fourth));
-    let unchanged_by_hook = remote_head(&remote, &work) == Some(current.revision.clone());
+    let with_fourth = merge_disjoint(current.record(), &fourth).unwrap();
+    let rejected = outcome(put(&store, Some(current.revision()), &with_fourth));
+    let unchanged_by_hook = remote_head(&remote, &work) == Some(current.revision().to_string());
     std::fs::remove_file(&hook).unwrap();
     measured.insert(
         "remote_hook_rejection".into(),
         json!([
             rejected,
-            outcome(put(&store, Some(&current.revision), &with_fourth)),
+            outcome(put(&store, Some(current.revision()), &with_fourth)),
         ]),
     );
 
@@ -1169,51 +1174,51 @@ fn exercise_refusals() -> Value {
     broken.outputs[0].artifacts[1].digest = artifact_digest(ArtifactKind::Json, b"{}");
     let broken_outcome = outcome(put(
         &store,
-        Some(&current.revision),
-        &merge_disjoint(&current.record, &broken).unwrap(),
+        Some(current.revision()),
+        &merge_disjoint(current.record(), &broken).unwrap(),
     ));
-    let unchanged_by_artifact = remote_head(&remote, &work) == Some(current.revision.clone());
+    let unchanged_by_artifact = remote_head(&remote, &work) == Some(current.revision().to_string());
     measured.insert(
         "invalid_artifact".into(),
         json!([
             broken_outcome,
             outcome(put(
                 &store,
-                Some(&current.revision),
-                &merge_disjoint(&current.record, &fifth).unwrap()
+                Some(current.revision()),
+                &merge_disjoint(current.record(), &fifth).unwrap()
             )),
         ]),
     );
 
     let current = observe(&store).unwrap().unwrap();
-    let mut moved = current.record.clone();
+    let mut moved = current.record().clone();
     moved.leases[0].epoch += 1;
     let (disjoint, _) = entry_for(&clone, &work, "disjoint");
     measured.insert(
         "entry_conflict".into(),
         json!([
-            merge_outcome(merge_disjoint(&current.record, &moved)),
-            merge_outcome(merge_disjoint(&current.record, &disjoint)),
+            merge_outcome(merge_disjoint(current.record(), &moved)),
+            merge_outcome(merge_disjoint(current.record(), &disjoint)),
         ]),
     );
-    let twice = merge_disjoint(&current.record, &current.record).unwrap();
+    let twice = merge_disjoint(current.record(), current.record()).unwrap();
     measured.insert(
         "identical_entry_merged_once".into(),
-        json!(twice == current.record),
+        json!(twice == *current.record()),
     );
 
     let (seventh, _) = entry_for(&clone, &work, "seventh");
     let current = observe(&store).unwrap().unwrap();
-    let with_seventh = merge_disjoint(&current.record, &seventh).unwrap();
+    let with_seventh = merge_disjoint(current.record(), &seventh).unwrap();
     let objects = clone.join(".git/objects");
     set_mode(&objects, 0o000);
-    let unreadable = outcome(put(&store, Some(&current.revision), &with_seventh));
+    let unreadable = outcome(put(&store, Some(current.revision()), &with_seventh));
     set_mode(&objects, 0o755);
     measured.insert(
         "predecessor_unreadable".into(),
         json!([
             unreadable,
-            outcome(put(&store, Some(&current.revision), &with_seventh)),
+            outcome(put(&store, Some(current.revision()), &with_seventh)),
         ]),
     );
 
@@ -1443,15 +1448,7 @@ fn work_key(invocation: &str) -> WorkKey {
 }
 
 fn empty_record(work: &WorkKey) -> WorkRecord {
-    WorkRecord {
-        schema: RECORD_SCHEMA.to_string(),
-        work: work.clone(),
-        generations: vec![],
-        outputs: vec![],
-        leases: vec![],
-        reservations: vec![],
-        claims: vec![],
-    }
+    WorkRecord::empty(work.clone())
 }
 
 fn entry_for(repository: &Path, work: &WorkKey, name: &str) -> (WorkRecord, Created) {

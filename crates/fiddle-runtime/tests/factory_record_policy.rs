@@ -237,7 +237,7 @@ fn run_policy(policy: &str) -> Value {
         &scope(&deployment, &world.cancel),
         None,
         &record,
-        |head| stubs.observe(head.revision),
+        |head| stubs.observe(head.revision().to_string()),
     ));
     let stored_head = world.head(NAMESPACE, &work);
     let self_claims = stored_head
@@ -444,7 +444,7 @@ fn exercise_unavailable() -> Value {
         &scope(&deployment, &world.cancel),
         None,
         &leased(&work, &["ssh"]),
-        |head| stubs.observe(head.revision),
+        |head| stubs.observe(head.revision().to_string()),
     ));
     let error_text = match &failed {
         Err(error) => format!("{error} {error:?}"),
@@ -475,7 +475,7 @@ fn attempt(authority: &RecordAuthority, world: &World, work: &WorkKey) -> Value 
         &scope(&deployment, &world.cancel),
         None,
         &leased(work, &["unavailable"]),
-        |head| stubs.observe(head.revision),
+        |head| stubs.observe(head.revision().to_string()),
     ));
     json!({
         "outcome": match outcome {
@@ -509,7 +509,7 @@ fn compare(result: &CompareResult) -> String {
 
 fn stored(result: Result<CompareResult, RecordUpdateError>) -> String {
     match result {
-        Ok(CompareResult::Stored(head)) => head.revision,
+        Ok(CompareResult::Stored(head)) => head.revision().to_string(),
         other => panic!("the fixture update was not stored: {other:?}"),
     }
 }

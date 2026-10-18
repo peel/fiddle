@@ -1,0 +1,10 @@
+error[E0616]: field `record` of struct `RecordHead` is private
+ --> tests/compile_fail/record_head_is_not_rewritable.rs:4:10
+  |
+4 |     head.record.leases.clear();
+  |          ^^^^^^ private field
+  |
+help: a method `record` also exists, call it with parentheses
+  |
+4 |     head.record().leases.clear();
+  |                ++

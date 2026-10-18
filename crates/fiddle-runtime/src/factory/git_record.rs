@@ -6,9 +6,7 @@ use fiddle_core::{Digest, WorkKey};
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader};
-use super::record::{
-    CompareResult, OutputBinding, RecordError, RecordHead, WorkRecord, RECORD_SCHEMA,
-};
+use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, WorkRecord};
 use crate::git::publish::{rejected_reason, validate_branch};
 use crate::git::GitCli;
 
@@ -276,7 +274,7 @@ impl RecordStore {
         let rev_parse = ["rev-parse", "--verify", "--end-of-options", &observed];
         let revision = self.object("rev-parse", &rev_parse, None, cancel).await?;
         let record = self.record_at(&revision, cancel).await?;
-        Ok(Some(RecordHead { revision, record }))
+        Ok(Some(RecordHead::new(revision, record)))
     }
 
     pub(crate) async fn peek(
@@ -340,7 +338,7 @@ impl RecordStore {
             });
         }
         Ok(Some(Peeked {
-            head: RecordHead { revision, record },
+            head: RecordHead::new(revision, record),
             outputs,
         }))
     }
@@ -532,15 +530,7 @@ impl RecordStore {
     }
 
     async fn genesis(&self, cancel: &CancellationToken) -> Result<ObjectId, StoreError> {
-        let empty = WorkRecord {
-            schema: RECORD_SCHEMA.to_string(),
-            work: self.work.clone(),
-            generations: vec![],
-            outputs: vec![],
-            leases: vec![],
-            reservations: vec![],
-            claims: vec![],
-        };
+        let empty = WorkRecord::empty(self.work.clone());
         let commit = self
             .record_commit(None, &[], &empty.encode()?, cancel)
             .await?;
@@ -726,10 +716,10 @@ impl RecordStore {
             matches!(fields.next(), Some(" " | "*" | "+")) && fields.next() == Some(&refspec)
         });
         if output.status.success() && updated {
-            return Ok(CompareResult::Stored(RecordHead {
-                revision: commit.to_string(),
-                record: record.clone(),
-            }));
+            return Ok(CompareResult::Stored(RecordHead::new(
+                commit.to_string(),
+                record.clone(),
+            )));
         }
         let rejected = rejected_reason(&stdout);
         if !output.status.success() && rejected.is_none() {

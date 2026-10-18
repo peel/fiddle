@@ -59,3 +59,10 @@ fn an_external_crate_cannot_write_a_record_without_a_grant() {
     cases.compile_fail("tests/compile_fail/record_store_is_private.rs");
     cases.compile_fail("tests/compile_fail/record_grant_is_unforgeable.rs");
 }
+
+#[test]
+fn an_external_crate_can_neither_forge_nor_rewrite_a_record_head() {
+    let cases = trybuild::TestCases::new();
+    cases.compile_fail("tests/compile_fail/record_head_is_unforgeable.rs");
+    cases.compile_fail("tests/compile_fail/record_head_is_not_rewritable.rs");
+}

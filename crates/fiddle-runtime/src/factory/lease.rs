@@ -1,8 +1,6 @@
 use fiddle_core::{Digest, GenerationId};
 
-use super::record::{
-    ClaimEntry, ClaimState, CompareResult, LeaseEntry, RecordHead, WorkRecord, RECORD_SCHEMA,
-};
+use super::record::{ClaimEntry, ClaimState, CompareResult, LeaseEntry, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 
 pub trait Clock {
@@ -143,16 +141,8 @@ pub async fn acquire(
 ) -> Result<Proceeded<Admitted>, LeaseError> {
     let now_ms = clock.now_ms();
     let base = observed.map_or_else(
-        || WorkRecord {
-            schema: RECORD_SCHEMA.to_string(),
-            work: authority.work().clone(),
-            generations: vec![],
-            outputs: vec![],
-            leases: vec![],
-            reservations: vec![],
-            claims: vec![],
-        },
-        |head| head.record.clone(),
+        || WorkRecord::empty(authority.work().clone()),
+        |head| head.record().clone(),
     );
     let epoch = match held(&base, generation) {
         Some(entry) if now_ms < entry.expires_at_ms => {
@@ -190,7 +180,7 @@ pub async fn renew(
     lease: &AdmissionLease,
     term_ms: u64,
 ) -> Result<Proceeded<Admitted>, LeaseError> {
-    lease.current(&observed.record, clock)?;
+    lease.current(observed.record(), clock)?;
     let renewed = AdmissionLease {
         expires_at_ms: expiry(clock.now_ms(), term_ms)?,
         ..lease.clone()
@@ -199,7 +189,7 @@ pub async fn renew(
         authority,
         scope,
         Some(observed),
-        observed.record.clone(),
+        observed.record().clone(),
         renewed,
     )
     .await
@@ -213,16 +203,16 @@ pub async fn claim(
     lease: &AdmissionLease,
     request: ClaimRequest,
 ) -> Result<Proceeded<RecordHead>, LeaseError> {
-    lease.current(&observed.record, clock)?;
+    lease.current(observed.record(), clock)?;
     if observed
-        .record
+        .record()
         .claims
         .iter()
         .any(|entry| entry.id == request.id)
     {
         return Err(LeaseError::ClaimTaken { id: request.id });
     }
-    let mut record = observed.record.clone();
+    let mut record = observed.record().clone();
     record.claims.push(ClaimEntry {
         id: request.id,
         operation: request.operation,
@@ -233,7 +223,7 @@ pub async fn claim(
         state: ClaimState::Prepared,
     });
     match authority
-        .update(scope, Some(&observed.revision), &record)
+        .update(scope, Some(observed.revision()), &record)
         .await?
     {
         CompareResult::Stored(head) => Ok(Proceeded::Ran(head)),
@@ -252,7 +242,7 @@ async fn admit(
         .leases
         .retain(|entry| entry.generation != lease.generation);
     record.leases.push(lease.entry());
-    let expected = observed.map(|head| head.revision.as_str());
+    let expected = observed.map(|head| head.revision());
     match authority.update(scope, expected, &record).await? {
         CompareResult::Stored(head) => Ok(Proceeded::Ran(Admitted { lease, head })),
         CompareResult::Conflict { current } => Ok(Proceeded::Conflict { current }),

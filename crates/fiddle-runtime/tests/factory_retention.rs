@@ -232,7 +232,12 @@ fn resolve_fresh(fresh: &Path, world: &World) -> Resolved {
     let mut evidence = Vec::new();
     let mut errors = Vec::new();
     for offered in &world.outputs {
-        let Some(stored) = head.record.outputs.iter().find(|stored| *stored == offered) else {
+        let Some(stored) = head
+            .record()
+            .outputs
+            .iter()
+            .find(|stored| *stored == offered)
+        else {
             errors.push(format!("the record lost output {}", offered.id()));
             continue;
         };
@@ -251,12 +256,14 @@ fn resolve_fresh(fresh: &Path, world: &World) -> Resolved {
             Err(error) => errors.push(error.to_string()),
         }
     }
-    let parents: BTreeSet<String> =
-        git(fresh, &["rev-list", "--parents", "-n", "1", &head.revision])
-            .split_whitespace()
-            .skip(1)
-            .map(str::to_string)
-            .collect();
+    let parents: BTreeSet<String> = git(
+        fresh,
+        &["rev-list", "--parents", "-n", "1", head.revision()],
+    )
+    .split_whitespace()
+    .skip(1)
+    .map(str::to_string)
+    .collect();
     let candidates_are_record_parents = !candidates.is_empty()
         && candidates
             .iter()
@@ -805,7 +812,7 @@ fn exercise_refusals() -> Value {
     measured.insert("stable_slot".into(), json!(outcome_name(&again)));
     measured.insert(
         "stable_slot_kept_revision".into(),
-        json!(remote_head(&world.remote) == head.as_ref().map(|head| head.revision.clone())),
+        json!(remote_head(&world.remote) == head.as_ref().map(|head| head.revision().to_string())),
     );
 
     refused(
@@ -819,9 +826,10 @@ fn exercise_refusals() -> Value {
     measured.insert("stale_head_reread".into(), json!(outcome_name(&retried)));
     measured.insert(
         "earlier_output_kept".into(),
-        json!(observe(&store)
-            .is_some_and(|head| head.record.outputs.contains(&first)
-                && head.record.outputs.contains(&second))),
+        json!(
+            observe(&store).is_some_and(|head| head.record().outputs.contains(&first)
+                && head.record().outputs.contains(&second))
+        ),
     );
 
     let hook = world.remote.join("hooks/post-receive");

@@ -1223,7 +1223,7 @@ async fn recorded(store: &RecordSettings, namespace: &str, work: WorkKey) -> Rec
         Ok(None) => RecordView::Absent { record_ref },
         Ok(Some(peeked)) => RecordView::Present {
             record_ref,
-            revision: peeked.head.revision,
+            revision: peeked.head.revision().to_string(),
             outputs: peeked
                 .outputs
                 .into_iter()

@@ -631,7 +631,7 @@ fn supersede_only_a_held_output_of_an_offered_node() {
     };
     let observed = block(authority.read(&cancel)).unwrap().unwrap();
     let held = observed
-        .record
+        .record()
         .outputs
         .iter()
         .find(|output| output.key.node.as_str() == "implement")
@@ -670,7 +670,8 @@ fn supersede_only_a_held_output_of_an_offered_node() {
         Some(&observed),
         std::slice::from_ref(&replacement),
     )));
-    let unchanged = block(authority.read(&cancel)).unwrap().unwrap().revision == observed.revision;
+    let unchanged =
+        block(authority.read(&cancel)).unwrap().unwrap().revision() == observed.revision();
     let twin = named(block(supersede(
         &authority,
         &scope,
@@ -693,8 +694,8 @@ fn supersede_only_a_held_output_of_an_offered_node() {
             "unmarked": unmarked,
             "refusals_left_the_record": unchanged,
             "twin": twin,
-            "twin_holds_only_the_replacement": after.record.outputs.contains(&replacement)
-                && !after.record.outputs.contains(&held),
+            "twin_holds_only_the_replacement": after.record().outputs.contains(&replacement)
+                && !after.record().outputs.contains(&held),
             "stale": stale,
         }),
         json!({
@@ -2191,7 +2192,7 @@ fn retained_bindings(
     .unwrap();
     block(authority.read(&CancellationToken::new()))
         .unwrap()
-        .map(|head| head.record.outputs)
+        .map(|head| head.into_record().outputs)
         .unwrap_or_default()
 }
 
