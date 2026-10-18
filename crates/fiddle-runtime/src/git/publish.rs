@@ -86,6 +86,7 @@ pub(crate) enum Interrupted {
     Unrunnable(String),
 }
 
+#[derive(Clone)]
 pub struct GitCli {
     program: PathBuf,
     token: String,

@@ -6,7 +6,7 @@ use fiddle_core::{CapabilityId, Digest, EffectId, EffectName, PayloadHash, WorkK
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::ArtifactRef;
-use super::git_record::{RecordStore, StoreError};
+use super::git_record::{Peeked, RecordStore, StoreError};
 use super::record::{CompareResult, RecordError, RecordHead, WorkRecord};
 use crate::effect::{
     AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, Effect, EffectContext,
@@ -367,7 +367,7 @@ impl RecordAuthority {
         self.store.read(cancel).await
     }
 
-    pub async fn peek(&self, cancel: &CancellationToken) -> Result<Option<RecordHead>, StoreError> {
+    pub async fn peek(&self, cancel: &CancellationToken) -> Result<Option<Peeked>, StoreError> {
         self.store.peek(cancel).await
     }
 

@@ -17,7 +17,16 @@ const ARTIFACT_DIRECTORY: &str = "artifacts";
 const OBSERVED_PREFIX: &str = "refs/fiddle/observed";
 const REDACTED: &str = "[redacted]";
 const REACH_PROBE: &str = "record.reach";
-const GLOBAL_OPTIONS: [&str; 3] = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null"];
+const GLOBAL_OPTIONS: [&str; 7] = [
+    "--no-replace-objects",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
+];
+const PEEKED_REF: &str = "refs/fiddle/peeked";
 pub(crate) const IDENTITY: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "fiddle"),
     ("GIT_AUTHOR_EMAIL", "fiddle@localhost"),
@@ -150,6 +159,18 @@ pub enum StoreError {
     },
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedOutput {
+    pub binding: OutputBinding,
+    pub invalid: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Peeked {
+    pub head: RecordHead,
+    pub outputs: Vec<CheckedOutput>,
+}
+
 pub(crate) struct RecordStore {
     repository: PathBuf,
     remote: String,
@@ -261,23 +282,87 @@ impl RecordStore {
     pub(crate) async fn peek(
         &self,
         cancel: &CancellationToken,
-    ) -> Result<Option<RecordHead>, StoreError> {
-        let Some(revision) = self.remote_head(cancel).await? else {
+    ) -> Result<Option<Peeked>, StoreError> {
+        if self.remote_head(cancel).await?.is_none() {
             return Ok(None);
-        };
-        let record_ref = self.record_ref();
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("fiddle-record-peek-")
+            .tempdir()
+            .map_err(|error| self.failed("init", error.to_string()))?;
+        let peek = self.scratch(scratch.path())?;
+        peek.succeed(
+            "init",
+            &["init", "--bare", "-q"],
+            None,
+            Network::Local,
+            cancel,
+        )
+        .await?;
+        let refspec = format!("+{}:{PEEKED_REF}", self.record_ref());
         let fetch = [
             "fetch",
             "--no-tags",
             "--no-write-fetch-head",
             "--refmap=",
             &self.remote,
-            &record_ref,
+            &refspec,
         ];
-        self.succeed("fetch", &fetch, None, Network::Remote, cancel)
+        peek.succeed("fetch", &fetch, None, Network::Remote, cancel)
             .await?;
-        let record = self.record_at(&revision, cancel).await?;
-        Ok(Some(RecordHead { revision, record }))
+        let fetched = format!("{PEEKED_REF}^{{commit}}");
+        let rev_parse = ["rev-parse", "--verify", "--end-of-options", &fetched];
+        let revision = peek.object("rev-parse", &rev_parse, None, cancel).await?;
+        let record = peek.record_at(&revision, cancel).await?;
+        let mut outputs = Vec::new();
+        for binding in &record.outputs {
+            let missing = peek
+                .unretained(&revision, &binding.artifacts, cancel)
+                .await?;
+            let invalid = match missing.is_empty() {
+                false => Some(format!(
+                    "the record {revision} does not retain {}",
+                    missing
+                        .iter()
+                        .map(|artifact| format!("{} {}", artifact.kind.as_str(), artifact.object))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                true => peek
+                    .reader
+                    .accept(binding)
+                    .err()
+                    .map(|error| error.to_string()),
+            };
+            outputs.push(CheckedOutput {
+                binding: binding.clone(),
+                invalid,
+            });
+        }
+        Ok(Some(Peeked {
+            head: RecordHead { revision, record },
+            outputs,
+        }))
+    }
+
+    fn scratch(&self, directory: &Path) -> Result<RecordStore, StoreError> {
+        let unavailable = |reason: String| StoreError::RepositoryUnavailable {
+            repository: directory.to_path_buf(),
+            reason,
+        };
+        let canonical = directory
+            .canonicalize()
+            .map_err(|error| unavailable(error.to_string()))?;
+        let reader =
+            ObjectReader::new(&canonical).map_err(|error| unavailable(error.reason.clone()))?;
+        Ok(RecordStore {
+            repository: canonical,
+            remote: self.remote.clone(),
+            namespace: self.namespace.clone(),
+            work: self.work.clone(),
+            reader,
+            git: self.git.clone(),
+        })
     }
 
     pub(crate) async fn reach(

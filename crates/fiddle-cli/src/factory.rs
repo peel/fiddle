@@ -6,16 +6,15 @@ use std::time::Duration;
 use clap::Parser;
 use fiddle_core::{
     DefinitionDigest, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
-    HumanDecisionRequirement, IdentityError, InvocationRef, InvocationRefError, NodeId, NodeKey,
-    ProducerDigest, ProducerProfile, RequestKey, RunOutcome, WorkKey,
+    HumanDecisionRequirement, IdentityError, InvocationRef, InvocationRefError, NodeId, RequestKey,
+    RunOutcome, WorkKey,
 };
 use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectDescriptor, RegistryError,
 };
-use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectReader, ObjectWriter};
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
-use fiddle_runtime::factory::record::{OutputBinding, WorkRecord, RECORD_SCHEMA};
+use fiddle_runtime::factory::record::OutputBinding;
 use fiddle_runtime::factory::record_authority::{
     RecordAuthority, RecordScope, RecordUpdateError, RECORD_UPDATED,
 };
@@ -23,7 +22,8 @@ use fiddle_runtime::factory::registry::{
     AssemblyError, CapabilityDescriptor, CapabilityRegistry, ContractRequirements, DispatchError,
     Registered, Registration,
 };
-use fiddle_runtime::factory::retain::{retain, RetainError, Retention};
+use fiddle_runtime::factory::retain::RetainError;
+use fiddle_runtime::factory::runner::{run_deterministic, Deterministic, RunError};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 use fiddle_runtime::git::GitCli;
 use serde::Deserialize;
@@ -42,8 +42,9 @@ const STUB_SOURCE: &str = "stub";
 
 const STUB_REVISION: &str = "stub_fact_revision";
 
-pub const EXECUTION_UNAVAILABLE: &str = "observed execution is unavailable in this build: a run \
-     needs record, budget and worker preflight, and this build implements none of them";
+pub const EXECUTION_UNAVAILABLE: &str = "observed execution is unavailable in this application: \
+     it links no factory capability, and an application that links one runs only deterministic \
+     plans, after record and policy preflight; budget and worker preflight do not exist yet";
 
 pub const RECORD_REMOTE: &str = "factory.record.remote";
 
@@ -53,18 +54,14 @@ pub const RECORD_UNCONFIGURED: &str = "observed execution is unavailable without
 
 const RECORD_TIMEOUT: Duration = Duration::from_secs(120);
 
-const INPUT_DIGEST: &str = "factory.input";
-
-const OUTPUT_FILE: &str = "output.json";
-
-const DETERMINISTIC: &str = "deterministic";
-
-const NOTHING: &str = "none";
+pub const NO_CREDENTIAL_PATH: &str = "the record store offers this remote no credential: it \
+     passes no token and no SSH agent yet, so a remote that needs one cannot answer (docs/BACKLOG.md, \
+     2026-10-18)";
 
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "FactoryDocument")]
 pub struct Factory {
-    pub record: Option<RecordStore>,
+    pub record: Option<RecordSettings>,
     pub record_prefix: String,
     pub lease: HumanDuration,
     pub isolation_profile: IsolationProfile,
@@ -86,20 +83,20 @@ struct FactoryDocument {
     resources: Resources,
     context: Context,
     #[serde(default)]
-    record: Option<RecordStore>,
+    record: Option<RecordSettings>,
 }
 
 #[derive(Deserialize)]
 #[serde(try_from = "RecordDocument")]
-pub struct RecordStore {
+pub struct RecordSettings {
     pub repository: PathBuf,
     pub remote: String,
     pub policy: DeploymentRule,
 }
 
-impl std::fmt::Debug for RecordStore {
+impl std::fmt::Debug for RecordSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RecordStore")
+        f.debug_struct("RecordSettings")
             .field("repository", &self.repository)
             .field("remote", &RECORD_REMOTE)
             .field("policy", &self.policy)
@@ -120,17 +117,14 @@ fn allowed() -> DeploymentRule {
     DeploymentRule::Allow
 }
 
-impl TryFrom<RecordDocument> for RecordStore {
+impl TryFrom<RecordDocument> for RecordSettings {
     type Error = Rule;
 
-    fn try_from(document: RecordDocument) -> Result<RecordStore, Rule> {
-        if fiddle_runtime::ledger::names_userinfo(&document.remote) {
-            return Err(Rule::from(config::names_userinfo_refusal(RECORD_REMOTE)));
-        }
+    fn try_from(document: RecordDocument) -> Result<RecordSettings, Rule> {
         allowed_remote(&document.remote).map_err(|rule| {
             Rule::from(format!("{RECORD_REMOTE} is not an accepted remote: {rule}"))
         })?;
-        Ok(RecordStore {
+        Ok(RecordSettings {
             repository: document.repository,
             remote: document.remote,
             policy: document.policy,
@@ -138,7 +132,7 @@ impl TryFrom<RecordDocument> for RecordStore {
     }
 }
 
-impl RecordStore {
+impl RecordSettings {
     fn redacted(&self, text: &str) -> String {
         let canonical = Path::new(&self.remote)
             .canonicalize()
@@ -183,20 +177,52 @@ impl RecordStore {
         .map_err(|error| self.store_refusal(error))
     }
 
+    fn local(&self) -> bool {
+        self.remote.starts_with('/') || self.remote.starts_with("file://")
+    }
+
+    fn unreachable(&self, reason: &str) -> String {
+        let reason = self.redacted(reason);
+        match self.local() {
+            true => reason,
+            false => format!("{reason}; {NO_CREDENTIAL_PATH}"),
+        }
+    }
+
     fn store_refusal(&self, error: StoreError) -> FactoryError {
         let reason = self.redacted(&error.to_string());
         match fault(&error) {
-            Fault::Unavailable => FactoryError::RecordUnavailable { reason },
+            Fault::Unavailable => FactoryError::RecordUnavailable {
+                reason: self.unreachable(&error.to_string()),
+            },
             Fault::Refused => FactoryError::RecordRefused { reason },
-            Fault::Rejected => FactoryError::RecordRejected { reason },
+            Fault::Rejected => FactoryError::RecordDenied { reason },
             Fault::Corrupt => FactoryError::RecordCorrupt { reason },
+        }
+    }
+
+    fn run_refusal(&self, error: RunError) -> FactoryError {
+        let reason = self.redacted(&error.to_string());
+        match error {
+            RunError::Unsupported(path) => FactoryError::UnsupportedForm { path },
+            RunError::Store(store) => self.store_refusal(store),
+            RunError::Update(update) => self.update_refusal(update),
+            RunError::Retain(retain) => self.retain_refusal(retain),
+            RunError::Moved { held, current } => FactoryError::RecordMoved { held, current },
+            RunError::Repository(_) => FactoryError::RecordUnavailable { reason },
+            RunError::Step(_)
+            | RunError::Empty
+            | RunError::Untraced(_)
+            | RunError::Unserializable(..)
+            | RunError::Write(_)
+            | RunError::Identity(_) => FactoryError::Failed { reason },
         }
     }
 
     fn update_refusal(&self, error: RecordUpdateError) -> FactoryError {
         let reason = self.redacted(&error.to_string());
         match error {
-            RecordUpdateError::Denied { .. } => FactoryError::RecordRejected { reason },
+            RecordUpdateError::Denied { .. } => FactoryError::RecordDenied { reason },
             RecordUpdateError::AwaitingDecision { .. } => FactoryError::RecordAwaiting { reason },
             RecordUpdateError::GrantDiverged { .. } | RecordUpdateError::Unauthorized { .. } => {
                 FactoryError::Failed { reason }
@@ -260,7 +286,7 @@ impl DeploymentPolicy for RecordPolicy {
     }
 }
 
-fn record_rule(config: &Config, store: &RecordStore) -> DeploymentRule {
+fn record_rule(config: &Config, store: &RecordSettings) -> DeploymentRule {
     let kind = EffectName::shipped(RECORD_UPDATED);
     let strictness = |rule: &DeploymentRule| match rule {
         DeploymentRule::Allow => 0,
@@ -573,8 +599,15 @@ pub enum FactoryError {
     RecordRefused { reason: String },
 
     #[error("the record store refused this run: {reason}")]
-    #[diagnostic(code(fiddle::factory::record_rejected))]
-    RecordRejected { reason: String },
+    #[diagnostic(code(fiddle::factory::record_denied))]
+    RecordDenied { reason: String },
+
+    #[error("the plan waits for facts its sources cannot read now: {}", .reasons.join("; "))]
+    #[diagnostic(
+        code(fiddle::factory::facts_unavailable),
+        help("run again when each fact source answers; `inspect` reports each source")
+    )]
+    FactsUnavailable { reasons: Vec<String> },
 
     #[error("the record update waits for a human decision: {reason}")]
     #[diagnostic(code(fiddle::factory::record_awaiting))]
@@ -619,12 +652,13 @@ impl FactoryError {
             | FactoryError::UnsupportedForm { .. }
             | FactoryError::Unready { .. }
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
-            FactoryError::RecordUnavailable { .. } | FactoryError::RecordMoved { .. } => {
-                Exit::Retryable
-            }
+            FactoryError::RecordUnavailable { .. }
+            | FactoryError::RecordMoved { .. }
+            | FactoryError::FactsUnavailable { .. } => Exit::Retryable,
             FactoryError::RecordAwaiting { .. } => Exit::Waiting,
-            FactoryError::RecordRejected { .. } => Exit::Rejected,
-            FactoryError::RecordCorrupt { .. } | FactoryError::Failed { .. } => Exit::Failed,
+            FactoryError::RecordDenied { .. }
+            | FactoryError::RecordCorrupt { .. }
+            | FactoryError::Failed { .. } => Exit::Failed,
         }
     }
 }
@@ -632,6 +666,7 @@ impl FactoryError {
 pub enum Observed {
     Bound(FactBinding),
     Unavailable(String),
+    Unlinked(String),
 }
 
 pub struct Fact {
@@ -861,64 +896,39 @@ pub async fn inspect(
     })
 }
 
-async fn recorded(store: &RecordStore, namespace: &str, work: WorkKey) -> RecordView {
+async fn recorded(store: &RecordSettings, namespace: &str, work: WorkKey) -> RecordView {
     let cancel = CancellationToken::new();
-    let failed = |error: StoreError| {
-        let reason = store.redacted(&error.to_string());
-        match fault(&error) {
-            Fault::Unavailable => RecordView::Unavailable { reason },
-            Fault::Refused | Fault::Rejected => RecordView::Refused { reason },
-            Fault::Corrupt => RecordView::Corrupt { reason },
-        }
+    let failed = |error: StoreError| match fault(&error) {
+        Fault::Unavailable => RecordView::Unavailable {
+            reason: store.unreachable(&error.to_string()),
+        },
+        Fault::Refused | Fault::Rejected => RecordView::Refused {
+            reason: store.redacted(&error.to_string()),
+        },
+        Fault::Corrupt => RecordView::Corrupt {
+            reason: store.redacted(&error.to_string()),
+        },
     };
     let authority = match store.authority(namespace, work, &cancel).await {
         Ok(authority) => authority,
         Err(error) => return failed(error),
     };
     let record_ref = authority.record_ref();
-    let head = match authority.peek(&cancel).await {
-        Ok(Some(head)) => head,
-        Ok(None) => return RecordView::Absent { record_ref },
-        Err(error) => return failed(error),
-    };
-    let reader = match ObjectReader::new(&store.repository) {
-        Ok(reader) => reader,
-        Err(error) => {
-            return RecordView::Unavailable {
-                reason: store.redacted(&error.to_string()),
-            }
-        }
-    };
-    let mut outputs = Vec::new();
-    for binding in head.record.outputs {
-        let missing = match authority
-            .unretained(&head.revision, &binding.artifacts, &cancel)
-            .await
-        {
-            Ok(missing) => missing,
-            Err(error) => return failed(error),
-        };
-        let invalid = match missing.is_empty() {
-            false => Some(format!(
-                "the record {} does not retain {}",
-                head.revision,
-                missing
-                    .iter()
-                    .map(|artifact| format!("{} {}", artifact.kind.as_str(), artifact.object))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-            true => reader
-                .accept(&binding)
-                .err()
-                .map(|error| store.redacted(&error.to_string())),
-        };
-        outputs.push(OutputView { binding, invalid });
-    }
-    RecordView::Present {
-        record_ref,
-        revision: head.revision,
-        outputs,
+    match authority.peek(&cancel).await {
+        Ok(None) => RecordView::Absent { record_ref },
+        Ok(Some(peeked)) => RecordView::Present {
+            record_ref,
+            revision: peeked.head.revision,
+            outputs: peeked
+                .outputs
+                .into_iter()
+                .map(|checked| OutputView {
+                    binding: checked.binding,
+                    invalid: checked.invalid.map(|reason| store.redacted(&reason)),
+                })
+                .collect(),
+        },
+        Err(error) => failed(error),
     }
 }
 
@@ -937,21 +947,19 @@ pub async fn run(
         .ok_or(FactoryError::RecordUnconfigured)?;
     let registry = application.assemble()?;
     let composed = composed(&registry, config, reference, capability, input)?;
-    let nodes = composed.plan.nodes().to_vec();
-    if let Some(node) = nodes.iter().find(|node| node.producer.is_some()) {
-        return Err(FactoryError::UnsupportedForm {
-            path: node.path.as_str().to_string(),
-        });
-    }
     let descriptor = composed.entry.descriptor();
     let facts = observed(
         application.facts,
         &config.stub.root,
-        &requirements_of(descriptor, &nodes),
+        &requirements_of(descriptor, composed.plan.nodes()),
     )?;
     let reasons = unready(&composed, &bound(&facts));
     if !reasons.is_empty() {
-        return Err(FactoryError::Unready { reasons });
+        let structural = validate::structure(composed.plan.input_schema(), composed.plan.nodes());
+        return Err(match structural.is_ok() && transient(&facts) {
+            true => FactoryError::FactsUnavailable { reasons },
+            false => FactoryError::Unready { reasons },
+        });
     }
     let Composed {
         entry: _,
@@ -961,29 +969,19 @@ pub async fn run(
         request,
         generation,
     } = composed;
+    let bindings: Vec<FactBinding> = facts
+        .iter()
+        .filter_map(|fact| match &fact.observed {
+            Observed::Bound(binding) => Some(binding.clone()),
+            Observed::Unavailable(_) | Observed::Unlinked(_) => None,
+        })
+        .collect();
 
     let cancel = CancellationToken::new();
     let authority = store
         .authority(&factory.record_prefix, work.clone(), &cancel)
         .await
         .map_err(|error| store.store_refusal(error))?;
-    let head = authority
-        .read(&cancel)
-        .await
-        .map_err(|error| store.store_refusal(error))?;
-    let held = head.as_ref().map(|head| head.revision.clone());
-    let current = head
-        .as_ref()
-        .map(|head| head.record.clone())
-        .unwrap_or_else(|| WorkRecord {
-            schema: RECORD_SCHEMA.to_string(),
-            work: work.clone(),
-            generations: vec![],
-            outputs: vec![],
-            leases: vec![],
-            reservations: vec![],
-            claims: vec![],
-        });
     let policy = RecordPolicy(record_rule(config, store));
     let invocation = reference.as_str();
     let scope = RecordScope {
@@ -993,124 +991,37 @@ pub async fn run(
         deployment: &policy,
         cancel: &cancel,
     };
-    authority
-        .authorize(&scope, held.as_deref(), &current)
-        .await
-        .map_err(|error| store.update_refusal(error))?;
-
-    let Execution { binding, executed } =
-        execute(store, descriptor, plan, &input, generation, &nodes, &facts)?;
-    match retain(&authority, &scope, head.as_ref(), &[binding])
-        .await
-        .map_err(|error| store.retain_refusal(error))?
-    {
-        Retention::Retained(retained) => Ok(RunReport {
-            reference: invocation.clone(),
-            capability: descriptor.id.0,
-            work,
-            request,
+    let ran = run_deterministic(
+        &authority,
+        &scope,
+        &store.repository,
+        Deterministic {
+            descriptor,
+            plan,
+            input: &input,
             generation,
-            record_ref: authority.record_ref(),
-            revision: retained.revision().to_string(),
-            executed,
-            outputs: retained.outputs().to_vec(),
-        }),
-        Retention::Conflict { current } => Err(FactoryError::RecordMoved { held, current }),
-    }
-}
-
-struct Execution {
-    binding: OutputBinding,
-    executed: Vec<NodeId>,
-}
-
-fn execute(
-    store: &RecordStore,
-    descriptor: &CapabilityDescriptor,
-    plan: Plan<serde_json::Value>,
-    input: &serde_json::Value,
-    generation: GenerationId,
-    nodes: &[NodeDescriptor],
-    facts: &[Fact],
-) -> Result<Execution, FactoryError> {
-    let failed = |reason: String| FactoryError::Failed {
-        reason: store.redacted(&reason),
-    };
-    let ran = plan
-        .run()
-        .map_err(|error| failed(format!("a step of the plan failed: {error}")))?;
-    let terminal = ran
-        .executed
-        .last()
-        .cloned()
-        .ok_or_else(|| failed("the plan executed no step".to_string()))?;
-    let definition = nodes
-        .iter()
-        .find(|node| node.path == terminal)
-        .map(|node| node.definition)
-        .ok_or_else(|| {
-            failed(format!(
-                "the executed step `{}` is not a node of the inspected plan",
-                terminal.as_str()
-            ))
-        })?;
-    let writer =
-        ObjectWriter::new(&store.repository).map_err(|error| FactoryError::RecordUnavailable {
-            reason: store.redacted(&error.to_string()),
-        })?;
-    let written = |error: fiddle_runtime::factory::artifact::WriteError| failed(error.to_string());
-    let output = serde_json::to_vec(&ran.output)
-        .map_err(|error| failed(format!("the output does not serialize: {error}")))?;
-    let json = writer.blob(ArtifactKind::Json, &output).map_err(written)?;
-    let bindings: Vec<FactBinding> = facts
-        .iter()
-        .filter_map(|fact| match &fact.observed {
-            Observed::Bound(binding) => Some(binding.clone()),
-            Observed::Unavailable(_) => None,
-        })
-        .collect();
-    let evidence = serde_json::json!({
-        "capability": descriptor.id.0,
-        "acceptance": descriptor.requirements.acceptance,
-        "executed": ran.executed,
-        "output": json.digest,
-        "facts": bindings,
-    });
-    let evidence = serde_json::to_vec(&evidence)
-        .map_err(|error| failed(format!("the evidence does not serialize: {error}")))?;
-    let evidence = writer
-        .blob(ArtifactKind::Evidence, &evidence)
-        .map_err(written)?;
-    let candidate = writer
-        .candidate(
-            &[(OUTPUT_FILE, &json)],
-            &format!("fiddle candidate {}", generation.0),
-        )
-        .map_err(written)?;
-    let producer = ProducerDigest::derive(&ProducerProfile {
-        model: DETERMINISTIC.to_string(),
-        reasoning: NOTHING.to_string(),
-        prompt: descriptor.id.0.to_string(),
-        tools: vec![],
-        guides: vec![],
-        context_policy: NOTHING.to_string(),
-        feedback: NOTHING.to_string(),
-    })?;
-    let binding = OutputBinding {
-        key: NodeKey {
-            generation,
-            node: terminal,
-            definition,
-            input: Digest::of_fields(INPUT_DIGEST, &[input.to_string().as_bytes()]),
+            facts: &bindings,
         },
-        producer,
-        facts: bindings,
-        artifacts: vec![candidate, json, evidence],
-        evidence: vec![],
-    };
-    Ok(Execution {
-        binding,
+    )
+    .await
+    .map_err(|error| store.run_refusal(error))?;
+    Ok(RunReport {
+        reference: invocation.clone(),
+        capability: descriptor.id.0,
+        work,
+        request,
+        generation,
+        record_ref: authority.record_ref(),
+        revision: ran.revision,
         executed: ran.executed,
+        outputs: ran.outputs,
+    })
+}
+
+fn transient(facts: &[Fact]) -> bool {
+    facts.iter().all(|fact| match fact.observed {
+        Observed::Bound(_) | Observed::Unavailable(_) => true,
+        Observed::Unlinked(_) => false,
     })
 }
 
@@ -1143,9 +1054,9 @@ fn observed(
         .into_iter()
         .map(|(fact, required_by)| {
             let observed = match sources.iter().find(|source| source.fact == fact) {
-                None => Observed::Unavailable(
-                    "no source this application links observes it".to_string(),
-                ),
+                None => {
+                    Observed::Unlinked("no source this application links observes it".to_string())
+                }
                 Some(source) => read(source, stub_root)?,
             };
             Ok(Fact {
@@ -1487,11 +1398,15 @@ mod tests {
         let cases = [
             (
                 "https://bot:secret-7f2a@example.invalid/record.git",
-                "names a user name or a password",
+                "an https authority holds no user information",
             ),
             (
-                "git@example.invalid:org/record.git",
-                "names a user name or a password",
+                "ssh://git:secret-7f2a@example.invalid/org/record.git",
+                "a user name holds only ASCII letters",
+            ),
+            (
+                "git:secret-7f2a@example.invalid:org/record.git",
+                "is not an accepted remote",
             ),
             ("ext::sh -c secret-7f2a", "is not an accepted remote"),
             ("secret-7f2a/record.git", "is not an accepted remote"),
@@ -1511,10 +1426,52 @@ mod tests {
             "file:///srv/record.git",
             "https://example.invalid/org/record.git",
             "ssh://example.invalid/org/record.git",
+            "ssh://git@example.invalid/org/record.git",
+            "git@example.invalid:org/record.git",
         ] {
             assert!(
                 parsed(&with_record(accepted, "")).is_ok(),
                 "{accepted} must be accepted"
+            );
+        }
+    }
+
+    fn fact(observed: Observed) -> Fact {
+        Fact {
+            fact: "fixture.text".to_string(),
+            required_by: vec![CAPABILITY.to_string()],
+            observed,
+        }
+    }
+
+    #[test]
+    fn only_a_linked_source_that_cannot_answer_makes_unbound_facts_transient() {
+        let unreadable = || fact(Observed::Unavailable("nothing is stored".to_string()));
+        let unlinked = || fact(Observed::Unlinked("no source".to_string()));
+        assert!(transient(&[unreadable()]));
+        assert!(transient(&[unreadable(), unreadable()]));
+        assert!(!transient(&[unlinked()]));
+        assert!(!transient(&[unreadable(), unlinked()]));
+    }
+
+    #[test]
+    fn only_a_remote_reached_over_a_network_is_told_it_has_no_credential() {
+        let settings = |remote: &str| RecordSettings {
+            repository: PathBuf::from("/srv/checkout"),
+            remote: remote.to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        for local in ["/srv/record.git", "file:///srv/record.git"] {
+            assert_eq!(settings(local).unreachable("down"), "down", "{local}");
+        }
+        for networked in [
+            "https://example.invalid/org/record.git",
+            "git@example.invalid:org/record.git",
+        ] {
+            assert_eq!(
+                settings(networked).unreachable("down"),
+                format!("down; {NO_CREDENTIAL_PATH}"),
+                "{networked}"
             );
         }
     }
@@ -1538,7 +1495,7 @@ mod tests {
         let remote = dir.path().join("remote-sentinel-3e1a.git");
         std::fs::create_dir_all(&remote).unwrap();
         let canonical = remote.canonicalize().unwrap().display().to_string();
-        let store = RecordStore {
+        let store = RecordSettings {
             repository: PathBuf::from("/srv/checkout"),
             remote: remote.display().to_string(),
             policy: DeploymentRule::Allow,

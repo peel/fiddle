@@ -125,7 +125,19 @@ impl Checkout {
         let gateway = StubGateway::serving(a_real_repair());
         let s = Scenario::new();
         let clone = s.dir().join("checkout");
-        git(s.dir(), &["clone", "-q", path(source), path(&clone)]);
+        git(
+            s.dir(),
+            &[
+                "clone",
+                "-q",
+                "--no-local",
+                "--single-branch",
+                "--branch",
+                "main",
+                path(source),
+                path(&clone),
+            ],
+        );
         git(&clone, &["config", "maintenance.auto", "false"]);
         let fact = s.stub_root().join(FACT_FILE);
         std::fs::create_dir_all(fact.parent().unwrap()).unwrap();
@@ -182,7 +194,57 @@ impl Checkout {
     }
 
     fn objects(&self) -> String {
-        git_output(&self.clone, &["count-objects", "-v"])
+        let packs = std::fs::read_dir(self.clone.join(".git/objects/pack"))
+            .map(|entries| {
+                let mut names: Vec<String> = entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names.join(",")
+            })
+            .unwrap_or_default();
+        format!(
+            "{}packs: {packs}\n",
+            git_output(&self.clone, &["count-objects", "-v"])
+        )
+    }
+
+    fn footprint(&self) -> Vec<u64> {
+        let objects = git_output(&self.clone, &["count-objects", "-v"]);
+        let field = |name: &str| {
+            objects
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        };
+        let receipts = [self.s.report_dir(), self.s.stub_root().join("changes")]
+            .iter()
+            .map(|dir| support::walkdir_files(dir).len() as u64)
+            .sum();
+        vec![
+            field("count"),
+            field("in-pack"),
+            field("packs"),
+            self.local_refs().len() as u64,
+            receipts,
+        ]
+    }
+
+    fn holds_record_state(&self, revision: &str) -> bool {
+        let named = self
+            .local_refs()
+            .iter()
+            .any(|line| line.contains(&format!("/{RECORD_PREFIX}/")));
+        let resolvable = std::process::Command::new("git")
+            .args(["cat-file", "-e", &format!("{revision}^{{commit}}")])
+            .current_dir(&self.clone)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        named || resolvable
     }
 
     fn local_refs(&self) -> Vec<String> {
@@ -325,13 +387,20 @@ fn exercise(input: Value) -> Value {
     launched.push(ran);
 
     let fresh = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let run_revision = run["record"]["revision"]
+        .as_str()
+        .unwrap_or("0")
+        .to_string();
+    let fresh_clone_held_record = fresh.holds_record_state(&run_revision);
     let remote_before = remote.refs();
     let local_before = fresh.local_refs();
+    let objects_before = fresh.objects();
     let inspected = fresh.observed("inspect");
     let inspect = inspected.payload();
     let inspect_creates_no_ref = remote.refs() == remote_before
         && fresh.local_refs() == local_before
         && !fresh.s.report_dir().exists();
+    let inspect_writes_no_object = fresh.objects() == objects_before;
 
     let record = &inspect["record"];
     let run_generation = &run["identities"]["generation"];
@@ -359,7 +428,7 @@ fn exercise(input: Value) -> Value {
     let unreachable = remote.dir.path().join(format!("{REMOTE_MARK}-gone.git"));
     let untouched = Remote::seeded();
     let unavailable = Checkout::of(&unreachable.display().to_string(), &untouched.path(), None);
-    let unavailable_objects = unavailable.objects();
+    let unavailable_before = unavailable.footprint();
     let unavailable_inspect = unavailable.observed("inspect");
     let unavailable_run = unavailable.observed("run");
     let unavailable_record = unavailable_inspect.payload()["record"].clone();
@@ -385,8 +454,16 @@ fn exercise(input: Value) -> Value {
         &denied_remote.path(),
         Some("deny"),
     );
-    let denied_objects = denied.objects();
+    let denied_before = denied.footprint();
     let denied_run = denied.observed("run");
+
+    let waiting = Checkout::of(&remote.spelled(), &remote.path(), None);
+    std::fs::remove_file(waiting.s.stub_root().join(FACT_FILE)).unwrap();
+    let waiting_before = waiting.footprint();
+    let remote_before_waiting = remote.refs();
+    let waiting_run = waiting.observed("run");
+    let waiting_wrote =
+        waiting.footprint() != waiting_before || remote.refs() != remote_before_waiting;
 
     let states = json!({
         "unavailable": unavailable_record["state"],
@@ -406,15 +483,26 @@ fn exercise(input: Value) -> Value {
         && unavailable_run
             .stderr
             .contains("record store is unavailable")
-        && denied_run.code == Some(12)
+        && denied_run.code == Some(20)
         && denied_run
             .stderr
             .contains("deployment policy denies the record update");
 
-    let paid_calls_after_store_failure = unavailable.gateway.served() + denied.gateway.served();
-    let store_failure_wrote_nothing = unavailable.objects() == unavailable_objects
-        && denied.objects() == denied_objects
-        && denied_remote.record_refs().is_empty();
+    let changed = |before: &[u64], after: &[u64]| -> u64 {
+        before
+            .iter()
+            .zip(after)
+            .map(|(before, after)| before.abs_diff(*after))
+            .sum()
+    };
+    let writes_after_store_failure = changed(&unavailable_before, &unavailable.footprint())
+        + changed(&denied_before, &denied.footprint())
+        + denied_remote.record_refs().len() as u64
+        + untouched.record_refs().len() as u64;
+    let store_failure_wrote_nothing = writes_after_store_failure == 0;
+    let facts_waiting_is_retryable = waiting_run.code == Some(11)
+        && waiting_run.stderr.contains("waits for facts")
+        && !waiting_wrote;
 
     launched.extend([
         inspected,
@@ -423,6 +511,7 @@ fn exercise(input: Value) -> Value {
         absent_inspect,
         corrupt_inspect,
         denied_run,
+        waiting_run,
     ]);
     let credential_printed = launched.iter().any(Launched::leaked);
 
@@ -431,8 +520,11 @@ fn exercise(input: Value) -> Value {
         "exact_candidate_digest": exact_candidate_digest,
         "inspect_creates_no_ref": inspect_creates_no_ref,
         "unavailable_is_explicit": unavailable_is_explicit,
-        "paid_calls_after_store_failure": paid_calls_after_store_failure,
+        "writes_after_store_failure": writes_after_store_failure,
         "first_run_paid_calls": first_paid,
+        "fresh_clone_held_record": fresh_clone_held_record,
+        "inspect_writes_no_object": inspect_writes_no_object,
+        "facts_waiting_is_retryable": facts_waiting_is_retryable,
         "store_failure_wrote_nothing": store_failure_wrote_nothing,
         "local_checkout_removed": local_removed,
         "remote_record_refs": remote.record_refs().len(),
@@ -468,8 +560,23 @@ fn prove_fresh_checkout_record_inspection_through_the_cli() {
         "{measured:#}"
     );
     assert_eq!(
-        measured["paid_calls_after_store_failure"],
+        measured["writes_after_store_failure"],
         json!(0),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["fresh_clone_held_record"],
+        json!(false),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["inspect_writes_no_object"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["facts_waiting_is_retryable"],
+        json!(true),
         "{measured:#}"
     );
     assert_eq!(
@@ -510,7 +617,8 @@ fn config_check_proves_record_access_without_writing_a_ref() {
     let refused = unavailable.launch(fiddle_binary(), &["config", "check"]);
     assert_eq!(refused.code, Some(11), "{:#}", refused.summary());
     assert!(
-        refused.stderr.contains("record store is unavailable"),
+        refused.stderr.contains("record store is unavailable")
+            && !refused.stderr.contains("offers this remote no credential"),
         "{:#}",
         refused.summary()
     );
@@ -520,7 +628,12 @@ fn config_check_proves_record_access_without_writing_a_ref() {
         (
             "userinfo",
             format!("https://bot:{SENTINEL}@example.invalid/record.git"),
-            "names a user name or a password",
+            "an https authority holds no user information",
+        ),
+        (
+            "ssh-password",
+            format!("ssh://git:{SENTINEL}@example.invalid/org/record.git"),
+            "a user name holds only ASCII letters",
         ),
         (
             "helper",
@@ -542,6 +655,33 @@ fn config_check_proves_record_access_without_writing_a_ref() {
             if checked.stderr.contains(collapsed) {
                 misses.push(format!("{name}: collapsed to `{collapsed}`"));
             }
+        }
+        if checked.leaked() {
+            misses.push(format!(
+                "{name}: printed the remote: {:#}",
+                checked.summary()
+            ));
+        }
+    }
+    for (name, spelled) in [
+        ("scp", format!("git@example.invalid:org/{REMOTE_MARK}.git")),
+        (
+            "ssh",
+            format!("ssh://git@example.invalid/org/{REMOTE_MARK}.git"),
+        ),
+        (
+            "https",
+            format!("https://example.invalid/org/{REMOTE_MARK}.git"),
+        ),
+    ] {
+        let networked = Checkout::of(&spelled, &remote.path(), None);
+        let checked = networked.launch(fiddle_binary(), &["config", "check"]);
+        if checked.code != Some(11)
+            || !checked
+                .stderr
+                .contains("the record store offers this remote no credential")
+        {
+            misses.push(format!("{name}: {:#}", checked.summary()));
         }
         if checked.leaked() {
             misses.push(format!(

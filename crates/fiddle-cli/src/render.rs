@@ -775,7 +775,9 @@ fn edge_kind(kind: EdgeKind) -> serde_json::Value {
 fn fact_json(fact: &Fact) -> serde_json::Value {
     let (state, binding, reason) = match &fact.observed {
         Observed::Bound(binding) => ("bound", serde_json::json!(binding), None),
-        Observed::Unavailable(reason) => ("unavailable", serde_json::Value::Null, Some(reason)),
+        Observed::Unavailable(reason) | Observed::Unlinked(reason) => {
+            ("unavailable", serde_json::Value::Null, Some(reason))
+        }
     };
     serde_json::json!({
         "fact": fact.fact,
@@ -1078,7 +1080,9 @@ pub fn factory_inspect_human(inspection: &Inspection<'_>) -> String {
     for fact in &inspection.facts {
         let state = match &fact.observed {
             Observed::Bound(binding) => format!("bound {} at {}", binding.source, binding.digest),
-            Observed::Unavailable(reason) => format!("unavailable: {reason}"),
+            Observed::Unavailable(reason) | Observed::Unlinked(reason) => {
+                format!("unavailable: {reason}")
+            }
         };
         out.push_str(&format!("\n  fact        = {} {state}", fact.fact));
     }

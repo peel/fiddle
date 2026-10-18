@@ -2191,3 +2191,24 @@ can act on without ending, the way `Feedback::Unreadable` already does for check
 
 Origin: implementation (bean `fiddle-lakx`, read off the source 2026-09-02)
 Tags: #debt #runtime #cve
+
+### 2026-10-18 — the factory record store offers its remote no credential
+
+`record_git` in `crates/fiddle-cli/src/factory.rs` builds the record store's `GitCli`
+with an empty token. `GitCli::common_environment` in
+`crates/fiddle-runtime/src/git/publish.rs` clears the environment, so `SSH_AUTH_SOCK`
+does not reach git either. A `[factory.record] remote` that needs a credential therefore
+cannot answer. That holds for an https remote on github.com and for every ssh remote.
+Only a local path or a `file://` remote works.
+
+The design says production uses the existing Git and GitHub credential path. This build
+does not wire it. Instead, `inspect`, `run` and `config check` add
+`NO_CREDENTIAL_PATH` to every unavailable reason for a remote that is not local, so the
+operator reads the cause and not a plain "unavailable".
+
+To wire it: offer the `[github] token` through `GitCli`'s credential offer for https
+github.com, and pass `SSH_AUTH_SOCK` through for ssh. Then add a black-box test that
+the token never prints.
+
+Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
+Tags: #debt #runtime #factory #credentials
