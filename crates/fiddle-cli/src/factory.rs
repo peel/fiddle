@@ -181,11 +181,18 @@ impl RecordSettings {
         self.remote.starts_with('/') || self.remote.starts_with("file://")
     }
 
-    fn unreachable(&self, reason: &str) -> String {
-        let reason = self.redacted(reason);
-        match self.local() {
-            true => reason,
-            false => format!("{reason}; {NO_CREDENTIAL_PATH}"),
+    fn unreachable(&self, error: &StoreError) -> String {
+        let reason = self.redacted(&error.to_string());
+        let networked = matches!(
+            error,
+            StoreError::Unavailable {
+                operation: "ls-remote" | "fetch" | "push",
+                ..
+            }
+        );
+        match networked && !self.local() {
+            true => format!("{reason}; {NO_CREDENTIAL_PATH}"),
+            false => reason,
         }
     }
 
@@ -193,7 +200,7 @@ impl RecordSettings {
         let reason = self.redacted(&error.to_string());
         match fault(&error) {
             Fault::Unavailable => FactoryError::RecordUnavailable {
-                reason: self.unreachable(&error.to_string()),
+                reason: self.unreachable(&error),
             },
             Fault::Refused => FactoryError::RecordRefused { reason },
             Fault::Rejected => FactoryError::RecordDenied { reason },
@@ -900,7 +907,7 @@ async fn recorded(store: &RecordSettings, namespace: &str, work: WorkKey) -> Rec
     let cancel = CancellationToken::new();
     let failed = |error: StoreError| match fault(&error) {
         Fault::Unavailable => RecordView::Unavailable {
-            reason: store.unreachable(&error.to_string()),
+            reason: store.unreachable(&error),
         },
         Fault::Refused | Fault::Rejected => RecordView::Refused {
             reason: store.redacted(&error.to_string()),
@@ -1461,18 +1468,41 @@ mod tests {
             remote: remote.to_string(),
             policy: DeploymentRule::Allow,
         };
+        let failed = |operation: &'static str| StoreError::Unavailable {
+            operation,
+            repository: PathBuf::from("/srv/checkout"),
+            reason: "down".to_string(),
+        };
+        let missing = StoreError::RepositoryUnavailable {
+            repository: PathBuf::from("/srv/checkout"),
+            reason: "No such file or directory".to_string(),
+        };
+        let noted = |remote: &str, error: &StoreError| {
+            settings(remote)
+                .unreachable(error)
+                .ends_with(NO_CREDENTIAL_PATH)
+        };
         for local in ["/srv/record.git", "file:///srv/record.git"] {
-            assert_eq!(settings(local).unreachable("down"), "down", "{local}");
+            for operation in ["ls-remote", "fetch", "push"] {
+                assert!(!noted(local, &failed(operation)), "{local} {operation}");
+            }
         }
         for networked in [
             "https://example.invalid/org/record.git",
             "git@example.invalid:org/record.git",
         ] {
-            assert_eq!(
-                settings(networked).unreachable("down"),
-                format!("down; {NO_CREDENTIAL_PATH}"),
-                "{networked}"
-            );
+            for operation in ["ls-remote", "fetch", "push"] {
+                assert!(
+                    noted(networked, &failed(operation)),
+                    "{networked} {operation}"
+                );
+            }
+            for local_cause in [failed("cat-file"), failed("rev-parse"), missing.clone()] {
+                assert!(
+                    !noted(networked, &local_cause),
+                    "{networked}: {local_cause}"
+                );
+            }
         }
     }
 

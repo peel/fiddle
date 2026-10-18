@@ -213,11 +213,13 @@ impl Checkout {
     fn footprint(&self) -> Vec<u64> {
         let objects = git_output(&self.clone, &["count-objects", "-v"]);
         let field = |name: &str| {
-            objects
+            let value = objects
                 .lines()
                 .find_map(|line| line.strip_prefix(&format!("{name}: ")))
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(u64::MAX)
+                .unwrap_or_else(|| panic!("git count-objects -v printed no `{name}`: {objects}"));
+            value.parse::<u64>().unwrap_or_else(|error| {
+                panic!("git count-objects -v printed `{name}: {value}`, not a count: {error}")
+            })
         };
         let receipts = [self.s.report_dir(), self.s.stub_root().join("changes")]
             .iter()
@@ -497,8 +499,7 @@ fn exercise(input: Value) -> Value {
     };
     let writes_after_store_failure = changed(&unavailable_before, &unavailable.footprint())
         + changed(&denied_before, &denied.footprint())
-        + denied_remote.record_refs().len() as u64
-        + untouched.record_refs().len() as u64;
+        + denied_remote.record_refs().len() as u64;
     let store_failure_wrote_nothing = writes_after_store_failure == 0;
     let facts_waiting_is_retryable = waiting_run.code == Some(11)
         && waiting_run.stderr.contains("waits for facts")

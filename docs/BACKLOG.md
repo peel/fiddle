@@ -2212,3 +2212,42 @@ the token never prints.
 
 Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #credentials
+
+### 2026-10-18 — correction: what the record store's missing credential path stops
+
+This entry corrects "the factory record store offers its remote no credential" of
+2026-10-18. That entry claims more than the tree supports. It said every ssh remote
+fails and only a local path or a `file://` remote works. Its third paragraph also said
+that the note goes on every unavailable reason. All three statements are wrong. What the
+tree supports:
+
+- `record_git` in `crates/fiddle-cli/src/factory.rs` builds the store's `GitCli` with an
+  empty token.
+- `GitCli::common_environment` in `crates/fiddle-runtime/src/git/publish.rs` clears the
+  environment and sets only `PATH` and `GIT_TERMINAL_PROMPT=0`, so `SSH_AUTH_SOCK` and
+  `HOME` are absent.
+- `GitCli::offer_credential` writes one `extraHeader` for `https://github.com/` only,
+  and it sets `credential.helper` to empty. The store offers it on every network call
+  (`Network::Remote` in `crates/fiddle-runtime/src/factory/git_record.rs`).
+
+Argued from those lines, not measured:
+
+- An https remote on github.com cannot authenticate. Its header carries an empty token,
+  no helper answers, and no prompt is allowed.
+- An https remote on another host gets no header. A public repository there still
+  answers reads, and anything that needs a credential fails.
+- An ssh remote works only with a key that ssh finds without the agent. OpenSSH finds
+  `~/.ssh` through the home directory in the password database, not through `HOME`, so
+  an unencrypted key file can still authenticate. A key that needs the agent cannot.
+
+`NO_CREDENTIAL_PATH` is added only when `ls-remote`, `fetch` or `push` fails against a
+remote that is not a local path or `file://`. It is not added for a missing local
+checkout (`StoreError::RepositoryUnavailable`) or for a local git operation that fails.
+`only_a_remote_reached_over_a_network_is_told_it_has_no_credential` in
+`crates/fiddle-cli/src/factory.rs` pins that.
+
+The action of the earlier entry stands: wire the `[github]` token and `SSH_AUTH_SOCK`,
+then add a black-box test that the token never prints.
+
+Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
+Tags: #debt #runtime #factory #credentials

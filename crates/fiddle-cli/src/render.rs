@@ -775,9 +775,8 @@ fn edge_kind(kind: EdgeKind) -> serde_json::Value {
 fn fact_json(fact: &Fact) -> serde_json::Value {
     let (state, binding, reason) = match &fact.observed {
         Observed::Bound(binding) => ("bound", serde_json::json!(binding), None),
-        Observed::Unavailable(reason) | Observed::Unlinked(reason) => {
-            ("unavailable", serde_json::Value::Null, Some(reason))
-        }
+        Observed::Unavailable(reason) => ("unavailable", serde_json::Value::Null, Some(reason)),
+        Observed::Unlinked(reason) => ("unlinked", serde_json::Value::Null, Some(reason)),
     };
     serde_json::json!({
         "fact": fact.fact,
@@ -1080,9 +1079,8 @@ pub fn factory_inspect_human(inspection: &Inspection<'_>) -> String {
     for fact in &inspection.facts {
         let state = match &fact.observed {
             Observed::Bound(binding) => format!("bound {} at {}", binding.source, binding.digest),
-            Observed::Unavailable(reason) | Observed::Unlinked(reason) => {
-                format!("unavailable: {reason}")
-            }
+            Observed::Unavailable(reason) => format!("unavailable: {reason}"),
+            Observed::Unlinked(reason) => format!("unlinked: {reason}"),
         };
         out.push_str(&format!("\n  fact        = {} {state}", fact.fact));
     }
@@ -1424,6 +1422,33 @@ mod tests {
     use fiddle_core::{ProjectedStatus, SourceRef};
 
     const SOURCE: &str = "jira:IDENT-1";
+
+    #[test]
+    fn each_fact_state_renders_its_own_name() {
+        let fact = |observed: Observed| Fact {
+            fact: "fixture.text".to_string(),
+            required_by: vec!["capability".to_string()],
+            observed,
+        };
+        let bound = fiddle_core::FactBinding::observe("stub:facts/fixture.text", "r1", b"text")
+            .expect("the binding derives");
+        let states: Vec<serde_json::Value> = [
+            fact(Observed::Bound(bound)),
+            fact(Observed::Unavailable("nothing is stored".to_string())),
+            fact(Observed::Unlinked("no source".to_string())),
+        ]
+        .iter()
+        .map(|fact| fact_json(fact)["state"].clone())
+        .collect();
+        assert_eq!(
+            states,
+            vec![
+                serde_json::json!("bound"),
+                serde_json::json!("unavailable"),
+                serde_json::json!("unlinked"),
+            ]
+        );
+    }
 
     const VERBATIM_STATUS: &str = "Awaiting Security Review";
 
