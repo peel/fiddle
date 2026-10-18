@@ -24,6 +24,9 @@ pub enum ReuseError {
 
     #[error("the fact `{0}` is observed more than once")]
     DuplicateFact(String),
+
+    #[error("the current {entry} name the node `{node}`, which the plan does not hold")]
+    UnknownNode { entry: &'static str, node: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,18 +37,59 @@ pub struct Current {
     pub producers: BTreeMap<NodeId, ProducerDigest>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ArtifactChecks(HashMap<ArtifactRef, Result<(), ArtifactError>>);
+#[derive(Clone, Default)]
+pub struct ArtifactChecks(HashMap<ArtifactRef, Check>);
+
+#[derive(Clone)]
+struct Check {
+    nodes: BTreeSet<NodeId>,
+    outcome: Result<(), ArtifactError>,
+}
 
 impl ArtifactChecks {
     pub fn inspect(reader: &ObjectReader, outputs: &[OutputBinding]) -> ArtifactChecks {
-        let mut checked = HashMap::new();
-        for artifact in outputs.iter().flat_map(|output| &output.artifacts) {
-            if !checked.contains_key(artifact) {
-                checked.insert(artifact.clone(), reader.resolve(artifact).map(|_| ()));
+        let mut checked: HashMap<ArtifactRef, Check> = HashMap::new();
+        for output in outputs {
+            for artifact in &output.artifacts {
+                let check = checked.entry(artifact.clone()).or_insert_with(|| Check {
+                    nodes: BTreeSet::new(),
+                    outcome: reader.resolve(artifact).map(|_| ()),
+                });
+                check.nodes.insert(output.key.node.clone());
             }
         }
         ArtifactChecks(checked)
+    }
+
+    fn outcome(&self, artifact: &ArtifactRef) -> Option<&Result<(), ArtifactError>> {
+        self.0.get(artifact).map(|check| &check.outcome)
+    }
+}
+
+impl std::fmt::Debug for ArtifactChecks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut lines = BTreeSet::new();
+        for (artifact, check) in &self.0 {
+            let state = match &check.outcome {
+                Ok(()) => "intact",
+                Err(ArtifactError::Missing { .. }) => "missing",
+                Err(ArtifactError::WrongType { .. }) => "wrong_type",
+                Err(ArtifactError::Oversize { .. }) => "oversize",
+                Err(ArtifactError::DigestMismatch { .. }) => "digest_mismatch",
+                Err(ArtifactError::MalformedJson { .. }) => "malformed_json",
+                Err(ArtifactError::NoArtifacts) => "no_artifacts",
+                Err(ArtifactError::Unreadable { .. }) => "unreadable",
+            };
+            for node in &check.nodes {
+                lines.insert(format!(
+                    "{} {} of node `{}`: {state}",
+                    artifact.kind.as_str(),
+                    artifact.object,
+                    node.as_str()
+                ));
+            }
+        }
+        f.debug_tuple("ArtifactChecks").field(&lines).finish()
     }
 }
 
@@ -82,6 +126,9 @@ pub fn assess<T: Payload>(
             return Err(ReuseError::DuplicateFact(fact.source.clone()));
         }
     }
+    let held: BTreeSet<&NodeId> = plan.nodes().iter().map(|node| &node.path).collect();
+    unknown(&held, "inputs", current.inputs.keys())?;
+    unknown(&held, "producers", current.producers.keys())?;
     let mut keys = BTreeMap::new();
     for node in plan.nodes() {
         let Some(input) = current.inputs.get(&node.path) else {
@@ -131,6 +178,20 @@ pub fn assess<T: Payload>(
         nodes,
         blocking: blocking.into_iter().collect(),
     })
+}
+
+fn unknown<'a>(
+    held: &BTreeSet<&NodeId>,
+    entry: &'static str,
+    mut nodes: impl Iterator<Item = &'a NodeId>,
+) -> Result<(), ReuseError> {
+    match nodes.find(|node| !held.contains(node)) {
+        Some(node) => Err(ReuseError::UnknownNode {
+            entry,
+            node: node.as_str().to_string(),
+        }),
+        None => Ok(()),
+    }
 }
 
 struct Assessor<'a> {
@@ -193,7 +254,7 @@ impl Assessor<'_> {
                 artifact.kind.as_str(),
                 artifact.object
             );
-            match self.artifacts.0.get(artifact) {
+            match self.artifacts.outcome(artifact) {
                 Some(Ok(())) => {}
                 None => own
                     .unavailable

@@ -41,7 +41,7 @@ fn assess_reuse_from_relevant_facts_and_dependent_bindings() {
 #[test]
 fn assess_each_change_against_each_node_with_reasons() {
     let measured = exercise(
-        json!({"changes":["baseline","unrelated-comment","same-content-new-revision","requirement","candidate","validator","producer","unavailable-fact","changed-fact","judgment-producer","judgment-producer-kept","missing-artifact","unreadable-artifact","unavailable-lane-fact","unchecked-artifacts","no-output","unbound-fact","doubly-bound-fact","no-artifacts","new-request"]}),
+        json!({"changes":["baseline","unrelated-comment","same-content-new-revision","requirement","candidate","validator","producer","unavailable-fact","changed-fact","judgment-producer","judgment-producer-kept","missing-artifact","unreadable-artifact","unavailable-lane-fact","unchecked-artifacts","no-output","unbound-fact","doubly-bound-fact","no-artifacts","new-request","unavailable-and-invalid","rules-content"]}),
     );
     assert_eq!(
         measured["table"],
@@ -66,6 +66,8 @@ fn assess_each_change_against_each_node_with_reasons() {
             "doubly-bound-fact": {LANE_0: "invalid", LANE_1: "valid", SELECT: "invalid"},
             "no-artifacts": {LANE_0: "valid", LANE_1: "invalid", SELECT: "invalid"},
             "new-request": {LANE_0: "invalid", LANE_1: "invalid", SELECT: "invalid"},
+            "unavailable-and-invalid": {LANE_0: "unavailable", LANE_1: "unavailable", SELECT: "unavailable"},
+            "rules-content": {LANE_0: "valid", LANE_1: "valid", SELECT: "invalid"},
         }),
         "{measured}"
     );
@@ -92,6 +94,8 @@ fn assess_each_change_against_each_node_with_reasons() {
             "doubly-bound-fact": true,
             "no-artifacts": false,
             "new-request": true,
+            "unavailable-and-invalid": false,
+            "rules-content": true,
         }),
         "{measured}"
     );
@@ -141,6 +145,9 @@ fn assess_each_change_against_each_node_with_reasons() {
     ));
     assert!(names("new-request", LANE_1, &[LANE_1, "generation"]));
     assert!(names("no-artifacts", LANE_1, &[LANE_1, "no Git object"]));
+    assert!(names("unavailable-and-invalid", SELECT, &[ISSUE, LANE_0]));
+    assert!(!names("unavailable-and-invalid", SELECT, &["definition"]));
+    assert!(names("rules-content", SELECT, &[SELECT, RULES, "r1", "r2"]));
     let blocking = &measured["blocking"];
     assert_eq!(blocking["baseline"], json!([]));
     assert!(blocking["unavailable-fact"]
@@ -172,8 +179,44 @@ fn refuse_an_assessment_that_cannot_hold_every_node() {
             "missing-input-twin": "assessed",
             "duplicate-fact": "duplicate_fact",
             "duplicate-fact-twin": "assessed",
+            "unknown-input": "unknown_node",
+            "unknown-input-twin": "assessed",
+            "unknown-producer": "unknown_node",
+            "unknown-producer-twin": "assessed",
         })
     );
+}
+
+#[test]
+fn debug_of_artifact_checks_names_no_repository_path() {
+    let world = world();
+    let reader = ObjectReader::new(&world.not_a_repository).unwrap();
+    let checks = ArtifactChecks::inspect(&reader, &world.outputs);
+    let printed = format!("{checks:?}");
+    let plain = world.not_a_repository.to_string_lossy().to_string();
+    let canonical = world
+        .not_a_repository
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let first = &world.outputs[0].artifacts[0];
+    let raw = format!("{:?}", reader.resolve(first));
+    assert!(raw.contains(&canonical), "{raw}");
+    assert!(!printed.contains(&plain), "{printed}");
+    assert!(!printed.contains(&canonical), "{printed}");
+    assert!(!printed.contains("plain"), "{printed}");
+    let every_artifact_named = world.outputs.iter().all(|output| {
+        output.artifacts.iter().all(|artifact| {
+            printed.contains(&format!(
+                "{} {} of node `{}`: unreadable",
+                artifact.kind.as_str(),
+                artifact.object,
+                output.key.node.as_str()
+            ))
+        })
+    });
+    assert!(every_artifact_named, "{printed}");
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -474,6 +517,14 @@ fn scenario(world: &World, change: &str) -> Scenario {
         }
         "unavailable-lane-fact" => current.facts.retain(|fact| fact.source != ISSUE),
         "unchecked-artifacts" => inspected = false,
+        "unavailable-and-invalid" => {
+            current.facts.retain(|fact| fact.source != ISSUE);
+            select_acceptance = REVISED_SELECT_ACCEPTANCE;
+        }
+        "rules-content" => replace_fact(
+            &mut current,
+            FactBinding::observe(RULES, "r2", b"every draft cites two sources").unwrap(),
+        ),
         "new-request" => {
             let request = RequestKey::derive(
                 &world.work,
@@ -650,6 +701,7 @@ fn exercise_refusals() -> Value {
         Err(ReuseError::Plan(_)) => "plan",
         Err(ReuseError::MissingInput(_)) => "missing_input",
         Err(ReuseError::DuplicateFact(_)) => "duplicate_fact",
+        Err(ReuseError::UnknownNode { .. }) => "unknown_node",
     };
     let mut measured = BTreeMap::new();
 
@@ -673,18 +725,19 @@ fn exercise_refusals() -> Value {
             .then("again", Identity)
             .unwrap(),
     );
-    let mut paths_current = base.current.clone();
-    paths_current.inputs = BTreeMap::from([
-        (node("brief"), input_digest("brief")),
-        (node("again"), input_digest("again")),
-    ]);
+    let mut doubled_current = base.current.clone();
+    doubled_current.inputs = BTreeMap::from([(node("brief"), input_digest("brief"))]);
+    let mut single_current = doubled_current.clone();
+    single_current
+        .inputs
+        .insert(node("again"), input_digest("again"));
     measured.insert(
         "duplicate-path",
-        outcome(assess(&doubled, &paths_current, &base.outputs, &checks)),
+        outcome(assess(&doubled, &doubled_current, &base.outputs, &checks)),
     );
     measured.insert(
         "duplicate-path-twin",
-        outcome(assess(&single, &paths_current, &base.outputs, &checks)),
+        outcome(assess(&single, &single_current, &base.outputs, &checks)),
     );
 
     let mut missing = base.current.clone();
@@ -713,6 +766,36 @@ fn exercise_refusals() -> Value {
     measured.insert(
         "duplicate-fact-twin",
         outcome(assess(&base.plan, &distinct, &base.outputs, &checks)),
+    );
+
+    let mut stray_input = base.current.clone();
+    stray_input
+        .inputs
+        .insert(node("elsewhere"), input_digest("elsewhere"));
+    measured.insert(
+        "unknown-input",
+        outcome(assess(&base.plan, &stray_input, &base.outputs, &checks)),
+    );
+    let mut known_input = base.current.clone();
+    known_input
+        .inputs
+        .insert(node(LANE_1), input_digest("brief second"));
+    measured.insert(
+        "unknown-input-twin",
+        outcome(assess(&base.plan, &known_input, &base.outputs, &checks)),
+    );
+    let judge = ProducerDigest::derive(&profile("judge")).unwrap();
+    let mut stray_producer = base.current.clone();
+    stray_producer.producers.insert(node("elsewhere"), judge);
+    measured.insert(
+        "unknown-producer",
+        outcome(assess(&base.plan, &stray_producer, &base.outputs, &checks)),
+    );
+    let mut known_producer = base.current.clone();
+    known_producer.producers.insert(node(SELECT), judge);
+    measured.insert(
+        "unknown-producer-twin",
+        outcome(assess(&base.plan, &known_producer, &base.outputs, &checks)),
     );
     json!(measured)
 }
