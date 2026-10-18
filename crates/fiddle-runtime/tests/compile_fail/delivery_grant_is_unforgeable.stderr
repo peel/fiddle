@@ -1,0 +1,9 @@
+error[E0451]: fields `effect`, `effect_id`, `resource`, `payload`, `epoch` and `class` of struct `Grant` are private
+ --> tests/compile_fail/delivery_grant_is_unforgeable.rs:5:9
+  |
+4 |     Grant {
+  |     ----- in this type
+5 |         payload: "another".to_string(),
+  |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ private field
+6 |         ..grant
+  |           ^^^^^ fields `effect`, `effect_id`, `resource`, `epoch` and `class` are private
