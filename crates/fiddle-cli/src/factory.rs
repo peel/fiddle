@@ -10,8 +10,11 @@ use fiddle_core::{
     RunOutcome, WorkKey,
 };
 use fiddle_runtime::effect::{
-    install, registered, DeploymentPolicy, EffectDescriptor, RegistryError,
+    install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
+    ExecutionStep, Recurrence, RegistryError,
 };
+use fiddle_runtime::factory::artifact::ObjectId;
+use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
 use fiddle_runtime::factory::record::OutputBinding;
@@ -23,9 +26,10 @@ use fiddle_runtime::factory::registry::{
     Registered, Registration,
 };
 use fiddle_runtime::factory::retain::RetainError;
-use fiddle_runtime::factory::runner::{self, Blocking, RunError, Work};
+use fiddle_runtime::factory::runner::{self, Blocking, RunError, Stage, Tail, TailStep, Work};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 use fiddle_runtime::git::GitCli;
+use fiddle_runtime::workspace::WorkspacePath;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -43,8 +47,9 @@ const STUB_SOURCE: &str = "stub";
 const STUB_REVISION: &str = "stub_fact_revision";
 
 pub const EXECUTION_UNAVAILABLE: &str = "observed execution is unavailable in this application: \
-     it links no factory capability, and an application that links one runs only deterministic \
-     plans, after record and policy preflight; budget and worker preflight do not exist yet";
+     it links no factory capability, and an application that links one runs deterministic steps, \
+     and agent steps only through a gate it links, after record and policy preflight; budget and \
+     worker preflight do not exist yet";
 
 pub const RECORD_REMOTE: &str = "factory.record.remote";
 
@@ -53,6 +58,12 @@ pub const RECORD_UNCONFIGURED: &str = "observed execution is unavailable without
      reports it";
 
 const RECORD_TIMEOUT: Duration = Duration::from_secs(120);
+
+const ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(300);
+
+const ACCEPTANCE_SCRATCH: &str = "acceptance";
+
+const UNROOTED: &str = "its acceptance root is not a relative path inside a workspace";
 
 pub const NO_CREDENTIAL_PATH: &str = "the record store offers this remote no credential: it \
      passes no token and no SSH agent yet, so a remote that needs one cannot answer (docs/BACKLOG.md, \
@@ -69,6 +80,7 @@ pub struct Factory {
     pub budget: Budget,
     pub resources: Resources,
     pub context: Context,
+    pub acceptance: Option<AcceptanceSettings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,6 +96,36 @@ struct FactoryDocument {
     context: Context,
     #[serde(default)]
     record: Option<RecordSettings>,
+    #[serde(default)]
+    acceptance: Option<AcceptanceSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "AcceptanceDocument")]
+pub struct AcceptanceSettings {
+    pub base: ObjectId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptanceDocument {
+    base: String,
+}
+
+impl TryFrom<AcceptanceDocument> for AcceptanceSettings {
+    type Error = Rule;
+
+    fn try_from(document: AcceptanceDocument) -> Result<AcceptanceSettings, Rule> {
+        ObjectId::parse(&document.base)
+            .map(|base| AcceptanceSettings { base })
+            .map_err(|_| {
+                Rule::from(
+                    "factory.acceptance.base is not a commit name: write the full 40-character \
+                     lowercase hexadecimal name of the commit that holds the approved acceptance \
+                     files",
+                )
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -231,6 +273,11 @@ impl RecordSettings {
                 cause: Blocking::Lost,
                 ..
             } => FactoryError::RecordCorrupt { reason },
+            RunError::Effect { source, .. } => match source.recurrence() {
+                Recurrence::Correctable => FactoryError::TailIncomplete { reason },
+                Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
+                Recurrence::Permanent => FactoryError::Failed { reason },
+            },
             RunError::AgentAfterConstruct(_)
             | RunError::Delivery { .. }
             | RunError::Segment(_)
@@ -246,7 +293,6 @@ impl RecordSettings {
             | RunError::Unserializable(..)
             | RunError::Acceptance(_)
             | RunError::Rejected(_)
-            | RunError::Effect { .. }
             | RunError::Write(_)
             | RunError::Identity(_) => FactoryError::Failed { reason },
         }
@@ -309,35 +355,88 @@ fn fault(error: &StoreError) -> Fault {
     }
 }
 
-struct RecordPolicy(DeploymentRule);
+struct RunPolicy {
+    record: DeploymentRule,
+    tail: Vec<(EffectName, DeploymentRule)>,
+}
 
-impl DeploymentPolicy for RecordPolicy {
+impl DeploymentPolicy for RunPolicy {
     fn rule_for(&self, kind: &EffectName) -> DeploymentRule {
-        match kind.as_str() == RECORD_UPDATED {
-            true => self.0,
-            false => DeploymentRule::Deny,
+        if kind.as_str() == RECORD_UPDATED {
+            return self.record;
         }
+        self.tail
+            .iter()
+            .find(|(name, _)| name == kind)
+            .map_or(DeploymentRule::Deny, |(_, rule)| *rule)
     }
 }
 
-fn record_rule(config: &Config, store: &RecordSettings) -> DeploymentRule {
-    let kind = EffectName::shipped(RECORD_UPDATED);
+fn run_policy(config: &Config, store: &RecordSettings, steps: &[TailStep<'_>]) -> RunPolicy {
+    RunPolicy {
+        record: strictest(
+            config,
+            Some(store.policy),
+            &EffectName::shipped(RECORD_UPDATED),
+        ),
+        tail: steps
+            .iter()
+            .map(|step| (step.kind.clone(), strictest(config, None, &step.kind)))
+            .collect(),
+    }
+}
+
+fn strictest(config: &Config, own: Option<DeploymentRule>, kind: &EffectName) -> DeploymentRule {
     let strictness = |rule: &DeploymentRule| match rule {
         DeploymentRule::Allow => 0,
         DeploymentRule::RequireHuman => 1,
         DeploymentRule::Deny => 2,
     };
     [
-        Some(store.policy),
+        own,
         config
             .github
             .as_ref()
-            .map(|github| github.policy.rule_for(&kind)),
+            .map(|github| github.policy.rule_for(kind)),
     ]
     .into_iter()
     .flatten()
     .max_by_key(strictness)
     .unwrap_or(DeploymentRule::Allow)
+}
+
+struct Untraced;
+
+impl EffectTrace for Untraced {
+    fn step(&self, _kind: &EffectName, _step: ExecutionStep) {}
+}
+
+struct Gated {
+    oracle: Oracle,
+    validator: Validator,
+    host: TrustedHost,
+    reviewer: &'static dyn SemanticReviewer,
+    steps: Vec<TailStep<'static>>,
+    context: EffectContext,
+}
+
+impl Gated {
+    fn acceptance(&self) -> runner::Acceptance<'_> {
+        runner::Acceptance {
+            oracle: &self.oracle,
+            validator: &self.validator,
+            worker: &self.host,
+            reviewer: self.reviewer,
+        }
+    }
+
+    fn tail(&self) -> Option<Tail<'_>> {
+        (!self.steps.is_empty()).then(|| Tail {
+            context: &self.context,
+            trace: &Untraced,
+            steps: &self.steps,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -424,6 +523,7 @@ impl TryFrom<FactoryDocument> for Factory {
             resources,
             context,
             record,
+            acceptance,
         } = document;
         ref_prefix(&record_prefix)?;
         if isolation_profile == IsolationProfile::Confined {
@@ -491,6 +591,7 @@ impl TryFrom<FactoryDocument> for Factory {
             },
             resources,
             context,
+            acceptance,
         })
     }
 }
@@ -512,16 +613,26 @@ pub struct FactSource {
     pub path: &'static str,
 }
 
+pub struct Gate {
+    pub capability: &'static str,
+    pub root: &'static str,
+    pub validator: fn() -> Validator,
+    pub reviewer: &'static dyn SemanticReviewer,
+    pub tail: fn() -> Vec<TailStep<'static>>,
+}
+
 pub struct Application {
     pub effects: &'static [EffectDescriptor],
     pub registrations: fn() -> Vec<Registration>,
     pub facts: &'static [FactSource],
+    pub gates: &'static [Gate],
 }
 
 pub const BUILT_IN: Application = Application {
     effects: &[],
     registrations: Vec::new,
     facts: &[],
+    gates: &[],
 };
 
 impl Application {
@@ -529,8 +640,35 @@ impl Application {
         if !self.effects.is_empty() {
             install(self.effects).map_err(FactoryError::Effects)?;
         }
-        CapabilityRegistry::assemble((self.registrations)(), &registered())
-            .map_err(FactoryError::Assembly)
+        let registry = CapabilityRegistry::assemble((self.registrations)(), &registered())
+            .map_err(FactoryError::Assembly)?;
+        let mut gated = BTreeSet::new();
+        for gate in self.gates {
+            let refused = |reason: &str| FactoryError::Gate {
+                capability: gate.capability.to_string(),
+                reason: reason.to_string(),
+            };
+            if WorkspacePath::parse(gate.root).is_err() {
+                return Err(refused(UNROOTED));
+            }
+            if !gated.insert(gate.capability) {
+                return Err(refused("the application links a second gate for it"));
+            }
+        }
+        if let Some(unlinked) = gated
+            .into_iter()
+            .find(|capability| registry.describe(capability).is_none())
+        {
+            return Err(FactoryError::Gate {
+                capability: unlinked.to_string(),
+                reason: "the application links no capability of that id".to_string(),
+            });
+        }
+        Ok(registry)
+    }
+
+    fn gate(&self, capability: &str) -> Option<&'static Gate> {
+        self.gates.iter().find(|gate| gate.capability == capability)
     }
 }
 
@@ -581,6 +719,20 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::assembly))]
     Assembly(AssemblyError),
 
+    #[error("the gate linked for `{capability}` does not assemble: {reason}")]
+    #[diagnostic(code(fiddle::factory::gate))]
+    Gate { capability: String, reason: String },
+
+    #[error(
+        "the capability `{capability}` finishes through a gate, and the document names no \
+         [factory.acceptance] base for its acceptance files"
+    )]
+    #[diagnostic(
+        code(fiddle::factory::acceptance_unconfigured),
+        help("add [factory.acceptance] with the base commit that holds the approved acceptance files")
+    )]
+    AcceptanceUnconfigured { capability: String },
+
     #[error("{0}, and this application {1}")]
     #[diagnostic(code(fiddle::factory::dispatch))]
     Dispatch(DispatchError, String),
@@ -608,8 +760,8 @@ pub enum FactoryError {
     RecordUnconfigured,
 
     #[error(
-        "this build runs only deterministic steps on an observed route, and the step at `{path}` \
-         is produced by an agent, which needs budget and worker preflight"
+        "the step at `{path}` is produced by an agent, and this application links no gate that \
+         accepts the capability's output independently"
     )]
     #[diagnostic(code(fiddle::factory::unsupported_form))]
     UnsupportedForm { path: String },
@@ -662,6 +814,17 @@ pub enum FactoryError {
         current: Option<String>,
     },
 
+    #[error("the effect tail did not complete: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::tail_incomplete),
+        help("run again when the destination answers; the record keeps each accepted output")
+    )]
+    TailIncomplete { reason: String },
+
+    #[error("the effect tail waits for a human decision: {reason}")]
+    #[diagnostic(code(fiddle::factory::tail_awaiting))]
+    TailAwaiting { reason: String },
+
     #[error("the observed run failed: {reason}")]
     #[diagnostic(code(fiddle::factory::failed))]
     Failed { reason: String },
@@ -678,6 +841,8 @@ impl FactoryError {
             | FactoryError::InputUnreadable { .. }
             | FactoryError::Effects(_)
             | FactoryError::Assembly(_)
+            | FactoryError::Gate { .. }
+            | FactoryError::AcceptanceUnconfigured { .. }
             | FactoryError::Dispatch(..)
             | FactoryError::Identity(_)
             | FactoryError::ExecutionUnavailable
@@ -688,8 +853,11 @@ impl FactoryError {
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
-            | FactoryError::FactsUnavailable { .. } => Exit::Retryable,
-            FactoryError::RecordAwaiting { .. } => Exit::Waiting,
+            | FactoryError::FactsUnavailable { .. }
+            | FactoryError::TailIncomplete { .. } => Exit::Retryable,
+            FactoryError::RecordAwaiting { .. } | FactoryError::TailAwaiting { .. } => {
+                Exit::Waiting
+            }
             FactoryError::RecordDenied { .. }
             | FactoryError::RecordCorrupt { .. }
             | FactoryError::Failed { .. } => Exit::Failed,
@@ -771,7 +939,10 @@ pub struct RunReport {
     pub record_ref: String,
     pub revision: String,
     pub executed: Vec<NodeId>,
+    pub reused: Vec<NodeId>,
     pub outputs: Vec<OutputBinding>,
+    pub evaluation: Option<Stage>,
+    pub effects: Vec<Stage>,
 }
 
 fn requirements_of<'a>(
@@ -871,19 +1042,77 @@ fn unready(composed: &Composed<'_>, bound: &BTreeSet<String>) -> Vec<String> {
         .collect()
 }
 
-fn unexecutable(factory: &Factory, nodes: &[NodeDescriptor]) -> Option<String> {
+fn unexecutable(
+    factory: &Factory,
+    capability: &str,
+    gate: Option<&Gate>,
+    nodes: &[NodeDescriptor],
+) -> Option<String> {
     if factory.record.is_none() {
         return Some(RECORD_UNCONFIGURED.to_string());
     }
-    nodes
-        .iter()
-        .find(|node| node.producer.is_some())
-        .map(|node| {
-            FactoryError::UnsupportedForm {
-                path: node.path.as_str().to_string(),
-            }
-            .to_string()
-        })
+    if let Err(refused) = approved_base(factory, capability, gate) {
+        return Some(refused.to_string());
+    }
+    match gate {
+        Some(_) => None,
+        None => nodes
+            .iter()
+            .find(|node| node.producer.is_some())
+            .map(|node| {
+                FactoryError::UnsupportedForm {
+                    path: node.path.as_str().to_string(),
+                }
+                .to_string()
+            }),
+    }
+}
+
+fn approved_base(
+    factory: &Factory,
+    capability: &str,
+    gate: Option<&Gate>,
+) -> Result<Option<ObjectId>, FactoryError> {
+    match (gate, &factory.acceptance) {
+        (None, _) => Ok(None),
+        (Some(_), Some(acceptance)) => Ok(Some(acceptance.base.clone())),
+        (Some(_), None) => Err(FactoryError::AcceptanceUnconfigured {
+            capability: capability.to_string(),
+        }),
+    }
+}
+
+fn gated(
+    config: &Config,
+    gate: &'static Gate,
+    base: ObjectId,
+    cancel: &CancellationToken,
+) -> Result<Gated, FactoryError> {
+    let root = WorkspacePath::parse(gate.root).map_err(|_| FactoryError::Gate {
+        capability: gate.capability.to_string(),
+        reason: UNROOTED.to_string(),
+    })?;
+    let scratch = config.report.dir.join(ACCEPTANCE_SCRATCH);
+    std::fs::create_dir_all(&scratch).map_err(|error| FactoryError::Failed {
+        reason: format!(
+            "the acceptance scratch directory under [report] dir cannot be created: {}",
+            error.kind()
+        ),
+    })?;
+    Ok(Gated {
+        oracle: Oracle { base, root },
+        validator: (gate.validator)(),
+        host: TrustedHost::new(&scratch, ACCEPTANCE_TIMEOUT, cancel.clone()),
+        reviewer: gate.reviewer,
+        steps: (gate.tail)(),
+        context: EffectContext {
+            gh: None,
+            git: None,
+            jira: None,
+            work: config.stub.root.clone(),
+            cancel: cancel.clone(),
+        },
+    })
 }
 
 pub async fn inspect(
@@ -922,7 +1151,12 @@ pub async fn inspect(
         reasons,
         factory,
         record,
-        execution: unexecutable(factory, nodes),
+        execution: unexecutable(
+            factory,
+            composed.entry.descriptor().id.0,
+            application.gate(composed.entry.descriptor().id.0),
+            nodes,
+        ),
     };
     Ok(match json {
         true => render::factory_inspect_json(&inspection),
@@ -995,6 +1229,8 @@ pub async fn run(
             false => FactoryError::Unready { reasons },
         });
     }
+    let gate = application.gate(descriptor.id.0);
+    let base = approved_base(factory, descriptor.id.0, gate)?;
     let Composed {
         entry: _,
         plan,
@@ -1016,7 +1252,14 @@ pub async fn run(
         .authority(&factory.record_prefix, work.clone(), &cancel)
         .await
         .map_err(|error| store.store_refusal(error))?;
-    let policy = RecordPolicy(record_rule(config, store));
+    let gated = match (gate, base) {
+        (Some(gate), Some(base)) => Some(gated(config, gate, base, &cancel)?),
+        _ => None,
+    };
+    let steps = gated
+        .as_ref()
+        .map_or(&[][..], |gated| gated.steps.as_slice());
+    let policy = run_policy(config, store, steps);
     let invocation = reference.as_str();
     let scope = RecordScope {
         capability: descriptor.id,
@@ -1035,8 +1278,8 @@ pub async fn run(
             input: &input,
             request,
             facts: &bindings,
-            acceptance: None,
-            tail: None,
+            acceptance: gated.as_ref().map(Gated::acceptance),
+            tail: gated.as_ref().and_then(Gated::tail),
         },
     )
     .await
@@ -1050,7 +1293,10 @@ pub async fn run(
         record_ref: authority.record_ref(),
         revision: ran.revision,
         executed: ran.executed,
+        reused: ran.reused,
         outputs: ran.outputs,
+        evaluation: ran.evaluation,
+        effects: ran.effects,
     })
 }
 
@@ -1231,6 +1477,7 @@ async fn serve(cli: &cli::Cli, application: &Application) -> Result<String, Fact
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fiddle_runtime::effect::EffectError;
 
     const DOCUMENT: &str = "[factory]\n\
         mode = \"observed\"\n\
@@ -1304,6 +1551,168 @@ mod tests {
                 ("record_corrupt", 20),
             ]
         );
+    }
+
+    #[test]
+    fn each_recurrence_of_a_tail_failure_maps_to_its_own_error_and_exit() {
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let kind = || EffectName::shipped("fixture.tracker_link");
+        let mapped = |source: EffectError| {
+            let error = store.run_refusal(RunError::Effect {
+                segment: "tracker-link".to_string(),
+                source,
+            });
+            let named = match &error {
+                FactoryError::TailIncomplete { .. } => "tail_incomplete",
+                FactoryError::TailAwaiting { .. } => "tail_awaiting",
+                FactoryError::Failed { .. } => "failed",
+                _ => "other",
+            };
+            (named, crate::exit::code(error.exit()))
+        };
+        let reason = || "a reason".to_string();
+        assert_eq!(
+            [
+                mapped(EffectError::Unresolved {
+                    kind: kind(),
+                    reason: reason()
+                }),
+                mapped(EffectError::HumanDecisionRequired {
+                    kind: kind(),
+                    reason: reason()
+                }),
+                mapped(EffectError::PolicyDenied {
+                    kind: kind(),
+                    reason: reason()
+                }),
+            ],
+            [
+                ("tail_incomplete", 11),
+                ("tail_awaiting", 10),
+                ("failed", 20),
+            ]
+        );
+    }
+
+    struct Unreviewed;
+
+    #[async_trait::async_trait]
+    impl SemanticReviewer for Unreviewed {
+        async fn review(
+            &self,
+            _request: &fiddle_runtime::factory::evaluation::ReviewRequest<'_>,
+        ) -> Result<
+            fiddle_runtime::factory::evaluation::Judgment,
+            fiddle_runtime::factory::evaluation::ReviewUnavailable,
+        > {
+            Err(fiddle_runtime::factory::evaluation::ReviewUnavailable(
+                "no review".to_string(),
+            ))
+        }
+    }
+
+    fn unchecked() -> Validator {
+        Validator {
+            checks: vec![],
+            review: fiddle_runtime::factory::evaluation::SemanticReview::NotDeclared,
+        }
+    }
+
+    fn untailed() -> Vec<TailStep<'static>> {
+        vec![]
+    }
+
+    const fn gate(capability: &'static str, root: &'static str) -> Gate {
+        Gate {
+            capability,
+            root,
+            validator: unchecked,
+            reviewer: &Unreviewed,
+            tail: untailed,
+        }
+    }
+
+    fn refusal_of(gates: &'static [Gate]) -> String {
+        let application = Application {
+            effects: &[],
+            registrations: Vec::new,
+            facts: &[],
+            gates,
+        };
+        match application.assemble() {
+            Ok(_) => "assembled".to_string(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_gate_with_a_malformed_root_a_twin_or_no_capability_is_refused_at_assembly() {
+        static UNROOTED_GATE: &[Gate] = &[gate("fixture.absent", "/tests/acceptance")];
+        static TWINS: &[Gate] = &[
+            gate("fixture.absent", "tests/acceptance"),
+            gate("fixture.absent", "tests/acceptance"),
+        ];
+        static UNLINKED: &[Gate] = &[gate("fixture.absent", "tests/acceptance")];
+        static UNGATED: &[Gate] = &[];
+        assert_eq!(
+            [
+                refusal_of(UNROOTED_GATE),
+                refusal_of(TWINS),
+                refusal_of(UNLINKED),
+                refusal_of(UNGATED),
+            ],
+            [
+                format!("the gate linked for `fixture.absent` does not assemble: {UNROOTED}"),
+                "the gate linked for `fixture.absent` does not assemble: the application links \
+                 a second gate for it"
+                    .to_string(),
+                "the gate linked for `fixture.absent` does not assemble: the application links \
+                 no capability of that id"
+                    .to_string(),
+                "assembled".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_acceptance_base_is_a_full_lowercase_commit_name() {
+        let named = |base: &str| {
+            parsed(&format!(
+                "{DOCUMENT}[factory.acceptance]\nbase = {base:?}\n"
+            ))
+            .map(|factory| {
+                factory
+                    .acceptance
+                    .map(|acceptance| acceptance.base.to_string())
+            })
+        };
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(named(commit), Ok(Some(commit.to_string())));
+        assert_eq!(
+            parsed(DOCUMENT).map(|factory| factory.acceptance.is_none()),
+            Ok(true)
+        );
+        for refused in [
+            "main",
+            "HEAD~1",
+            "0123456789ABCDEF0123456789ABCDEF01234567",
+            "",
+        ] {
+            let refusal = named(refused).unwrap_err();
+            assert!(
+                refusal.contains("factory.acceptance.base is not a commit name"),
+                "{refused}: {refusal}"
+            );
+        }
+        let unknown = parsed(&format!(
+            "{DOCUMENT}[factory.acceptance]\nbase = {commit:?}\nroot = \"tests\"\n"
+        ))
+        .unwrap_err();
+        assert!(unknown.contains("unknown field `root`"), "{unknown}");
     }
 
     #[test]
@@ -1570,10 +1979,20 @@ mod tests {
     }
 
     #[test]
-    fn the_record_policy_gates_only_the_record_update() {
-        let policy = RecordPolicy(DeploymentRule::Allow);
+    fn the_run_policy_gates_the_record_update_and_only_the_linked_tail_effects() {
+        let policy = RunPolicy {
+            record: DeploymentRule::RequireHuman,
+            tail: vec![(
+                EffectName::shipped("fixture.tracker_link"),
+                DeploymentRule::Allow,
+            )],
+        };
         assert_eq!(
             policy.rule_for(&EffectName::shipped(RECORD_UPDATED)),
+            DeploymentRule::RequireHuman
+        );
+        assert_eq!(
+            policy.rule_for(&EffectName::shipped("fixture.tracker_link")),
             DeploymentRule::Allow
         );
         assert_eq!(

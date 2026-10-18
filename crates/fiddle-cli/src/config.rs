@@ -1487,6 +1487,7 @@ pub const THINKING_NEEDS_MESSAGES: &str = "`thinking = \"disabled\"` is sent as 
 const MASKED_KEY: &str = "<key>";
 
 const SCHEMA_KEYS: &[&str] = &[
+    "acceptance",
     "account",
     "actor",
     "agent",

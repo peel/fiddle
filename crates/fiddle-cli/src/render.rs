@@ -1036,9 +1036,27 @@ pub fn factory_run_json(report: &RunReport) -> String {
                 "revision": report.revision,
             },
             "executed": report.executed,
+            "reused": report.reused,
             "outputs": report.outputs.iter().map(output_json).collect::<Vec<_>>(),
+            "evaluation": report.evaluation.as_ref().map(stage_json),
+            "effects": report.effects.iter().map(stage_json).collect::<Vec<_>>(),
         }),
     )
+}
+
+fn stage_json(stage: &fiddle_runtime::factory::runner::Stage) -> serde_json::Value {
+    serde_json::json!({
+        "node": stage.node,
+        "reused": stage.reused,
+    })
+}
+
+fn stage_line(label: &str, stage: &fiddle_runtime::factory::runner::Stage) -> String {
+    let reused = match stage.reused {
+        true => "reused",
+        false => "ran",
+    };
+    format!("\n  {label:<11} = {} {reused}", stage.node.as_str())
 }
 
 pub fn factory_run_human(report: &RunReport) -> String {
@@ -1056,6 +1074,12 @@ pub fn factory_run_human(report: &RunReport) -> String {
             output.id(),
             output.key.node.as_str()
         ));
+    }
+    if let Some(evaluation) = &report.evaluation {
+        out.push_str(&stage_line("evaluation", evaluation));
+    }
+    for effect in &report.effects {
+        out.push_str(&stage_line("effect", effect));
     }
     out
 }
