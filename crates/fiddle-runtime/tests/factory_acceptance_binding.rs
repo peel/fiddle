@@ -55,6 +55,7 @@ fn each_change_moves_only_its_own_bound_field() {
             "validator": ["validator"],
             "environment": ["environment"],
             "candidate-edits-expected-results": ["candidate"],
+            "second-check": ["validator"],
         }),
         "{measured}"
     );
@@ -69,6 +70,7 @@ fn each_change_moves_only_its_own_bound_field() {
             "validator": "accepted",
             "environment": "accepted",
             "candidate-edits-expected-results": "rejected",
+            "second-check": "accepted",
         }),
         "{measured}"
     );
@@ -401,6 +403,22 @@ fn exercise(input: Value) -> Value {
         facts_match &= exits == independent;
         evaluated.insert(name.clone(), outcome);
     }
+
+    let mut two_checks = Run::of(&world, &world.good);
+    two_checks.validator.checks = vec![check(&[CHECK]), check(&[CHECK])];
+    let two_checks = two_checks.go(&reviewer).unwrap();
+    let mut second_changed = Run::of(&world, &world.good);
+    second_changed.validator.checks =
+        vec![check(&[CHECK]), check(&["./tests/acceptance/check.sh"])];
+    let second_changed = second_changed.go(&reviewer).unwrap();
+    let moved: Vec<&str> = two_checks
+        .binding
+        .changed(&second_changed.binding)
+        .into_iter()
+        .map(field)
+        .collect();
+    changed.insert("second-check".to_string(), json!(moved));
+    verdicts.insert("second-check".to_string(), verdict(&second_changed));
 
     let reviewed_reviewer = Reviewer::answering(Some(Conclusion::Satisfied));
     let mut reviewed_run = Run::of(&world, &world.good);
