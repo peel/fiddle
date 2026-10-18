@@ -2329,7 +2329,7 @@ states if states.contains(&RunState::Failed) => &mut rules.failed,
 `CheckRun` holds no attempt number and no time, so a rule with a failed run and a later
 passing rerun on the same head goes to `failed`.
 
-`CheckRuns` (lines 131-134) holds `pub config: Digest,`, and `assess` compares it at
+`CheckRuns` (lines 132-135) holds `pub config: Digest,`, and `assess` compares it at
 line 390:
 
 ```rust
