@@ -1,4 +1,5 @@
 use crate::config::{Config, WrittenOrNamed};
+use crate::exit::Exit;
 use crate::factory::{
     minimum, Fact, Factory, Inspection, Observed, OutputView, RecordView, RunReport,
     EXECUTION_UNAVAILABLE,
@@ -9,6 +10,7 @@ use fiddle_core::{
     INSPECT_SCHEMA, RUN_SCHEMA,
 };
 use fiddle_runtime::agent::transcript;
+use fiddle_runtime::factory::completion::Completion;
 use fiddle_runtime::factory::plan::{Arm, Construct, MAX_BOUND, MAX_PLAN_NODES};
 use fiddle_runtime::factory::validate::EdgeKind;
 use fiddle_runtime::ledger::{ActivationReport, ExportReport, FactoryIdentity};
@@ -1058,6 +1060,27 @@ pub fn factory_run_human(report: &RunReport) -> String {
     out
 }
 
+pub fn completion_json(completion: &Completion) -> serde_json::Value {
+    let outcome = completion.outcome();
+    let mut body = serde_json::to_value(completion)
+        .expect("a completion of milestones, rule names and reason codes is always serializable");
+    body["outcome"] = serde_json::to_value(&outcome)
+        .expect("a run outcome of published text is always serializable");
+    body["exit"] = serde_json::json!(crate::exit::code(Exit::Ran(&outcome)));
+    body
+}
+
+pub fn completion_line(completion: &Completion) -> String {
+    let reached = completion
+        .reached()
+        .map_or("nothing", |milestone| milestone.as_str());
+    format!(
+        "declared {}, reached {reached}: {}",
+        completion.declared().as_str(),
+        outcome_line(&completion.outcome())
+    )
+}
+
 pub fn factory_inspect_human(inspection: &Inspection<'_>) -> String {
     let factory = inspection.factory;
     let capability = inspection.capability;
@@ -1616,5 +1639,143 @@ mod tests {
             );
             seen.push(word.to_string());
         }
+    }
+}
+
+#[cfg(test)]
+mod completion_reports {
+    use super::*;
+    use fiddle_core::{DefinitionDigest, Digest, SourceRef};
+    use fiddle_runtime::factory::artifact::{artifact_digest, ArtifactKind, ArtifactRef, ObjectId};
+    use fiddle_runtime::factory::completion::{
+        assess, CheckRun, CheckRuns, Declared, Evaluation, Evidence, Milestone, Publication,
+        RunState, Verification,
+    };
+    use fiddle_runtime::factory::evaluation::{EvaluationBinding, Verdict};
+
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const CANDIDATE: &str = "3333333333333333333333333333333333333333";
+    const OTHER: &str = "4444444444444444444444444444444444444444";
+    const WORKFLOW: &str = ".github/workflows/ci.yml";
+
+    fn artifact(object: &str) -> ArtifactRef {
+        ArtifactRef {
+            object: ObjectId::parse(object).unwrap(),
+            digest: artifact_digest(ArtifactKind::Candidate, object.as_bytes()),
+            kind: ArtifactKind::Candidate,
+        }
+    }
+
+    fn checks(state: Option<RunState>) -> Observation<CheckRuns> {
+        let source = SourceRef("test:workflow-runs".to_string());
+        match state {
+            None => Observation::Unavailable {
+                source,
+                reason: "the workflow run's jobs answered with no jobs array".to_string(),
+            },
+            Some(state) => Observation::Available {
+                value: CheckRuns {
+                    config: Digest::of_fields("test.ci.config", &[]),
+                    runs: vec![CheckRun {
+                        name: "build".to_string(),
+                        head: ObjectId::parse(HEAD).unwrap(),
+                        workflow: WORKFLOW.to_string(),
+                        state,
+                    }],
+                },
+                source,
+                revision: Some(HEAD.to_string()),
+            },
+        }
+    }
+
+    fn completion(evaluated_object: &str, state: Option<RunState>) -> Completion {
+        let candidate = artifact(CANDIDATE);
+        let binding = EvaluationBinding {
+            candidate: artifact(evaluated_object),
+            requirements: Digest::of_fields("test.requirements", &[]),
+            rules: Digest::of_fields("test.rules", &[]),
+            validator: DefinitionDigest(Digest::of_fields("test.validator", &[])),
+            environment: Digest::of_fields("test.environment", &[]),
+        };
+        let publication = Publication {
+            candidate: candidate.clone(),
+            head: ObjectId::parse(HEAD).unwrap(),
+        };
+        let observed = checks(state);
+        let declared = Declared::new(
+            Milestone::Verified,
+            Some(Verification {
+                workflow: WORKFLOW.to_string(),
+                config: Digest::of_fields("test.ci.config", &[]),
+                rules: vec!["build".to_string()],
+            }),
+        )
+        .unwrap();
+        assess(
+            &declared,
+            &Evidence {
+                candidate: Some(&candidate),
+                evaluation: Some(Evaluation {
+                    binding: &binding,
+                    verdict: &Verdict::Accepted,
+                }),
+                publication: Some(&publication),
+                checks: Some(&observed),
+                integration: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_completion_reports_its_milestones_reason_and_exit_code() {
+        let cases = [
+            ("passed", completion(CANDIDATE, Some(RunState::Passed))),
+            ("pending", completion(CANDIDATE, Some(RunState::Pending))),
+            ("unreadable", completion(CANDIDATE, None)),
+            ("failed", completion(CANDIDATE, Some(RunState::Failed))),
+            ("unbound", completion(OTHER, Some(RunState::Passed))),
+        ];
+        let measured: serde_json::Map<String, serde_json::Value> = cases
+            .iter()
+            .map(|(case, completion)| {
+                let report = completion_json(completion);
+                (
+                    case.to_string(),
+                    serde_json::json!({
+                        "declared": report["declared"],
+                        "reached": report["reached"],
+                        "code": report["reason"]["code"],
+                        "exit": report["exit"],
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            serde_json::Value::Object(measured),
+            serde_json::json!({
+                "passed": {"declared": "verified", "reached": "verified", "code": null, "exit": 0},
+                "pending": {"declared": "verified", "reached": "published", "code": "awaiting_checks", "exit": 10},
+                "unreadable": {"declared": "verified", "reached": "published", "code": "checks_unreadable", "exit": 11},
+                "failed": {"declared": "verified", "reached": "published", "code": "checks_failed", "exit": 12},
+                "unbound": {"declared": "verified", "reached": "produced", "code": "evaluation_unbound", "exit": 20},
+            })
+        );
+        assert_eq!(
+            completion_json(&cases[1].1)["outcome"],
+            serde_json::json!({"suspended": {"reason": "awaiting_checks: build"}})
+        );
+    }
+
+    #[test]
+    fn the_human_line_names_the_declared_and_reached_milestones() {
+        assert_eq!(
+            completion_line(&completion(CANDIDATE, Some(RunState::Pending))),
+            "declared verified, reached published: suspended — awaiting_checks: build"
+        );
+        assert_eq!(
+            completion_line(&completion(CANDIDATE, Some(RunState::Passed))),
+            "declared verified, reached verified: completed"
+        );
     }
 }

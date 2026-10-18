@@ -1,4 +1,5 @@
 pub mod artifact;
+pub mod completion;
 pub mod evaluation;
 pub mod git_record;
 pub mod plan;

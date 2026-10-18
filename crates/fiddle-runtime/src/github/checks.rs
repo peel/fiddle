@@ -2,6 +2,8 @@ use crate::effect::{
     required, AuthorizedEffect, EffectContext, EffectError, Executor, FromStepParams,
     IntegrationOperation, ObservedState, StepParams,
 };
+use crate::factory::artifact::ObjectId;
+use crate::factory::completion::{CheckRun, RunState};
 use crate::github::{encode, GhCli, GhError};
 use fiddle_core::{
     effect_id, EffectId, EffectName, HumanDecisionRequirement, Observation, SourceRef,
@@ -36,6 +38,22 @@ impl CheckState {
 
     pub fn blames_the_change(self) -> bool {
         matches!(self, CheckState::Failed)
+    }
+
+    pub fn run_state(self) -> RunState {
+        match self {
+            CheckState::Passed => RunState::Passed,
+            CheckState::Queued | CheckState::InProgress => RunState::Pending,
+            CheckState::Absent
+            | CheckState::Failed
+            | CheckState::Cancelled
+            | CheckState::TimedOut
+            | CheckState::ActionRequired
+            | CheckState::Neutral
+            | CheckState::Skipped
+            | CheckState::Stale
+            | CheckState::Unrecognized => RunState::Failed,
+        }
     }
 }
 
@@ -145,6 +163,44 @@ pub async fn observe_checks(
         source,
         revision: Some(head_sha.to_string()),
     }
+}
+
+pub fn read_workflow_jobs(
+    run: &serde_json::Value,
+    jobs: &serde_json::Value,
+) -> Result<Vec<CheckRun>, String> {
+    let head = run["head_sha"]
+        .as_str()
+        .and_then(|sha| ObjectId::parse(sha).ok())
+        .ok_or_else(|| "the workflow run carried no full head sha".to_string())?;
+    let workflow = run["path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "the workflow run carried no workflow path".to_string())?;
+    let listed = jobs["jobs"]
+        .as_array()
+        .ok_or_else(|| "the workflow run's jobs answered with no jobs array".to_string())?;
+    let mut read = Vec::with_capacity(listed.len());
+    for job in listed {
+        let name = job["name"]
+            .as_str()
+            .ok_or_else(|| "a listed job carried no name".to_string())?;
+        if job["head_sha"].as_str() != Some(head.as_str()) {
+            return Err(format!(
+                "the job {name:?} does not name the head of the run that lists it"
+            ));
+        }
+        let status = job["status"]
+            .as_str()
+            .ok_or_else(|| format!("the job {name:?} carried no status"))?;
+        read.push(CheckRun {
+            name: name.to_string(),
+            head: head.clone(),
+            workflow: workflow.to_string(),
+            state: classify(status, job["conclusion"].as_str()).run_state(),
+        });
+    }
+    Ok(read)
 }
 
 pub fn run_name(effect_id: &EffectId) -> String {
