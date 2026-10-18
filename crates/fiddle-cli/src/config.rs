@@ -1573,9 +1573,12 @@ const SCHEMA_KEYS: &[&str] = &[
     "queue",
     "read_retry",
     "ready",
+    "record",
     "record_prefix",
+    "remote",
     "repo",
     "report",
+    "repository",
     "required_checks",
     "resources",
     "root",
@@ -1924,6 +1927,13 @@ fn absolutized(mut config: Config) -> Result<Config, ConfigError> {
         if let Some(fixture) = workspace.fixture.as_mut() {
             absolute("workspace.fixture", fixture)?;
         }
+    }
+    if let Some(record) = config
+        .factory
+        .as_mut()
+        .and_then(|factory| factory.record.as_mut())
+    {
+        absolute("factory.record.repository", &mut record.repository)?;
     }
     if let Some(spool) = config
         .ledger

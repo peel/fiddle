@@ -1,5 +1,8 @@
 use crate::config::{Config, WrittenOrNamed};
-use crate::factory::{minimum, Fact, Factory, Inspection, Observed, EXECUTION_UNAVAILABLE};
+use crate::factory::{
+    minimum, Fact, Factory, Inspection, Observed, OutputView, RecordView, RunReport,
+    EXECUTION_UNAVAILABLE,
+};
 use fiddle_core::{
     CapabilityAssessment, CapabilityExecution, InvocationRef, NextAction, Observation,
     ProgressEntry, ReportBundle, WorkItemState, WorkState, WorkStateView, CONFIG_CHECK_SCHEMA,
@@ -910,12 +913,147 @@ pub fn factory_inspect_json(inspection: &Inspection<'_>) -> String {
                 "agent": factory.agent_profile.as_str(),
             },
             "record_prefix": factory.record_prefix,
+            "record": record_json(&inspection.record),
             "execution": {
-                "available": false,
-                "reason": EXECUTION_UNAVAILABLE,
+                "available": inspection.execution.is_none(),
+                "reason": inspection.execution,
             },
         }),
     )
+}
+
+pub const FACTORY_RUN_SCHEMA: &str = "fiddle.run.v1";
+
+fn output_json(binding: &fiddle_runtime::factory::record::OutputBinding) -> serde_json::Value {
+    serde_json::json!({
+        "id": binding.id(),
+        "generation": binding.key.generation,
+        "node": binding.key.node,
+        "definition": binding.key.definition,
+        "input": binding.key.input,
+        "producer": binding.producer,
+        "facts": binding.facts,
+        "artifacts": binding.artifacts,
+    })
+}
+
+fn output_view_json(view: &OutputView) -> serde_json::Value {
+    let mut entry = output_json(&view.binding);
+    entry["valid"] = serde_json::json!(view.invalid.is_none());
+    entry["reason"] = serde_json::json!(view.invalid);
+    entry
+}
+
+fn record_json(record: &RecordView) -> serde_json::Value {
+    let failed = |state: &str, reason: &str| {
+        serde_json::json!({
+            "state": state,
+            "ref": null,
+            "revision": null,
+            "reason": reason,
+            "outputs": null,
+        })
+    };
+    match record {
+        RecordView::Unconfigured => serde_json::json!({
+            "state": "unconfigured",
+            "ref": null,
+            "revision": null,
+            "reason": null,
+            "outputs": null,
+        }),
+        RecordView::Absent { record_ref } => serde_json::json!({
+            "state": "absent",
+            "ref": record_ref,
+            "revision": null,
+            "reason": "the remote holds no record of this work",
+            "outputs": null,
+        }),
+        RecordView::Present {
+            record_ref,
+            revision,
+            outputs,
+        } => serde_json::json!({
+            "state": "present",
+            "ref": record_ref,
+            "revision": revision,
+            "reason": null,
+            "outputs": outputs.iter().map(output_view_json).collect::<Vec<_>>(),
+        }),
+        RecordView::Unavailable { reason } => failed("unavailable", reason),
+        RecordView::Refused { reason } => failed("refused", reason),
+        RecordView::Corrupt { reason } => failed("corrupt", reason),
+    }
+}
+
+fn record_human(record: &RecordView) -> String {
+    match record {
+        RecordView::Unconfigured => "unconfigured".to_string(),
+        RecordView::Absent { record_ref } => format!("absent at {record_ref}"),
+        RecordView::Present {
+            record_ref,
+            revision,
+            outputs,
+        } => {
+            let mut text = format!("present at {record_ref} revision {revision}");
+            for view in outputs {
+                let validity = match &view.invalid {
+                    None => "valid".to_string(),
+                    Some(reason) => format!("invalid: {reason}"),
+                };
+                text.push_str(&format!(
+                    "\n  output      = {} node {} {validity}",
+                    view.binding.id(),
+                    view.binding.key.node.as_str()
+                ));
+            }
+            text
+        }
+        RecordView::Unavailable { reason } => format!("unavailable: {reason}"),
+        RecordView::Refused { reason } => format!("refused: {reason}"),
+        RecordView::Corrupt { reason } => format!("corrupt: {reason}"),
+    }
+}
+
+pub fn factory_run_json(report: &RunReport) -> String {
+    payload(
+        FACTORY_RUN_SCHEMA,
+        serde_json::json!({
+            "invocation_ref": report.reference,
+            "capability": report.capability,
+            "outcome": "retained",
+            "identities": {
+                "work": report.work,
+                "request": report.request,
+                "generation": report.generation,
+            },
+            "record": {
+                "ref": report.record_ref,
+                "revision": report.revision,
+            },
+            "executed": report.executed,
+            "outputs": report.outputs.iter().map(output_json).collect::<Vec<_>>(),
+        }),
+    )
+}
+
+pub fn factory_run_human(report: &RunReport) -> String {
+    let mut out = format!(
+        "invocation {}\n  capability  = {}\n  outcome     = retained\n  generation  = {}\n  record      = {} revision {}",
+        report.reference,
+        report.capability,
+        report.generation.0,
+        report.record_ref,
+        report.revision,
+    );
+    for output in &report.outputs {
+        out.push_str(&format!(
+            "\n  output      = {} node {}",
+            output.id(),
+            output.key.node.as_str()
+        ));
+    }
+    out
 }
 
 pub fn factory_inspect_human(inspection: &Inspection<'_>) -> String {
@@ -965,7 +1103,14 @@ pub fn factory_inspect_human(inspection: &Inspection<'_>) -> String {
             }
         }
     }
-    out.push_str(&format!("\n  execution   = {EXECUTION_UNAVAILABLE}"));
+    out.push_str(&format!(
+        "\n  record      = {}",
+        record_human(&inspection.record)
+    ));
+    match &inspection.execution {
+        None => out.push_str("\n  execution   = available"),
+        Some(reason) => out.push_str(&format!("\n  execution   = {reason}")),
+    }
     out
 }
 

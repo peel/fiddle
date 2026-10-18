@@ -1966,6 +1966,11 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                     }
                     .into());
                 }
+                if let Some(factory) = &config.factory {
+                    if let Some(store) = &factory.record {
+                        store.reach(&factory.record_prefix).await?;
+                    }
+                }
                 let identity = match &config.ledger {
                     Some(ledger) => Some(ledger_identity(ledger).await?),
                     None => None,
@@ -1997,7 +2002,8 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                         capability.as_deref(),
                         input.as_deref(),
                         *json,
-                    )?
+                    )
+                    .await?
                 );
                 return Ok(RunOutcome::Completed);
             }
@@ -2049,6 +2055,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             invocation_ref,
             mode,
             capability,
+            input,
             json,
         } => {
             let reference = reference_from(invocation_ref)?;
@@ -2059,6 +2066,12 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;
             let config = config::load(&cli.config)?;
+            if input.is_some() {
+                return Err(factory::FactoryError::InputWithoutFactory {
+                    path: cli.config.display().to_string(),
+                }
+                .into());
+            }
             let named = served_pull_request(&config, &cli.config, selection, &reference)?;
             let document = selected_workflow(selection, &cli.config)?;
 

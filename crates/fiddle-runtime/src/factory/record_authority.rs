@@ -367,6 +367,20 @@ impl RecordAuthority {
         self.store.read(cancel).await
     }
 
+    pub async fn peek(&self, cancel: &CancellationToken) -> Result<Option<RecordHead>, StoreError> {
+        self.store.peek(cancel).await
+    }
+
+    pub async fn reach(
+        repository: &Path,
+        remote: &str,
+        namespace: &str,
+        git: GitCli,
+        cancel: &CancellationToken,
+    ) -> Result<usize, StoreError> {
+        RecordStore::reach(repository, remote, namespace, git, cancel).await
+    }
+
     pub async fn authorize(
         &self,
         scope: &RecordScope<'_>,

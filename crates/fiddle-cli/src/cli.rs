@@ -129,6 +129,15 @@ pub enum Command {
 
         #[arg(
             long,
+            value_name = "JSON",
+            help = "The boundary input of a factory capability, as one JSON value. Read only \
+                    when the document selects `[factory] mode = \"observed\"`; any other \
+                    document refuses it."
+        )]
+        input: Option<String>,
+
+        #[arg(
+            long,
             help = "Emit the machine-readable payload instead of the human summary."
         )]
         json: bool,

@@ -16,8 +16,9 @@ const RECORD_FILE: &str = "record.json";
 const ARTIFACT_DIRECTORY: &str = "artifacts";
 const OBSERVED_PREFIX: &str = "refs/fiddle/observed";
 const REDACTED: &str = "[redacted]";
+const REACH_PROBE: &str = "record.reach";
 const GLOBAL_OPTIONS: [&str; 3] = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null"];
-const IDENTITY: [(&str, &str); 6] = [
+pub(crate) const IDENTITY: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "fiddle"),
     ("GIT_AUTHOR_EMAIL", "fiddle@localhost"),
     ("GIT_AUTHOR_DATE", "@0 +0000"),
@@ -255,6 +256,49 @@ impl RecordStore {
         let revision = self.object("rev-parse", &rev_parse, None, cancel).await?;
         let record = self.record_at(&revision, cancel).await?;
         Ok(Some(RecordHead { revision, record }))
+    }
+
+    pub(crate) async fn peek(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<RecordHead>, StoreError> {
+        let Some(revision) = self.remote_head(cancel).await? else {
+            return Ok(None);
+        };
+        let record_ref = self.record_ref();
+        let fetch = [
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            &self.remote,
+            &record_ref,
+        ];
+        self.succeed("fetch", &fetch, None, Network::Remote, cancel)
+            .await?;
+        let record = self.record_at(&revision, cancel).await?;
+        Ok(Some(RecordHead { revision, record }))
+    }
+
+    pub(crate) async fn reach(
+        repository: &Path,
+        remote: &str,
+        namespace: &str,
+        git: GitCli,
+        cancel: &CancellationToken,
+    ) -> Result<usize, StoreError> {
+        let probe = Digest::of_fields(REACH_PROBE, &[namespace.as_bytes()]).to_string();
+        let work = WorkKey::parse(&probe).map_err(|error| StoreError::InvalidNamespace {
+            namespace: namespace.to_string(),
+            reason: error.to_string(),
+        })?;
+        let store = RecordStore::open(repository, remote, namespace, work, git, cancel).await?;
+        let pattern = format!("refs/heads/{namespace}/*");
+        let ls_remote = ["ls-remote", &store.remote, &pattern];
+        let listing = store
+            .succeed("ls-remote", &ls_remote, None, Network::Remote, cancel)
+            .await?;
+        Ok(String::from_utf8_lossy(&listing).lines().count())
     }
 
     pub async fn compare_store(
@@ -829,7 +873,7 @@ fn userinfo(remote: &str) -> Option<&str> {
     Some(userinfo).filter(|userinfo| !userinfo.is_empty())
 }
 
-fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
+pub fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
     if remote.is_empty() || remote.starts_with('-') || remote.chars().any(char::is_control) {
         return Err(RemoteRule::Malformed);
     }

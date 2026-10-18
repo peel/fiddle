@@ -4,6 +4,7 @@ use std::process::Output;
 use fiddle_core::Digest;
 use serde_json::Value;
 
+use super::git_record::IDENTITY;
 use super::record::OutputBinding;
 use crate::git::publish::is_object_name;
 use crate::git::repository_command;
@@ -297,5 +298,162 @@ impl ObjectReader {
             repository: self.repository.clone(),
             reason: reason.trim().to_string(),
         }
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum WriteError {
+    #[error("a {kind} artifact is a Git commit, so it is not written as a blob")]
+    NotABlob { kind: &'static str },
+
+    #[error("the {kind} artifact holds {size} bytes; the limit is {limit} bytes")]
+    Oversize {
+        kind: &'static str,
+        size: usize,
+        limit: usize,
+    },
+
+    #[error("`{0}` cannot name a file of a candidate tree: write one non-empty path segment")]
+    FileName(String),
+
+    #[error("a candidate tree holds only blob artifacts, and `{name}` names a {kind} artifact")]
+    NotAFile { name: String, kind: &'static str },
+
+    #[error("git {operation} could not write to {repository}: {reason}")]
+    Unwritable {
+        operation: &'static str,
+        repository: PathBuf,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectWriter {
+    repository: PathBuf,
+}
+
+impl ObjectWriter {
+    pub fn new(repository: &Path) -> Result<ObjectWriter, RepositoryUnavailable> {
+        let canonical = repository
+            .canonicalize()
+            .map_err(|error| RepositoryUnavailable {
+                repository: repository.to_path_buf(),
+                reason: error.to_string(),
+            })?;
+        Ok(ObjectWriter {
+            repository: canonical,
+        })
+    }
+
+    pub fn blob(&self, kind: ArtifactKind, content: &[u8]) -> Result<ArtifactRef, WriteError> {
+        if kind == ArtifactKind::Candidate {
+            return Err(WriteError::NotABlob {
+                kind: kind.as_str(),
+            });
+        }
+        bounded(kind, content.len())?;
+        let object = self.object("hash-object", &["hash-object", "-w", "--stdin"], content)?;
+        Ok(ArtifactRef {
+            object,
+            digest: artifact_digest(kind, content),
+            kind,
+        })
+    }
+
+    pub fn candidate(
+        &self,
+        files: &[(&str, &ArtifactRef)],
+        message: &str,
+    ) -> Result<ArtifactRef, WriteError> {
+        let mut listing = String::new();
+        for (name, artifact) in files {
+            let legal = !name.is_empty()
+                && !matches!(*name, "." | "..")
+                && !name.contains('/')
+                && !name.chars().any(char::is_control);
+            if !legal {
+                return Err(WriteError::FileName(name.to_string()));
+            }
+            if artifact.kind == ArtifactKind::Candidate {
+                return Err(WriteError::NotAFile {
+                    name: name.to_string(),
+                    kind: artifact.kind.as_str(),
+                });
+            }
+            listing.push_str(&format!("100644 blob {}\t{name}\n", artifact.object));
+        }
+        let tree = self.object("mktree", &["mktree"], listing.as_bytes())?;
+        let commit = self.object(
+            "commit-tree",
+            &["commit-tree", "--no-gpg-sign", tree.as_str(), "-m", message],
+            &[],
+        )?;
+        let raw = self.output("cat-file", &["cat-file", "commit", commit.as_str()], &[])?;
+        bounded(ArtifactKind::Candidate, raw.len())?;
+        Ok(ArtifactRef {
+            object: commit,
+            digest: artifact_digest(ArtifactKind::Candidate, &raw),
+            kind: ArtifactKind::Candidate,
+        })
+    }
+
+    fn object(
+        &self,
+        operation: &'static str,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<ObjectId, WriteError> {
+        let stdout = self.output(operation, args, stdin)?;
+        let text = String::from_utf8_lossy(&stdout).trim().to_string();
+        ObjectId::parse(&text)
+            .map_err(|_| self.unwritable(operation, &format!("git answered `{text}`")))
+    }
+
+    fn output(
+        &self,
+        operation: &'static str,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<Vec<u8>, WriteError> {
+        use std::io::Write;
+        let mut child = repository_command(&self.repository)
+            .args(args)
+            .envs(IDENTITY)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|error| self.unwritable(operation, &error.to_string()))?;
+        if let Some(mut input) = child.stdin.take() {
+            input
+                .write_all(stdin)
+                .map_err(|error| self.unwritable(operation, &error.to_string()))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| self.unwritable(operation, &error.to_string()))?;
+        match output.status.success() {
+            true => Ok(output.stdout),
+            false => Err(self.unwritable(operation, &String::from_utf8_lossy(&output.stderr))),
+        }
+    }
+
+    fn unwritable(&self, operation: &'static str, reason: &str) -> WriteError {
+        WriteError::Unwritable {
+            operation,
+            repository: self.repository.clone(),
+            reason: reason.trim().to_string(),
+        }
+    }
+}
+
+fn bounded(kind: ArtifactKind, size: usize) -> Result<(), WriteError> {
+    match size > kind.limit() {
+        true => Err(WriteError::Oversize {
+            kind: kind.as_str(),
+            size,
+            limit: kind.limit(),
+        }),
+        false => Ok(()),
     }
 }

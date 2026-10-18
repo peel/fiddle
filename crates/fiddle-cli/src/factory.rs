@@ -1,20 +1,33 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use fiddle_core::{
-    DefinitionDigest, Digest, FactBinding, GenerationId, HumanDecisionRequirement, IdentityError,
-    InvocationRef, InvocationRefError, RequestKey, RunOutcome, WorkKey,
+    DefinitionDigest, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
+    HumanDecisionRequirement, IdentityError, InvocationRef, InvocationRefError, NodeId, NodeKey,
+    ProducerDigest, ProducerProfile, RequestKey, RunOutcome, WorkKey,
 };
-use fiddle_runtime::effect::{install, registered, EffectDescriptor, RegistryError};
-use fiddle_runtime::factory::plan::NodeDescriptor;
+use fiddle_runtime::effect::{
+    install, registered, DeploymentPolicy, EffectDescriptor, RegistryError,
+};
+use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectReader, ObjectWriter};
+use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
+use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
+use fiddle_runtime::factory::record::{OutputBinding, WorkRecord, RECORD_SCHEMA};
+use fiddle_runtime::factory::record_authority::{
+    RecordAuthority, RecordScope, RecordUpdateError, RECORD_UPDATED,
+};
 use fiddle_runtime::factory::registry::{
     AssemblyError, CapabilityDescriptor, CapabilityRegistry, ContractRequirements, DispatchError,
-    Registration,
+    Registered, Registration,
 };
+use fiddle_runtime::factory::retain::{retain, RetainError, Retention};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
+use fiddle_runtime::git::GitCli;
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::cli;
 use crate::config::{self, Config, ConfigError, HumanDuration, Rule};
@@ -32,9 +45,26 @@ const STUB_REVISION: &str = "stub_fact_revision";
 pub const EXECUTION_UNAVAILABLE: &str = "observed execution is unavailable in this build: a run \
      needs record, budget and worker preflight, and this build implements none of them";
 
+pub const RECORD_REMOTE: &str = "factory.record.remote";
+
+pub const RECORD_UNCONFIGURED: &str = "observed execution is unavailable without a record store: \
+     the document names no [factory.record], and a run retains what it accepts there before it \
+     reports it";
+
+const RECORD_TIMEOUT: Duration = Duration::from_secs(120);
+
+const INPUT_DIGEST: &str = "factory.input";
+
+const OUTPUT_FILE: &str = "output.json";
+
+const DETERMINISTIC: &str = "deterministic";
+
+const NOTHING: &str = "none";
+
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "FactoryDocument")]
 pub struct Factory {
+    pub record: Option<RecordStore>,
     pub record_prefix: String,
     pub lease: HumanDuration,
     pub isolation_profile: IsolationProfile,
@@ -55,6 +85,199 @@ struct FactoryDocument {
     budget: BudgetDocument,
     resources: Resources,
     context: Context,
+    #[serde(default)]
+    record: Option<RecordStore>,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "RecordDocument")]
+pub struct RecordStore {
+    pub repository: PathBuf,
+    pub remote: String,
+    pub policy: DeploymentRule,
+}
+
+impl std::fmt::Debug for RecordStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordStore")
+            .field("repository", &self.repository)
+            .field("remote", &RECORD_REMOTE)
+            .field("policy", &self.policy)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordDocument {
+    repository: PathBuf,
+    remote: String,
+    #[serde(default = "allowed")]
+    policy: DeploymentRule,
+}
+
+fn allowed() -> DeploymentRule {
+    DeploymentRule::Allow
+}
+
+impl TryFrom<RecordDocument> for RecordStore {
+    type Error = Rule;
+
+    fn try_from(document: RecordDocument) -> Result<RecordStore, Rule> {
+        if fiddle_runtime::ledger::names_userinfo(&document.remote) {
+            return Err(Rule::from(config::names_userinfo_refusal(RECORD_REMOTE)));
+        }
+        allowed_remote(&document.remote).map_err(|rule| {
+            Rule::from(format!("{RECORD_REMOTE} is not an accepted remote: {rule}"))
+        })?;
+        Ok(RecordStore {
+            repository: document.repository,
+            remote: document.remote,
+            policy: document.policy,
+        })
+    }
+}
+
+impl RecordStore {
+    fn redacted(&self, text: &str) -> String {
+        let canonical = Path::new(&self.remote)
+            .canonicalize()
+            .ok()
+            .map(|path| path.display().to_string());
+        [Some(self.remote.clone()), canonical]
+            .into_iter()
+            .flatten()
+            .filter(|spelled| !spelled.is_empty())
+            .fold(text.to_string(), |text, spelled| {
+                text.replace(&spelled, RECORD_REMOTE)
+            })
+    }
+
+    async fn authority(
+        &self,
+        namespace: &str,
+        work: WorkKey,
+        cancel: &CancellationToken,
+    ) -> Result<RecordAuthority, StoreError> {
+        RecordAuthority::open(
+            &self.repository,
+            &self.remote,
+            namespace,
+            work,
+            record_git(),
+            cancel,
+        )
+        .await
+    }
+
+    pub async fn reach(&self, namespace: &str) -> Result<usize, FactoryError> {
+        let cancel = CancellationToken::new();
+        RecordAuthority::reach(
+            &self.repository,
+            &self.remote,
+            namespace,
+            record_git(),
+            &cancel,
+        )
+        .await
+        .map_err(|error| self.store_refusal(error))
+    }
+
+    fn store_refusal(&self, error: StoreError) -> FactoryError {
+        let reason = self.redacted(&error.to_string());
+        match fault(&error) {
+            Fault::Unavailable => FactoryError::RecordUnavailable { reason },
+            Fault::Refused => FactoryError::RecordRefused { reason },
+            Fault::Rejected => FactoryError::RecordRejected { reason },
+            Fault::Corrupt => FactoryError::RecordCorrupt { reason },
+        }
+    }
+
+    fn update_refusal(&self, error: RecordUpdateError) -> FactoryError {
+        let reason = self.redacted(&error.to_string());
+        match error {
+            RecordUpdateError::Denied { .. } => FactoryError::RecordRejected { reason },
+            RecordUpdateError::AwaitingDecision { .. } => FactoryError::RecordAwaiting { reason },
+            RecordUpdateError::GrantDiverged { .. } | RecordUpdateError::Unauthorized { .. } => {
+                FactoryError::Failed { reason }
+            }
+            RecordUpdateError::Record(_) => FactoryError::RecordCorrupt { reason },
+            RecordUpdateError::Store(store) => self.store_refusal(store),
+        }
+    }
+
+    fn retain_refusal(&self, error: RetainError) -> FactoryError {
+        match error {
+            RetainError::Update(update) => self.update_refusal(update),
+            RetainError::Store(store) => self.store_refusal(store),
+            RetainError::NothingOffered
+            | RetainError::Incomplete { .. }
+            | RetainError::ConflictingOutput { .. }
+            | RetainError::NotRetained { .. } => FactoryError::Failed {
+                reason: self.redacted(&error.to_string()),
+            },
+        }
+    }
+}
+
+fn record_git() -> GitCli {
+    GitCli::new(PathBuf::from("git"), String::new(), "", RECORD_TIMEOUT)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fault {
+    Unavailable,
+    Refused,
+    Rejected,
+    Corrupt,
+}
+
+fn fault(error: &StoreError) -> Fault {
+    match error {
+        StoreError::RepositoryUnavailable { .. } | StoreError::Unavailable { .. } => {
+            Fault::Unavailable
+        }
+        StoreError::Redirected { .. }
+        | StoreError::InvalidNamespace { .. }
+        | StoreError::InvalidRemote { .. } => Fault::Refused,
+        StoreError::Rejected { .. } => Fault::Rejected,
+        StoreError::ForeignRecord { .. }
+        | StoreError::Predecessor { .. }
+        | StoreError::Record(_)
+        | StoreError::Artifact(_)
+        | StoreError::EntryConflict { .. } => Fault::Corrupt,
+    }
+}
+
+struct RecordPolicy(DeploymentRule);
+
+impl DeploymentPolicy for RecordPolicy {
+    fn rule_for(&self, kind: &EffectName) -> DeploymentRule {
+        match kind.as_str() == RECORD_UPDATED {
+            true => self.0,
+            false => DeploymentRule::Deny,
+        }
+    }
+}
+
+fn record_rule(config: &Config, store: &RecordStore) -> DeploymentRule {
+    let kind = EffectName::shipped(RECORD_UPDATED);
+    let strictness = |rule: &DeploymentRule| match rule {
+        DeploymentRule::Allow => 0,
+        DeploymentRule::RequireHuman => 1,
+        DeploymentRule::Deny => 2,
+    };
+    [
+        Some(store.policy),
+        config
+            .github
+            .as_ref()
+            .map(|github| github.policy.rule_for(&kind)),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(strictness)
+    .unwrap_or(DeploymentRule::Allow)
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +363,7 @@ impl TryFrom<FactoryDocument> for Factory {
             budget,
             resources,
             context,
+            record,
         } = document;
         ref_prefix(&record_prefix)?;
         if isolation_profile == IsolationProfile::Confined {
@@ -194,6 +418,7 @@ impl TryFrom<FactoryDocument> for Factory {
             )));
         }
         Ok(Factory {
+            record,
             record_prefix,
             lease,
             isolation_profile,
@@ -280,9 +505,7 @@ pub enum FactoryError {
     )]
     InputWithoutFactory { path: String },
 
-    #[error(
-        "an observed inspection names its capability with --capability and its input with --input"
-    )]
+    #[error("an observed route names its capability with --capability and its input with --input")]
     #[diagnostic(code(fiddle::factory::unnamed), help("this application {linked}"))]
     Unnamed { linked: String },
 
@@ -316,6 +539,65 @@ pub enum FactoryError {
     #[error("this application serves `inspect` and `run`; `config check` belongs to the `fiddle` binary")]
     #[diagnostic(code(fiddle::factory::unserved))]
     Unserved,
+
+    #[error("{RECORD_UNCONFIGURED}")]
+    #[diagnostic(
+        code(fiddle::factory::record_unconfigured),
+        help("add [factory.record] with a repository and a remote, or use `inspect` to report the plan")
+    )]
+    RecordUnconfigured,
+
+    #[error(
+        "this build runs only deterministic steps on an observed route, and the step at `{path}` \
+         is produced by an agent, which needs budget and worker preflight"
+    )]
+    #[diagnostic(code(fiddle::factory::unsupported_form))]
+    UnsupportedForm { path: String },
+
+    #[error("the plan is not ready to run: {}", .reasons.join("; "))]
+    #[diagnostic(
+        code(fiddle::factory::unready),
+        help("`inspect` reports each fact the plan requires and whether an observation binds it")
+    )]
+    Unready { reasons: Vec<String> },
+
+    #[error("the record store is unavailable: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::record_unavailable),
+        help("run again when the record repository and its remote answer")
+    )]
+    RecordUnavailable { reason: String },
+
+    #[error("the record store was refused: {reason}")]
+    #[diagnostic(code(fiddle::factory::record_refused))]
+    RecordRefused { reason: String },
+
+    #[error("the record store refused this run: {reason}")]
+    #[diagnostic(code(fiddle::factory::record_rejected))]
+    RecordRejected { reason: String },
+
+    #[error("the record update waits for a human decision: {reason}")]
+    #[diagnostic(code(fiddle::factory::record_awaiting))]
+    RecordAwaiting { reason: String },
+
+    #[error("the stored record cannot be read as this work's record: {reason}")]
+    #[diagnostic(code(fiddle::factory::record_corrupt))]
+    RecordCorrupt { reason: String },
+
+    #[error(
+        "the record moved to {} while this run held {}; run again to observe it",
+        .current.as_deref().unwrap_or("(absent)"),
+        .held.as_deref().unwrap_or("(absent)")
+    )]
+    #[diagnostic(code(fiddle::factory::record_moved))]
+    RecordMoved {
+        held: Option<String>,
+        current: Option<String>,
+    },
+
+    #[error("the observed run failed: {reason}")]
+    #[diagnostic(code(fiddle::factory::failed))]
+    Failed { reason: String },
 }
 
 impl FactoryError {
@@ -332,7 +614,17 @@ impl FactoryError {
             | FactoryError::Dispatch(..)
             | FactoryError::Identity(_)
             | FactoryError::ExecutionUnavailable
-            | FactoryError::Unserved => Exit::InvalidInput,
+            | FactoryError::Unserved
+            | FactoryError::RecordUnconfigured
+            | FactoryError::UnsupportedForm { .. }
+            | FactoryError::Unready { .. }
+            | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
+            FactoryError::RecordUnavailable { .. } | FactoryError::RecordMoved { .. } => {
+                Exit::Retryable
+            }
+            FactoryError::RecordAwaiting { .. } => Exit::Waiting,
+            FactoryError::RecordRejected { .. } => Exit::Rejected,
+            FactoryError::RecordCorrupt { .. } | FactoryError::Failed { .. } => Exit::Failed,
         }
     }
 }
@@ -353,6 +645,32 @@ pub struct Requirement<'a> {
     pub requirements: &'a ContractRequirements,
 }
 
+pub struct OutputView {
+    pub binding: OutputBinding,
+    pub invalid: Option<String>,
+}
+
+pub enum RecordView {
+    Unconfigured,
+    Absent {
+        record_ref: String,
+    },
+    Present {
+        record_ref: String,
+        revision: String,
+        outputs: Vec<OutputView>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    Refused {
+        reason: String,
+    },
+    Corrupt {
+        reason: String,
+    },
+}
+
 pub struct Inspection<'a> {
     pub reference: &'a InvocationRef,
     pub capability: &'a CapabilityDescriptor,
@@ -365,20 +683,41 @@ pub struct Inspection<'a> {
     pub facts: Vec<Fact>,
     pub reasons: Vec<String>,
     pub factory: &'a Factory,
+    pub record: RecordView,
+    pub execution: Option<String>,
 }
 
 impl Inspection<'_> {
     pub fn requirements(&self) -> Vec<Requirement<'_>> {
-        std::iter::once(Requirement {
-            required_by: CAPABILITY,
-            requirements: &self.capability.requirements,
-        })
-        .chain(self.nodes.iter().map(|node| Requirement {
-            required_by: node.path.as_str(),
-            requirements: &node.requirements,
-        }))
-        .collect()
+        requirements_of(self.capability, self.nodes)
     }
+}
+
+pub struct RunReport {
+    pub reference: String,
+    pub capability: &'static str,
+    pub work: WorkKey,
+    pub request: RequestKey,
+    pub generation: GenerationId,
+    pub record_ref: String,
+    pub revision: String,
+    pub executed: Vec<NodeId>,
+    pub outputs: Vec<OutputBinding>,
+}
+
+fn requirements_of<'a>(
+    capability: &'a CapabilityDescriptor,
+    nodes: &'a [NodeDescriptor],
+) -> Vec<Requirement<'a>> {
+    std::iter::once(Requirement {
+        required_by: CAPABILITY,
+        requirements: &capability.requirements,
+    })
+    .chain(nodes.iter().map(|node| Requirement {
+        required_by: node.path.as_str(),
+        requirements: &node.requirements,
+    }))
+    .collect()
 }
 
 pub fn minimum(requirement: HumanDecisionRequirement) -> &'static str {
@@ -388,18 +727,23 @@ pub fn minimum(requirement: HumanDecisionRequirement) -> &'static str {
     }
 }
 
-pub fn inspect(
-    application: &Application,
+struct Composed<'r> {
+    entry: &'r Registered,
+    plan: Plan<serde_json::Value>,
+    input: serde_json::Value,
+    work: WorkKey,
+    request: RequestKey,
+    generation: GenerationId,
+}
+
+fn composed<'r>(
+    registry: &'r CapabilityRegistry,
     config: &Config,
-    path: &Path,
     reference: &InvocationRef,
     capability: Option<&str>,
     input: Option<&str>,
-    json: bool,
-) -> Result<String, FactoryError> {
-    let factory = selected(config, path)?;
-    let registry = application.assemble()?;
-    let linked = linked(&registry);
+) -> Result<Composed<'r>, FactoryError> {
+    let linked = linked(registry);
     let (Some(id), Some(input)) = (capability, input) else {
         return Err(FactoryError::Unnamed { linked });
     };
@@ -412,50 +756,361 @@ pub fn inspect(
         .describe(id)
         .ok_or_else(|| dispatched(DispatchError::Unknown { id: id.to_string() }))?;
     let plan = registry.compose(id, input.clone()).map_err(dispatched)?;
-
     let work = WorkKey::derive(&config.project.name, reference)?;
     let request = RequestKey::derive(&work, &input.to_string(), &[], &[])?;
     let generation = GenerationId::of(&request);
-
-    let mut inspection = Inspection {
-        reference,
-        capability: entry.descriptor(),
-        capability_contract: entry.contract(),
+    Ok(Composed {
+        entry,
+        plan,
+        input,
         work,
         request,
         generation,
-        nodes: plan.nodes(),
-        structure: validate::structure(plan.input_schema(), plan.nodes()),
-        facts: Vec::new(),
-        reasons: Vec::new(),
-        factory,
-    };
-    inspection.facts = observed(application.facts, &config.stub.root, &inspection)?;
-    let bound: BTreeSet<String> = inspection
-        .facts
+    })
+}
+
+fn bound(facts: &[Fact]) -> BTreeSet<String> {
+    facts
         .iter()
         .filter(|fact| matches!(fact.observed, Observed::Bound(_)))
         .map(|fact| fact.fact.clone())
-        .collect();
-    if let Err(refusal) = plan.preflight(&bound) {
-        inspection.reasons.push(refusal.to_string());
+        .collect()
+}
+
+fn unready(composed: &Composed<'_>, bound: &BTreeSet<String>) -> Vec<String> {
+    let descriptor = composed.entry.descriptor();
+    let id = descriptor.id.0;
+    composed
+        .plan
+        .preflight(bound)
+        .err()
+        .map(|refusal| refusal.to_string())
+        .into_iter()
+        .chain(
+            descriptor
+                .requirements
+                .facts
+                .iter()
+                .filter(|fact| !bound.contains(*fact))
+                .map(|fact| {
+                    format!(
+                        "the capability `{id}` requires the fact `{fact}`, and no observation \
+                         binds it"
+                    )
+                }),
+        )
+        .collect()
+}
+
+fn unexecutable(factory: &Factory, nodes: &[NodeDescriptor]) -> Option<String> {
+    if factory.record.is_none() {
+        return Some(RECORD_UNCONFIGURED.to_string());
     }
-    inspection.reasons.extend(
-        entry
-            .descriptor()
-            .requirements
-            .facts
-            .iter()
-            .filter(|fact| !bound.contains(*fact))
-            .map(|fact| {
-                format!(
-                    "the capability `{id}` requires the fact `{fact}`, and no observation binds it"
-                )
-            }),
-    );
+    nodes
+        .iter()
+        .find(|node| node.producer.is_some())
+        .map(|node| {
+            FactoryError::UnsupportedForm {
+                path: node.path.as_str().to_string(),
+            }
+            .to_string()
+        })
+}
+
+pub async fn inspect(
+    application: &Application,
+    config: &Config,
+    path: &Path,
+    reference: &InvocationRef,
+    capability: Option<&str>,
+    input: Option<&str>,
+    json: bool,
+) -> Result<String, FactoryError> {
+    let factory = selected(config, path)?;
+    let registry = application.assemble()?;
+    let composed = composed(&registry, config, reference, capability, input)?;
+    let nodes = composed.plan.nodes();
+    let facts = observed(
+        application.facts,
+        &config.stub.root,
+        &requirements_of(composed.entry.descriptor(), nodes),
+    )?;
+    let reasons = unready(&composed, &bound(&facts));
+    let record = match &factory.record {
+        None => RecordView::Unconfigured,
+        Some(store) => recorded(store, &factory.record_prefix, composed.work.clone()).await,
+    };
+    let inspection = Inspection {
+        reference,
+        capability: composed.entry.descriptor(),
+        capability_contract: composed.entry.contract(),
+        work: composed.work.clone(),
+        request: composed.request,
+        generation: composed.generation,
+        nodes,
+        structure: validate::structure(composed.plan.input_schema(), nodes),
+        facts,
+        reasons,
+        factory,
+        record,
+        execution: unexecutable(factory, nodes),
+    };
     Ok(match json {
         true => render::factory_inspect_json(&inspection),
         false => render::factory_inspect_human(&inspection),
+    })
+}
+
+async fn recorded(store: &RecordStore, namespace: &str, work: WorkKey) -> RecordView {
+    let cancel = CancellationToken::new();
+    let failed = |error: StoreError| {
+        let reason = store.redacted(&error.to_string());
+        match fault(&error) {
+            Fault::Unavailable => RecordView::Unavailable { reason },
+            Fault::Refused | Fault::Rejected => RecordView::Refused { reason },
+            Fault::Corrupt => RecordView::Corrupt { reason },
+        }
+    };
+    let authority = match store.authority(namespace, work, &cancel).await {
+        Ok(authority) => authority,
+        Err(error) => return failed(error),
+    };
+    let record_ref = authority.record_ref();
+    let head = match authority.peek(&cancel).await {
+        Ok(Some(head)) => head,
+        Ok(None) => return RecordView::Absent { record_ref },
+        Err(error) => return failed(error),
+    };
+    let reader = match ObjectReader::new(&store.repository) {
+        Ok(reader) => reader,
+        Err(error) => {
+            return RecordView::Unavailable {
+                reason: store.redacted(&error.to_string()),
+            }
+        }
+    };
+    let mut outputs = Vec::new();
+    for binding in head.record.outputs {
+        let missing = match authority
+            .unretained(&head.revision, &binding.artifacts, &cancel)
+            .await
+        {
+            Ok(missing) => missing,
+            Err(error) => return failed(error),
+        };
+        let invalid = match missing.is_empty() {
+            false => Some(format!(
+                "the record {} does not retain {}",
+                head.revision,
+                missing
+                    .iter()
+                    .map(|artifact| format!("{} {}", artifact.kind.as_str(), artifact.object))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            true => reader
+                .accept(&binding)
+                .err()
+                .map(|error| store.redacted(&error.to_string())),
+        };
+        outputs.push(OutputView { binding, invalid });
+    }
+    RecordView::Present {
+        record_ref,
+        revision: head.revision,
+        outputs,
+    }
+}
+
+pub async fn run(
+    application: &Application,
+    config: &Config,
+    path: &Path,
+    reference: &InvocationRef,
+    capability: Option<&str>,
+    input: Option<&str>,
+) -> Result<RunReport, FactoryError> {
+    let factory = selected(config, path)?;
+    let store = factory
+        .record
+        .as_ref()
+        .ok_or(FactoryError::RecordUnconfigured)?;
+    let registry = application.assemble()?;
+    let composed = composed(&registry, config, reference, capability, input)?;
+    let nodes = composed.plan.nodes().to_vec();
+    if let Some(node) = nodes.iter().find(|node| node.producer.is_some()) {
+        return Err(FactoryError::UnsupportedForm {
+            path: node.path.as_str().to_string(),
+        });
+    }
+    let descriptor = composed.entry.descriptor();
+    let facts = observed(
+        application.facts,
+        &config.stub.root,
+        &requirements_of(descriptor, &nodes),
+    )?;
+    let reasons = unready(&composed, &bound(&facts));
+    if !reasons.is_empty() {
+        return Err(FactoryError::Unready { reasons });
+    }
+    let Composed {
+        entry: _,
+        plan,
+        input,
+        work,
+        request,
+        generation,
+    } = composed;
+
+    let cancel = CancellationToken::new();
+    let authority = store
+        .authority(&factory.record_prefix, work.clone(), &cancel)
+        .await
+        .map_err(|error| store.store_refusal(error))?;
+    let head = authority
+        .read(&cancel)
+        .await
+        .map_err(|error| store.store_refusal(error))?;
+    let held = head.as_ref().map(|head| head.revision.clone());
+    let current = head
+        .as_ref()
+        .map(|head| head.record.clone())
+        .unwrap_or_else(|| WorkRecord {
+            schema: RECORD_SCHEMA.to_string(),
+            work: work.clone(),
+            generations: vec![],
+            outputs: vec![],
+            leases: vec![],
+            reservations: vec![],
+            claims: vec![],
+        });
+    let policy = RecordPolicy(record_rule(config, store));
+    let invocation = reference.as_str();
+    let scope = RecordScope {
+        capability: descriptor.id,
+        project: &config.project.name,
+        invocation_ref: &invocation,
+        deployment: &policy,
+        cancel: &cancel,
+    };
+    authority
+        .authorize(&scope, held.as_deref(), &current)
+        .await
+        .map_err(|error| store.update_refusal(error))?;
+
+    let Execution { binding, executed } =
+        execute(store, descriptor, plan, &input, generation, &nodes, &facts)?;
+    match retain(&authority, &scope, head.as_ref(), &[binding])
+        .await
+        .map_err(|error| store.retain_refusal(error))?
+    {
+        Retention::Retained(retained) => Ok(RunReport {
+            reference: invocation.clone(),
+            capability: descriptor.id.0,
+            work,
+            request,
+            generation,
+            record_ref: authority.record_ref(),
+            revision: retained.revision().to_string(),
+            executed,
+            outputs: retained.outputs().to_vec(),
+        }),
+        Retention::Conflict { current } => Err(FactoryError::RecordMoved { held, current }),
+    }
+}
+
+struct Execution {
+    binding: OutputBinding,
+    executed: Vec<NodeId>,
+}
+
+fn execute(
+    store: &RecordStore,
+    descriptor: &CapabilityDescriptor,
+    plan: Plan<serde_json::Value>,
+    input: &serde_json::Value,
+    generation: GenerationId,
+    nodes: &[NodeDescriptor],
+    facts: &[Fact],
+) -> Result<Execution, FactoryError> {
+    let failed = |reason: String| FactoryError::Failed {
+        reason: store.redacted(&reason),
+    };
+    let ran = plan
+        .run()
+        .map_err(|error| failed(format!("a step of the plan failed: {error}")))?;
+    let terminal = ran
+        .executed
+        .last()
+        .cloned()
+        .ok_or_else(|| failed("the plan executed no step".to_string()))?;
+    let definition = nodes
+        .iter()
+        .find(|node| node.path == terminal)
+        .map(|node| node.definition)
+        .ok_or_else(|| {
+            failed(format!(
+                "the executed step `{}` is not a node of the inspected plan",
+                terminal.as_str()
+            ))
+        })?;
+    let writer =
+        ObjectWriter::new(&store.repository).map_err(|error| FactoryError::RecordUnavailable {
+            reason: store.redacted(&error.to_string()),
+        })?;
+    let written = |error: fiddle_runtime::factory::artifact::WriteError| failed(error.to_string());
+    let output = serde_json::to_vec(&ran.output)
+        .map_err(|error| failed(format!("the output does not serialize: {error}")))?;
+    let json = writer.blob(ArtifactKind::Json, &output).map_err(written)?;
+    let bindings: Vec<FactBinding> = facts
+        .iter()
+        .filter_map(|fact| match &fact.observed {
+            Observed::Bound(binding) => Some(binding.clone()),
+            Observed::Unavailable(_) => None,
+        })
+        .collect();
+    let evidence = serde_json::json!({
+        "capability": descriptor.id.0,
+        "acceptance": descriptor.requirements.acceptance,
+        "executed": ran.executed,
+        "output": json.digest,
+        "facts": bindings,
+    });
+    let evidence = serde_json::to_vec(&evidence)
+        .map_err(|error| failed(format!("the evidence does not serialize: {error}")))?;
+    let evidence = writer
+        .blob(ArtifactKind::Evidence, &evidence)
+        .map_err(written)?;
+    let candidate = writer
+        .candidate(
+            &[(OUTPUT_FILE, &json)],
+            &format!("fiddle candidate {}", generation.0),
+        )
+        .map_err(written)?;
+    let producer = ProducerDigest::derive(&ProducerProfile {
+        model: DETERMINISTIC.to_string(),
+        reasoning: NOTHING.to_string(),
+        prompt: descriptor.id.0.to_string(),
+        tools: vec![],
+        guides: vec![],
+        context_policy: NOTHING.to_string(),
+        feedback: NOTHING.to_string(),
+    })?;
+    let binding = OutputBinding {
+        key: NodeKey {
+            generation,
+            node: terminal,
+            definition,
+            input: Digest::of_fields(INPUT_DIGEST, &[input.to_string().as_bytes()]),
+        },
+        producer,
+        facts: bindings,
+        artifacts: vec![candidate, json, evidence],
+        evidence: vec![],
+    };
+    Ok(Execution {
+        binding,
+        executed: ran.executed,
     })
 }
 
@@ -473,10 +1128,10 @@ fn linked(registry: &CapabilityRegistry) -> String {
 fn observed(
     sources: &[FactSource],
     stub_root: &Path,
-    inspection: &Inspection<'_>,
+    requirements: &[Requirement<'_>],
 ) -> Result<Vec<Fact>, IdentityError> {
     let mut required: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for requirement in inspection.requirements() {
+    for requirement in requirements {
         for fact in &requirement.requirements.facts {
             required
                 .entry(fact.as_str())
@@ -559,7 +1214,14 @@ fn reference(argument: &str) -> Result<InvocationRef, FactoryError> {
 
 pub fn main(application: &Application) -> ExitCode {
     let cli = cli::Cli::parse();
-    match serve(&cli, application) {
+    let served = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| FactoryError::Failed {
+            reason: format!("the runtime does not start: {error}"),
+        })
+        .and_then(|runtime| runtime.block_on(serve(&cli, application)));
+    match served {
         Ok(answer) => {
             println!("{answer}");
             ExitCode::from(crate::exit::code(Exit::Ran(&RunOutcome::Completed)))
@@ -571,7 +1233,7 @@ pub fn main(application: &Application) -> ExitCode {
     }
 }
 
-fn serve(cli: &cli::Cli, application: &Application) -> Result<String, FactoryError> {
+async fn serve(cli: &cli::Cli, application: &Application) -> Result<String, FactoryError> {
     match &cli.command {
         cli::Command::Inspect {
             invocation_ref,
@@ -590,12 +1252,30 @@ fn serve(cli: &cli::Cli, application: &Application) -> Result<String, FactoryErr
                 input.as_deref(),
                 *json,
             )
+            .await
         }
-        cli::Command::Run { invocation_ref, .. } => {
-            reference(invocation_ref)?;
+        cli::Command::Run {
+            invocation_ref,
+            capability,
+            input,
+            json,
+            ..
+        } => {
+            let reference = reference(invocation_ref)?;
             let config = config::load(&cli.config)?;
-            selected(&config, &cli.config)?;
-            Err(FactoryError::ExecutionUnavailable)
+            let report = run(
+                application,
+                &config,
+                &cli.config,
+                &reference,
+                capability.as_deref(),
+                input.as_deref(),
+            )
+            .await?;
+            Ok(match json {
+                true => render::factory_run_json(&report),
+                false => render::factory_run_human(&report),
+            })
         }
         cli::Command::Config { .. } => Err(FactoryError::Unserved),
     }
@@ -770,6 +1450,103 @@ mod tests {
             refused.contains("verification_calls is 65"),
             "got {refused}"
         );
+    }
+
+    fn with_record(remote: &str, policy: &str) -> String {
+        format!(
+            "{DOCUMENT}[factory.record]\nrepository = \"/srv/checkout\"\nremote = {remote:?}\n{policy}"
+        )
+    }
+
+    #[test]
+    fn an_absent_record_table_selects_no_record_store() {
+        assert!(parsed(DOCUMENT).unwrap().record.is_none());
+    }
+
+    #[test]
+    fn a_record_table_selects_its_repository_remote_and_policy() {
+        let factory = parsed(&with_record("/srv/record.git", "policy = \"deny\"\n")).unwrap();
+        let record = factory.record.unwrap();
+        assert_eq!(record.repository, PathBuf::from("/srv/checkout"));
+        assert_eq!(record.remote, "/srv/record.git");
+        assert_eq!(record.policy, DeploymentRule::Deny);
+        let defaulted = parsed(&with_record("/srv/record.git", "")).unwrap();
+        assert_eq!(defaulted.record.unwrap().policy, DeploymentRule::Allow);
+    }
+
+    #[test]
+    fn the_debug_form_of_a_record_store_never_spells_its_remote() {
+        let factory = parsed(&with_record("/srv/remote-sentinel-3e1a.git", "")).unwrap();
+        let debugged = format!("{factory:?}");
+        assert!(!debugged.contains("remote-sentinel-3e1a"), "{debugged}");
+        assert!(debugged.contains(RECORD_REMOTE), "{debugged}");
+    }
+
+    #[test]
+    fn a_remote_outside_the_allowlist_or_with_userinfo_is_refused_without_its_value() {
+        let cases = [
+            (
+                "https://bot:secret-7f2a@example.invalid/record.git",
+                "names a user name or a password",
+            ),
+            (
+                "git@example.invalid:org/record.git",
+                "names a user name or a password",
+            ),
+            ("ext::sh -c secret-7f2a", "is not an accepted remote"),
+            ("secret-7f2a/record.git", "is not an accepted remote"),
+            (
+                "ftp://example.invalid/secret-7f2a.git",
+                "is not an accepted remote",
+            ),
+        ];
+        for (remote, named) in cases {
+            let refused = parsed(&with_record(remote, "")).unwrap_err();
+            assert!(refused.contains(named), "{remote}: {refused}");
+            assert!(refused.contains(RECORD_REMOTE), "{remote}: {refused}");
+            assert!(!refused.contains("secret-7f2a"), "{remote}: {refused}");
+        }
+        for accepted in [
+            "/srv/record.git",
+            "file:///srv/record.git",
+            "https://example.invalid/org/record.git",
+            "ssh://example.invalid/org/record.git",
+        ] {
+            assert!(
+                parsed(&with_record(accepted, "")).is_ok(),
+                "{accepted} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_record_policy_gates_only_the_record_update() {
+        let policy = RecordPolicy(DeploymentRule::Allow);
+        assert_eq!(
+            policy.rule_for(&EffectName::shipped(RECORD_UPDATED)),
+            DeploymentRule::Allow
+        );
+        assert_eq!(
+            policy.rule_for(&EffectName::shipped("fixture.publish")),
+            DeploymentRule::Deny
+        );
+    }
+
+    #[test]
+    fn redaction_replaces_every_spelling_of_the_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote-sentinel-3e1a.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        let canonical = remote.canonicalize().unwrap().display().to_string();
+        let store = RecordStore {
+            repository: PathBuf::from("/srv/checkout"),
+            remote: remote.display().to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let text = format!("fatal: '{}' and '{canonical}' failed", remote.display());
+        let redacted = store.redacted(&text);
+        assert!(!redacted.contains("remote-sentinel-3e1a"), "{redacted}");
+        assert_eq!(redacted.matches(RECORD_REMOTE).count(), 2, "{redacted}");
     }
 
     #[test]

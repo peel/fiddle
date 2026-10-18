@@ -1,0 +1,557 @@
+mod support;
+
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use support::{
+    a_real_repair, capability_extension_binary, fiddle_binary, git, toml_string, Scenario,
+    StubGateway, CREDENTIAL_VARS,
+};
+
+const INVOCATION_REF: &str = "beans:echo-demo";
+const EXTENSION: &str = "fixture.echo";
+const FACT_FILE: &str = "facts/fixture.text";
+const RECORD_PREFIX: &str = "fiddle/meta";
+
+const CREDENTIAL: &str = "LITELLM_API_KEY";
+const SENTINEL: &str = "sk-sentinel-record-restart-must-never-be-printed-9b2e";
+const REMOTE_MARK: &str = "remote-mark-record-restart-5c1f";
+
+const IDENTITY_VERSION: &str = "fiddle.identity.v1";
+
+fn echo_input() -> Value {
+    json!({"text": "hello", "times": 2})
+}
+
+fn factory_table() -> String {
+    format!(
+        "[factory]\n\
+         mode = \"observed\"\n\
+         record_prefix = \"{RECORD_PREFIX}\"\n\
+         lease = \"5m\"\n\
+         isolation_profile = \"trusted-host\"\n\
+         agent_profile = \"current\"\n\
+         \n\
+         [factory.budget]\n\
+         max_calls = 64\n\
+         max_processed_tokens = 2000000\n\
+         deadline = \"2h\"\n\
+         verification_calls = 8\n\
+         \n\
+         [factory.resources]\n\
+         model_requests = 3\n\
+         commands = 2\n\
+         provider_requests = 3\n\
+         \n\
+         [factory.context]\n\
+         max_prompt_tokens = 32000\n\
+         max_result_bytes = 16384\n\
+         max_repeated_queries = 3\n"
+    )
+}
+
+fn record_table(repository: &Path, remote: &str, policy: Option<&str>) -> String {
+    let policy = policy
+        .map(|rule| format!("policy = \"{rule}\"\n"))
+        .unwrap_or_default();
+    format!(
+        "[factory.record]\nrepository = {}\nremote = {:?}\n{policy}",
+        toml_string(repository),
+        remote
+    )
+}
+
+struct Remote {
+    dir: tempfile::TempDir,
+}
+
+impl Remote {
+    fn seeded() -> Remote {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(seed.join("README"), "the record remote's seed\n").unwrap();
+        git(&seed, &["init", "-q", "-b", "main", "."]);
+        git(&seed, &["config", "maintenance.auto", "false"]);
+        git(&seed, &["add", "-A"]);
+        git(
+            &seed,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+        );
+        let remote = Remote { dir };
+        git(
+            remote.dir.path(),
+            &["clone", "-q", "--bare", path(&seed), path(&remote.path())],
+        );
+        remote
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().join(format!("{REMOTE_MARK}.git"))
+    }
+
+    fn spelled(&self) -> String {
+        self.path().display().to_string()
+    }
+
+    fn refs(&self) -> Vec<String> {
+        refs_of(&self.path())
+    }
+
+    fn record_refs(&self) -> Vec<String> {
+        self.refs()
+            .into_iter()
+            .filter(|line| line.contains(&format!("refs/heads/{RECORD_PREFIX}/")))
+            .collect()
+    }
+}
+
+struct Checkout {
+    s: Scenario,
+    gateway: StubGateway,
+    clone: PathBuf,
+}
+
+impl Checkout {
+    fn of(remote: &str, source: &Path, policy: Option<&str>) -> Checkout {
+        let gateway = StubGateway::serving(a_real_repair());
+        let s = Scenario::new();
+        let clone = s.dir().join("checkout");
+        git(s.dir(), &["clone", "-q", path(source), path(&clone)]);
+        git(&clone, &["config", "maintenance.auto", "false"]);
+        let fact = s.stub_root().join(FACT_FILE);
+        std::fs::create_dir_all(fact.parent().unwrap()).unwrap();
+        std::fs::write(fact, "the text the echo repeats\n").unwrap();
+        s.append_config(&format!(
+            "[agent]\n\
+             model = \"a-model\"\n\
+             base_url = \"{}\"\n\
+             api_key = {{ env = \"{CREDENTIAL}\" }}\n\
+             max_turns = 4\n\
+             max_tokens = 512\n\
+             max_changed_files = 4\n\
+             deadline = \"300s\"\n\
+             tool_timeout = \"300s\"\n",
+            gateway.base_url(),
+        ));
+        s.append_config(&factory_table());
+        s.append_config(&record_table(&clone, remote, policy));
+        Checkout { s, gateway, clone }
+    }
+
+    fn launch(&self, binary: &Path, args: &[&str]) -> Launched {
+        let mut command = std::process::Command::new(binary);
+        for name in CREDENTIAL_VARS {
+            command.env_remove(name);
+        }
+        let out = command
+            .args(args)
+            .args(["--config", self.s.config_path().to_str().unwrap()])
+            .env(CREDENTIAL, SENTINEL)
+            .output()
+            .unwrap();
+        Launched {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn observed(&self, operation: &str) -> Launched {
+        let input = echo_input().to_string();
+        self.launch(
+            capability_extension_binary(),
+            &[
+                operation,
+                INVOCATION_REF,
+                "--capability",
+                EXTENSION,
+                "--input",
+                &input,
+                "--json",
+            ],
+        )
+    }
+
+    fn objects(&self) -> String {
+        git_output(&self.clone, &["count-objects", "-v"])
+    }
+
+    fn local_refs(&self) -> Vec<String> {
+        refs_of(&self.clone)
+    }
+}
+
+struct Launched {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Launched {
+    fn payload(&self) -> Value {
+        serde_json::from_str(&self.stdout).unwrap_or(Value::Null)
+    }
+
+    fn leaked(&self) -> bool {
+        [SENTINEL, REMOTE_MARK]
+            .iter()
+            .any(|secret| self.stdout.contains(secret) || self.stderr.contains(secret))
+    }
+
+    fn summary(&self) -> Value {
+        json!({"exit": self.code, "stdout": self.stdout, "stderr": self.stderr})
+    }
+}
+
+fn path(at: &Path) -> &str {
+    at.to_str().unwrap()
+}
+
+fn git_output(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?} failed");
+    out.stdout
+}
+
+fn refs_of(repository: &Path) -> Vec<String> {
+    git_output(
+        repository,
+        &["for-each-ref", "--format=%(objectname) %(refname)"],
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
+fn digest_of_fields(domain: &str, fields: &[&[u8]]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    let framed = [IDENTITY_VERSION.as_bytes(), domain.as_bytes()];
+    for part in framed.into_iter().chain(fields.iter().copied()) {
+        hasher.update(&(part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn candidates(outputs: &Value) -> BTreeSet<(String, String)> {
+    outputs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|output| output["artifacts"].as_array().into_iter().flatten())
+        .filter(|artifact| artifact["kind"] == "candidate")
+        .filter_map(|artifact| {
+            Some((
+                artifact["object"].as_str()?.to_string(),
+                artifact["digest"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+fn output_ids(outputs: &Value) -> BTreeSet<String> {
+    outputs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|output| output["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn planted_corrupt_record(remote: &Remote, work: &str) {
+    let scratch = remote.dir.path().join("corrupt");
+    std::fs::create_dir_all(&scratch).unwrap();
+    git(&scratch, &["init", "-q", "."]);
+    std::fs::write(scratch.join("record.json"), "this is not a record\n").unwrap();
+    git(&scratch, &["add", "record.json"]);
+    git(
+        &scratch,
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "corrupt",
+        ],
+    );
+    let refspec = format!("HEAD:refs/heads/{RECORD_PREFIX}/{work}");
+    git(&scratch, &["push", "-q", path(&remote.path()), &refspec]);
+}
+
+fn exercise(input: Value) -> Value {
+    assert_eq!(input["fresh_clone"], json!(true));
+    assert_eq!(input["missing_local_reports"], json!(true));
+    assert_eq!(input["remote_failure_control"], json!(true));
+
+    let remote = Remote::seeded();
+    let mut launched: Vec<Launched> = Vec::new();
+
+    let first = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let ran = first.observed("run");
+    let run = ran.payload();
+    let first_dir = first.s.dir().to_path_buf();
+    let first_paid = first.gateway.served();
+    drop(first);
+    let local_removed = !first_dir.exists();
+    launched.push(ran);
+
+    let fresh = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let remote_before = remote.refs();
+    let local_before = fresh.local_refs();
+    let inspected = fresh.observed("inspect");
+    let inspect = inspected.payload();
+    let inspect_creates_no_ref = remote.refs() == remote_before
+        && fresh.local_refs() == local_before
+        && !fresh.s.report_dir().exists();
+
+    let record = &inspect["record"];
+    let run_generation = &run["identities"]["generation"];
+    let same_generation_outputs_visible = launched[0].code == Some(0)
+        && inspected.code == Some(0)
+        && record["state"] == "present"
+        && record["revision"] == run["record"]["revision"]
+        && inspect["identities"]["generation"] == *run_generation
+        && !output_ids(&run["outputs"]).is_empty()
+        && output_ids(&record["outputs"]) == output_ids(&run["outputs"])
+        && record["outputs"].as_array().is_some_and(|outputs| {
+            outputs
+                .iter()
+                .all(|output| output["generation"] == *run_generation && output["valid"] == true)
+        });
+
+    let retained = candidates(&run["outputs"]);
+    let exact_candidate_digest = retained.len() == 1
+        && candidates(&record["outputs"]) == retained
+        && retained.iter().all(|(object, digest)| {
+            let raw = git_bytes(&remote.path(), &["cat-file", "commit", object]);
+            digest_of_fields("artifact", &[b"candidate", &raw]) == *digest
+        });
+
+    let unreachable = remote.dir.path().join(format!("{REMOTE_MARK}-gone.git"));
+    let untouched = Remote::seeded();
+    let unavailable = Checkout::of(&unreachable.display().to_string(), &untouched.path(), None);
+    let unavailable_objects = unavailable.objects();
+    let unavailable_inspect = unavailable.observed("inspect");
+    let unavailable_run = unavailable.observed("run");
+    let unavailable_record = unavailable_inspect.payload()["record"].clone();
+
+    let empty = Remote::seeded();
+    let absent = Checkout::of(&empty.spelled(), &empty.path(), None);
+    let absent_inspect = absent.observed("inspect");
+    let absent_record = absent_inspect.payload()["record"].clone();
+    let work = absent_inspect.payload()["identities"]["work"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let corrupt_remote = Remote::seeded();
+    planted_corrupt_record(&corrupt_remote, &work);
+    let corrupt = Checkout::of(&corrupt_remote.spelled(), &corrupt_remote.path(), None);
+    let corrupt_inspect = corrupt.observed("inspect");
+    let corrupt_record = corrupt_inspect.payload()["record"].clone();
+
+    let denied_remote = Remote::seeded();
+    let denied = Checkout::of(
+        &denied_remote.spelled(),
+        &denied_remote.path(),
+        Some("deny"),
+    );
+    let denied_objects = denied.objects();
+    let denied_run = denied.observed("run");
+
+    let states = json!({
+        "unavailable": unavailable_record["state"],
+        "absent": absent_record["state"],
+        "corrupt": corrupt_record["state"],
+    });
+    let histories_withheld = [&unavailable_record, &absent_record, &corrupt_record]
+        .iter()
+        .all(|record| record["outputs"].is_null() && record["state"] != "present");
+    let unavailable_is_explicit = states
+        == json!({"unavailable": "unavailable", "absent": "absent", "corrupt": "corrupt"})
+        && histories_withheld
+        && unavailable_record["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+        && unavailable_run.code == Some(11)
+        && unavailable_run
+            .stderr
+            .contains("record store is unavailable")
+        && denied_run.code == Some(12)
+        && denied_run
+            .stderr
+            .contains("deployment policy denies the record update");
+
+    let paid_calls_after_store_failure = unavailable.gateway.served() + denied.gateway.served();
+    let store_failure_wrote_nothing = unavailable.objects() == unavailable_objects
+        && denied.objects() == denied_objects
+        && denied_remote.record_refs().is_empty();
+
+    launched.extend([
+        inspected,
+        unavailable_inspect,
+        unavailable_run,
+        absent_inspect,
+        corrupt_inspect,
+        denied_run,
+    ]);
+    let credential_printed = launched.iter().any(Launched::leaked);
+
+    json!({
+        "same_generation_outputs_visible": same_generation_outputs_visible,
+        "exact_candidate_digest": exact_candidate_digest,
+        "inspect_creates_no_ref": inspect_creates_no_ref,
+        "unavailable_is_explicit": unavailable_is_explicit,
+        "paid_calls_after_store_failure": paid_calls_after_store_failure,
+        "first_run_paid_calls": first_paid,
+        "store_failure_wrote_nothing": store_failure_wrote_nothing,
+        "local_checkout_removed": local_removed,
+        "remote_record_refs": remote.record_refs().len(),
+        "credential_printed": credential_printed,
+        "states": states,
+        "launched": launched.iter().map(Launched::summary).collect::<Vec<_>>(),
+    })
+}
+
+#[test]
+fn prove_fresh_checkout_record_inspection_through_the_cli() {
+    let measured = exercise(
+        json!({"fresh_clone":true,"missing_local_reports":true,"remote_failure_control":true}),
+    );
+    assert_eq!(
+        measured["same_generation_outputs_visible"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["exact_candidate_digest"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["inspect_creates_no_ref"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["unavailable_is_explicit"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["paid_calls_after_store_failure"],
+        json!(0),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["store_failure_wrote_nothing"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["local_checkout_removed"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(measured["remote_record_refs"], json!(1), "{measured:#}");
+    assert_eq!(measured["credential_printed"], json!(false), "{measured:#}");
+}
+
+#[test]
+fn config_check_proves_record_access_without_writing_a_ref() {
+    let remote = Remote::seeded();
+    let reachable = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let remote_before = remote.refs();
+    let local_before = reachable.local_refs();
+    let accepted = reachable.launch(fiddle_binary(), &["config", "check"]);
+    assert_eq!(accepted.code, Some(0), "{:#}", accepted.summary());
+    assert_eq!(
+        remote.refs(),
+        remote_before,
+        "config check wrote a remote ref"
+    );
+    assert_eq!(
+        reachable.local_refs(),
+        local_before,
+        "config check wrote a local ref"
+    );
+
+    let unreachable = remote.dir.path().join(format!("{REMOTE_MARK}-gone.git"));
+    let unavailable = Checkout::of(&unreachable.display().to_string(), &remote.path(), None);
+    let refused = unavailable.launch(fiddle_binary(), &["config", "check"]);
+    assert_eq!(refused.code, Some(11), "{:#}", refused.summary());
+    assert!(
+        refused.stderr.contains("record store is unavailable"),
+        "{:#}",
+        refused.summary()
+    );
+
+    let mut misses = Vec::new();
+    for (name, spelled, named) in [
+        (
+            "userinfo",
+            format!("https://bot:{SENTINEL}@example.invalid/record.git"),
+            "names a user name or a password",
+        ),
+        (
+            "helper",
+            format!("ext::sh -c {SENTINEL}"),
+            "factory.record.remote is not an accepted remote",
+        ),
+        (
+            "relative",
+            format!("{REMOTE_MARK}/record.git"),
+            "factory.record.remote is not an accepted remote",
+        ),
+    ] {
+        let malformed = Checkout::of(&spelled, &remote.path(), None);
+        let checked = malformed.launch(fiddle_binary(), &["config", "check"]);
+        if checked.code != Some(2) || !checked.stderr.contains(named) {
+            misses.push(format!("{name}: {:#}", checked.summary()));
+        }
+        for collapsed in ["does not fit the schema", "<key>", "\u{1f}"] {
+            if checked.stderr.contains(collapsed) {
+                misses.push(format!("{name}: collapsed to `{collapsed}`"));
+            }
+        }
+        if checked.leaked() {
+            misses.push(format!(
+                "{name}: printed the remote: {:#}",
+                checked.summary()
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+    for launched in [&accepted, &refused] {
+        assert!(!launched.leaked(), "{:#}", launched.summary());
+    }
+}
