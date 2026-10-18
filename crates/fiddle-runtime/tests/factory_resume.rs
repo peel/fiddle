@@ -327,6 +327,84 @@ fn rerun_with_fact(
 }
 
 #[test]
+fn rerun_a_dependent_node_when_its_upstream_output_changes() {
+    let measured = |retry_fact: FactBinding| {
+        let world = World::new();
+        let order = |attempt, fact: &FactBinding| Order {
+            world: &world,
+            attempt,
+            requirement: REQUIREMENT,
+            plan: implemented_then_derived(&world.model(attempt, Mode::Numbered)),
+            accepted: true,
+            tail: vec![],
+            declared: vec![],
+            labelled: None,
+            facts: vec![fact.clone()],
+        };
+        let first_attempt = world.attempt("first");
+        let first = go(order(
+            &first_attempt,
+            &issue_at("r1", "the issue asks for 42"),
+        ));
+        let before = world.calls();
+        let retry_attempt = world.attempt("retry");
+        let retry = go(order(&retry_attempt, &retry_fact));
+        let answer = |node: &str| {
+            let ran = retry.as_ref().ok()?;
+            let binding = ran
+                .outputs
+                .iter()
+                .find(|output| output.key.node.as_str() == node)?;
+            let json = binding
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.kind == ArtifactKind::Json)?;
+            let bytes = git_bytes(
+                &retry_attempt.clone,
+                &["cat-file", "blob", json.object.as_str()],
+            );
+            serde_json::from_slice::<Value>(&bytes).ok()
+        };
+        let draft = answer("implement");
+        let derived = answer("derive");
+        json!({
+            "first": outcome(&first),
+            "retry": outcome(&retry),
+            "retry_model": world.calls().model - before.model,
+            "retry_executed": retry.as_ref().map(|ran| names(&ran.executed)).unwrap_or_default(),
+            "draft": draft.as_ref().map(|draft| draft["answer"].clone()),
+            "derived_from_the_retained_draft": draft.is_some()
+                && derived.as_ref().map(|derived| derived["from"].clone())
+                    == draft.as_ref().map(|draft| draft["answer"].clone()),
+        })
+    };
+    assert_eq!(
+        json!({
+            "changed": measured(issue_at("r2", "the issue asks for 42 in words")),
+            "moved": measured(issue_at("r2", "the issue asks for 42")),
+        }),
+        json!({
+            "changed": {
+                "first": "ran",
+                "retry": "ran",
+                "retry_model": 1,
+                "retry_executed": ["implement", "derive"],
+                "draft": "42 draft 2",
+                "derived_from_the_retained_draft": true,
+            },
+            "moved": {
+                "first": "ran",
+                "retry": "ran",
+                "retry_model": 0,
+                "retry_executed": [],
+                "draft": "42 draft 1",
+                "derived_from_the_retained_draft": true,
+            },
+        })
+    );
+}
+
+#[test]
 fn supersede_only_a_held_output_under_its_own_identity() {
     let world = World::new();
     let attempt = world.attempt("first");
@@ -590,6 +668,7 @@ enum Mode {
     Answer,
     Interrupt,
     Wrong,
+    Numbered,
 }
 
 #[derive(Clone)]
@@ -608,6 +687,9 @@ impl Model {
             }),
             Mode::Wrong => Ok(Draft {
                 answer: DRAFT.to_string(),
+            }),
+            Mode::Numbered => Ok(Draft {
+                answer: format!("{} draft {}", brief.text, lines(&self.log)),
             }),
             Mode::Interrupt => {
                 std::fs::write(&self.transcript, format!("draft answer {DRAFT}\n")).unwrap();
@@ -713,6 +795,35 @@ impl PureStep for ImplementIssue {
     fn run(&self, input: Brief) -> Result<Draft, StepFailure> {
         self.0.call(&input)
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Derived {
+    answer: String,
+    from: String,
+}
+
+struct Derive;
+
+impl PureStep for Derive {
+    type Input = Draft;
+    type Output = Derived;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the answer is derived from the draft")
+    }
+
+    fn run(&self, input: Draft) -> Result<Derived, StepFailure> {
+        Ok(Derived {
+            answer: ANSWER.to_string(),
+            from: input.answer,
+        })
+    }
+}
+
+fn implemented_then_derived(model: &Model) -> Result<Plan<Value>, PlanError> {
+    let flow = step("implement", ImplementIssue(model.clone()))?.then("derive", Derive)?;
+    Ok(Plan::new(brief(), flow).erase())
 }
 
 fn implemented_against_the_issue(model: &Model) -> Result<Plan<Value>, PlanError> {

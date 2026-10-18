@@ -8,8 +8,8 @@ use fiddle_core::{
 use serde_json::Value;
 
 use super::artifact::{
-    ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable, ResolvedArtifact,
-    WriteError,
+    artifact_digest, ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable,
+    ResolvedArtifact, WriteError,
 };
 use super::evaluation::{
     self, accept, AcceptanceError, AcceptanceWorker, EvaluationBinding, Oracle, Request,
@@ -28,6 +28,7 @@ use crate::effect::{
 };
 
 const INPUT_DIGEST: &str = "factory.input";
+const ABSENT: &str = "absent";
 const EVALUATION_INPUT: &str = "factory.evaluation.input";
 const TAIL_DEFINITION: &str = "factory.tail";
 const TAIL_INPUT: &str = "factory.tail.input";
@@ -332,39 +333,21 @@ pub async fn run(
         facts: work.facts,
         generation,
     };
-    let observed = Current {
-        generation,
-        inputs: nodes
-            .iter()
-            .map(|node| {
-                (
-                    node.path.clone(),
-                    Digest::of_fields(INPUT_DIGEST, &[work.input.to_string().as_bytes()]),
-                )
-            })
-            .collect(),
-        facts: work.facts.to_vec(),
-        producers: BTreeMap::new(),
-    };
-    let keys: BTreeMap<&NodeId, NodeKey> = nodes
-        .iter()
-        .map(|node| {
-            (
-                &node.path,
-                NodeKey {
-                    generation,
-                    node: node.path.clone(),
-                    definition: node.definition,
-                    input: observed.inputs[&node.path],
-                },
-            )
-        })
-        .collect();
-
+    let boundary = work.input.to_string();
     let mut executed: Vec<NodeId> = Vec::new();
     let mut finished = None;
     for _ in 0..=nodes.len() {
         let outputs = session.outputs().to_vec();
+        let keys = keyed(&nodes, generation, &boundary, &outputs, &[])?;
+        let observed = Current {
+            generation,
+            inputs: keys
+                .iter()
+                .map(|(node, key)| (node.clone(), key.input))
+                .collect(),
+            facts: work.facts.to_vec(),
+            producers: BTreeMap::new(),
+        };
         let checks = ArtifactChecks::inspect(&session.reader, &outputs);
         let assessment = assess(&work.plan, &observed, &outputs, &checks)?;
         if !assessment.permits_mutation() {
@@ -373,6 +356,7 @@ pub async fn run(
         let retained = hydrated(&session, &keys, assessment.nodes())?;
         let advanced = work.plan.advance(&retained).map_err(RunError::Step)?;
         executed.extend(advanced.executed.iter().cloned());
+        let keys = keyed(&nodes, generation, &boundary, &outputs, &advanced.fresh)?;
         let mut bindings = Vec::with_capacity(advanced.fresh.len());
         for (node, value) in &advanced.fresh {
             let descriptor = nodes
@@ -399,6 +383,7 @@ pub async fn run(
         return Err(RunError::Unbounded(nodes.len() + 1));
     };
     let terminal = visited.last().cloned().ok_or(RunError::Empty)?;
+    let keys = keyed(&nodes, generation, &boundary, session.outputs(), &[])?;
     let outputs: Vec<OutputBinding> = visited
         .iter()
         .filter_map(|node| session.intact(&keys[node]).cloned())
@@ -543,9 +528,71 @@ fn controller(descriptor: &CapabilityDescriptor) -> Result<ProducerDigest, Ident
     })
 }
 
+fn keyed(
+    nodes: &[NodeDescriptor],
+    generation: GenerationId,
+    boundary: &str,
+    outputs: &[OutputBinding],
+    fresh: &[(NodeId, Value)],
+) -> Result<BTreeMap<NodeId, NodeKey>, RunError> {
+    let mut keys: BTreeMap<NodeId, NodeKey> = BTreeMap::new();
+    let mut pending: Vec<&NodeDescriptor> = nodes.iter().collect();
+    while !pending.is_empty() {
+        let (ready, waiting): (Vec<_>, Vec<_>) = pending.into_iter().partition(|node| {
+            node.depends_on
+                .iter()
+                .all(|dependency| keys.contains_key(dependency))
+        });
+        if ready.is_empty() {
+            return Err(RunError::Untraced(waiting[0].path.as_str().to_string()));
+        }
+        for node in ready {
+            let mut upstream: Vec<Vec<u8>> = Vec::new();
+            for dependency in &node.depends_on {
+                let produced = match fresh.iter().find(|(path, _)| path == dependency) {
+                    Some((_, value)) => {
+                        let bytes = serde_json::to_vec(value).map_err(|error| {
+                            RunError::Unserializable("output", error.to_string())
+                        })?;
+                        Some(artifact_digest(ArtifactKind::Json, &bytes))
+                    }
+                    None => outputs
+                        .iter()
+                        .find(|output| output.key == keys[dependency])
+                        .and_then(|output| {
+                            output
+                                .artifacts
+                                .iter()
+                                .find(|artifact| artifact.kind == ArtifactKind::Json)
+                        })
+                        .map(|json| json.digest),
+                };
+                upstream.push(dependency.as_str().as_bytes().to_vec());
+                upstream.push(match produced {
+                    Some(digest) => digest.0.to_vec(),
+                    None => ABSENT.as_bytes().to_vec(),
+                });
+            }
+            let mut fields: Vec<&[u8]> = vec![boundary.as_bytes()];
+            fields.extend(upstream.iter().map(Vec::as_slice));
+            keys.insert(
+                node.path.clone(),
+                NodeKey {
+                    generation,
+                    node: node.path.clone(),
+                    definition: node.definition,
+                    input: Digest::of_fields(INPUT_DIGEST, &fields),
+                },
+            );
+        }
+        pending = waiting;
+    }
+    Ok(keys)
+}
+
 fn hydrated(
     session: &Session<'_, '_>,
-    keys: &BTreeMap<&NodeId, NodeKey>,
+    keys: &BTreeMap<NodeId, NodeKey>,
     assessed: &BTreeMap<NodeId, Reuse>,
 ) -> Result<BTreeMap<NodeId, Value>, RunError> {
     let mut retained = BTreeMap::new();
