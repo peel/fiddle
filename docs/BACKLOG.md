@@ -2251,3 +2251,34 @@ then add a black-box test that the token never prints.
 
 Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #credentials
+
+### 2026-10-18 — correction: four claims of the previous correction
+
+This entry corrects "correction: what the record store's missing credential path stops"
+of 2026-10-18. The rule at the head of this file forbids rewriting that entry, so its
+errors are listed here:
+
+- It says the first entry puts the note sentence in its third paragraph. The sentence is
+  in the second paragraph. The third paragraph begins "To wire it:".
+- It says all three statements of the first entry are wrong. The first two are wrong.
+  The third described the code at commit 598e3ea, which added the note to every
+  unavailable reason for a remote that is not local. Commit 64b6b29 narrowed it.
+- It says `GitCli::offer_credential` writes one `extraHeader` for `https://github.com/`.
+  The function first sets `http.https://github.com/.extraHeader` to an empty value, which
+  clears the list, and then sets one `Authorization` header there
+  (`crates/fiddle-runtime/src/git/publish.rs`).
+- Its argued line on an https remote on another host says that anything that needs a
+  credential fails. That line leaves out `~/.netrc`.
+
+Argued, not measured:
+
+- For an https remote on a host other than github.com, git offers no token and no
+  helper. libcurl can still read a credential from `~/.netrc`. With `HOME` unset, it
+  finds that file through the home directory in the password database. So a credential
+  in `~/.netrc` can still answer.
+- For github.com, the store sends an explicit `Authorization` header with an empty
+  token. libcurl uses an explicit header in place of one that it builds itself. So a
+  `~/.netrc` entry for github.com does not replace that header.
+
+Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
+Tags: #debt #runtime #factory #credentials
