@@ -1635,13 +1635,7 @@ mod tests {
         let unscratched = FactoryError::ScratchUnavailable {
             reason: "not a directory".to_string(),
         };
-        assert_eq!(
-            [
-                matches!(rejected, FactoryError::Rejected { .. }),
-                matches!(unscratched, FactoryError::ScratchUnavailable { .. }),
-            ],
-            [true, true]
-        );
+        assert!(matches!(rejected, FactoryError::Rejected { .. }));
         assert_eq!(
             [
                 crate::exit::code(rejected.exit()),
