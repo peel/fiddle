@@ -1,0 +1,696 @@
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fiddle_core::{AttemptId, DefinitionDigest, Digest, RequestKey};
+use tokio_util::sync::CancellationToken;
+
+use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ResolvedArtifact};
+use crate::evaluate::{self, Check, Contract, InWorkspace, Outcome};
+use crate::git::repository_command;
+use crate::workspace::{Workspace, WorkspaceError, WorkspacePath};
+
+const BINDING: &str = "acceptance.binding";
+const RULES: &str = "acceptance.rules";
+const VALIDATOR: &str = "acceptance.validator";
+const ENVIRONMENT: &str = "acceptance.environment";
+const PROGRAM: &str = "acceptance.program";
+const TRUSTED_HOST: &str = "trusted_host";
+const EVALUATION: &str = "evaluation";
+const REGULAR: &str = "100644";
+const EXECUTABLE: &str = "100755";
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvaluationBinding {
+    pub candidate: ArtifactRef,
+    pub requirements: Digest,
+    pub rules: Digest,
+    pub validator: DefinitionDigest,
+    pub environment: Digest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundField {
+    Candidate,
+    Requirements,
+    Rules,
+    Validator,
+    Environment,
+}
+
+impl EvaluationBinding {
+    pub fn digest(&self) -> Digest {
+        let EvaluationBinding {
+            candidate,
+            requirements,
+            rules,
+            validator,
+            environment,
+        } = self;
+        Digest::of_fields(
+            BINDING,
+            &[
+                candidate.kind.as_str().as_bytes(),
+                candidate.object.as_str().as_bytes(),
+                &candidate.digest.0,
+                &requirements.0,
+                &rules.0,
+                &validator.0 .0,
+                &environment.0,
+            ],
+        )
+    }
+
+    pub fn changed(&self, current: &EvaluationBinding) -> Vec<BoundField> {
+        let EvaluationBinding {
+            candidate,
+            requirements,
+            rules,
+            validator,
+            environment,
+        } = self;
+        [
+            (BoundField::Candidate, *candidate != current.candidate),
+            (
+                BoundField::Requirements,
+                *requirements != current.requirements,
+            ),
+            (BoundField::Rules, *rules != current.rules),
+            (BoundField::Validator, *validator != current.validator),
+            (BoundField::Environment, *environment != current.environment),
+        ]
+        .into_iter()
+        .filter(|(_, moved)| *moved)
+        .map(|(field, _)| field)
+        .collect()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Oracle {
+    pub base: ObjectId,
+    pub root: WorkspacePath,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OracleFile {
+    pub path: String,
+    pub executable: bool,
+    pub content: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SemanticReview {
+    NotDeclared,
+    Required { clauses: Vec<String> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Validator {
+    pub checks: Vec<Check>,
+    pub review: SemanticReview,
+}
+
+impl Validator {
+    pub fn digest(&self) -> Result<DefinitionDigest, AcceptanceError> {
+        if self.checks.is_empty() {
+            return Err(AcceptanceError::NoChecks);
+        }
+        let mut fields: Vec<Vec<u8>> = vec![self.checks.len().to_string().into_bytes()];
+        for check in &self.checks {
+            fields.push(check.program.clone().into_bytes());
+            fields.push(check.success.as_str().as_bytes().to_vec());
+            fields.push(check.args.len().to_string().into_bytes());
+            fields.extend(check.args.iter().map(|arg| arg.clone().into_bytes()));
+        }
+        match &self.review {
+            SemanticReview::NotDeclared => fields.push(b"not_declared".to_vec()),
+            SemanticReview::Required { clauses } => {
+                fields.push(b"required".to_vec());
+                fields.push(clauses.len().to_string().into_bytes());
+                fields.extend(clauses.iter().map(|clause| clause.clone().into_bytes()));
+            }
+        }
+        let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+        Ok(DefinitionDigest(Digest::of_fields(VALIDATOR, &fields)))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct FileChange {
+    pub path: String,
+    pub added: Option<u64>,
+    pub deleted: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct CheckFact {
+    pub name: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RuntimeFacts {
+    pub base: ObjectId,
+    pub candidate: ObjectId,
+    pub files: Vec<FileChange>,
+    pub oracle_edits: Vec<String>,
+    pub checks: Vec<CheckFact>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Conclusion {
+    Satisfied,
+    Unsatisfied,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct Judgment {
+    pub conclusion: Conclusion,
+    pub rationale: String,
+    pub uncertainty: String,
+    pub dispositions: Vec<String>,
+}
+
+pub struct ReviewRequest<'a> {
+    pub binding: &'a EvaluationBinding,
+    pub clauses: &'a [String],
+    pub facts: &'a RuntimeFacts,
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+#[error("{0}")]
+pub struct ReviewUnavailable(pub String);
+
+#[async_trait]
+pub trait SemanticReviewer: Sync {
+    async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable>;
+}
+
+pub struct Job<'a> {
+    pub repository: &'a Path,
+    pub candidate: &'a ObjectId,
+    pub root: &'a WorkspacePath,
+    pub oracle: &'a [OracleFile],
+    pub checks: &'a [Check],
+}
+
+pub struct WorkerRun {
+    pub environment: Digest,
+    pub checks: Vec<CheckFact>,
+}
+
+#[async_trait]
+pub trait AcceptanceWorker: Sync {
+    async fn run(&self, job: &Job<'_>) -> Result<WorkerRun, AcceptanceError>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Accepted,
+    Rejected { failed: Vec<String> },
+    Unsatisfied,
+}
+
+#[derive(Clone, Debug)]
+pub struct Evaluated {
+    pub binding: EvaluationBinding,
+    pub facts: RuntimeFacts,
+    pub judgment: Option<Judgment>,
+    pub verdict: Verdict,
+}
+
+impl Evaluated {
+    pub fn evidence(&self) -> Result<Vec<u8>, AcceptanceError> {
+        serde_json::to_vec(&serde_json::json!({
+            "binding": self.binding,
+            "observed": self.facts,
+            "judged": self.judgment,
+            "verdict": self.verdict,
+        }))
+        .map_err(|error| AcceptanceError::Evidence(error.to_string()))
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum AcceptanceError {
+    #[error(
+        "the candidate reference names a {0} artifact; an evaluation binds a candidate commit"
+    )]
+    NotACandidate(&'static str),
+
+    #[error("the candidate {object} cannot be evaluated: it is {state}")]
+    Candidate {
+        object: ObjectId,
+        state: &'static str,
+    },
+
+    #[error("the approved base {0} is not a commit of the repository")]
+    Base(ObjectId),
+
+    #[error("the approved base holds no acceptance file under `{0}`")]
+    EmptyOracle(String),
+
+    #[error(
+        "the acceptance entry `{path}` has Git mode {mode}; the oracle holds only regular files"
+    )]
+    OracleEntry { path: String, mode: String },
+
+    #[error(
+        "the candidate replaces a parent directory of `{0}`, so the approved oracle cannot be \
+         installed in its evaluation workspace"
+    )]
+    Shadowed(String),
+
+    #[error("the validator declares no check, so nothing independent accepts the candidate")]
+    NoChecks,
+
+    #[error("git {operation} did not answer for the repository (exit {status:?})")]
+    Git {
+        operation: &'static str,
+        status: Option<i32>,
+    },
+
+    #[error("the evaluation workspace cannot be prepared: {0}")]
+    Workspace(String),
+
+    #[error("the evaluation was cancelled, so the candidate was neither accepted nor rejected")]
+    Cancelled,
+
+    #[error("the declared semantic review gave no judgment: {0}")]
+    Review(String),
+
+    #[error("the evaluation evidence does not serialize: {0}")]
+    Evidence(String),
+}
+
+pub struct Request<'a> {
+    pub repository: &'a Path,
+    pub candidate: &'a ArtifactRef,
+    pub requirements: &'a RequestKey,
+    pub oracle: &'a Oracle,
+    pub validator: &'a Validator,
+}
+
+pub async fn accept(
+    request: &Request<'_>,
+    worker: &dyn AcceptanceWorker,
+    reviewer: &dyn SemanticReviewer,
+) -> Result<Evaluated, AcceptanceError> {
+    let validator = request.validator.digest()?;
+    let candidate = resolved_candidate(request.repository, request.candidate)?;
+    let oracle = read_oracle(request.repository, request.oracle)?;
+    let rules = rules_digest(&request.oracle.root, &oracle);
+    let files = changed_files(request.repository, &request.oracle.base, &candidate)?;
+    let oracle_edits = files
+        .iter()
+        .filter(|file| beneath(&file.path, &request.oracle.root))
+        .map(|file| file.path.clone())
+        .collect();
+    let ran = worker
+        .run(&Job {
+            repository: request.repository,
+            candidate: &candidate,
+            root: &request.oracle.root,
+            oracle: &oracle,
+            checks: &request.validator.checks,
+        })
+        .await?;
+    let binding = EvaluationBinding {
+        candidate: request.candidate.clone(),
+        requirements: request.requirements.0,
+        rules,
+        validator,
+        environment: ran.environment,
+    };
+    let facts = RuntimeFacts {
+        base: request.oracle.base.clone(),
+        candidate,
+        files,
+        oracle_edits,
+        checks: ran.checks,
+    };
+    let failed: Vec<String> = facts
+        .checks
+        .iter()
+        .filter(|check| !check.passed)
+        .map(|check| check.name.clone())
+        .collect();
+    let (judgment, verdict) = match (&request.validator.review, failed.is_empty()) {
+        (_, false) => (None, Verdict::Rejected { failed }),
+        (SemanticReview::NotDeclared, true) => (None, Verdict::Accepted),
+        (SemanticReview::Required { clauses }, true) => {
+            let judgment = reviewer
+                .review(&ReviewRequest {
+                    binding: &binding,
+                    clauses,
+                    facts: &facts,
+                })
+                .await
+                .map_err(|unavailable| AcceptanceError::Review(unavailable.0))?;
+            let verdict = match judgment.conclusion {
+                Conclusion::Satisfied => Verdict::Accepted,
+                Conclusion::Unsatisfied => Verdict::Unsatisfied,
+            };
+            (Some(judgment), verdict)
+        }
+    };
+    Ok(Evaluated {
+        binding,
+        facts,
+        judgment,
+        verdict,
+    })
+}
+
+fn resolved_candidate(
+    repository: &Path,
+    candidate: &ArtifactRef,
+) -> Result<ObjectId, AcceptanceError> {
+    if candidate.kind != ArtifactKind::Candidate {
+        return Err(AcceptanceError::NotACandidate(candidate.kind.as_str()));
+    }
+    let refused = |state| AcceptanceError::Candidate {
+        object: candidate.object.clone(),
+        state,
+    };
+    let reader = ObjectReader::new(repository).map_err(|_| refused("unreadable"))?;
+    match reader.resolve(candidate) {
+        Ok(ResolvedArtifact::Candidate { commit }) => Ok(commit),
+        Ok(_) => Err(refused("wrong_type")),
+        Err(error) => Err(refused(error.state())),
+    }
+}
+
+fn read_oracle(repository: &Path, oracle: &Oracle) -> Result<Vec<OracleFile>, AcceptanceError> {
+    let base = oracle.base.as_str();
+    let kind = git(repository, "cat-file", &["cat-file", "-t", base])?;
+    if String::from_utf8_lossy(&kind).trim() != "commit" {
+        return Err(AcceptanceError::Base(oracle.base.clone()));
+    }
+    let root = oracle.root.as_str();
+    let listed = git(
+        repository,
+        "ls-tree",
+        &[
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            base,
+            "--",
+            root,
+        ],
+    )?;
+    let mut files = Vec::new();
+    for entry in listed
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let entry = String::from_utf8_lossy(entry);
+        let (head, path) = entry.split_once('\t').ok_or(AcceptanceError::Git {
+            operation: "ls-tree",
+            status: Some(0),
+        })?;
+        let fields: Vec<&str> = head.split(' ').collect();
+        let [mode, "blob", object] = fields[..] else {
+            return Err(AcceptanceError::OracleEntry {
+                path: path.to_string(),
+                mode: fields.first().unwrap_or(&"").to_string(),
+            });
+        };
+        if mode != REGULAR && mode != EXECUTABLE {
+            return Err(AcceptanceError::OracleEntry {
+                path: path.to_string(),
+                mode: mode.to_string(),
+            });
+        }
+        let content = git(repository, "cat-file", &["cat-file", "blob", object])?;
+        files.push(OracleFile {
+            path: path.to_string(),
+            executable: mode == EXECUTABLE,
+            content,
+        });
+    }
+    if files.is_empty() {
+        return Err(AcceptanceError::EmptyOracle(root.to_string()));
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+fn rules_digest(root: &WorkspacePath, oracle: &[OracleFile]) -> Digest {
+    let mut fields: Vec<&[u8]> = vec![root.as_str().as_bytes()];
+    for file in oracle {
+        fields.push(file.path.as_bytes());
+        fields.push(match file.executable {
+            true => EXECUTABLE.as_bytes(),
+            false => REGULAR.as_bytes(),
+        });
+        fields.push(&file.content);
+    }
+    Digest::of_fields(RULES, &fields)
+}
+
+fn changed_files(
+    repository: &Path,
+    base: &ObjectId,
+    candidate: &ObjectId,
+) -> Result<Vec<FileChange>, AcceptanceError> {
+    let listed = git(
+        repository,
+        "diff",
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            base.as_str(),
+            candidate.as_str(),
+        ],
+    )?;
+    let mut files = Vec::new();
+    for entry in listed
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let entry = String::from_utf8_lossy(entry);
+        let parts: Vec<&str> = entry.splitn(3, '\t').collect();
+        let [added, deleted, path] = parts[..] else {
+            return Err(AcceptanceError::Git {
+                operation: "diff",
+                status: Some(0),
+            });
+        };
+        files.push(FileChange {
+            path: path.to_string(),
+            added: added.parse().ok(),
+            deleted: deleted.parse().ok(),
+        });
+    }
+    Ok(files)
+}
+
+fn beneath(path: &str, root: &WorkspacePath) -> bool {
+    let root = root.as_str();
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn git(
+    repository: &Path,
+    operation: &'static str,
+    args: &[&str],
+) -> Result<Vec<u8>, AcceptanceError> {
+    let output = repository_command(repository)
+        .args(args)
+        .output()
+        .map_err(|_| AcceptanceError::Git {
+            operation,
+            status: None,
+        })?;
+    match output.status.success() {
+        true => Ok(output.stdout),
+        false => Err(AcceptanceError::Git {
+            operation,
+            status: output.status.code(),
+        }),
+    }
+}
+
+pub struct TrustedHost {
+    scratch: PathBuf,
+    timeout: Duration,
+    cancel: CancellationToken,
+}
+
+impl TrustedHost {
+    pub fn new(scratch: &Path, timeout: Duration, cancel: CancellationToken) -> TrustedHost {
+        TrustedHost {
+            scratch: scratch.to_path_buf(),
+            timeout,
+            cancel,
+        }
+    }
+
+    fn environment(&self, workspace: &Workspace, checks: &[Check]) -> Digest {
+        let mut programs = BTreeMap::new();
+        for check in checks {
+            let resolved = match check.program.contains('/') {
+                true => "candidate".to_string(),
+                false => match workspace.locate(&check.program) {
+                    Ok(path) => match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            Digest::of_fields(PROGRAM, &[check.program.as_bytes(), &bytes])
+                                .to_string()
+                        }
+                        Err(_) => "unreadable".to_string(),
+                    },
+                    Err(_) => "absent".to_string(),
+                },
+            };
+            programs.insert(check.program.as_str(), resolved);
+        }
+        let timeout = self.timeout.as_millis().to_string();
+        let mut fields: Vec<&[u8]> = vec![TRUSTED_HOST.as_bytes(), timeout.as_bytes()];
+        for (program, resolved) in &programs {
+            fields.push(program.as_bytes());
+            fields.push(resolved.as_bytes());
+        }
+        Digest::of_fields(ENVIRONMENT, &fields)
+    }
+}
+
+#[async_trait]
+impl AcceptanceWorker for TrustedHost {
+    async fn run(&self, job: &Job<'_>) -> Result<WorkerRun, AcceptanceError> {
+        let scratch = tempfile::Builder::new()
+            .prefix("acceptance-")
+            .tempdir_in(&self.scratch)
+            .map_err(|error| AcceptanceError::Workspace(format!("scratch: {}", error.kind())))?;
+        let workspace = Workspace::create_at(
+            job.repository,
+            scratch.path(),
+            &AttemptId(EVALUATION.to_string()),
+            job.candidate.as_str(),
+            self.cancel.clone(),
+        )
+        .map_err(unprepared)?;
+        install(workspace.root(), job.root, job.oracle)?;
+        let environment = self.environment(&workspace, job.checks);
+        let tree = InWorkspace::checks_only(&workspace, self.timeout);
+        let evaluation = evaluate::evaluate(&Contract::of(job.checks.to_vec()), &tree)
+            .await
+            .map_err(|_| AcceptanceError::Cancelled)?;
+        let checks = evaluation
+            .checks()
+            .iter()
+            .map(|check| {
+                let (outcome, exit_code) = match &check.outcome {
+                    Outcome::Finished(answered) => ("finished", Some(answered.exit_code)),
+                    Outcome::Scanned(_) => ("scanned", None),
+                    Outcome::NoArtefact(_) => ("no_artefact", None),
+                    Outcome::NotRun(_) => ("not_run", None),
+                };
+                CheckFact {
+                    name: check.name.clone(),
+                    passed: check.passed,
+                    exit_code,
+                    outcome,
+                }
+            })
+            .collect();
+        Ok(WorkerRun {
+            environment,
+            checks,
+        })
+    }
+}
+
+fn unprepared(error: WorkspaceError) -> AcceptanceError {
+    AcceptanceError::Workspace(
+        match error {
+            WorkspaceError::Escape { .. } => "a path escapes the workspace",
+            WorkspaceError::NotProject { .. } => "a path is not part of the project",
+            WorkspaceError::Io { .. } => "a file operation failed",
+            WorkspaceError::Git { .. } => "git could not check the candidate out",
+            WorkspaceError::Timeout { .. } => "a command timed out",
+            WorkspaceError::Unstartable { .. } => "a program cannot be started",
+            WorkspaceError::Cancelled => "the evaluation was cancelled",
+        }
+        .to_string(),
+    )
+}
+
+fn install(
+    workspace: &Path,
+    root: &WorkspacePath,
+    oracle: &[OracleFile],
+) -> Result<(), AcceptanceError> {
+    let failed =
+        |error: std::io::Error| AcceptanceError::Workspace(format!("oracle: {}", error.kind()));
+    let shadowed = || AcceptanceError::Shadowed(root.as_str().to_string());
+    let segments: Vec<&str> = root.as_str().split('/').collect();
+    let (leaf, parents) = segments.split_last().ok_or_else(shadowed)?;
+    let mut directory = workspace.to_path_buf();
+    for parent in parents {
+        directory.push(parent);
+        match directory.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(shadowed()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&directory).map_err(failed)?
+            }
+            Err(error) => return Err(failed(error)),
+        }
+    }
+    let target = directory.join(leaf);
+    match target.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_dir() => {
+            std::fs::remove_dir_all(&target).map_err(failed)?
+        }
+        Ok(_) => std::fs::remove_file(&target).map_err(failed)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
+    }
+    for file in oracle {
+        let within = file
+            .path
+            .strip_prefix(root.as_str())
+            .unwrap_or_default()
+            .trim_start_matches('/');
+        let path = match within.is_empty() {
+            true => target.clone(),
+            false => target.join(within),
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        let mode = match file.executable {
+            true => 0o755,
+            false => 0o644,
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&path)
+            .and_then(|mut handle| handle.write_all(&file.content))
+            .map_err(failed)?;
+    }
+    Ok(())
+}

@@ -160,6 +160,20 @@ pub enum ArtifactError {
     },
 }
 
+impl ArtifactError {
+    pub fn state(&self) -> &'static str {
+        match self {
+            ArtifactError::Missing { .. } => "missing",
+            ArtifactError::WrongType { .. } => "wrong_type",
+            ArtifactError::Oversize { .. } => "oversize",
+            ArtifactError::DigestMismatch { .. } => "digest_mismatch",
+            ArtifactError::MalformedJson { .. } => "malformed_json",
+            ArtifactError::NoArtifacts => "no_artifacts",
+            ArtifactError::Unreadable { .. } => "unreadable",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 #[error("the repository {repository} cannot be named for artifact reads: {reason}")]
 pub struct RepositoryUnavailable {

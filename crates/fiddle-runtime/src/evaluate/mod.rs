@@ -16,6 +16,16 @@ pub enum Success {
     ArtefactWritten,
 }
 
+impl Success {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Success::ExitZero => "exit_zero",
+            Success::ExitZeroAndNoOutput => "exit_zero_and_no_output",
+            Success::ArtefactWritten => "artefact_written",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Check {
     pub program: String,

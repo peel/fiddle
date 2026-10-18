@@ -72,13 +72,7 @@ impl std::fmt::Debug for ArtifactChecks {
         for (artifact, check) in &self.0 {
             let state = match &check.outcome {
                 Ok(()) => "intact",
-                Err(ArtifactError::Missing { .. }) => "missing",
-                Err(ArtifactError::WrongType { .. }) => "wrong_type",
-                Err(ArtifactError::Oversize { .. }) => "oversize",
-                Err(ArtifactError::DigestMismatch { .. }) => "digest_mismatch",
-                Err(ArtifactError::MalformedJson { .. }) => "malformed_json",
-                Err(ArtifactError::NoArtifacts) => "no_artifacts",
-                Err(ArtifactError::Unreadable { .. }) => "unreadable",
+                Err(error) => error.state(),
             };
             for node in &check.nodes {
                 lines.insert(format!(

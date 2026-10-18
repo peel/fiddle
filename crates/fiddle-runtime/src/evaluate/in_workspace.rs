@@ -14,7 +14,7 @@ pub struct Rescan {
 pub struct InWorkspace<'a> {
     workspace: &'a Workspace,
     timeout: Duration,
-    rescan: Rescan,
+    rescan: Option<Rescan>,
 }
 
 impl<'a> InWorkspace<'a> {
@@ -22,7 +22,15 @@ impl<'a> InWorkspace<'a> {
         Self {
             workspace,
             timeout,
-            rescan,
+            rescan: Some(rescan),
+        }
+    }
+
+    pub fn checks_only(workspace: &'a Workspace, timeout: Duration) -> Self {
+        Self {
+            workspace,
+            timeout,
+            rescan: None,
         }
     }
 }
@@ -81,14 +89,21 @@ impl Tree for InWorkspace<'_> {
             });
         }
 
+        let Some(rescan) = &self.rescan else {
+            return Err(ScanError::Failed {
+                status: "this tree runs exit-status checks and has no image to rescan".to_string(),
+                stderr: String::new(),
+            });
+        };
+
         Wizcli::new(
             PathBuf::from(&check.program),
             check.args.clone(),
-            self.rescan.scratch.clone(),
+            rescan.scratch.clone(),
             self.timeout,
             self.workspace.cancel().clone(),
         )
-        .scan(&self.rescan.image)
+        .scan(&rescan.image)
         .await
     }
 }
