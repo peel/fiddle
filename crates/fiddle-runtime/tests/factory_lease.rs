@@ -11,11 +11,12 @@ use fiddle_runtime::core::{
 };
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::artifact::{artifact_digest, ArtifactKind, ArtifactRef, ObjectId};
+use fiddle_runtime::factory::claim::ClaimPhase;
 use fiddle_runtime::factory::lease::{
     acquire, claim, renew, AdmissionLease, Admitted, ClaimRequest, Clock, LeaseError,
 };
 use fiddle_runtime::factory::record::{
-    ClaimState, CompareResult, LeaseEntry, OutputBinding, RecordHead, WorkRecord,
+    CompareResult, LeaseEntry, OutputBinding, RecordHead, WorkRecord,
 };
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use fiddle_runtime::factory::retain::{retain, retain_under, RetainError, Retention};
@@ -390,7 +391,7 @@ fn a_claim_identity_is_never_reused_and_an_exhausted_epoch_is_refused() {
         .unwrap()
         .claims
         .iter()
-        .map(|claim| json!([claim.resource, claim.epoch, format!("{:?}", claim.state)]))
+        .map(|claim| json!([claim.resource, claim.epoch, format!("{:?}", claim.phase)]))
         .collect();
 
     let exhausted = |epoch: u64, term_ms: u64| {
@@ -616,10 +617,10 @@ fn play_round(world: &World, owners: &[String], round: usize) -> Value {
         .iter()
         .map(|output| output.key.node.as_str().to_string())
         .collect();
-    let claims: Vec<(String, u64, ClaimState)> = last
+    let claims: Vec<(String, u64, ClaimPhase)> = last
         .claims
         .iter()
-        .map(|claim| (claim.resource.clone(), claim.epoch, claim.state))
+        .map(|claim| (claim.resource.clone(), claim.epoch, claim.phase))
         .collect();
     let supersession_at = chain
         .iter()
@@ -655,8 +656,8 @@ fn play_round(world: &World, owners: &[String], round: usize) -> Value {
             && nodes == vec!["implement/early".to_string(), "implement/successor".to_string()],
         "applying_claim_preserved": applying["outcome"] == "stored"
             && claims == vec![
-                ("early".to_string(), 1, ClaimState::Applying),
-                ("successor".to_string(), 2, ClaimState::Prepared),
+                ("early".to_string(), 1, ClaimPhase::Applying),
+                ("successor".to_string(), 2, ClaimPhase::Prepared),
             ],
         "claims_untouched_by_supersession": claims_untouched,
     })
@@ -886,7 +887,7 @@ impl WorkerState {
                 let mut record = current.record().clone();
                 let id = claim_request(label).id;
                 for entry in record.claims.iter_mut().filter(|entry| entry.id == id) {
-                    entry.state = ClaimState::Applying;
+                    entry.phase = ClaimPhase::Applying;
                 }
                 let outcome = block(self.authority.update(
                     &scope(&cancel),

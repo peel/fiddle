@@ -5,6 +5,7 @@ use fiddle_core::{
 };
 
 use super::artifact::ArtifactRef;
+use super::claim::ClaimPhase;
 
 pub const RECORD_SCHEMA: &str = "fiddle.record.v1";
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -86,16 +87,6 @@ pub struct ReservationEntry {
     pub processed_tokens: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClaimState {
-    Prepared,
-    Applying,
-    Committed,
-    ProvenNotSent,
-    Unknown,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimEntry {
@@ -105,7 +96,8 @@ pub struct ClaimEntry {
     pub payload: Digest,
     pub approval: Option<Digest>,
     pub epoch: u64,
-    pub state: ClaimState,
+    pub phase: ClaimPhase,
+    pub receipt: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

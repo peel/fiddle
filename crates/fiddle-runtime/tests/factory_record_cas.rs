@@ -11,10 +11,11 @@ use fiddle_runtime::core::{
 };
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::artifact::{artifact_digest, ArtifactKind, ArtifactRef, ObjectId};
+use fiddle_runtime::factory::claim::ClaimPhase;
 use fiddle_runtime::factory::git_record::{merge_disjoint, StoreError};
 use fiddle_runtime::factory::record::{
-    ClaimEntry, ClaimState, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, RecordHead,
-    WorkRecord, RECORD_SCHEMA,
+    ClaimEntry, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, RecordHead, WorkRecord,
+    RECORD_SCHEMA,
 };
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 use fiddle_runtime::git::GitCli;
@@ -1536,7 +1537,8 @@ fn entry_for(repository: &Path, work: &WorkKey, name: &str) -> (WorkRecord, Crea
             payload: Digest::of_fields("test.payload", &[name.as_bytes()]),
             approval: None,
             epoch: 1,
-            state: ClaimState::Prepared,
+            phase: ClaimPhase::Prepared,
+            receipt: None,
         }],
     };
     (

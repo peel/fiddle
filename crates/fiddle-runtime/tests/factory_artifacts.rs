@@ -10,9 +10,10 @@ use fiddle_runtime::factory::artifact::{
     artifact_digest, ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader,
     RepositoryUnavailable, ResolvedArtifact, MAX_JSON_BYTES,
 };
+use fiddle_runtime::factory::claim::ClaimPhase;
 use fiddle_runtime::factory::record::{
-    ClaimEntry, ClaimState, GenerationEntry, LeaseEntry, OutputBinding, RecordError,
-    ReservationEntry, WorkRecord, MAX_RECORD_BYTES, RECORD_SCHEMA,
+    ClaimEntry, GenerationEntry, LeaseEntry, OutputBinding, RecordError, ReservationEntry,
+    WorkRecord, MAX_RECORD_BYTES, RECORD_SCHEMA,
 };
 use serde_json::{json, Value};
 
@@ -483,7 +484,8 @@ fn record_with(repo: &Repo, artifacts: Vec<ArtifactRef>) -> WorkRecord {
             payload: Digest::of_fields("test.payload", &[b"comment"]),
             approval: None,
             epoch: 1,
-            state: ClaimState::Prepared,
+            phase: ClaimPhase::Prepared,
+            receipt: None,
         }],
     }
 }

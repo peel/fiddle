@@ -1,6 +1,7 @@
 use fiddle_core::{Digest, GenerationId};
 
-use super::record::{ClaimEntry, ClaimState, CompareResult, LeaseEntry, RecordHead, WorkRecord};
+use super::claim::ClaimPhase;
+use super::record::{ClaimEntry, CompareResult, LeaseEntry, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 
 pub trait Clock {
@@ -220,7 +221,8 @@ pub async fn claim(
         payload: request.payload,
         approval: request.approval,
         epoch: lease.epoch,
-        state: ClaimState::Prepared,
+        phase: ClaimPhase::Prepared,
+        receipt: None,
     });
     match authority
         .update(scope, Some(observed.revision()), &record)
