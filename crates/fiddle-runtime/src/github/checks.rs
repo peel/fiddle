@@ -42,17 +42,15 @@ impl CheckState {
 
     pub fn run_state(self) -> RunState {
         match self {
-            CheckState::Passed => RunState::Passed,
+            CheckState::Passed | CheckState::Neutral | CheckState::Skipped => RunState::Passed,
             CheckState::Queued | CheckState::InProgress => RunState::Pending,
-            CheckState::Absent
-            | CheckState::Failed
-            | CheckState::Cancelled
-            | CheckState::TimedOut
-            | CheckState::ActionRequired
-            | CheckState::Neutral
-            | CheckState::Skipped
-            | CheckState::Stale
-            | CheckState::Unrecognized => RunState::Failed,
+            CheckState::Cancelled | CheckState::TimedOut | CheckState::Stale => {
+                RunState::Interrupted
+            }
+            CheckState::Unrecognized => RunState::Unrecognized,
+            CheckState::Absent | CheckState::Failed | CheckState::ActionRequired => {
+                RunState::Failed
+            }
         }
     }
 }

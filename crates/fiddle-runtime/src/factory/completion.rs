@@ -115,6 +115,8 @@ impl Declared {
 pub enum RunState {
     Passed,
     Pending,
+    Interrupted,
+    Unrecognized,
     Failed,
 }
 
@@ -173,6 +175,8 @@ pub struct Rules {
     pub pending: Vec<String>,
     pub stale: Vec<String>,
     pub missing: Vec<String>,
+    pub interrupted: Vec<String>,
+    pub unrecognized: Vec<String>,
     pub failed: Vec<String>,
 }
 
@@ -190,6 +194,8 @@ pub enum Reason {
     ChecksUnreadable,
     ChecksConfigChanged,
     ChecksFailed(Rules),
+    ChecksUnrecognized(Rules),
+    ChecksInterrupted(Rules),
     AwaitingChecks(Rules),
     ChecksStale(Rules),
     ChecksMissing(Rules),
@@ -211,6 +217,8 @@ impl Reason {
             Reason::ChecksUnreadable => "checks_unreadable",
             Reason::ChecksConfigChanged => "checks_config_changed",
             Reason::ChecksFailed(_) => "checks_failed",
+            Reason::ChecksUnrecognized(_) => "checks_unrecognized",
+            Reason::ChecksInterrupted(_) => "checks_interrupted",
             Reason::AwaitingChecks(_) => "awaiting_checks",
             Reason::ChecksStale(_) => "checks_stale",
             Reason::ChecksMissing(_) => "checks_missing",
@@ -223,6 +231,8 @@ impl Reason {
         match self {
             Reason::CandidateRejected { failed } => failed,
             Reason::ChecksFailed(rules) => &rules.failed,
+            Reason::ChecksUnrecognized(rules) => &rules.unrecognized,
+            Reason::ChecksInterrupted(rules) => &rules.interrupted,
             Reason::AwaitingChecks(rules) => &rules.pending,
             Reason::ChecksStale(rules) => &rules.stale,
             Reason::ChecksMissing(rules) => &rules.missing,
@@ -298,6 +308,7 @@ impl Completion {
         let published = reason.published();
         match reason {
             Reason::AwaitingChecks(_)
+            | Reason::ChecksInterrupted(_)
             | Reason::ChecksStale(_)
             | Reason::ChecksMissing(_)
             | Reason::AwaitingIntegration => RunOutcome::Suspended { reason: published },
@@ -314,6 +325,7 @@ impl Completion {
             | Reason::PublicationUnbound
             | Reason::ChecksUnobserved
             | Reason::ChecksConfigChanged
+            | Reason::ChecksUnrecognized(_)
             | Reason::IntegrationUnbound => RunOutcome::Failed { error: published },
         }
     }
@@ -398,6 +410,10 @@ pub fn assess(declared: &Declared, evidence: &Evidence<'_>) -> Completion {
 fn unverified(rules: Rules) -> Option<Reason> {
     let reason: fn(Rules) -> Reason = if !rules.failed.is_empty() {
         Reason::ChecksFailed
+    } else if !rules.unrecognized.is_empty() {
+        Reason::ChecksUnrecognized
+    } else if !rules.interrupted.is_empty() {
+        Reason::ChecksInterrupted
     } else if !rules.pending.is_empty() {
         Reason::AwaitingChecks
     } else if !rules.stale.is_empty() {
@@ -427,6 +443,8 @@ fn required(verification: &Verification, observed: &CheckRuns, head: &ObjectId) 
             [] if named.is_empty() => &mut rules.missing,
             [] => &mut rules.stale,
             states if states.contains(&RunState::Failed) => &mut rules.failed,
+            states if states.contains(&RunState::Unrecognized) => &mut rules.unrecognized,
+            states if states.contains(&RunState::Interrupted) => &mut rules.interrupted,
             states if states.contains(&RunState::Pending) => &mut rules.pending,
             _ => &mut rules.passed,
         };

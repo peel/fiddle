@@ -2304,3 +2304,44 @@ Action: run the checks of a Confined evaluation over a read-only oracle (F6).
 
 Origin: implementation (bean `fiddle-kabn`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #acceptance
+
+### 2026-10-18 — completion counts a failed run after a passing rerun, and takes its config digest from the caller
+
+`CheckRun` in `crates/fiddle-runtime/src/factory/completion.rs` (lines 124-129) holds
+these fields:
+
+```rust
+pub struct CheckRun {
+    pub name: String,
+    pub head: ObjectId,
+    pub workflow: String,
+    pub state: RunState,
+}
+```
+
+`required` in the same file (line 445) puts a rule in `failed` when one run of it on the
+published head failed:
+
+```rust
+states if states.contains(&RunState::Failed) => &mut rules.failed,
+```
+
+`CheckRun` holds no attempt number and no time, so a rule with a failed run and a later
+passing rerun on the same head goes to `failed`.
+
+`CheckRuns` (lines 131-134) holds `pub config: Digest,`, and `assess` compares it at
+line 390:
+
+```rust
+if observed.config != verification.config {
+```
+
+`read_workflow_jobs` in `crates/fiddle-runtime/src/github/checks.rs` (line 166) returns
+`Result<Vec<CheckRun>, String>` and reads no config. Outside tests, no code in `crates/`
+constructs `CheckRuns { .. }`, so the caller supplies the digest.
+
+Action: record the attempt of each job in `CheckRun`, and observe the workflow config at
+the published head, before a route declares `Milestone::Verified`.
+
+Origin: implementation (bean `fiddle-y1e6`, read off the source 2026-10-18)
+Tags: #debt #runtime #factory #checks

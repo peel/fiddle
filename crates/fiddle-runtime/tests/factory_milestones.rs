@@ -124,6 +124,42 @@ fn workflow_runs(scenario: &str) -> Vec<(Value, Value)> {
             ),
             (run(HEAD, WORKFLOW), jobs(vec![passed(BUILD, HEAD)])),
         ],
+        "neutral" | "skipped" | "cancelled" | "timed-out" | "stale-conclusion" | "unrecognized" => {
+            let conclusion = match scenario {
+                "timed-out" => "timed_out",
+                "stale-conclusion" => "stale",
+                "unrecognized" => "startup_failure",
+                named => named,
+            };
+            vec![(
+                run(HEAD, WORKFLOW),
+                jobs(vec![
+                    passed(BUILD, HEAD),
+                    job(TEST, HEAD, "completed", Some(conclusion)),
+                ]),
+            )]
+        }
+        "failed-and-cancelled" => vec![(
+            run(HEAD, WORKFLOW),
+            jobs(vec![
+                job(BUILD, HEAD, "completed", Some("failure")),
+                job(TEST, HEAD, "completed", Some("cancelled")),
+            ]),
+        )],
+        "unrecognized-and-cancelled" => vec![(
+            run(HEAD, WORKFLOW),
+            jobs(vec![
+                job(BUILD, HEAD, "completed", Some("startup_failure")),
+                job(TEST, HEAD, "completed", Some("cancelled")),
+            ]),
+        )],
+        "cancelled-and-pending" => vec![(
+            run(HEAD, WORKFLOW),
+            jobs(vec![
+                job(BUILD, HEAD, "completed", Some("cancelled")),
+                job(TEST, HEAD, "in_progress", None),
+            ]),
+        )],
         other => panic!("no CI scenario is named {other}"),
     }
 }
@@ -285,13 +321,41 @@ fn each_check_observation_keeps_its_own_reason_and_outcome() {
 }
 
 #[test]
+fn a_check_that_judged_nothing_does_not_reject_the_candidate() {
+    let measured = exercise(
+        json!({"required":"verified","checks":["neutral","skipped","cancelled","timed-out","stale-conclusion","unrecognized","failed-and-cancelled","unrecognized-and-cancelled","cancelled-and-pending"]}),
+    );
+    let incomplete = |code: &str, outcome: &str| json!({"complete": false, "reached": "published", "code": code, "outcome": outcome});
+    let complete =
+        json!({"complete": true, "reached": "verified", "code": null, "outcome": "completed"});
+    assert_eq!(
+        measured["table"],
+        json!({
+            "neutral": complete,
+            "skipped": complete,
+            "cancelled": incomplete("checks_interrupted", "suspended"),
+            "timed-out": incomplete("checks_interrupted", "suspended"),
+            "stale-conclusion": incomplete("checks_interrupted", "suspended"),
+            "unrecognized": incomplete("checks_unrecognized", "failed"),
+            "failed-and-cancelled": incomplete("checks_failed", "rejected"),
+            "unrecognized-and-cancelled": incomplete("checks_unrecognized", "failed"),
+            "cancelled-and-pending": incomplete("checks_interrupted", "suspended"),
+        })
+    );
+    let world = World::at("cancelled");
+    let report = reported(&assess(&declared("verified"), &world.evidence()));
+    assert_eq!(report["reason"]["passed"], json!([BUILD]));
+    assert_eq!(report["reason"]["interrupted"], json!([TEST]));
+}
+
+#[test]
 fn a_reason_names_each_required_check_by_its_state() {
     let required = declared("verified");
     let world = World::at("partly-stale");
     let report = reported(&assess(&required, &world.evidence()));
     assert_eq!(
         report["reason"],
-        json!({"code": "checks_stale", "passed": [BUILD], "pending": [], "stale": [TEST], "missing": [], "failed": []})
+        json!({"code": "checks_stale", "passed": [BUILD], "pending": [], "stale": [TEST], "missing": [], "interrupted": [], "unrecognized": [], "failed": []})
     );
     let world = World::at("failed");
     let completion = assess(&required, &world.evidence());
