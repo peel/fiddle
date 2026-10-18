@@ -5,6 +5,7 @@ pub mod record;
 pub mod record_authority;
 pub mod registry;
 pub mod retain;
+pub mod reuse;
 pub mod runner;
 pub mod schema;
 pub mod validate;
