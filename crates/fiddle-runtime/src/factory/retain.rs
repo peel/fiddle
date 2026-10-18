@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::artifact::ArtifactKind;
 use super::git_record::{merge_disjoint, StoreError};
+use super::lease::{AdmissionLease, Clock, LeaseError};
 use super::record::{CompareResult, OutputBinding, RecordHead, WorkRecord, RECORD_SCHEMA};
 use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 
@@ -41,6 +42,25 @@ pub enum RetainError {
          or no offered output takes its node in its generation"
     )]
     NotSuperseded { output: Digest },
+
+    #[error(
+        "the output {output} belongs to generation {generation}, which an admission lease \
+         holds; only the admitted owner retains it"
+    )]
+    Leased { output: Digest, generation: Digest },
+
+    #[error(
+        "the output {output} belongs to generation {generation}, and the lease admits \
+         generation {admitted}"
+    )]
+    OutsideLease {
+        output: Digest,
+        generation: Digest,
+        admitted: Digest,
+    },
+
+    #[error(transparent)]
+    Lease(#[from] LeaseError),
 
     #[error(transparent)]
     Update(#[from] RecordUpdateError),
@@ -129,11 +149,45 @@ impl Retained {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Admission<'a> {
+    Unleased,
+    Leased(&'a AdmissionLease, &'a dyn Clock),
+}
+
 pub async fn retain(
     authority: &RecordAuthority,
     scope: &RecordScope<'_>,
     observed: Option<&RecordHead>,
     outputs: &[OutputBinding],
+) -> Result<Retention, RetainError> {
+    retained(authority, scope, observed, outputs, Admission::Unleased).await
+}
+
+pub async fn retain_under(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    clock: &dyn Clock,
+    lease: &AdmissionLease,
+    observed: &RecordHead,
+    outputs: &[OutputBinding],
+) -> Result<Retention, RetainError> {
+    retained(
+        authority,
+        scope,
+        Some(observed),
+        outputs,
+        Admission::Leased(lease, clock),
+    )
+    .await
+}
+
+async fn retained(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    observed: Option<&RecordHead>,
+    outputs: &[OutputBinding],
+    admission: Admission<'_>,
 ) -> Result<Retention, RetainError> {
     if outputs.is_empty() {
         return Err(RetainError::NothingOffered);
@@ -155,6 +209,7 @@ pub async fn retain(
         ..empty.clone()
     };
     let base = observed.map_or(&empty, |head| &head.record);
+    admissible(base, outputs, admission)?;
     let merged = merge_disjoint(base, &offered).map_err(|error| match error {
         StoreError::EntryConflict { id, .. } => RetainError::ConflictingOutput { output: id },
         other => RetainError::Store(other),
@@ -202,6 +257,40 @@ pub async fn supersede(
         },
     };
     retain(authority, scope, Some(&kept), outputs).await
+}
+
+fn admissible(
+    base: &WorkRecord,
+    outputs: &[OutputBinding],
+    admission: Admission<'_>,
+) -> Result<(), RetainError> {
+    match admission {
+        Admission::Leased(lease, clock) => {
+            lease.current(base, clock)?;
+            match outputs
+                .iter()
+                .find(|output| output.key.generation != lease.generation())
+            {
+                Some(output) => Err(RetainError::OutsideLease {
+                    output: output.id(),
+                    generation: output.key.generation.0,
+                    admitted: lease.generation().0,
+                }),
+                None => Ok(()),
+            }
+        }
+        Admission::Unleased => match outputs.iter().find(|output| {
+            base.leases
+                .iter()
+                .any(|lease| lease.generation == output.key.generation)
+        }) {
+            Some(output) => Err(RetainError::Leased {
+                output: output.id(),
+                generation: output.key.generation.0,
+            }),
+            None => Ok(()),
+        },
+    }
 }
 
 fn selectable(output: &OutputBinding) -> Result<(), RetainError> {

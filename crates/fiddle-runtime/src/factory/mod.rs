@@ -2,6 +2,7 @@ pub mod artifact;
 pub mod completion;
 pub mod evaluation;
 pub mod git_record;
+pub mod lease;
 pub mod plan;
 pub mod record;
 pub mod record_authority;

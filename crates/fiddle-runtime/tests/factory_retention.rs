@@ -915,6 +915,9 @@ fn outcome_name(outcome: &Result<Retention, RetainError>) -> String {
         Err(RetainError::ConflictingOutput { .. }) => "conflicting_output".into(),
         Err(RetainError::NotRetained { .. }) => "not_retained".into(),
         Err(RetainError::NotSuperseded { .. }) => "not_superseded".into(),
+        Err(RetainError::Leased { .. }) => "leased".into(),
+        Err(RetainError::OutsideLease { .. }) => "outside_lease".into(),
+        Err(RetainError::Lease(error)) => format!("lease: {error}"),
         Err(RetainError::Update(RecordUpdateError::Store(StoreError::Artifact(_)))) => {
             "artifact".into()
         }

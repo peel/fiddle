@@ -16,6 +16,7 @@ use fiddle_runtime::effect::{
 use fiddle_runtime::factory::artifact::ObjectId;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
+use fiddle_runtime::factory::lease::LeaseError;
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
 use fiddle_runtime::factory::record::OutputBinding;
 use fiddle_runtime::factory::record_authority::{
@@ -315,11 +316,22 @@ impl RecordSettings {
         match error {
             RetainError::Update(update) => self.update_refusal(update),
             RetainError::Store(store) => self.store_refusal(store),
+            RetainError::Lease(LeaseError::Update(update)) => self.update_refusal(update),
             RetainError::NothingOffered
             | RetainError::Incomplete { .. }
             | RetainError::ConflictingOutput { .. }
             | RetainError::NotRetained { .. }
-            | RetainError::NotSuperseded { .. } => FactoryError::Failed {
+            | RetainError::NotSuperseded { .. }
+            | RetainError::Leased { .. }
+            | RetainError::OutsideLease { .. }
+            | RetainError::Lease(
+                LeaseError::Held { .. }
+                | LeaseError::Superseded { .. }
+                | LeaseError::Expired { .. }
+                | LeaseError::EpochExhausted { .. }
+                | LeaseError::TermOverflow { .. }
+                | LeaseError::ClaimTaken { .. },
+            ) => FactoryError::Failed {
                 reason: self.redacted(&error.to_string()),
             },
         }
