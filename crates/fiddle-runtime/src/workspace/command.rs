@@ -35,6 +35,21 @@ pub fn tool_path() -> &'static str {
     &TOOL_PATH
 }
 
+pub(crate) fn host_program(program: &str) -> Option<PathBuf> {
+    match program.starts_with('/') {
+        true => Some(PathBuf::from(program)).filter(|path| executable(path)),
+        false => on_path(program),
+    }
+}
+
+fn on_path(program: &str) -> Option<PathBuf> {
+    tool_path()
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(dir).join(program))
+        .find(|path| executable(path))
+}
+
 fn executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
@@ -61,12 +76,7 @@ impl Workspace {
                 false => Err(unstartable(NOT_THERE)),
             };
         }
-        tool_path()
-            .split(':')
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| Path::new(dir).join(program))
-            .find(|path| executable(path))
-            .ok_or_else(|| unstartable(NOT_ON_PATH))
+        on_path(program).ok_or_else(|| unstartable(NOT_ON_PATH))
     }
 
     pub async fn run(&self, cmd: &WorkspaceCommand) -> Result<CommandResult, WorkspaceError> {

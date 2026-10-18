@@ -19,11 +19,12 @@ use fiddle_runtime::factory::evaluation::{
     SemanticReviewer, TrustedHost, Validator,
 };
 use fiddle_runtime::factory::plan::{branch, step, Plan, PlanError, PureStep, StepFailure};
-use fiddle_runtime::factory::record::{LeaseEntry, WorkRecord, RECORD_SCHEMA};
+use fiddle_runtime::factory::record::{LeaseEntry, OutputBinding, WorkRecord, RECORD_SCHEMA};
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{
     CapabilityDescriptor, ContractRequirements, EffectAuthority,
 };
+use fiddle_runtime::factory::retain::{retain, supersede, RetainError, Retention};
 use fiddle_runtime::factory::runner::{
     self, Acceptance, BuildEffect, Delivered, DeliveryClass, Ran, RunError, Tail, TailStep, Work,
 };
@@ -206,6 +207,327 @@ fn retain_an_agent_output_before_a_later_step_fails() {
 }
 
 #[test]
+fn rerun_a_node_whose_required_fact_changed_and_keep_the_superseded_output_auditable() {
+    let changed = rerun_with_fact(
+        &|model: &Model| implemented_against_the_issue(model),
+        issue_at("r1", "the issue asks for 42"),
+        issue_at("r2", "the issue asks for 42 in words"),
+    );
+    assert_eq!(
+        changed,
+        json!({
+            "first": "ran",
+            "retry": "ran",
+            "retry_model": 1,
+            "retained_fact_is_current": true,
+            "earlier_fact_in_history": true,
+            "facts_on_other_nodes": 0,
+            "bindings_per_node": 1,
+        }),
+        "{changed:#}"
+    );
+    let moved = rerun_with_fact(
+        &|model: &Model| implemented_against_the_issue(model),
+        issue_at("r1", "the issue asks for 42"),
+        issue_at("r2", "the issue asks for 42"),
+    );
+    assert_eq!(
+        moved,
+        json!({
+            "first": "ran",
+            "retry": "ran",
+            "retry_model": 0,
+            "retained_fact_is_current": false,
+            "earlier_fact_in_history": true,
+            "facts_on_other_nodes": 0,
+            "bindings_per_node": 1,
+        }),
+        "{moved:#}"
+    );
+    let after_branch = rerun_with_fact(
+        &|_: &Model| read_after_branch(),
+        issue_at("r1", "the issue asks for 42"),
+        issue_at("r2", "the issue asks for 42"),
+    );
+    assert_eq!(after_branch["retry"], json!("ran"), "{after_branch:#}");
+    assert_eq!(
+        after_branch["bindings_per_node"],
+        json!(1),
+        "{after_branch:#}"
+    );
+    assert_eq!(
+        after_branch["facts_on_other_nodes"],
+        json!(0),
+        "{after_branch:#}"
+    );
+}
+
+fn rerun_with_fact(
+    plan: &dyn Fn(&Model) -> Result<Plan<Value>, PlanError>,
+    first_fact: FactBinding,
+    retry_fact: FactBinding,
+) -> Value {
+    let world = World::new();
+    let node = match plan(&world.model(&world.attempt("probe"), Mode::Answer)) {
+        Ok(plan) => plan.nodes().last().unwrap().path.as_str().to_string(),
+        Err(error) => panic!("{error}"),
+    };
+    let order = |attempt, fact: &FactBinding| Order {
+        world: &world,
+        attempt,
+        requirement: REQUIREMENT,
+        plan: plan(&world.model(attempt, Mode::Answer)),
+        accepted: true,
+        tail: vec![],
+        declared: vec![],
+        labelled: None,
+        facts: vec![fact.clone()],
+    };
+    let first_attempt = world.attempt("first");
+    let first = go(order(&first_attempt, &first_fact));
+    let before_retry = world.calls();
+    let retry_attempt = world.attempt("retry");
+    let retry = go(order(&retry_attempt, &retry_fact));
+    let after_retry = world.calls();
+    let history = world.record_history();
+    let bound_facts = |record: &Value| -> Vec<Value> {
+        record["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|output| output["key"]["node"] == json!(node))
+            .flat_map(|output| output["facts"].as_array().unwrap().clone())
+            .collect()
+    };
+    let current = bound_facts(&history[0]);
+    let digest = |fact: &FactBinding| serde_json::to_value(fact).unwrap()["digest"].clone();
+    let retry_value = serde_json::to_value(&retry_fact).unwrap();
+    json!({
+        "first": outcome(&first),
+        "retry": outcome(&retry),
+        "retry_model": after_retry.model - before_retry.model,
+        "retained_fact_is_current": current == vec![retry_value],
+        "earlier_fact_in_history": history
+            .iter()
+            .any(|record| bound_facts(record).iter().any(|fact| fact["digest"] == digest(&first_fact) && fact["revision"] == json!(first_fact.revision))),
+        "facts_on_other_nodes": history[0]["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|output| output["key"]["node"] != json!(node))
+            .map(|output| output["facts"].as_array().unwrap().len())
+            .sum::<usize>(),
+        "bindings_per_node": history[0]["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|output| output["key"]["node"] == json!(node))
+            .count(),
+    })
+}
+
+#[test]
+fn supersede_only_a_held_output_under_its_own_identity() {
+    let world = World::new();
+    let attempt = world.attempt("first");
+    let first = go(Order {
+        world: &world,
+        attempt: &attempt,
+        requirement: REQUIREMENT,
+        plan: implemented_against_the_issue(&world.model(&attempt, Mode::Answer)),
+        accepted: true,
+        tail: vec![],
+        declared: vec![],
+        labelled: None,
+        facts: vec![issue_at("r1", "the issue asks for 42")],
+    });
+    assert_eq!(outcome(&first), "ran");
+    let cancel = CancellationToken::new();
+    let authority = block(RecordAuthority::open(
+        &attempt.clone,
+        path(&world.remote),
+        NAMESPACE,
+        work_key(),
+        record_git(),
+        &cancel,
+    ))
+    .unwrap();
+    let scope = RecordScope {
+        capability: CapabilityId(CAPABILITY),
+        project: "fiddle",
+        invocation_ref: INVOCATION,
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    let observed = block(authority.read(&cancel)).unwrap().unwrap();
+    let held = observed
+        .record
+        .outputs
+        .iter()
+        .find(|output| output.key.node.as_str() == "implement")
+        .unwrap()
+        .clone();
+    let replacement = OutputBinding {
+        facts: vec![issue_at("r2", "the issue asks for 43")],
+        ..held.clone()
+    };
+    let mut elsewhere = replacement.clone();
+    elsewhere.key.node = fiddle_runtime::core::NodeId::parse("elsewhere").unwrap();
+    let named = |retention: Result<Retention, RetainError>| match retention {
+        Ok(Retention::Retained(_)) => "retained".to_string(),
+        Ok(Retention::Conflict { .. }) => "conflict".to_string(),
+        Err(RetainError::NotSuperseded { .. }) => "not_superseded".to_string(),
+        Err(RetainError::ConflictingOutput { .. }) => "conflicting_output".to_string(),
+        Err(other) => format!("other: {other}"),
+    };
+    let unheld = named(block(supersede(
+        &authority,
+        &scope,
+        &observed,
+        std::slice::from_ref(&replacement),
+        std::slice::from_ref(&replacement),
+    )));
+    let unreplaced = named(block(supersede(
+        &authority,
+        &scope,
+        &observed,
+        std::slice::from_ref(&held),
+        &[elsewhere],
+    )));
+    let unmarked = named(block(retain(
+        &authority,
+        &scope,
+        Some(&observed),
+        std::slice::from_ref(&replacement),
+    )));
+    let unchanged = block(authority.read(&cancel)).unwrap().unwrap().revision == observed.revision;
+    let twin = named(block(supersede(
+        &authority,
+        &scope,
+        &observed,
+        std::slice::from_ref(&held),
+        std::slice::from_ref(&replacement),
+    )));
+    let after = block(authority.read(&cancel)).unwrap().unwrap();
+    let stale = named(block(supersede(
+        &authority,
+        &scope,
+        &observed,
+        std::slice::from_ref(&held),
+        std::slice::from_ref(&replacement),
+    )));
+    assert_eq!(
+        json!({
+            "unheld": unheld,
+            "unreplaced": unreplaced,
+            "unmarked": unmarked,
+            "refusals_left_the_record": unchanged,
+            "twin": twin,
+            "twin_holds_only_the_replacement": after.record.outputs.contains(&replacement)
+                && !after.record.outputs.contains(&held),
+            "stale": stale,
+        }),
+        json!({
+            "unheld": "not_superseded",
+            "unreplaced": "not_superseded",
+            "unmarked": "conflicting_output",
+            "refusals_left_the_record": true,
+            "twin": "retained",
+            "twin_holds_only_the_replacement": true,
+            "stale": "conflict",
+        })
+    );
+}
+
+#[test]
+fn evaluate_again_when_a_host_check_program_changes() {
+    let measured = |changed: bool| {
+        let world = World::new();
+        world.write_gate(&[]);
+        std::fs::write(world.tracker_down(), "down\n").unwrap();
+        let order = |attempt| Order {
+            world: &world,
+            attempt,
+            requirement: REQUIREMENT,
+            plan: implemented(&world.model(attempt, Mode::Answer)),
+            accepted: true,
+            tail: delivering(),
+            declared: vec![PUBLISH, LINK],
+            labelled: None,
+            facts: vec![],
+        };
+        let first_attempt = world.attempt("first");
+        let first = go(order(&first_attempt));
+        std::fs::remove_file(world.tracker_down()).unwrap();
+        if changed {
+            world.write_gate(&["true"]);
+        }
+        let before = world.calls();
+        let retry_attempt = world.attempt("retry");
+        let retry = go(order(&retry_attempt));
+        json!({
+            "first": outcome(&first),
+            "retry": outcome(&retry),
+            "retry_calls": world.calls().since(before),
+            "evaluation_reused": retry.as_ref().ok().and_then(|ran| ran.evaluation.as_ref()).map(|stage| stage.reused),
+        })
+    };
+    assert_eq!(
+        json!({"changed": measured(true), "unchanged": measured(false)}),
+        json!({
+            "changed": {
+                "first": "effect:tracker-link",
+                "retry": "ran",
+                "retry_calls": {"model": 0, "checks": 1, "reviews": 1, "publish": 0, "link": 1},
+                "evaluation_reused": false,
+            },
+            "unchanged": {
+                "first": "effect:tracker-link",
+                "retry": "ran",
+                "retry_calls": {"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 1},
+                "evaluation_reused": true,
+            },
+        })
+    );
+}
+
+#[test]
+fn a_known_rejection_is_not_paid_for_again() {
+    let world = World::new();
+    let order = |attempt| Order {
+        world: &world,
+        attempt,
+        requirement: REQUIREMENT,
+        plan: implemented(&world.model(attempt, Mode::Wrong)),
+        accepted: true,
+        tail: delivering(),
+        declared: vec![PUBLISH, LINK],
+        labelled: None,
+        facts: vec![],
+    };
+    let before = world.calls();
+    let first_attempt = world.attempt("first");
+    let first = go(order(&first_attempt));
+    let after_first = world.calls();
+    let retry_attempt = world.attempt("retry");
+    let retry = go(order(&retry_attempt));
+    assert_eq!(
+        json!({
+            "first": outcome(&first),
+            "first_calls": after_first.since(before),
+            "retry": outcome(&retry),
+            "retry_calls": world.calls().since(after_first),
+        }),
+        json!({
+            "first": "rejected",
+            "first_calls": {"model": 1, "checks": 1, "reviews": 0, "publish": 0, "link": 0},
+            "retry": "rejected",
+            "retry_calls": {"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 0},
+        })
+    );
+}
+
+#[test]
 fn refuse_unsupported_execution_forms_before_dispatch() {
     let measured = exercise_refusals();
     assert_eq!(
@@ -369,6 +691,46 @@ fn brief() -> Brief {
 
 fn implemented(model: &Model) -> Result<Plan<Value>, PlanError> {
     Ok(Plan::new(brief(), step("implement", Implement(model.clone()))?).erase())
+}
+
+struct ImplementIssue(Model);
+
+impl PureStep for ImplementIssue {
+    type Input = Brief;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![ISSUE.to_string()],
+            ..requirements("the draft answers the brief and the issue")
+        }
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Implement(self.0.clone()).producer()
+    }
+
+    fn run(&self, input: Brief) -> Result<Draft, StepFailure> {
+        self.0.call(&input)
+    }
+}
+
+fn implemented_against_the_issue(model: &Model) -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(brief(), step("implement", ImplementIssue(model.clone()))?).erase())
+}
+
+fn read_after_branch() -> Result<Plan<Value>, PlanError> {
+    let chosen = branch(
+        "choose",
+        |_: &Brief| true,
+        step("kept", Restate)?,
+        step("dropped", Restate)?,
+    )?;
+    Ok(Plan::new(brief(), chosen.then("read", Read)?).erase())
+}
+
+fn issue_at(revision: &str, content: &str) -> FactBinding {
+    FactBinding::observe(ISSUE, revision, content.as_bytes()).unwrap()
 }
 
 struct Read;
@@ -707,6 +1069,33 @@ impl World {
         }
     }
 
+    fn gate(&self) -> PathBuf {
+        self.dir.path().join("gate")
+    }
+
+    fn write_gate(&self, lines: &[&str]) {
+        let mut script = "#!/bin/sh\n".to_string();
+        for line in lines {
+            script.push_str(line);
+            script.push('\n');
+        }
+        script.push_str(&format!("exec sh {CHECK}\n"));
+        std::fs::write(self.gate(), script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(self.gate(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn record_history(&self) -> Vec<Value> {
+        let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+        git(&self.remote, &["rev-list", "--first-parent", &record_ref])
+            .lines()
+            .map(|revision| {
+                let text = git(&self.remote, &["show", &format!("{revision}:record.json")]);
+                serde_json::from_str(&text).unwrap()
+            })
+            .collect()
+    }
+
     fn tracker_down(&self) -> PathBuf {
         self.destination.join("tracker-down")
     }
@@ -767,10 +1156,15 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
         base: ObjectId::parse(&world.base).unwrap(),
         root: WorkspacePath::parse(ORACLE_ROOT).unwrap(),
     };
+    let gate = world.gate();
+    let (program, args) = match gate.exists() {
+        true => (gate.display().to_string(), vec![]),
+        false => ("sh".to_string(), vec![CHECK.to_string()]),
+    };
     let validator = Validator {
         checks: vec![Check {
-            program: "sh".to_string(),
-            args: vec![CHECK.to_string()],
+            program,
+            args,
             success: Success::ExitZero,
         }],
         review: SemanticReview::Required {

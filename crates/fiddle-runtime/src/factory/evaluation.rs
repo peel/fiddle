@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ResolvedArtifact};
 use crate::evaluate::{self, Check, Contract, InWorkspace, Outcome};
 use crate::git::repository_command;
+use crate::workspace::command::host_program;
 use crate::workspace::{Workspace, WorkspaceError, WorkspacePath};
 
 const BINDING: &str = "acceptance.binding";
@@ -210,6 +211,8 @@ pub struct WorkerRun {
 
 #[async_trait]
 pub trait AcceptanceWorker: Sync {
+    fn environment(&self, checks: &[Check]) -> Digest;
+
     async fn run(&self, job: &Job<'_>) -> Result<WorkerRun, AcceptanceError>;
 }
 
@@ -576,21 +579,21 @@ impl TrustedHost {
         }
     }
 
-    fn environment(&self, workspace: &Workspace, checks: &[Check]) -> Digest {
+    fn digest(&self, checks: &[Check]) -> Digest {
         let mut programs = BTreeMap::new();
         for check in checks {
             let host = check.program.starts_with('/') || !check.program.contains('/');
             let resolved = match host {
                 false => "oracle".to_string(),
-                true => match workspace.locate(&check.program) {
-                    Ok(path) => match std::fs::read(&path) {
+                true => match host_program(&check.program) {
+                    Some(path) => match std::fs::read(&path) {
                         Ok(bytes) => {
                             Digest::of_fields(PROGRAM, &[check.program.as_bytes(), &bytes])
                                 .to_string()
                         }
                         Err(_) => "unreadable".to_string(),
                     },
-                    Err(_) => "absent".to_string(),
+                    None => "absent".to_string(),
                 },
             };
             programs.insert(check.program.as_str(), resolved);
@@ -607,6 +610,10 @@ impl TrustedHost {
 
 #[async_trait]
 impl AcceptanceWorker for TrustedHost {
+    fn environment(&self, checks: &[Check]) -> Digest {
+        self.digest(checks)
+    }
+
     async fn run(&self, job: &Job<'_>) -> Result<WorkerRun, AcceptanceError> {
         let scratch = tempfile::Builder::new()
             .prefix("acceptance-")
@@ -621,7 +628,7 @@ impl AcceptanceWorker for TrustedHost {
         )
         .map_err(unprepared)?;
         let installed = install(workspace.root(), job.root, job.oracle)?;
-        let environment = self.environment(&workspace, job.checks);
+        let environment = self.digest(job.checks);
         let tree = InWorkspace::checks_only(&workspace, self.timeout);
         let evaluation = evaluate::evaluate(&Contract::of(job.checks.to_vec()), &tree)
             .await

@@ -36,6 +36,12 @@ pub enum RetainError {
         missing: Vec<String>,
     },
 
+    #[error(
+        "the output {output} cannot be superseded: the observed record does not hold it, \
+         or no offered output takes its identity"
+    )]
+    NotSuperseded { output: Digest },
+
     #[error(transparent)]
     Update(#[from] RecordUpdateError),
 
@@ -164,6 +170,36 @@ pub async fn retain(
     verified(authority, outputs, scope.cancel)
         .await
         .map(Retention::Retained)
+}
+
+pub async fn supersede(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    observed: &RecordHead,
+    superseded: &[OutputBinding],
+    outputs: &[OutputBinding],
+) -> Result<Retention, RetainError> {
+    for old in superseded {
+        let held = observed.record.outputs.contains(old);
+        let replaced = outputs.iter().any(|output| output.id() == old.id());
+        if !held || !replaced {
+            return Err(RetainError::NotSuperseded { output: old.id() });
+        }
+    }
+    let kept = RecordHead {
+        revision: observed.revision.clone(),
+        record: WorkRecord {
+            outputs: observed
+                .record
+                .outputs
+                .iter()
+                .filter(|output| !superseded.contains(output))
+                .cloned()
+                .collect(),
+            ..observed.record.clone()
+        },
+    };
+    retain(authority, scope, Some(&kept), outputs).await
 }
 
 fn selectable(output: &OutputBinding) -> Result<(), RetainError> {

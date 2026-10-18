@@ -12,15 +12,15 @@ use super::artifact::{
     WriteError,
 };
 use super::evaluation::{
-    self, accept, AcceptanceError, AcceptanceWorker, Oracle, Request, SemanticReviewer, Validator,
-    Verdict,
+    self, accept, AcceptanceError, AcceptanceWorker, EvaluationBinding, Oracle, Request,
+    SemanticReviewer, Validator, Verdict,
 };
 use super::git_record::StoreError;
 use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, RecordHead, WorkRecord, RECORD_SCHEMA};
 use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::CapabilityDescriptor;
-use super::retain::{retain, RetainError, Retention};
+use super::retain::{retain, supersede, RetainError, Retention};
 use super::reuse::{assess, ArtifactChecks, Current, Reuse, ReuseError};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
@@ -259,7 +259,23 @@ impl Session<'_, '_> {
     }
 
     async fn keep(&mut self, bindings: &[OutputBinding]) -> Result<(), RunError> {
-        match retain(self.authority, self.scope, self.head.as_ref(), bindings).await? {
+        let superseded: Vec<OutputBinding> = self
+            .outputs()
+            .iter()
+            .filter(|held| {
+                bindings
+                    .iter()
+                    .any(|binding| binding.id() == held.id() && binding != *held)
+            })
+            .cloned()
+            .collect();
+        let retention = match (&self.head, superseded.is_empty()) {
+            (Some(head), false) => {
+                supersede(self.authority, self.scope, head, &superseded, bindings).await?
+            }
+            _ => retain(self.authority, self.scope, self.head.as_ref(), bindings).await?,
+        };
+        match retention {
             Retention::Retained(_) => {
                 self.head = self.authority.read(self.scope.cancel).await?;
                 Ok(())
@@ -571,13 +587,19 @@ fn bound(
 ) -> Result<OutputBinding, RunError> {
     let output = serde_json::to_vec(value)
         .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
+    let facts: Vec<FactBinding> = session
+        .facts
+        .iter()
+        .filter(|fact| node.requirements.facts.contains(&fact.source))
+        .cloned()
+        .collect();
     let json = session.writer.blob(ArtifactKind::Json, &output)?;
     let evidence = session.evidence(&serde_json::json!({
         "capability": capability.id.0,
         "node": node.path,
         "acceptance": node.requirements.acceptance,
         "output": json.digest,
-        "facts": session.facts,
+        "facts": facts,
     }))?;
     let candidate = session.writer.candidate(
         &[(OUTPUT_FILE, &json)],
@@ -590,7 +612,7 @@ fn bound(
     Ok(OutputBinding {
         key: key.clone(),
         producer: node.producer.unwrap_or(session.producer),
-        facts: session.facts.to_vec(),
+        facts,
         artifacts: vec![candidate, json, evidence],
         evidence: vec![],
     })
@@ -600,18 +622,18 @@ fn stage(terminal: &NodeId, segment: &str) -> Result<NodeId, IdentityError> {
     NodeId::parse(&format!("{}/{segment}", terminal.as_str()))
 }
 
-fn evaluation_key(
-    generation: GenerationId,
-    node: &NodeId,
-    candidate: &ArtifactRef,
-    requirements: Digest,
-    rules: Digest,
-    validator: DefinitionDigest,
-) -> NodeKey {
+fn evaluation_key(generation: GenerationId, node: &NodeId, binding: &EvaluationBinding) -> NodeKey {
+    let EvaluationBinding {
+        candidate,
+        requirements,
+        rules,
+        validator,
+        environment,
+    } = binding;
     NodeKey {
         generation,
         node: node.clone(),
-        definition: validator,
+        definition: *validator,
         input: Digest::of_fields(
             EVALUATION_INPUT,
             &[
@@ -620,6 +642,7 @@ fn evaluation_key(
                 &candidate.digest.0,
                 &requirements.0,
                 &rules.0,
+                &environment.0,
             ],
         ),
     }
@@ -637,14 +660,21 @@ async fn evaluated(
     let expected = evaluation_key(
         session.generation,
         &node,
-        candidate,
-        request.0,
-        evaluation::rules(repository, acceptance.oracle)?,
-        acceptance.validator.digest()?,
+        &EvaluationBinding {
+            candidate: candidate.clone(),
+            requirements: request.0,
+            rules: evaluation::rules(repository, acceptance.oracle)?,
+            validator: acceptance.validator.digest()?,
+            environment: acceptance.worker.environment(&acceptance.validator.checks),
+        },
     );
     if let Some(binding) = session.intact(&expected) {
-        if accepted(&session.reader, binding) {
-            return Ok((Stage { node, reused: true }, binding.id()));
+        match verdict(&session.reader, binding) {
+            Some(verdict) if verdict == ACCEPTED => {
+                return Ok((Stage { node, reused: true }, binding.id()))
+            }
+            Some(verdict) => return Err(RunError::Rejected(verdict.to_string())),
+            None => {}
         }
     }
     let evaluated = accept(
@@ -659,29 +689,22 @@ async fn evaluated(
         acceptance.reviewer,
     )
     .await?;
-    if evaluated.verdict != Verdict::Accepted {
-        let verdict = serde_json::to_string(&evaluated.verdict)
-            .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
-        return Err(RunError::Rejected(verdict));
-    }
     let bytes = evaluated.evidence()?;
     let evidence = session.writer.blob(ArtifactKind::Evidence, &bytes)?;
     let binding = OutputBinding {
-        key: evaluation_key(
-            session.generation,
-            &node,
-            &evaluated.binding.candidate,
-            evaluated.binding.requirements,
-            evaluated.binding.rules,
-            evaluated.binding.validator,
-        ),
+        key: evaluation_key(session.generation, &node, &evaluated.binding),
         producer: session.producer,
-        facts: session.facts.to_vec(),
+        facts: vec![],
         artifacts: vec![candidate.clone(), evidence],
         evidence: vec![],
     };
     let id = binding.id();
     session.keep(&[binding]).await?;
+    if evaluated.verdict != Verdict::Accepted {
+        let verdict = serde_json::to_value(&evaluated.verdict)
+            .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
+        return Err(RunError::Rejected(verdict.to_string()));
+    }
     Ok((
         Stage {
             node,
@@ -691,15 +714,17 @@ async fn evaluated(
     ))
 }
 
-fn accepted(reader: &ObjectReader, binding: &OutputBinding) -> bool {
+fn verdict(reader: &ObjectReader, binding: &OutputBinding) -> Option<Value> {
     binding
         .artifacts
         .iter()
         .filter(|artifact| artifact.kind == ArtifactKind::Evidence)
-        .any(|artifact| match reader.resolve(artifact) {
+        .find_map(|artifact| match reader.resolve(artifact) {
             Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice::<Value>(&bytes)
-                .is_ok_and(|evidence| evidence["verdict"] == ACCEPTED),
-            _ => false,
+                .ok()
+                .map(|evidence| evidence["verdict"].clone())
+                .filter(|verdict| !verdict.is_null()),
+            _ => None,
         })
 }
 
@@ -779,7 +804,7 @@ async fn delivered(
     let binding = OutputBinding {
         key,
         producer: session.producer,
-        facts: session.facts.to_vec(),
+        facts: vec![],
         artifacts: vec![candidate.clone(), evidence],
         evidence: vec![],
     };

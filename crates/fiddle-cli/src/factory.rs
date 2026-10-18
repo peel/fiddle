@@ -261,7 +261,8 @@ impl RecordSettings {
             RetainError::NothingOffered
             | RetainError::Incomplete { .. }
             | RetainError::ConflictingOutput { .. }
-            | RetainError::NotRetained { .. } => FactoryError::Failed {
+            | RetainError::NotRetained { .. }
+            | RetainError::NotSuperseded { .. } => FactoryError::Failed {
                 reason: self.redacted(&error.to_string()),
             },
         }
