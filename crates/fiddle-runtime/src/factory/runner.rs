@@ -1,46 +1,170 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fiddle_core::{
-    Digest, FactBinding, GenerationId, IdentityError, NodeId, NodeKey, ProducerDigest,
-    ProducerProfile,
+    DefinitionDigest, Digest, EffectName, FactBinding, GenerationId, IdentityError, NodeId,
+    NodeKey, ProducerDigest, ProducerProfile, RequestKey,
 };
 use serde_json::Value;
 
-use super::artifact::{ArtifactKind, ObjectWriter, RepositoryUnavailable, WriteError};
+use super::artifact::{
+    ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable, ResolvedArtifact,
+    WriteError,
+};
+use super::evaluation::{
+    self, accept, AcceptanceError, AcceptanceWorker, Oracle, Request, SemanticReviewer, Validator,
+    Verdict,
+};
 use super::git_record::StoreError;
 use super::plan::{NodeDescriptor, Plan, PlanError};
-use super::record::{OutputBinding, WorkRecord, RECORD_SCHEMA};
+use super::record::{OutputBinding, RecordHead, WorkRecord, RECORD_SCHEMA};
 use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::CapabilityDescriptor;
 use super::retain::{retain, RetainError, Retention};
+use super::reuse::{assess, ArtifactChecks, Current, Reuse, ReuseError};
+use crate::effect::{
+    DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
+    StepParams,
+};
 
 const INPUT_DIGEST: &str = "factory.input";
+const EVALUATION_INPUT: &str = "factory.evaluation.input";
+const TAIL_DEFINITION: &str = "factory.tail";
+const TAIL_INPUT: &str = "factory.tail.input";
 const OUTPUT_FILE: &str = "output.json";
-const DETERMINISTIC: &str = "deterministic";
+const ACCEPTANCE: &str = "acceptance";
+const CONTROLLER: &str = "controller";
 const NOTHING: &str = "none";
+const ACCEPTED: &str = "accepted";
 
-pub struct Deterministic<'a> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeliveryClass {
+    Convergent,
+    NativeKey,
+    Conditional,
+    Claimed,
+}
+
+impl DeliveryClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryClass::Convergent => "convergent",
+            DeliveryClass::NativeKey => "native_key",
+            DeliveryClass::Conditional => "conditional",
+            DeliveryClass::Claimed => "claimed",
+        }
+    }
+}
+
+pub struct Delivered<'a> {
+    pub output: &'a Value,
+    pub candidate: &'a ArtifactRef,
+}
+
+pub type BuildEffect =
+    dyn Fn(&Delivered<'_>) -> Result<Box<dyn DynEffect>, EffectError> + Send + Sync;
+
+pub struct TailStep<'a> {
+    pub segment: &'a str,
+    pub kind: EffectName,
+    pub delivery: DeliveryClass,
+    pub effect: &'a BuildEffect,
+}
+
+pub struct Tail<'a> {
+    pub context: &'a EffectContext,
+    pub trace: &'a dyn EffectTrace,
+    pub steps: &'a [TailStep<'a>],
+}
+
+pub struct Acceptance<'a> {
+    pub oracle: &'a Oracle,
+    pub validator: &'a Validator,
+    pub worker: &'a dyn AcceptanceWorker,
+    pub reviewer: &'a dyn SemanticReviewer,
+}
+
+pub struct Work<'a> {
     pub descriptor: &'a CapabilityDescriptor,
     pub plan: Plan<Value>,
     pub input: &'a Value,
-    pub generation: GenerationId,
+    pub request: RequestKey,
     pub facts: &'a [FactBinding],
+    pub acceptance: Option<Acceptance<'a>>,
+    pub tail: Option<Tail<'a>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Stage {
+    pub node: NodeId,
+    pub reused: bool,
 }
 
 #[derive(Debug)]
 pub struct Ran {
     pub revision: String,
+    pub generation: GenerationId,
     pub executed: Vec<NodeId>,
+    pub reused: Vec<NodeId>,
     pub outputs: Vec<OutputBinding>,
+    pub evaluation: Option<Stage>,
+    pub effects: Vec<Stage>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
     #[error(
-        "this route runs only deterministic steps, and the step at `{0}` is produced by an agent, \
-         which needs budget and worker preflight"
+        "the step at `{0}` is produced by an agent, and this run names no independent \
+         acceptance for its output"
     )]
     Unsupported(String),
+
+    #[error(
+        "the agent step at `{0}` follows a branch, repeat or fan-out, and this runner cannot \
+         keep its accepted output reusable there"
+    )]
+    AgentAfterConstruct(String),
+
+    #[error(
+        "the tail step `{segment}` declares {} delivery; this runner dispatches only \
+         convergent effects until effect claims exist",
+        .delivery.as_str()
+    )]
+    Delivery {
+        segment: String,
+        delivery: DeliveryClass,
+    },
+
+    #[error("`{0}` cannot name a tail step: write one node segment that no other stage uses")]
+    Segment(String),
+
+    #[error(
+        "the record holds {leases} admission leases, {reservations} reservations and {claims} \
+         effect claims, and this runner does not honour them yet"
+    )]
+    Admission {
+        leases: usize,
+        reservations: usize,
+        claims: usize,
+    },
+
+    #[error(
+        "the tail step `{segment}` performs `{effect}`, which the capability does not declare"
+    )]
+    Undeclared { segment: String, effect: EffectName },
+
+    #[error("the tail step `{segment}` declares `{declared}` and built an effect that performs `{built}`")]
+    Diverged {
+        segment: String,
+        declared: EffectName,
+        built: EffectName,
+    },
+
+    #[error("the run can neither reuse nor mutate: {}", .0.join("; "))]
+    Blocked(Vec<String>),
+
+    #[error(transparent)]
+    Reuse(#[from] ReuseError),
 
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -70,8 +194,27 @@ pub enum RunError {
     #[error("the executed step `{0}` is not a node of the plan")]
     Untraced(String),
 
+    #[error("the plan did not finish within {0} passes")]
+    Unbounded(usize),
+
+    #[error("the accepted output of `{node}` cannot be read back: {reason}")]
+    Hydrate { node: String, reason: String },
+
     #[error("the {0} does not serialize: {1}")]
     Unserializable(&'static str, String),
+
+    #[error(transparent)]
+    Acceptance(#[from] AcceptanceError),
+
+    #[error("independent acceptance did not accept the candidate: {0}")]
+    Rejected(String),
+
+    #[error("the tail step `{segment}` did not complete: {source}")]
+    Effect {
+        segment: String,
+        #[source]
+        source: EffectError,
+    },
 
     #[error(transparent)]
     Repository(#[from] RepositoryUnavailable),
@@ -83,16 +226,66 @@ pub enum RunError {
     Identity(#[from] IdentityError),
 }
 
-pub async fn run_deterministic(
+struct Reached {
+    terminal: NodeId,
+    output: Value,
+    candidate: ArtifactRef,
+}
+
+struct Session<'a, 'b> {
+    authority: &'a RecordAuthority,
+    scope: &'a RecordScope<'b>,
+    reader: ObjectReader,
+    writer: ObjectWriter,
+    held: Option<String>,
+    head: Option<RecordHead>,
+    producer: ProducerDigest,
+    facts: &'a [FactBinding],
+    generation: GenerationId,
+}
+
+impl Session<'_, '_> {
+    fn outputs(&self) -> &[OutputBinding] {
+        self.head
+            .as_ref()
+            .map_or(&[][..], |head| head.record.outputs.as_slice())
+    }
+
+    fn intact(&self, key: &NodeKey) -> Option<&OutputBinding> {
+        self.outputs()
+            .iter()
+            .find(|output| output.key == *key)
+            .filter(|output| self.reader.accept(output).is_ok())
+    }
+
+    async fn keep(&mut self, bindings: &[OutputBinding]) -> Result<(), RunError> {
+        match retain(self.authority, self.scope, self.head.as_ref(), bindings).await? {
+            Retention::Retained(_) => {
+                self.head = self.authority.read(self.scope.cancel).await?;
+                Ok(())
+            }
+            Retention::Conflict { current } => Err(RunError::Moved {
+                held: self.held.clone(),
+                current,
+            }),
+        }
+    }
+
+    fn evidence(&self, value: &Value) -> Result<ArtifactRef, RunError> {
+        let bytes = serde_json::to_vec(value)
+            .map_err(|error| RunError::Unserializable("evidence", error.to_string()))?;
+        Ok(self.writer.blob(ArtifactKind::Evidence, &bytes)?)
+    }
+}
+
+pub async fn run(
     authority: &RecordAuthority,
     scope: &RecordScope<'_>,
     repository: &Path,
-    work: Deterministic<'_>,
+    work: Work<'_>,
 ) -> Result<Ran, RunError> {
     let nodes = work.plan.nodes().to_vec();
-    if let Some(node) = nodes.iter().find(|node| node.producer.is_some()) {
-        return Err(RunError::Unsupported(node.path.as_str().to_string()));
-    }
+    supported(&work, &nodes)?;
     let head = authority.read(scope.cancel).await?;
     let held = head.as_ref().map(|head| head.revision.clone());
     let current = head
@@ -107,77 +300,492 @@ pub async fn run_deterministic(
             reservations: vec![],
             claims: vec![],
         });
+    admitted(&current)?;
     authority
         .authorize(scope, held.as_deref(), &current)
         .await?;
-    let (binding, executed) = execute(repository, work, &nodes)?;
-    match retain(authority, scope, head.as_ref(), &[binding]).await? {
-        Retention::Retained(retained) => Ok(Ran {
-            revision: retained.revision().to_string(),
-            executed,
-            outputs: retained.outputs().to_vec(),
+    let generation = GenerationId::of(&work.request);
+    let mut session = Session {
+        authority,
+        scope,
+        reader: ObjectReader::new(repository)?,
+        writer: ObjectWriter::new(repository)?,
+        held,
+        head,
+        producer: controller(work.descriptor)?,
+        facts: work.facts,
+        generation,
+    };
+    let observed = Current {
+        generation,
+        inputs: nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.path.clone(),
+                    Digest::of_fields(INPUT_DIGEST, &[work.input.to_string().as_bytes()]),
+                )
+            })
+            .collect(),
+        facts: work.facts.to_vec(),
+        producers: BTreeMap::new(),
+    };
+    let keys: BTreeMap<&NodeId, NodeKey> = nodes
+        .iter()
+        .map(|node| {
+            (
+                &node.path,
+                NodeKey {
+                    generation,
+                    node: node.path.clone(),
+                    definition: node.definition,
+                    input: observed.inputs[&node.path],
+                },
+            )
+        })
+        .collect();
+
+    let mut executed: Vec<NodeId> = Vec::new();
+    let mut finished = None;
+    for _ in 0..=nodes.len() {
+        let outputs = session.outputs().to_vec();
+        let checks = ArtifactChecks::inspect(&session.reader, &outputs);
+        let assessment = assess(&work.plan, &observed, &outputs, &checks)?;
+        if !assessment.permits_mutation() {
+            return Err(RunError::Blocked(assessment.blocking().to_vec()));
+        }
+        let retained = hydrated(&session, &keys, assessment.nodes())?;
+        let advanced = work.plan.advance(&retained).map_err(RunError::Step)?;
+        executed.extend(advanced.executed.iter().cloned());
+        let mut bindings = Vec::with_capacity(advanced.fresh.len());
+        for (node, value) in &advanced.fresh {
+            let descriptor = nodes
+                .iter()
+                .find(|descriptor| descriptor.path == *node)
+                .ok_or_else(|| RunError::Untraced(node.as_str().to_string()))?;
+            bindings.push(bound(
+                &session,
+                work.descriptor,
+                descriptor,
+                &keys[node],
+                value,
+            )?);
+        }
+        if !bindings.is_empty() {
+            session.keep(&bindings).await?;
+        }
+        if let Some(output) = advanced.output {
+            finished = Some((output, advanced.visited));
+            break;
+        }
+    }
+    let Some((output, visited)) = finished else {
+        return Err(RunError::Unbounded(nodes.len() + 1));
+    };
+    let terminal = visited.last().cloned().ok_or(RunError::Empty)?;
+    let outputs: Vec<OutputBinding> = visited
+        .iter()
+        .filter_map(|node| session.intact(&keys[node]).cloned())
+        .collect();
+    let reused = visited
+        .iter()
+        .filter(|node| !executed.contains(node))
+        .cloned()
+        .collect();
+    let candidate = session
+        .intact(&keys[&terminal])
+        .and_then(|binding| {
+            binding
+                .artifacts
+                .iter()
+                .find(|artifact| artifact.kind == ArtifactKind::Candidate)
+                .cloned()
+        })
+        .ok_or_else(|| RunError::Hydrate {
+            node: terminal.as_str().to_string(),
+            reason: "the record holds no candidate for it".to_string(),
+        })?;
+
+    let reached = Reached {
+        terminal,
+        output,
+        candidate,
+    };
+    let (evaluation, accepted) = match &work.acceptance {
+        None => (None, None),
+        Some(acceptance) => {
+            let (stage, binding) = evaluated(
+                &mut session,
+                repository,
+                &reached,
+                &work.request,
+                acceptance,
+            )
+            .await?;
+            (Some(stage), Some(binding))
+        }
+    };
+    let mut effects = Vec::new();
+    if let Some(tail) = &work.tail {
+        for step in tail.steps {
+            effects.push(delivered(&mut session, tail, step, &reached, accepted.as_ref()).await?);
+        }
+    }
+    let revision = session
+        .head
+        .as_ref()
+        .map(|head| head.revision.clone())
+        .ok_or(RunError::Empty)?;
+    Ok(Ran {
+        revision,
+        generation,
+        executed,
+        reused,
+        outputs,
+        evaluation,
+        effects,
+    })
+}
+
+fn supported(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> {
+    let enclosed: BTreeSet<&NodeId> = nodes
+        .iter()
+        .filter(|node| !node.within.is_empty())
+        .map(|node| &node.path)
+        .collect();
+    let by_path: BTreeMap<&NodeId, &NodeDescriptor> =
+        nodes.iter().map(|node| (&node.path, node)).collect();
+    for node in nodes.iter().filter(|node| node.producer.is_some()) {
+        if work.acceptance.is_none() {
+            return Err(RunError::Unsupported(node.path.as_str().to_string()));
+        }
+        let mut pending: Vec<&NodeId> = node.depends_on.iter().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(dependency) = pending.pop() {
+            if !seen.insert(dependency) {
+                continue;
+            }
+            if enclosed.contains(dependency) {
+                return Err(RunError::AgentAfterConstruct(
+                    node.path.as_str().to_string(),
+                ));
+            }
+            if let Some(upstream) = by_path.get(dependency) {
+                pending.extend(upstream.depends_on.iter());
+            }
+        }
+    }
+    let mut segments = BTreeSet::from([ACCEPTANCE]);
+    for step in work.tail.iter().flat_map(|tail| tail.steps) {
+        let legal = !step.segment.contains('/') && NodeId::parse(step.segment).is_ok();
+        if !legal || !segments.insert(step.segment) {
+            return Err(RunError::Segment(step.segment.to_string()));
+        }
+        if step.delivery != DeliveryClass::Convergent {
+            return Err(RunError::Delivery {
+                segment: step.segment.to_string(),
+                delivery: step.delivery,
+            });
+        }
+        let declared = work
+            .descriptor
+            .requirements
+            .authority
+            .iter()
+            .chain(nodes.iter().flat_map(|node| &node.requirements.authority))
+            .any(|entry| entry.effect == step.kind);
+        if !declared {
+            return Err(RunError::Undeclared {
+                segment: step.segment.to_string(),
+                effect: step.kind.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn admitted(record: &WorkRecord) -> Result<(), RunError> {
+    match record.leases.is_empty() && record.reservations.is_empty() && record.claims.is_empty() {
+        true => Ok(()),
+        false => Err(RunError::Admission {
+            leases: record.leases.len(),
+            reservations: record.reservations.len(),
+            claims: record.claims.len(),
         }),
-        Retention::Conflict { current } => Err(RunError::Moved { held, current }),
     }
 }
 
-fn execute(
-    repository: &Path,
-    work: Deterministic<'_>,
-    nodes: &[NodeDescriptor],
-) -> Result<(OutputBinding, Vec<NodeId>), RunError> {
-    let Deterministic {
-        descriptor,
-        plan,
-        input,
-        generation,
-        facts,
-    } = work;
-    let ran = plan.run().map_err(RunError::Step)?;
-    let terminal = ran.executed.last().cloned().ok_or(RunError::Empty)?;
-    let definition = nodes
-        .iter()
-        .find(|node| node.path == terminal)
-        .map(|node| node.definition)
-        .ok_or_else(|| RunError::Untraced(terminal.as_str().to_string()))?;
-    let writer = ObjectWriter::new(repository)?;
-    let output = serde_json::to_vec(&ran.output)
-        .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
-    let json = writer.blob(ArtifactKind::Json, &output)?;
-    let evidence = serde_json::json!({
-        "capability": descriptor.id.0,
-        "acceptance": descriptor.requirements.acceptance,
-        "executed": ran.executed,
-        "output": json.digest,
-        "facts": facts,
-    });
-    let evidence = serde_json::to_vec(&evidence)
-        .map_err(|error| RunError::Unserializable("evidence", error.to_string()))?;
-    let evidence = writer.blob(ArtifactKind::Evidence, &evidence)?;
-    let candidate = writer.candidate(
-        &[(OUTPUT_FILE, &json)],
-        &format!("fiddle candidate {}", generation.0),
-    )?;
-    let producer = ProducerDigest::derive(&ProducerProfile {
-        model: DETERMINISTIC.to_string(),
+fn controller(descriptor: &CapabilityDescriptor) -> Result<ProducerDigest, IdentityError> {
+    ProducerDigest::derive(&ProducerProfile {
+        model: CONTROLLER.to_string(),
         reasoning: NOTHING.to_string(),
         prompt: descriptor.id.0.to_string(),
         tools: vec![],
         guides: vec![],
         context_policy: NOTHING.to_string(),
         feedback: NOTHING.to_string(),
-    })?;
-    let binding = OutputBinding {
-        key: NodeKey {
-            generation,
-            node: terminal,
-            definition,
-            input: Digest::of_fields(INPUT_DIGEST, &[input.to_string().as_bytes()]),
-        },
-        producer,
-        facts: facts.to_vec(),
+    })
+}
+
+fn hydrated(
+    session: &Session<'_, '_>,
+    keys: &BTreeMap<&NodeId, NodeKey>,
+    assessed: &BTreeMap<NodeId, Reuse>,
+) -> Result<BTreeMap<NodeId, Value>, RunError> {
+    let mut retained = BTreeMap::new();
+    for (node, reuse) in assessed {
+        if *reuse != Reuse::Valid {
+            continue;
+        }
+        let unreadable = |reason: String| RunError::Hydrate {
+            node: node.as_str().to_string(),
+            reason,
+        };
+        let binding = session
+            .outputs()
+            .iter()
+            .find(|output| output.key == keys[node])
+            .ok_or_else(|| unreadable("the record holds no output under its key".to_string()))?;
+        let json = binding
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == ArtifactKind::Json)
+            .ok_or_else(|| unreadable("its output names no json artifact".to_string()))?;
+        match session.reader.resolve(json) {
+            Ok(ResolvedArtifact::Json(value)) => {
+                retained.insert(node.clone(), value);
+            }
+            Ok(_) => return Err(unreadable("its json artifact is not json".to_string())),
+            Err(error) => return Err(unreadable(error.state().to_string())),
+        }
+    }
+    Ok(retained)
+}
+
+fn bound(
+    session: &Session<'_, '_>,
+    capability: &CapabilityDescriptor,
+    node: &NodeDescriptor,
+    key: &NodeKey,
+    value: &Value,
+) -> Result<OutputBinding, RunError> {
+    let output = serde_json::to_vec(value)
+        .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
+    let json = session.writer.blob(ArtifactKind::Json, &output)?;
+    let evidence = session.evidence(&serde_json::json!({
+        "capability": capability.id.0,
+        "node": node.path,
+        "acceptance": node.requirements.acceptance,
+        "output": json.digest,
+        "facts": session.facts,
+    }))?;
+    let candidate = session.writer.candidate(
+        &[(OUTPUT_FILE, &json)],
+        &format!(
+            "fiddle candidate {} {}",
+            session.generation.0,
+            node.path.as_str()
+        ),
+    )?;
+    Ok(OutputBinding {
+        key: key.clone(),
+        producer: node.producer.unwrap_or(session.producer),
+        facts: session.facts.to_vec(),
         artifacts: vec![candidate, json, evidence],
         evidence: vec![],
+    })
+}
+
+fn stage(terminal: &NodeId, segment: &str) -> Result<NodeId, IdentityError> {
+    NodeId::parse(&format!("{}/{segment}", terminal.as_str()))
+}
+
+fn evaluation_key(
+    generation: GenerationId,
+    node: &NodeId,
+    candidate: &ArtifactRef,
+    requirements: Digest,
+    rules: Digest,
+    validator: DefinitionDigest,
+) -> NodeKey {
+    NodeKey {
+        generation,
+        node: node.clone(),
+        definition: validator,
+        input: Digest::of_fields(
+            EVALUATION_INPUT,
+            &[
+                candidate.kind.as_str().as_bytes(),
+                candidate.object.as_str().as_bytes(),
+                &candidate.digest.0,
+                &requirements.0,
+                &rules.0,
+            ],
+        ),
+    }
+}
+
+async fn evaluated(
+    session: &mut Session<'_, '_>,
+    repository: &Path,
+    reached: &Reached,
+    request: &RequestKey,
+    acceptance: &Acceptance<'_>,
+) -> Result<(Stage, Digest), RunError> {
+    let candidate = &reached.candidate;
+    let node = stage(&reached.terminal, ACCEPTANCE)?;
+    let expected = evaluation_key(
+        session.generation,
+        &node,
+        candidate,
+        request.0,
+        evaluation::rules(repository, acceptance.oracle)?,
+        acceptance.validator.digest()?,
+    );
+    if let Some(binding) = session.intact(&expected) {
+        if accepted(&session.reader, binding) {
+            return Ok((Stage { node, reused: true }, binding.id()));
+        }
+    }
+    let evaluated = accept(
+        &Request {
+            repository,
+            candidate,
+            requirements: request,
+            oracle: acceptance.oracle,
+            validator: acceptance.validator,
+        },
+        acceptance.worker,
+        acceptance.reviewer,
+    )
+    .await?;
+    if evaluated.verdict != Verdict::Accepted {
+        let verdict = serde_json::to_string(&evaluated.verdict)
+            .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
+        return Err(RunError::Rejected(verdict));
+    }
+    let bytes = evaluated.evidence()?;
+    let evidence = session.writer.blob(ArtifactKind::Evidence, &bytes)?;
+    let binding = OutputBinding {
+        key: evaluation_key(
+            session.generation,
+            &node,
+            &evaluated.binding.candidate,
+            evaluated.binding.requirements,
+            evaluated.binding.rules,
+            evaluated.binding.validator,
+        ),
+        producer: session.producer,
+        facts: session.facts.to_vec(),
+        artifacts: vec![candidate.clone(), evidence],
+        evidence: vec![],
     };
-    Ok((binding, ran.executed))
+    let id = binding.id();
+    session.keep(&[binding]).await?;
+    Ok((
+        Stage {
+            node,
+            reused: false,
+        },
+        id,
+    ))
+}
+
+fn accepted(reader: &ObjectReader, binding: &OutputBinding) -> bool {
+    binding
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.kind == ArtifactKind::Evidence)
+        .any(|artifact| match reader.resolve(artifact) {
+            Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|evidence| evidence["verdict"] == ACCEPTED),
+            _ => false,
+        })
+}
+
+async fn delivered(
+    session: &mut Session<'_, '_>,
+    tail: &Tail<'_>,
+    step: &TailStep<'_>,
+    reached: &Reached,
+    evaluation: Option<&Digest>,
+) -> Result<Stage, RunError> {
+    let Reached {
+        terminal,
+        output,
+        candidate,
+    } = reached;
+    let segment = step.segment.to_string();
+    let node = stage(terminal, step.segment)?;
+    let effect =
+        (step.effect)(&Delivered { output, candidate }).map_err(|source| RunError::Effect {
+            segment: segment.clone(),
+            source,
+        })?;
+    let kind = effect.kind();
+    if kind != step.kind {
+        return Err(RunError::Diverged {
+            segment,
+            declared: step.kind.clone(),
+            built: kind,
+        });
+    }
+    let spelled = output.to_string();
+    let mut fields: Vec<&[u8]> = vec![
+        candidate.object.as_str().as_bytes(),
+        &candidate.digest.0,
+        spelled.as_bytes(),
+    ];
+    fields.extend(evaluation.map(|digest| &digest.0[..]));
+    let key = NodeKey {
+        generation: session.generation,
+        node: node.clone(),
+        definition: DefinitionDigest(Digest::of_fields(
+            TAIL_DEFINITION,
+            &[
+                step.segment.as_bytes(),
+                kind.as_str().as_bytes(),
+                step.delivery.as_str().as_bytes(),
+            ],
+        )),
+        input: Digest::of_fields(TAIL_INPUT, &fields),
+    };
+    if session.intact(&key).is_some() {
+        return Ok(Stage { node, reused: true });
+    }
+    let executor = Executor::new(
+        session.scope.capability,
+        session.scope.project.to_string(),
+        session.scope.invocation_ref.to_string(),
+        session.scope.deployment,
+        tail.context,
+        tail.trace,
+        ReadRetry::none(),
+    );
+    let receipt: ErasedReceipt = effect
+        .run(
+            &executor,
+            &StepParams::for_capability(session.scope.capability),
+        )
+        .await
+        .map_err(|source| RunError::Effect {
+            segment: segment.clone(),
+            source,
+        })?;
+    let evidence = session.evidence(
+        &serde_json::to_value(&receipt)
+            .map_err(|error| RunError::Unserializable("receipt", error.to_string()))?,
+    )?;
+    let binding = OutputBinding {
+        key,
+        producer: session.producer,
+        facts: session.facts.to_vec(),
+        artifacts: vec![candidate.clone(), evidence],
+        evidence: vec![],
+    };
+    session.keep(&[binding]).await?;
+    Ok(Stage {
+        node,
+        reused: false,
+    })
 }

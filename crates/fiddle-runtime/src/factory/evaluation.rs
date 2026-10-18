@@ -384,6 +384,13 @@ pub async fn accept(
     })
 }
 
+pub fn rules(repository: &Path, oracle: &Oracle) -> Result<Digest, AcceptanceError> {
+    Ok(rules_digest(
+        &oracle.root,
+        &read_oracle(repository, oracle)?,
+    ))
+}
+
 fn resolved_candidate(
     repository: &Path,
     candidate: &ArtifactRef,

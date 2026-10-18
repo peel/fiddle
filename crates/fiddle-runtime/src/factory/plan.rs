@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use fiddle_core::{DefinitionDigest, IdentityError, NodeId, ProducerDigest, ProducerProfile};
@@ -107,6 +107,9 @@ pub enum PlanError {
 
     #[error("preflight refused the plan: {0}")]
     Preflight(#[from] PreflightError),
+
+    #[error("the retained output of `{path}` does not match the declared output type: {reason}")]
+    Retained { path: String, reason: String },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,9 +143,29 @@ pub struct NodeDescriptor {
     pub producer: Option<ProducerDigest>,
 }
 
-type Runner<I, O> = Arc<dyn Fn(&mut Vec<NodeId>, &str, I) -> Result<O, PlanError> + Send + Sync>;
+enum Halt {
+    Failed(PlanError),
+    Paused,
+}
 
-type Invocation<T> = Box<dyn FnOnce(&mut Vec<NodeId>) -> Result<T, PlanError> + Send>;
+impl<E: Into<PlanError>> From<E> for Halt {
+    fn from(error: E) -> Halt {
+        Halt::Failed(error.into())
+    }
+}
+
+struct Execution<'a> {
+    retained: &'a BTreeMap<NodeId, Value>,
+    visited: Vec<NodeId>,
+    executed: Vec<NodeId>,
+    fresh: Vec<(NodeId, Value)>,
+    pause_after_producer: bool,
+    paused: bool,
+}
+
+type Runner<I, O> = Arc<dyn Fn(&mut Execution<'_>, &str, I) -> Result<O, Halt> + Send + Sync>;
+
+type Invocation<T> = Arc<dyn Fn(&mut Execution<'_>) -> Result<T, Halt> + Send + Sync>;
 
 pub struct Flow<I, O> {
     nodes: Vec<NodeDescriptor>,
@@ -166,6 +189,14 @@ pub struct Plan<T> {
 pub struct Ran<T> {
     pub output: T,
     pub executed: Vec<NodeId>,
+}
+
+#[derive(Debug)]
+pub struct Advanced<T> {
+    pub output: Option<T>,
+    pub visited: Vec<NodeId>,
+    pub executed: Vec<NodeId>,
+    pub fresh: Vec<(NodeId, Value)>,
 }
 
 pub fn schema_of<T: JsonSchema>() -> Value {
@@ -199,13 +230,32 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
         definition,
         producer,
     };
+    let produced = producer.is_some();
     let run: Runner<S::Input, S::Output> = Arc::new(move |trace, prefix, input| {
         let path = NodeId::parse(&joined(prefix, path.as_str()))?;
-        trace.push(path.clone());
-        step.run(input).map_err(|failure| PlanError::Step {
+        if let Some(retained) = trace.retained.get(&path) {
+            let output =
+                serde_json::from_value(retained.clone()).map_err(|error| PlanError::Retained {
+                    path: path.as_str().to_string(),
+                    reason: error.to_string(),
+                })?;
+            trace.visited.push(path);
+            return Ok(output);
+        }
+        if trace.paused {
+            return Err(Halt::Paused);
+        }
+        trace.visited.push(path.clone());
+        trace.executed.push(path.clone());
+        let output = step.run(input).map_err(|failure| PlanError::Step {
             path: path.as_str().to_string(),
             failure,
-        })
+        })?;
+        let value =
+            serde_json::to_value(&output).map_err(|error| PlanError::Output(error.to_string()))?;
+        trace.fresh.push((path, value));
+        trace.paused = produced && trace.pause_after_producer;
+        Ok(output)
     });
     Ok(Flow {
         nodes: vec![node],
@@ -264,10 +314,10 @@ pub fn repeat<T: Payload>(
                 return Ok(value);
             }
         }
-        Err(PlanError::RepeatExhausted {
+        Err(Halt::Failed(PlanError::RepeatExhausted {
             path: joined(prefix, &segment),
             bound,
-        })
+        }))
     });
     Ok(Flow { nodes, exits, run })
 }
@@ -319,11 +369,11 @@ impl<E: Payload, P: Payload> FanOut<E, P> {
         let (lane, join) = (lane.run, joiner.run);
         let run: Runner<Vec<E>, S::Output> = Arc::new(move |trace, prefix, items: Vec<E>| {
             if items.len() > bound as usize {
-                return Err(PlanError::FanOutExceeded {
+                return Err(Halt::Failed(PlanError::FanOutExceeded {
                     path: joined(prefix, &lanes_at),
                     bound,
                     items: items.len(),
-                });
+                }));
             }
             let mut outputs = Vec::with_capacity(items.len());
             for (index, item) in items.into_iter().enumerate() {
@@ -420,10 +470,16 @@ impl<I: Payload, O: Payload> Flow<I, O> {
 impl<T: Payload> Plan<T> {
     pub fn new<I: Payload>(input: I, flow: Flow<I, T>) -> Plan<T> {
         let run = flow.run;
+        let input = serde_json::to_value(input).map_err(|error| error.to_string());
         Plan {
             input_schema: schema_of::<I>(),
             nodes: flow.nodes,
-            run: Box::new(move |trace| run(trace, "", input)),
+            run: Arc::new(move |trace| {
+                let input = input.clone().map_err(PlanError::BoundaryInput)?;
+                let input: I = serde_json::from_value(input)
+                    .map_err(|error| PlanError::BoundaryInput(error.to_string()))?;
+                run(trace, "", input)
+            }),
         }
     }
 
@@ -439,11 +495,47 @@ impl<T: Payload> Plan<T> {
         validate::preflight(&self.input_schema, &self.nodes, facts)
     }
 
-    pub fn run(self) -> Result<Ran<T>, PlanError> {
+    pub fn run(&self) -> Result<Ran<T>, PlanError> {
+        let retained = BTreeMap::new();
+        let advanced = self.execute(&retained, false)?;
+        match advanced.output {
+            Some(output) => Ok(Ran {
+                output,
+                executed: advanced.executed,
+            }),
+            None => unreachable!("a plan that never pauses always finishes or fails"),
+        }
+    }
+
+    pub fn advance(&self, retained: &BTreeMap<NodeId, Value>) -> Result<Advanced<T>, PlanError> {
+        self.execute(retained, true)
+    }
+
+    fn execute(
+        &self,
+        retained: &BTreeMap<NodeId, Value>,
+        pause_after_producer: bool,
+    ) -> Result<Advanced<T>, PlanError> {
         validate::structure(&self.input_schema, &self.nodes)?;
-        let mut executed = Vec::new();
-        let output = (self.run)(&mut executed)?;
-        Ok(Ran { output, executed })
+        let mut trace = Execution {
+            retained,
+            visited: Vec::new(),
+            executed: Vec::new(),
+            fresh: Vec::new(),
+            pause_after_producer,
+            paused: false,
+        };
+        let output = match (self.run)(&mut trace) {
+            Ok(output) => Some(output),
+            Err(Halt::Paused) => None,
+            Err(Halt::Failed(error)) => return Err(error),
+        };
+        Ok(Advanced {
+            output,
+            visited: trace.visited,
+            executed: trace.executed,
+            fresh: trace.fresh,
+        })
     }
 
     pub fn erase(self) -> Plan<Value> {
@@ -451,9 +543,10 @@ impl<T: Payload> Plan<T> {
         Plan {
             input_schema: self.input_schema,
             nodes: self.nodes,
-            run: Box::new(move |trace| {
+            run: Arc::new(move |trace| {
                 let output = run(trace)?;
-                serde_json::to_value(output).map_err(|error| PlanError::Output(error.to_string()))
+                serde_json::to_value(output)
+                    .map_err(|error| Halt::Failed(PlanError::Output(error.to_string())))
             }),
         }
     }

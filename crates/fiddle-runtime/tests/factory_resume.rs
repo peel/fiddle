@@ -1,0 +1,1476 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use fiddle_runtime::core::{
+    CapabilityId, DeploymentRule, EffectName, FactBinding, GenerationId, HumanDecisionRequirement,
+    InvocationRef, ProducerProfile, RequestKey, WorkKey,
+};
+use fiddle_runtime::effect::{
+    install, AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, EffectContext,
+    EffectDescriptor, EffectError, EffectOutcome, EffectPhase, EffectTrace, ExecutionStep,
+    Executor, IntegrationOperation, ObservedState, StepParams,
+};
+use fiddle_runtime::evaluate::{Check, Success};
+use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectId};
+use fiddle_runtime::factory::evaluation::{
+    Conclusion, Judgment, Oracle, ReviewRequest, ReviewUnavailable, SemanticReview,
+    SemanticReviewer, TrustedHost, Validator,
+};
+use fiddle_runtime::factory::plan::{branch, step, Plan, PlanError, PureStep, StepFailure};
+use fiddle_runtime::factory::record::{LeaseEntry, WorkRecord, RECORD_SCHEMA};
+use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
+use fiddle_runtime::factory::registry::{
+    CapabilityDescriptor, ContractRequirements, EffectAuthority,
+};
+use fiddle_runtime::factory::runner::{
+    self, Acceptance, BuildEffect, Delivered, DeliveryClass, Ran, RunError, Tail, TailStep, Work,
+};
+use fiddle_runtime::git::GitCli;
+use fiddle_runtime::workspace::WorkspacePath;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+const NAMESPACE: &str = "fiddle/meta";
+const INVOCATION: &str = "jira:ISP-86";
+const CAPABILITY: &str = "fixture.resume";
+const PUBLISH: &str = "fixture.resume_publish";
+const LINK: &str = "fixture.resume_tracker_link";
+const UNDECLARED: &str = "fixture.resume_undeclared";
+const ORACLE_ROOT: &str = "tests/acceptance";
+const CHECK: &str = "tests/acceptance/check.sh";
+const REQUIREMENT: &str = "answer the brief";
+const CHANGED_REQUIREMENT: &str = "answer the brief in words";
+const ANSWER: &str = "42";
+const DRAFT: &str = "41";
+const ISSUE: &str = "tracker/issue";
+const PATIENT: Duration = Duration::from_secs(60);
+
+const INSTALLED: &[EffectDescriptor] = &[
+    EffectDescriptor {
+        name: PUBLISH,
+        minimum: HumanDecisionRequirement::Automatic,
+        construct: unshipped,
+    },
+    EffectDescriptor {
+        name: LINK,
+        minimum: HumanDecisionRequirement::Automatic,
+        construct: unshipped,
+    },
+    EffectDescriptor {
+        name: UNDECLARED,
+        minimum: HumanDecisionRequirement::Automatic,
+        construct: unshipped,
+    },
+];
+
+#[test]
+fn execute_only_missing_or_invalid_nodes_on_a_fresh_attempt() {
+    let measured = exercise(
+        json!({"first_tail_failure":"tracker-link","restart":true,"control_changes_requirement":true}),
+    );
+    assert_eq!(measured["retry_producer_calls"], json!(0), "{measured:#}");
+    assert_eq!(measured["retry_evaluator_calls"], json!(0), "{measured:#}");
+    assert_eq!(
+        measured["retry_tail_completed"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["changed_requirement_new_generation"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["partial_transcript_reused"],
+        json!(false),
+        "{measured:#}"
+    );
+}
+
+#[test]
+fn a_fresh_attempt_counts_each_boundary_and_finishes_from_the_retained_candidate() {
+    let measured = exercise(
+        json!({"first_tail_failure":"tracker-link","restart":true,"control_changes_requirement":true}),
+    );
+    assert_eq!(
+        measured["calls"],
+        json!({
+            "first": {"model": 1, "checks": 1, "reviews": 1, "publish": 1, "link": 1},
+            "retry": {"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 1},
+            "changed": {"model": 1, "checks": 1, "reviews": 1, "publish": 1, "link": 1},
+            "interrupted": {"model": 1, "checks": 0, "reviews": 0, "publish": 0, "link": 0},
+            "restarted": {"model": 1, "checks": 1, "reviews": 1, "publish": 1, "link": 1},
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["first_outcome"],
+        json!("effect:tracker-link"),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["retry"],
+        json!({
+            "executed": [],
+            "reused": ["implement"],
+            "evaluation": {"node": "implement/acceptance", "reused": true},
+            "effects": [
+                {"node": "implement/publish", "reused": true},
+                {"node": "implement/tracker-link", "reused": false},
+            ],
+            "same_generation": true,
+            "candidate_is_the_published_one": true,
+            "candidate_is_the_first_retained_one": true,
+            "local_state_removed": true,
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["changed"],
+        json!({
+            "executed": ["implement"],
+            "reused": [],
+            "evaluation": {"node": "implement/acceptance", "reused": false},
+            "generations_differ": true,
+            "earlier_generation_kept": true,
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["interrupted"],
+        json!({
+            "outcome": "step",
+            "record_refs": 0,
+            "transcript_left": true,
+            "restart_executed": ["implement"],
+            "restart_answer": ANSWER,
+        }),
+        "{measured:#}"
+    );
+}
+
+#[test]
+fn retain_an_agent_output_before_a_later_step_fails() {
+    let world = World::new();
+    let switch = world.dir.path().join("later-step-fails");
+    std::fs::write(&switch, "fail\n").unwrap();
+    let before = world.calls();
+    let first_attempt = world.attempt("first");
+    let first = go(Order {
+        world: &world,
+        attempt: &first_attempt,
+        requirement: REQUIREMENT,
+        plan: implemented_then_flaky(&world.model(&first_attempt, Mode::Answer), &switch),
+        accepted: true,
+        tail: vec![],
+        declared: vec![],
+        labelled: None,
+        facts: vec![],
+    });
+    let after_first = world.calls();
+    std::fs::remove_dir_all(&first_attempt.clone).unwrap();
+    std::fs::remove_file(&switch).unwrap();
+    let retry_attempt = world.attempt("retry");
+    let retry = go(Order {
+        world: &world,
+        attempt: &retry_attempt,
+        requirement: REQUIREMENT,
+        plan: implemented_then_flaky(&world.model(&retry_attempt, Mode::Answer), &switch),
+        accepted: true,
+        tail: vec![],
+        declared: vec![],
+        labelled: None,
+        facts: vec![],
+    });
+    let after_retry = world.calls();
+    assert_eq!(
+        json!({
+            "first": outcome(&first),
+            "first_calls": after_first.since(before),
+            "retry": outcome(&retry),
+            "retry_calls": after_retry.since(after_first),
+            "retry_executed": retry.as_ref().map(|ran| names(&ran.executed)).unwrap_or_default(),
+            "retry_reused": retry.as_ref().map(|ran| names(&ran.reused)).unwrap_or_default(),
+        }),
+        json!({
+            "first": "step",
+            "first_calls": {"model": 1, "checks": 0, "reviews": 0, "publish": 0, "link": 0},
+            "retry": "ran",
+            "retry_calls": {"model": 0, "checks": 1, "reviews": 1, "publish": 0, "link": 0},
+            "retry_executed": ["check"],
+            "retry_reused": ["implement"],
+        })
+    );
+}
+
+#[test]
+fn refuse_unsupported_execution_forms_before_dispatch() {
+    let measured = exercise_refusals();
+    assert_eq!(
+        measured["outcomes"],
+        json!({
+            "agent-without-acceptance": "unsupported",
+            "agent-without-acceptance-twin": "ran",
+            "agent-after-branch": "agent_after_construct",
+            "agent-before-branch-twin": "ran",
+            "deterministic-after-branch-twin": "ran",
+            "claimed-tail": "delivery",
+            "native-key-tail": "delivery",
+            "conditional-tail": "delivery",
+            "convergent-tail-twin": "ran",
+            "tail-named-acceptance": "segment",
+            "tail-named-twice": "segment",
+            "tail-renamed-twin": "ran",
+            "leased-record": "admission",
+            "unleased-record-twin": "ran",
+            "undeclared-effect": "undeclared",
+            "declared-effect-twin": "ran",
+            "unobserved-fact": "blocked",
+            "observed-fact-twin": "ran",
+            "rejected-candidate": "rejected",
+            "diverged-effect": "diverged",
+            "labelled-effect-twin": "ran",
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["refusals_called_the_model"],
+        json!(["rejected-candidate"]),
+        "{measured:#}"
+    );
+    assert_eq!(measured["refusals_dispatched"], json!(0), "{measured:#}");
+    assert_eq!(
+        measured["records_written_by_refusals"],
+        json!(["rejected-candidate", "diverged-effect"]),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["messages_name_no_local_path"],
+        json!(true),
+        "{measured:#}"
+    );
+}
+
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Brief {
+    text: String,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct Draft {
+    answer: String,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Answer,
+    Interrupt,
+    Wrong,
+}
+
+#[derive(Clone)]
+struct Model {
+    log: PathBuf,
+    transcript: PathBuf,
+    mode: Mode,
+}
+
+impl Model {
+    fn call(&self, brief: &Brief) -> Result<Draft, StepFailure> {
+        append(&self.log, &brief.text);
+        match self.mode {
+            Mode::Answer => Ok(Draft {
+                answer: brief.text.clone(),
+            }),
+            Mode::Wrong => Ok(Draft {
+                answer: DRAFT.to_string(),
+            }),
+            Mode::Interrupt => {
+                std::fs::write(&self.transcript, format!("draft answer {DRAFT}\n")).unwrap();
+                Err(StepFailure("the attempt was interrupted".to_string()))
+            }
+        }
+    }
+}
+
+struct Implement(Model);
+
+impl PureStep for Implement {
+    type Input = Brief;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft answers the brief")
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Some(ProducerProfile {
+            model: "model".into(),
+            reasoning: "medium".into(),
+            prompt: "implement".into(),
+            tools: vec![],
+            guides: vec![],
+            context_policy: "bounded".into(),
+            feedback: "final_gate".into(),
+        })
+    }
+
+    fn run(&self, input: Brief) -> Result<Draft, StepFailure> {
+        self.0.call(&input)
+    }
+}
+
+struct Restate;
+
+impl PureStep for Restate {
+    type Input = Brief;
+    type Output = Brief;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the brief is restated")
+    }
+
+    fn run(&self, input: Brief) -> Result<Brief, StepFailure> {
+        Ok(input)
+    }
+}
+
+struct Echo;
+
+impl PureStep for Echo {
+    type Input = Brief;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the brief is echoed")
+    }
+
+    fn run(&self, input: Brief) -> Result<Draft, StepFailure> {
+        Ok(Draft { answer: input.text })
+    }
+}
+
+fn requirements(acceptance: &str) -> ContractRequirements {
+    ContractRequirements {
+        facts: vec![],
+        authority: vec![],
+        resources: vec![],
+        acceptance: acceptance.to_string(),
+    }
+}
+
+fn brief() -> Brief {
+    Brief {
+        text: ANSWER.to_string(),
+    }
+}
+
+fn implemented(model: &Model) -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(brief(), step("implement", Implement(model.clone()))?).erase())
+}
+
+struct Read;
+
+impl PureStep for Read {
+    type Input = Brief;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![ISSUE.to_string()],
+            ..requirements("the brief is read against the issue")
+        }
+    }
+
+    fn run(&self, input: Brief) -> Result<Draft, StepFailure> {
+        Ok(Draft { answer: input.text })
+    }
+}
+
+fn read_issue() -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(brief(), step("read", Read)?).erase())
+}
+
+fn issue() -> FactBinding {
+    FactBinding::observe(ISSUE, "r1", b"the issue asks for 42").unwrap()
+}
+
+struct Flaky(PathBuf);
+
+impl PureStep for Flaky {
+    type Input = Draft;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft is checked after the agent step")
+    }
+
+    fn run(&self, input: Draft) -> Result<Draft, StepFailure> {
+        match self.0.exists() {
+            true => Err(StepFailure("the later step failed".to_string())),
+            false => Ok(input),
+        }
+    }
+}
+
+fn implemented_then_flaky(model: &Model, switch: &Path) -> Result<Plan<Value>, PlanError> {
+    let flow =
+        step("implement", Implement(model.clone()))?.then("check", Flaky(switch.to_path_buf()))?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+fn echoed() -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(brief(), step("echo", Echo)?).erase())
+}
+
+fn agent_after_branch(model: &Model) -> Result<Plan<Value>, PlanError> {
+    let chosen = branch(
+        "choose",
+        |_: &Brief| true,
+        step("kept", Restate)?,
+        step("dropped", Restate)?,
+    )?;
+    let flow = chosen.then("implement", Implement(model.clone()))?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+fn deterministic_after_branch() -> Result<Plan<Value>, PlanError> {
+    let chosen = branch(
+        "choose",
+        |_: &Brief| true,
+        step("kept", Restate)?,
+        step("dropped", Restate)?,
+    )?;
+    Ok(Plan::new(brief(), chosen.then("echo", Echo)?).erase())
+}
+
+fn agent_before_branch(model: &Model) -> Result<Plan<Value>, PlanError> {
+    let flow = step("implement", Implement(model.clone()))?.sequence(branch(
+        "choose",
+        |_: &Draft| true,
+        step("kept", Keep)?,
+        step("dropped", Keep)?,
+    )?)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+struct Keep;
+
+impl PureStep for Keep {
+    type Input = Draft;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft is kept")
+    }
+
+    fn run(&self, input: Draft) -> Result<Draft, StepFailure> {
+        Ok(input)
+    }
+}
+
+fn descriptor(effects: &[&'static str]) -> CapabilityDescriptor {
+    CapabilityDescriptor {
+        id: CapabilityId(CAPABILITY),
+        revision: 1,
+        input_schema: json!({}),
+        output_schema: json!({}),
+        requirements: ContractRequirements {
+            facts: vec![],
+            authority: effects
+                .iter()
+                .map(|effect| EffectAuthority {
+                    effect: EffectName::shipped(effect),
+                    minimum: HumanDecisionRequirement::Automatic,
+                })
+                .collect(),
+            resources: vec![],
+            acceptance: "the brief is answered and the tracker links the published answer"
+                .to_string(),
+        },
+        compose: |_, _| Err(PlanError::WiringMismatch(CAPABILITY.to_string())),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the tracker did not answer")]
+struct TrackerDown;
+
+impl AdapterError for TrackerDown {
+    fn outcome(&self, _phase: EffectPhase) -> EffectOutcome {
+        EffectOutcome::NotCommitted
+    }
+}
+
+struct Seen(String);
+
+impl ObservedState for Seen {
+    type Value = String;
+
+    fn describe(&self) -> String {
+        format!("the destination holds {}", self.0)
+    }
+
+    fn reference(&self) -> Option<String> {
+        Some(self.0.clone())
+    }
+
+    fn into_value(self) -> String {
+        self.0
+    }
+}
+
+struct Destination {
+    kind: &'static str,
+    state: PathBuf,
+    log: PathBuf,
+    down: Option<PathBuf>,
+    payload: String,
+}
+
+#[async_trait]
+impl IntegrationOperation for Destination {
+    type State = Seen;
+    type Error = TrackerDown;
+
+    fn kind(&self) -> EffectName {
+        EffectName::shipped(self.kind)
+    }
+
+    fn target(&self) -> String {
+        format!("fixture:{}", self.kind)
+    }
+
+    fn minimum(&self) -> HumanDecisionRequirement {
+        HumanDecisionRequirement::Automatic
+    }
+
+    fn payload(&self) -> String {
+        self.payload.clone()
+    }
+
+    async fn inspect(&self, _ctx: &EffectContext) -> Result<Option<Seen>, TrackerDown> {
+        Ok(std::fs::read_to_string(&self.state)
+            .ok()
+            .filter(|held| *held == self.payload)
+            .map(Seen))
+    }
+
+    async fn apply(
+        &self,
+        _ctx: &EffectContext,
+        _authorized: &AuthorizedEffect<Self>,
+    ) -> Result<(), TrackerDown> {
+        append(&self.log, &self.payload);
+        if self.down.as_ref().is_some_and(|down| down.exists()) {
+            return Err(TrackerDown);
+        }
+        std::fs::write(&self.state, &self.payload).unwrap();
+        Ok(())
+    }
+}
+
+struct Silent;
+
+impl EffectTrace for Silent {
+    fn step(&self, _kind: &EffectName, _step: ExecutionStep) {}
+}
+
+struct Allowed;
+
+impl DeploymentPolicy for Allowed {
+    fn rule_for(&self, _kind: &EffectName) -> DeploymentRule {
+        DeploymentRule::Allow
+    }
+}
+
+struct Reviewer {
+    log: PathBuf,
+}
+
+#[async_trait]
+impl SemanticReviewer for Reviewer {
+    async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+        append(&self.log, request.binding.candidate.object.as_str());
+        Ok(Judgment {
+            conclusion: Conclusion::Satisfied,
+            rationale: "the draft names the answer".to_string(),
+            uncertainty: "low".to_string(),
+            dispositions: vec![],
+        })
+    }
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    remote: PathBuf,
+    base: String,
+    logs: PathBuf,
+    destination: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Calls {
+    model: usize,
+    checks: usize,
+    reviews: usize,
+    publish: usize,
+    link: usize,
+}
+
+impl Calls {
+    fn since(self, earlier: Calls) -> Value {
+        json!({
+            "model": self.model - earlier.model,
+            "checks": self.checks - earlier.checks,
+            "reviews": self.reviews - earlier.reviews,
+            "publish": self.publish - earlier.publish,
+            "link": self.link - earlier.link,
+        })
+    }
+}
+
+struct Attempt {
+    clone: PathBuf,
+    scratch: PathBuf,
+    reports: PathBuf,
+}
+
+impl World {
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        git(
+            dir.path(),
+            &["init", "-q", "--bare", "-b", "main", path(&remote)],
+        );
+        let logs = dir.path().join("logs");
+        let destination = dir.path().join("destination");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let seed = dir.path().join("seed");
+        git(dir.path(), &["clone", "-q", path(&remote), path(&seed)]);
+        let script = format!(
+            "#!/bin/sh\necho checked >> '{}'\ngrep -q '\"answer\":\"{ANSWER}\"' output.json\n",
+            logs.join("checks.log").display()
+        );
+        std::fs::create_dir_all(seed.join(ORACLE_ROOT)).unwrap();
+        std::fs::write(seed.join(CHECK), script).unwrap();
+        git(&seed, &["add", CHECK]);
+        git(&seed, &["commit", "-q", "-m", "acceptance"]);
+        git(&seed, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        let base = git(&seed, &["rev-parse", "HEAD"]);
+        std::fs::remove_dir_all(&seed).unwrap();
+        World {
+            dir,
+            remote,
+            base,
+            logs,
+            destination,
+        }
+    }
+
+    fn attempt(&self, name: &str) -> Attempt {
+        let clone = self.dir.path().join(format!("{name}-clone"));
+        git(
+            self.dir.path(),
+            &["clone", "-q", path(&self.remote), path(&clone)],
+        );
+        let scratch = self.dir.path().join(format!("{name}-scratch"));
+        let reports = self.dir.path().join(format!("{name}-reports"));
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(&reports).unwrap();
+        Attempt {
+            clone,
+            scratch,
+            reports,
+        }
+    }
+
+    fn calls(&self) -> Calls {
+        Calls {
+            model: lines(&self.logs.join("model.log")),
+            checks: lines(&self.logs.join("checks.log")),
+            reviews: lines(&self.logs.join("reviews.log")),
+            publish: lines(&self.destination.join("publish.log")),
+            link: lines(&self.destination.join("link.log")),
+        }
+    }
+
+    fn model(&self, attempt: &Attempt, mode: Mode) -> Model {
+        Model {
+            log: self.logs.join("model.log"),
+            transcript: attempt.reports.join("transcript.log"),
+            mode,
+        }
+    }
+
+    fn tracker_down(&self) -> PathBuf {
+        self.destination.join("tracker-down")
+    }
+
+    fn record_refs(&self) -> usize {
+        git(&self.remote, &["for-each-ref", "--format=%(refname)"])
+            .lines()
+            .filter(|line| line.starts_with(&format!("refs/heads/{NAMESPACE}/")))
+            .count()
+    }
+}
+
+struct Order<'a> {
+    world: &'a World,
+    attempt: &'a Attempt,
+    requirement: &'a str,
+    plan: Result<Plan<Value>, PlanError>,
+    accepted: bool,
+    tail: Vec<(&'static str, DeliveryClass, &'static str)>,
+    declared: Vec<&'static str>,
+    labelled: Option<&'static str>,
+    facts: Vec<FactBinding>,
+}
+
+fn go(order: Order<'_>) -> Result<Ran, RunError> {
+    registered();
+    let Order {
+        world,
+        attempt,
+        requirement,
+        plan,
+        accepted,
+        tail,
+        declared,
+        labelled,
+        facts,
+    } = order;
+    let work = work_key();
+    let request = RequestKey::derive(&work, requirement, &[], &[]).unwrap();
+    let cancel = CancellationToken::new();
+    let authority = block(RecordAuthority::open(
+        &attempt.clone,
+        path(&world.remote),
+        NAMESPACE,
+        work,
+        record_git(),
+        &cancel,
+    ))
+    .unwrap();
+    let scope = RecordScope {
+        capability: CapabilityId(CAPABILITY),
+        project: "fiddle",
+        invocation_ref: INVOCATION,
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    let oracle = Oracle {
+        base: ObjectId::parse(&world.base).unwrap(),
+        root: WorkspacePath::parse(ORACLE_ROOT).unwrap(),
+    };
+    let validator = Validator {
+        checks: vec![Check {
+            program: "sh".to_string(),
+            args: vec![CHECK.to_string()],
+            success: Success::ExitZero,
+        }],
+        review: SemanticReview::Required {
+            clauses: vec!["the draft answers the brief".to_string()],
+        },
+    };
+    let host = TrustedHost::new(&attempt.scratch, PATIENT, cancel.clone());
+    let reviewer = Reviewer {
+        log: world.logs.join("reviews.log"),
+    };
+    let context = EffectContext {
+        gh: None,
+        git: None,
+        jira: None,
+        work: attempt.scratch.clone(),
+        cancel: cancel.clone(),
+    };
+    let builders: Vec<Box<BuildEffect>> = tail
+        .iter()
+        .map(|(_, _, kind)| destination(world, kind))
+        .collect();
+    let steps: Vec<TailStep<'_>> = tail
+        .iter()
+        .zip(&builders)
+        .map(|((segment, delivery, kind), build)| TailStep {
+            segment,
+            kind: EffectName::shipped(labelled.unwrap_or(kind)),
+            delivery: *delivery,
+            effect: build.as_ref(),
+        })
+        .collect();
+    let input = serde_json::to_value(brief()).unwrap();
+    let descriptor = descriptor(&declared);
+    block(runner::run(
+        &authority,
+        &scope,
+        &attempt.clone,
+        Work {
+            descriptor: &descriptor,
+            plan: plan.unwrap(),
+            input: &input,
+            request,
+            facts: &facts,
+            acceptance: accepted.then_some(Acceptance {
+                oracle: &oracle,
+                validator: &validator,
+                worker: &host,
+                reviewer: &reviewer,
+            }),
+            tail: Some(Tail {
+                context: &context,
+                trace: &Silent,
+                steps: &steps,
+            }),
+        },
+    ))
+}
+
+fn destination(world: &World, kind: &'static str) -> Box<BuildEffect> {
+    let (state, log, down) = match kind {
+        PUBLISH => ("published", "publish.log", None),
+        LINK => ("linked", "link.log", Some(world.tracker_down())),
+        _ => ("undeclared", "undeclared.log", None),
+    };
+    let state = world.destination.join(state);
+    let log = world.destination.join(log);
+    Box::new(
+        move |delivered: &Delivered<'_>| -> Result<Box<dyn DynEffect>, EffectError> {
+            Ok(Box::new(Destination {
+                kind,
+                state: state.clone(),
+                log: log.clone(),
+                down: down.clone(),
+                payload: delivered.candidate.object.as_str().to_string(),
+            }))
+        },
+    )
+}
+
+fn delivering() -> Vec<(&'static str, DeliveryClass, &'static str)> {
+    vec![
+        ("publish", DeliveryClass::Convergent, PUBLISH),
+        ("tracker-link", DeliveryClass::Convergent, LINK),
+    ]
+}
+
+fn exercise(input: Value) -> Value {
+    assert_eq!(input["first_tail_failure"], json!("tracker-link"));
+    assert_eq!(input["restart"], json!(true));
+    assert_eq!(input["control_changes_requirement"], json!(true));
+
+    let world = World::new();
+    std::fs::write(world.tracker_down(), "down\n").unwrap();
+    let before = world.calls();
+    let first_attempt = world.attempt("first");
+    let first = go(Order {
+        world: &world,
+        attempt: &first_attempt,
+        requirement: REQUIREMENT,
+        plan: implemented(&world.model(&first_attempt, Mode::Answer)),
+        accepted: true,
+        tail: delivering(),
+        declared: vec![PUBLISH, LINK],
+        labelled: None,
+        facts: vec![],
+    });
+    let after_first = world.calls();
+    let first_outcome = outcome(&first);
+    let first_retained = retained_candidate(&world, &first_attempt.clone, REQUIREMENT);
+    for local in [
+        &first_attempt.clone,
+        &first_attempt.scratch,
+        &first_attempt.reports,
+    ] {
+        std::fs::remove_dir_all(local).unwrap();
+    }
+    let local_state_removed = [
+        &first_attempt.clone,
+        &first_attempt.scratch,
+        &first_attempt.reports,
+    ]
+    .iter()
+    .all(|local| !local.exists());
+    drop(first);
+
+    std::fs::remove_file(world.tracker_down()).unwrap();
+    let retry_attempt = world.attempt("retry");
+    let retry = go(Order {
+        world: &world,
+        attempt: &retry_attempt,
+        requirement: REQUIREMENT,
+        plan: implemented(&world.model(&retry_attempt, Mode::Answer)),
+        accepted: true,
+        tail: delivering(),
+        declared: vec![PUBLISH, LINK],
+        labelled: None,
+        facts: vec![],
+    });
+    let after_retry = world.calls();
+    let published = std::fs::read_to_string(world.destination.join("published")).ok();
+    let linked = std::fs::read_to_string(world.destination.join("linked")).ok();
+    let retry_view = match &retry {
+        Ok(ran) => {
+            let candidate = ran
+                .outputs
+                .iter()
+                .flat_map(|output| &output.artifacts)
+                .find(|artifact| artifact.kind == ArtifactKind::Candidate)
+                .map(|artifact| artifact.object.as_str().to_string());
+            json!({
+                "executed": names(&ran.executed),
+                "reused": names(&ran.reused),
+                "evaluation": ran.evaluation.as_ref().map(stage_view),
+                "effects": ran.effects.iter().map(stage_view).collect::<Vec<_>>(),
+                "same_generation": ran.generation == generation(REQUIREMENT),
+                "candidate_is_the_published_one": candidate.is_some() && candidate == published,
+                "candidate_is_the_first_retained_one": candidate.is_some() && candidate == first_retained,
+                "local_state_removed": local_state_removed,
+            })
+        }
+        Err(error) => json!({"error": error.to_string()}),
+    };
+    let retry_tail_completed = retry.is_ok()
+        && linked.is_some()
+        && linked == published
+        && after_retry.link - after_first.link == 1;
+
+    let changed_attempt = world.attempt("changed");
+    let changed = go(Order {
+        world: &world,
+        attempt: &changed_attempt,
+        requirement: CHANGED_REQUIREMENT,
+        plan: implemented(&world.model(&changed_attempt, Mode::Answer)),
+        accepted: true,
+        tail: delivering(),
+        declared: vec![PUBLISH, LINK],
+        labelled: None,
+        facts: vec![],
+    });
+    let after_changed = world.calls();
+    let changed_view = match &changed {
+        Ok(ran) => json!({
+            "executed": names(&ran.executed),
+            "reused": names(&ran.reused),
+            "evaluation": ran.evaluation.as_ref().map(stage_view),
+            "generations_differ": ran.generation != generation(REQUIREMENT),
+            "earlier_generation_kept": retained_candidate(&world, &changed_attempt.clone, REQUIREMENT).is_some()
+                && retained_candidate(&world, &changed_attempt.clone, REQUIREMENT) == first_retained,
+        }),
+        Err(error) => json!({"error": error.to_string()}),
+    };
+    let changed_requirement_new_generation = changed
+        .as_ref()
+        .is_ok_and(|ran| ran.generation == generation(CHANGED_REQUIREMENT))
+        && generation(CHANGED_REQUIREMENT) != generation(REQUIREMENT)
+        && after_changed.model - after_retry.model == 1;
+
+    let partial = World::new();
+    let partial_before = partial.calls();
+    let interrupted_attempt = partial.attempt("interrupted");
+    let interrupted = go(Order {
+        world: &partial,
+        attempt: &interrupted_attempt,
+        requirement: REQUIREMENT,
+        plan: implemented(&partial.model(&interrupted_attempt, Mode::Interrupt)),
+        accepted: true,
+        tail: delivering(),
+        declared: vec![PUBLISH, LINK],
+        labelled: None,
+        facts: vec![],
+    });
+    let after_interrupt = partial.calls();
+    let record_refs = partial.record_refs();
+    let transcript = interrupted_attempt.reports.join("transcript.log");
+    let transcript_left = transcript.exists();
+    std::fs::remove_dir_all(&interrupted_attempt.clone).unwrap();
+    let restarted_attempt = partial.attempt("restarted");
+    let restarted = go(Order {
+        world: &partial,
+        attempt: &restarted_attempt,
+        requirement: REQUIREMENT,
+        plan: implemented(&partial.model(&restarted_attempt, Mode::Answer)),
+        accepted: true,
+        tail: delivering(),
+        declared: vec![PUBLISH, LINK],
+        labelled: None,
+        facts: vec![],
+    });
+    let after_restart = partial.calls();
+    let restart_answer = retained_answer(&partial, &restarted_attempt.clone, REQUIREMENT);
+    let partial_transcript_reused = restart_answer.as_deref() != Some(ANSWER)
+        || after_restart.model - after_interrupt.model != 1
+        || !transcript_left;
+
+    json!({
+        "retry_producer_calls": after_retry.model - after_first.model,
+        "retry_evaluator_calls": (after_retry.checks - after_first.checks) + (after_retry.reviews - after_first.reviews),
+        "retry_tail_completed": retry_tail_completed,
+        "changed_requirement_new_generation": changed_requirement_new_generation,
+        "partial_transcript_reused": partial_transcript_reused,
+        "first_outcome": first_outcome,
+        "calls": {
+            "first": after_first.since(before),
+            "retry": after_retry.since(after_first),
+            "changed": after_changed.since(after_retry),
+            "interrupted": after_interrupt.since(partial_before),
+            "restarted": after_restart.since(after_interrupt),
+        },
+        "retry": retry_view,
+        "changed": changed_view,
+        "interrupted": {
+            "outcome": outcome(&interrupted),
+            "record_refs": record_refs,
+            "transcript_left": transcript_left,
+            "restart_executed": restarted.as_ref().map(|ran| names(&ran.executed)).unwrap_or_default(),
+            "restart_answer": restart_answer,
+        },
+    })
+}
+
+fn exercise_refusals() -> Value {
+    let mut outcomes = serde_json::Map::new();
+    let mut messages = Vec::new();
+    let mut refusals_called_the_model: Vec<String> = Vec::new();
+    let mut refusals_dispatched = 0;
+    let mut records_written_by_refusals: Vec<String> = Vec::new();
+    let convergent = vec![("publish", DeliveryClass::Convergent, PUBLISH)];
+    let mut case = |name: &str,
+                    plan: &dyn Fn(&Model) -> Result<Plan<Value>, PlanError>,
+                    accepted: bool,
+                    tail: Vec<(&'static str, DeliveryClass, &'static str)>,
+                    declared: Vec<&'static str>,
+                    labelled: Option<&'static str>,
+                    leased: bool| {
+        let isolated = World::new();
+        let attempt = isolated.attempt(name);
+        if leased {
+            lease(&isolated, &attempt);
+        }
+        let refs_before = isolated.record_refs();
+        let before = isolated.calls();
+        let model = isolated.model(
+            &attempt,
+            match name {
+                "rejected-candidate" => Mode::Wrong,
+                _ => Mode::Answer,
+            },
+        );
+        let ran = go(Order {
+            world: &isolated,
+            attempt: &attempt,
+            requirement: REQUIREMENT,
+            plan: plan(&model),
+            accepted,
+            tail,
+            declared,
+            labelled,
+            facts: match name {
+                "observed-fact-twin" => vec![issue()],
+                _ => vec![],
+            },
+        });
+        let after = isolated.calls();
+        let named = outcome(&ran);
+        if named != "ran" {
+            if after.model != before.model {
+                refusals_called_the_model.push(name.to_string());
+            }
+            refusals_dispatched += after.publish - before.publish + after.link - before.link
+                + lines(&isolated.destination.join("undeclared.log"));
+            if isolated.record_refs() != refs_before {
+                records_written_by_refusals.push(name.to_string());
+            }
+            if let Err(error) = &ran {
+                messages.push((
+                    error.to_string(),
+                    format!("{error:?}"),
+                    isolated.dir.path().display().to_string(),
+                ));
+            }
+        }
+        outcomes.insert(name.to_string(), json!(named));
+    };
+    case(
+        "agent-without-acceptance",
+        &|model: &Model| implemented(model),
+        false,
+        vec![],
+        vec![],
+        None,
+        false,
+    );
+    case(
+        "agent-without-acceptance-twin",
+        &|model: &Model| implemented(model),
+        true,
+        vec![],
+        vec![],
+        None,
+        false,
+    );
+    case(
+        "agent-after-branch",
+        &|model: &Model| agent_after_branch(model),
+        true,
+        vec![],
+        vec![],
+        None,
+        false,
+    );
+    case(
+        "agent-before-branch-twin",
+        &|model: &Model| agent_before_branch(model),
+        true,
+        vec![],
+        vec![],
+        None,
+        false,
+    );
+    for (name, delivery) in [
+        ("claimed-tail", DeliveryClass::Claimed),
+        ("native-key-tail", DeliveryClass::NativeKey),
+        ("conditional-tail", DeliveryClass::Conditional),
+    ] {
+        case(
+            name,
+            &|_| echoed(),
+            false,
+            vec![("publish", delivery, PUBLISH)],
+            vec![PUBLISH],
+            None,
+            false,
+        );
+    }
+    case(
+        "convergent-tail-twin",
+        &|_| echoed(),
+        false,
+        convergent.clone(),
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "tail-named-acceptance",
+        &|_| echoed(),
+        false,
+        vec![("acceptance", DeliveryClass::Convergent, PUBLISH)],
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "tail-named-twice",
+        &|_| echoed(),
+        false,
+        vec![
+            ("publish", DeliveryClass::Convergent, PUBLISH),
+            ("publish", DeliveryClass::Convergent, LINK),
+        ],
+        vec![PUBLISH, LINK],
+        None,
+        false,
+    );
+    case(
+        "tail-renamed-twin",
+        &|_| echoed(),
+        false,
+        vec![
+            ("publish", DeliveryClass::Convergent, PUBLISH),
+            ("tracker-link", DeliveryClass::Convergent, LINK),
+        ],
+        vec![PUBLISH, LINK],
+        None,
+        false,
+    );
+    case(
+        "leased-record",
+        &|model: &Model| implemented(model),
+        true,
+        convergent.clone(),
+        vec![PUBLISH],
+        None,
+        true,
+    );
+    case(
+        "unleased-record-twin",
+        &|model: &Model| implemented(model),
+        true,
+        convergent.clone(),
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "undeclared-effect",
+        &|_| echoed(),
+        false,
+        vec![("other", DeliveryClass::Convergent, UNDECLARED)],
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "declared-effect-twin",
+        &|_| echoed(),
+        false,
+        vec![("other", DeliveryClass::Convergent, UNDECLARED)],
+        vec![UNDECLARED],
+        None,
+        false,
+    );
+    case(
+        "deterministic-after-branch-twin",
+        &|_| deterministic_after_branch(),
+        false,
+        convergent.clone(),
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "unobserved-fact",
+        &|_| read_issue(),
+        false,
+        convergent.clone(),
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "observed-fact-twin",
+        &|_| read_issue(),
+        false,
+        convergent.clone(),
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "rejected-candidate",
+        &|model: &Model| implemented(model),
+        true,
+        convergent.clone(),
+        vec![PUBLISH],
+        None,
+        false,
+    );
+    case(
+        "diverged-effect",
+        &|_| echoed(),
+        false,
+        vec![("publish", DeliveryClass::Convergent, LINK)],
+        vec![PUBLISH, LINK],
+        Some(PUBLISH),
+        false,
+    );
+    case(
+        "labelled-effect-twin",
+        &|_| echoed(),
+        false,
+        vec![("publish", DeliveryClass::Convergent, LINK)],
+        vec![PUBLISH, LINK],
+        Some(LINK),
+        false,
+    );
+    let messages_name_no_local_path = !messages.is_empty()
+        && messages
+            .iter()
+            .all(|(display, debug, root)| !display.contains(root) && !debug.contains(root));
+    json!({
+        "outcomes": outcomes,
+        "refusals_called_the_model": refusals_called_the_model,
+        "refusals_dispatched": refusals_dispatched,
+        "records_written_by_refusals": records_written_by_refusals,
+        "messages_name_no_local_path": messages_name_no_local_path,
+    })
+}
+
+fn lease(world: &World, attempt: &Attempt) {
+    let work = work_key();
+    let cancel = CancellationToken::new();
+    let authority = block(RecordAuthority::open(
+        &attempt.clone,
+        path(&world.remote),
+        NAMESPACE,
+        work.clone(),
+        record_git(),
+        &cancel,
+    ))
+    .unwrap();
+    let scope = RecordScope {
+        capability: CapabilityId(CAPABILITY),
+        project: "fiddle",
+        invocation_ref: INVOCATION,
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    let record = WorkRecord {
+        schema: RECORD_SCHEMA.to_string(),
+        work,
+        generations: vec![],
+        outputs: vec![],
+        leases: vec![LeaseEntry {
+            generation: generation(REQUIREMENT),
+            owner: "another worker".to_string(),
+            epoch: 1,
+            expires_at_ms: u64::MAX,
+        }],
+        reservations: vec![],
+        claims: vec![],
+    };
+    block(authority.update(&scope, None, &record)).unwrap();
+}
+
+fn outcome(ran: &Result<Ran, RunError>) -> String {
+    match ran {
+        Ok(_) => "ran".to_string(),
+        Err(RunError::Unsupported(_)) => "unsupported".to_string(),
+        Err(RunError::AgentAfterConstruct(_)) => "agent_after_construct".to_string(),
+        Err(RunError::Delivery { .. }) => "delivery".to_string(),
+        Err(RunError::Segment(_)) => "segment".to_string(),
+        Err(RunError::Diverged { .. }) => "diverged".to_string(),
+        Err(RunError::Blocked(_)) => "blocked".to_string(),
+        Err(RunError::Rejected(_)) => "rejected".to_string(),
+        Err(RunError::Admission { .. }) => "admission".to_string(),
+        Err(RunError::Undeclared { .. }) => "undeclared".to_string(),
+        Err(RunError::Step(_)) => "step".to_string(),
+        Err(RunError::Effect { segment, .. }) => format!("effect:{segment}"),
+        Err(other) => format!("other: {other}"),
+    }
+}
+
+fn stage_view(stage: &runner::Stage) -> Value {
+    json!({"node": stage.node.as_str(), "reused": stage.reused})
+}
+
+fn names(nodes: &[fiddle_runtime::core::NodeId]) -> Vec<String> {
+    nodes.iter().map(|node| node.as_str().to_string()).collect()
+}
+
+fn retained_bindings(
+    world: &World,
+    clone: &Path,
+) -> Vec<fiddle_runtime::factory::record::OutputBinding> {
+    let authority = block(RecordAuthority::open(
+        clone,
+        path(&world.remote),
+        NAMESPACE,
+        work_key(),
+        record_git(),
+        &CancellationToken::new(),
+    ))
+    .unwrap();
+    block(authority.read(&CancellationToken::new()))
+        .unwrap()
+        .map(|head| head.record.outputs)
+        .unwrap_or_default()
+}
+
+fn retained_candidate(world: &World, clone: &Path, requirement: &str) -> Option<String> {
+    retained_bindings(world, clone)
+        .into_iter()
+        .filter(|output| {
+            output.key.generation == generation(requirement)
+                && output.key.node.as_str() == "implement"
+        })
+        .flat_map(|output| output.artifacts)
+        .find(|artifact| artifact.kind == ArtifactKind::Candidate)
+        .map(|artifact| artifact.object.as_str().to_string())
+}
+
+fn retained_answer(world: &World, clone: &Path, requirement: &str) -> Option<String> {
+    let json = retained_bindings(world, clone)
+        .into_iter()
+        .filter(|output| {
+            output.key.generation == generation(requirement)
+                && output.key.node.as_str() == "implement"
+        })
+        .flat_map(|output| output.artifacts)
+        .find(|artifact| artifact.kind == ArtifactKind::Json)?;
+    let bytes = git_bytes(clone, &["cat-file", "blob", json.object.as_str()]);
+    let draft: Draft = serde_json::from_slice(&bytes).ok()?;
+    Some(draft.answer)
+}
+
+fn generation(requirement: &str) -> GenerationId {
+    GenerationId::of(&RequestKey::derive(&work_key(), requirement, &[], &[]).unwrap())
+}
+
+fn work_key() -> WorkKey {
+    WorkKey::derive("fiddle", &INVOCATION.parse::<InvocationRef>().unwrap()).unwrap()
+}
+
+fn record_git() -> GitCli {
+    GitCli::new(PathBuf::from("git"), String::new(), "", PATIENT)
+}
+
+fn registered() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| install(INSTALLED).expect("the fixture effects install once"));
+}
+
+fn unshipped(
+    _executor: &Executor<'_>,
+    _params: &StepParams,
+) -> Result<Box<dyn DynEffect>, EffectError> {
+    Err(EffectError::Unbuildable {
+        kind: EffectName::shipped(PUBLISH),
+        reason: "the runner builds these effects from the retained candidate".to_string(),
+    })
+}
+
+fn append(log: &Path, line: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
+fn lines(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+fn block<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(git_bytes(dir, args))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "fiddle test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fiddle test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    output.stdout
+}

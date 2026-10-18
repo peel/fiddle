@@ -23,7 +23,7 @@ use fiddle_runtime::factory::registry::{
     Registered, Registration,
 };
 use fiddle_runtime::factory::retain::RetainError;
-use fiddle_runtime::factory::runner::{run_deterministic, Deterministic, RunError};
+use fiddle_runtime::factory::runner::{self, RunError, Work};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 use fiddle_runtime::git::GitCli;
 use serde::Deserialize;
@@ -217,10 +217,25 @@ impl RecordSettings {
             RunError::Retain(retain) => self.retain_refusal(retain),
             RunError::Moved { held, current } => FactoryError::RecordMoved { held, current },
             RunError::Repository(_) => FactoryError::RecordUnavailable { reason },
-            RunError::Step(_)
+            RunError::Blocked(_) => FactoryError::FactsUnavailable {
+                reasons: vec![reason],
+            },
+            RunError::AgentAfterConstruct(_)
+            | RunError::Delivery { .. }
+            | RunError::Segment(_)
+            | RunError::Admission { .. }
+            | RunError::Undeclared { .. }
+            | RunError::Diverged { .. }
+            | RunError::Reuse(_)
+            | RunError::Step(_)
             | RunError::Empty
             | RunError::Untraced(_)
+            | RunError::Unbounded(_)
+            | RunError::Hydrate { .. }
             | RunError::Unserializable(..)
+            | RunError::Acceptance(_)
+            | RunError::Rejected(_)
+            | RunError::Effect { .. }
             | RunError::Write(_)
             | RunError::Identity(_) => FactoryError::Failed { reason },
         }
@@ -998,16 +1013,18 @@ pub async fn run(
         deployment: &policy,
         cancel: &cancel,
     };
-    let ran = run_deterministic(
+    let ran = runner::run(
         &authority,
         &scope,
         &store.repository,
-        Deterministic {
+        Work {
             descriptor,
             plan,
             input: &input,
-            generation,
+            request,
             facts: &bindings,
+            acceptance: None,
+            tail: None,
         },
     )
     .await
