@@ -38,6 +38,8 @@ const DEADLINE: u64 = 1_000_000_000;
 const OWNER: &str = "attempt";
 const COORDINATOR: &str = "coordinator";
 const RACE_AT: u64 = EXPIRES_AT + 1_000;
+const RACE_EPOCHS: u64 = 16;
+const RACE_RETRIES: usize = 8;
 
 #[test]
 fn reserve_and_settle_durable_attempt_envelopes_exactly_once() {
@@ -138,8 +140,9 @@ fn play_round(world: &World, round: usize) -> Value {
         .map(|clone| Worker::spawn(world, &dir, &invocation, OWNER, clone))
         .collect();
     for worker in &mut workers {
+        let label = format!("final-{}", worker.clone);
         worker.send(&json!({
-            "op": "race", "now": RACE_AT, "term": TERM_MS, "label": "final",
+            "op": "race", "now": RACE_AT, "term": TERM_MS, "label": label,
             "allowance": allowance_json(&envelope()),
         }));
     }
@@ -153,7 +156,9 @@ fn play_round(world: &World, round: usize) -> Value {
         .position(|out| out["final"] == "reserved")
         .unwrap_or(0);
     let loser_index = 1 - winner_index;
-    let lost_id = envelope_id(generation, 2, "final");
+    let lost_label = format!("final-{}", workers[winner_index].clone);
+    let lost_epoch = raced[winner_index]["epoch"].as_u64().unwrap_or(2);
+    let lost_id = envelope_id(generation, lost_epoch, &lost_label);
 
     let mut steps = serde_json::Map::new();
     let mut ask = |worker: &mut Worker, name: &str, command: Value| {
@@ -231,19 +236,19 @@ fn play_round(world: &World, round: usize) -> Value {
     let foreign_measure = ask(
         &mut fresh,
         "foreign_measure",
-        json!({"op": "settle", "now": after_restart_now, "label": "final", "epoch": 2,
+        json!({"op": "settle", "now": after_restart_now, "label": lost_label, "epoch": lost_epoch,
                "use": {"measured": spent_json(&Spent::default())}}),
     );
     let lost_settled = ask(
         &mut fresh,
         "lost_settled",
-        json!({"op": "settle", "now": after_restart_now, "label": "final", "epoch": 2, "use": "unknown"}),
+        json!({"op": "settle", "now": after_restart_now, "label": lost_label, "epoch": lost_epoch, "use": "unknown"}),
     );
     let after_lost = world.remote_chain(&work);
     let lost_replayed = ask(
         &mut fresh,
         "lost_replayed",
-        json!({"op": "settle", "now": after_restart_now, "label": "final", "epoch": 2, "use": "unknown"}),
+        json!({"op": "settle", "now": after_restart_now, "label": lost_label, "epoch": lost_epoch, "use": "unknown"}),
     );
     let after_lost_replay = world.remote_chain(&work);
     let withheld = ask(
@@ -286,10 +291,13 @@ fn play_round(world: &World, round: usize) -> Value {
 
     let chain = world.remote_chain(&work);
     let (_, last) = chain.last().expect("the round wrote a record");
+    let race_ids: Vec<_> = (1..=RACE_EPOCHS)
+        .flat_map(|epoch| ["final-a", "final-b"].map(|label| envelope_id(generation, epoch, label)))
+        .collect();
     let finals = last
         .reservations
         .iter()
-        .filter(|entry| entry.epoch == 2)
+        .filter(|entry| race_ids.contains(&entry.id))
         .count();
     let epochs: Vec<(String, u64)> = chain
         .iter()
@@ -306,6 +314,10 @@ fn play_round(world: &World, round: usize) -> Value {
             }
             epochs
         });
+    assert!(
+        epochs.iter().all(|(_, epoch)| *epoch <= RACE_EPOCHS),
+        "a lease epoch passed {RACE_EPOCHS}, so the race count would miss envelopes: {epochs:?}"
+    );
     let lost = entry(last, lost_id);
     let lost_charge_at_kill = at_kill
         .last()
@@ -1000,7 +1012,7 @@ fn one_admitted_attempt_holds_one_open_envelope_at_a_time() {
 }
 
 #[test]
-fn no_refusal_in_this_module_spells_the_repository_or_the_remote() {
+fn refusals_redact_remote_user_information_and_name_no_repository_path_outside_store_refusals() {
     let world = World::new();
     let cancel = CancellationToken::new();
     let work = work_key("jira:ISP-S5");
@@ -1294,16 +1306,20 @@ impl WorkerState {
                         term,
                     ))
                 };
-                let (acquired_first, acquired) = match attempt(observed.as_ref()) {
-                    Ok(Proceeded::Conflict { .. }) => {
-                        let current = block(self.authority.read(&cancel)).unwrap();
-                        ("conflict".to_string(), attempt(current.as_ref()))
-                    }
-                    other => (acquire_name(&other), other),
-                };
+                let mut acquired = attempt(observed.as_ref());
+                let acquired_first = acquire_name(&acquired);
+                let mut acquire_conflicts = 0;
+                while matches!(acquired, Ok(Proceeded::Conflict { .. }))
+                    && acquire_conflicts < RACE_RETRIES
+                {
+                    acquire_conflicts += 1;
+                    let current = block(self.authority.read(&cancel)).unwrap();
+                    acquired = attempt(current.as_ref());
+                }
                 let acquired_final = acquire_name(&acquired);
                 let Ok(Proceeded::Ran(Admitted { lease, head })) = acquired else {
-                    return json!({"acquire_first": acquired_first, "acquire": acquired_final, "final": acquired_final});
+                    return json!({"acquire_first": acquired_first, "acquire": acquired_final,
+                                  "acquire_conflicts": acquire_conflicts, "final": acquired_final});
                 };
                 let epoch = lease.epoch();
                 self.lease = Some(lease.clone());
@@ -1322,15 +1338,20 @@ impl WorkerState {
                         wanted.clone(),
                     ))
                 };
-                let (reserve_first, last) = match reserved(&head) {
-                    Ok(Proceeded::Conflict { .. }) => {
-                        let current = block(self.authority.read(&cancel)).unwrap().unwrap();
-                        ("conflict".to_string(), reserved(&current))
-                    }
-                    other => (reserve_name(&other), other),
-                };
-                json!({"acquire_first": acquired_first, "acquire": acquired_final, "epoch": epoch,
-                       "reserve_first": reserve_first, "final": reserve_name(&last)})
+                let mut last = reserved(&head);
+                let reserve_first = reserve_name(&last);
+                let mut reserve_conflicts = 0;
+                while matches!(last, Ok(Proceeded::Conflict { .. }))
+                    && reserve_conflicts < RACE_RETRIES
+                {
+                    reserve_conflicts += 1;
+                    let current = block(self.authority.read(&cancel)).unwrap().unwrap();
+                    last = reserved(&current);
+                }
+                json!({"acquire_first": acquired_first, "acquire": acquired_final,
+                       "acquire_conflicts": acquire_conflicts, "epoch": epoch,
+                       "reserve_first": reserve_first, "reserve_conflicts": reserve_conflicts,
+                       "final": reserve_name(&last)})
             }
             "acquire" => {
                 let head = block(self.authority.read(&cancel)).unwrap();
