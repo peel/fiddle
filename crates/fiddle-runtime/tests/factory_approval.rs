@@ -17,8 +17,9 @@ use fiddle_runtime::core::{ProducerDigest, ProducerProfile};
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::artifact::{ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter};
 use fiddle_runtime::factory::decision::{
-    decide, pending, persist, ApprovalError, Current, Decision, InteractionSource, Interpreter,
-    Outcome, Pending, Proposal, Response, Stale, Suspension, DECISION_NODE,
+    decide, pending, persist, redirects as redirects_of, ApprovalError, Current, Decision,
+    InteractionSource, Interpreter, Outcome, Pending, Proposal, Question, Recorder, Response,
+    Stale, Suspension, DECISION_NODE, REDIRECT_NODE,
 };
 use fiddle_runtime::factory::effect_delivery::{
     ByValue, Converged, ConvergentAdapter, DeliveryClass, DeliveryDescriptor, DeliveryEffects,
@@ -83,6 +84,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-payload": "invalidated:payload",
             "changed-fact": "invalidated:fact",
             "redirect": "redirected",
+            "redirect-again": "redirected",
             "redirect-retry": "invalidated:request",
             "unclear": "suspended:unclear",
         }),
@@ -99,6 +101,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": 0,
             "redirect": 0,
             "redirect-retry": 0,
+            "redirect-again": 0,
             "unclear": 0,
         }),
         "{measured}"
@@ -114,6 +117,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": 0,
             "redirect": 1,
             "redirect-retry": 0,
+            "redirect-again": 0,
             "unclear": 1,
         }),
         "{measured}"
@@ -129,6 +133,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": [],
             "redirect": [],
             "redirect-retry": [],
+            "redirect-again": [],
             "unclear": [],
         }),
         "{measured}"
@@ -144,6 +149,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": "awaiting_decision",
             "redirect": "awaiting_decision",
             "redirect-retry": "awaiting_decision",
+            "redirect-again": "awaiting_decision",
             "unclear": "awaiting_decision",
         }),
         "{measured}"
@@ -160,7 +166,7 @@ fn a_shared_budget_already_spent_interprets_no_further_reply() {
     let measured = exercise(json!({"responses":["valid-approve","unclear"],"spend_bound":10}));
     assert_eq!(
         measured["outcomes"],
-        json!({"valid-approve": "suspended:unclear", "unclear": "suspended:unclear"}),
+        json!({"valid-approve": "suspended:budget_exhausted", "unclear": "suspended:budget_exhausted"}),
         "{measured}"
     );
     assert_eq!(
@@ -193,6 +199,153 @@ fn an_approval_for_another_effect_is_revalidated_outside_the_model() {
 }
 
 #[test]
+fn a_reply_answers_only_the_question_it_follows() {
+    let measured =
+        exercise(json!({"responses":["valid-approve","earlier-approve","answered-later"]}));
+    assert_eq!(
+        measured["outcomes"],
+        json!({
+            "valid-approve": "approved",
+            "earlier-approve": "suspended:unanswered",
+            "answered-later": "suspended:unanswered",
+        }),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["applied"],
+        json!({"valid-approve": 1, "earlier-approve": 0, "answered-later": 0}),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["interpreted"],
+        json!({"valid-approve": 1, "earlier-approve": 0, "answered-later": 0}),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["declined"]["answered-later"],
+        json!(["not_an_answer"]),
+        "{measured}"
+    );
+}
+
+#[test]
+fn a_redirect_is_named_by_its_reply_and_read_back_by_a_fresh_process() {
+    let measured = exercise(json!({"responses":["redirect"]}));
+    assert_eq!(
+        measured["redirect_request_stable"],
+        json!(true),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["interpreted"]["redirect-again"],
+        json!(0),
+        "{measured}"
+    );
+    assert_eq!(measured["redirect_fresh_read"], json!(true), "{measured}");
+}
+
+#[test]
+fn a_hand_built_decision_cannot_reach_the_delivery_executor() {
+    let control = compile_probe(&delivery_probe("None"));
+    let forged = compile_probe(&delivery_probe("Some(&forged)"));
+    let stderr = String::from_utf8_lossy(&forged.stderr);
+    assert!(
+        control.status.success(),
+        "the control probe builds a request without a decision: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    assert!(
+        !forged.status.success()
+            && stderr.contains("E0308")
+            && stderr.contains("Approval")
+            && stderr.contains("ResolvedDecision"),
+        "a ResolvedDecision built by hand is not an approval the executor takes: {stderr}"
+    );
+}
+
+fn delivery_probe(decision: &str) -> String {
+    format!(
+        "\
+use fiddle_runtime::core::{{DecisionBinding, DecisionRequestId, EffectId, InterpretedHumanDecision, PayloadHash}};
+use fiddle_runtime::effect::ResolvedDecision;
+use fiddle_runtime::factory::effect_delivery::{{DeliveryProposal, DeliveryRequest, StepAuthority}};
+use fiddle_runtime::factory::lease::AdmissionLease;
+pub fn probe(lease: &AdmissionLease, step: &StepAuthority, proposal: &DeliveryProposal) {{
+    let forged = ResolvedDecision::approved(
+        DecisionBinding {{
+            request: DecisionRequestId(\"0000000000000000\".to_string()),
+            effect: EffectId(\"0000000000000000\".to_string()),
+            payload: PayloadHash(\"0000000000000000\".to_string()),
+            head_sha: \"deadbeef\".to_string(),
+        }},
+        &InterpretedHumanDecision::Approve,
+    )
+    .unwrap();
+    let request = DeliveryRequest {{ lease, step, proposal, decision: {decision} }};
+    let _ = (request.decision.is_some(), forged.binding());
+}}
+"
+    )
+}
+
+fn rustc_program() -> PathBuf {
+    let cargo = PathBuf::from(env!("CARGO"));
+    let sibling = cargo.with_file_name("rustc");
+    match sibling.is_file() {
+        true => sibling,
+        false => PathBuf::from("rustc"),
+    }
+}
+
+fn compile_probe(source: &str) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("probe.rs");
+    std::fs::write(&probe, source).unwrap();
+    let deps = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .expect("the test binary lives in cargo's deps directory")
+        .to_path_buf();
+    let mut rlibs: Vec<PathBuf> = std::fs::read_dir(&deps)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("libfiddle_runtime-") && name.ends_with(".rlib")
+                })
+        })
+        .collect();
+    rlibs.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap()
+    });
+    let rlib = rlibs
+        .pop()
+        .expect("cargo builds fiddle_runtime's rlib beside this test binary");
+    Command::new(rustc_program())
+        .args([
+            "--edition",
+            "2021",
+            "--crate-type",
+            "lib",
+            "--emit",
+            "metadata",
+        ])
+        .arg("-o")
+        .arg(dir.path().join("probe.meta"))
+        .arg("-L")
+        .arg(format!("dependency={}", deps.display()))
+        .arg("--extern")
+        .arg(format!("fiddle_runtime={}", rlib.display()))
+        .arg(&probe)
+        .output()
+        .expect("the toolchain that built this test can compile a probe")
+}
+
+#[test]
 fn a_proposal_is_read_back_only_as_it_was_retained() {
     let measured = exercise_retention();
     assert_eq!(
@@ -207,12 +360,14 @@ fn a_proposal_is_read_back_only_as_it_was_retained() {
             "asked_twice": "not_pending:2",
             "objects_elsewhere": "unread",
             "as_retained": "pending",
+            "redirect_misnamed": "diverged",
+            "redirect_undecodable": "diverged",
         })
     );
 }
 
 struct Scenario {
-    response: Response,
+    response: Option<Response>,
     answer: &'static str,
     current: Changed,
 }
@@ -228,11 +383,14 @@ enum Changed {
 }
 
 fn scenario(name: &'static str, source: &InteractionSource) -> Scenario {
-    let from = |source: &InteractionSource, author: u64, body: &str| Response {
-        source: source.clone(),
-        reference: format!("comment-{name}"),
-        author: Decider::GitHubAuthor(author),
-        body: body.to_string(),
+    let from = |source: &InteractionSource, author: u64, body: &str| {
+        Some(Response {
+            source: source.clone(),
+            ordinal: 0,
+            reference: format!("comment-{name}"),
+            author: Decider::GitHubAuthor(author),
+            body: body.to_string(),
+        })
     };
     let approve = r#"{"decision":"approve","redirect":null,"evidence":"approve"}"#;
     let trigger = InteractionSource {
@@ -261,6 +419,13 @@ fn scenario(name: &'static str, source: &InteractionSource) -> Scenario {
             Changed::Nothing,
         ),
         "redirect-retry" => (from(source, DECIDER, "approve"), approve, Changed::Request),
+        "redirect-again" => (
+            None,
+            r#"{"decision":"redirect","redirect":"send it to staging","evidence":"use the staging queue instead"}"#,
+            Changed::Nothing,
+        ),
+        "earlier-approve" => (None, approve, Changed::Nothing),
+        "answered-later" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
         "unclear" => (
             from(source, DECIDER, "maybe after lunch?"),
             r#"{"decision":"unclear","redirect":null,"evidence":"maybe after lunch?"}"#,
@@ -355,10 +520,13 @@ fn exercise(input: Value) -> Value {
             "changed-effect" => "changed-effect",
             "redirect" => "redirect",
             "unclear" => "unclear",
+            "earlier-approve" => "earlier-approve",
+            "answered-later" => "answered-later",
             other => panic!("`{other}` is not a response this exercise can send"),
         };
         order.push(name);
         if name == "redirect" {
+            order.push("redirect-again");
             order.push("redirect-retry");
         }
     }
@@ -371,38 +539,49 @@ fn exercise(input: Value) -> Value {
     let mut redirects: BTreeMap<&str, (RequestKey, RequestKey, Direction)> = BTreeMap::new();
     let mut unclear_pending: Option<(Pending, bool)> = None;
     let mut readings = 0u64;
+    let mut asked: BTreeMap<&str, Digest> = BTreeMap::new();
 
     for name in &order {
         let scenario = scenario(name, &source);
         let resource = match *name {
-            "redirect-retry" => "item-redirect".to_string(),
+            "redirect-retry" | "redirect-again" => "item-redirect".to_string(),
             other => format!("item-{other}"),
         };
-        let asked_request = request_key(authority.work(), &[], &[]);
-        let proposal = Proposal {
-            request: asked_request,
+        let recorder = Recorder {
+            authority: &authority,
+            scope: &scope,
+            clock: &clock,
+            lease: &admitted.lease,
+            writer: &writer,
+            reader: &reader,
+        };
+        let asked_for = |question: Question, resource: &str| Proposal {
+            request: request_key(authority.work(), &[], &[]),
             source: source.clone(),
+            question,
             actors: actors.clone(),
             candidate: selected.clone(),
-            effect: effect_id(PROJECT, INVOCATION, EFFECT, &resource),
+            effect: effect_id(PROJECT, INVOCATION, EFFECT, resource),
             payload: payload_hash(PAYLOAD),
             facts: vec![fact.clone()],
         };
         let persisted = match *name {
-            "redirect-retry" => pending(&authority, &reader, &cancel, proposal.id()),
+            "redirect-retry" | "redirect-again" => {
+                pending(&authority, &reader, &cancel, asked["redirect"])
+            }
             _ => {
+                let proposal = asked_for(channel.ask(&source), &resource);
                 let head = block(authority.read(&cancel)).unwrap().unwrap();
-                let persisted = block(persist(
-                    &authority,
-                    &scope,
-                    &clock,
-                    &admitted.lease,
-                    &head,
-                    &writer,
-                    &proposal,
-                ))
-                .unwrap_or_else(|error| panic!("{name}: the proposal was not persisted: {error}"));
-                channel.ask(&source, persisted.id());
+                let persisted =
+                    block(persist(&recorder, &head, &proposal)).unwrap_or_else(|error| {
+                        panic!("{name}: the proposal was not persisted: {error}")
+                    });
+                asked.insert(name, persisted.id());
+                if *name == "answered-later" {
+                    let next = asked_for(channel.ask(&source), "item-answered-later-next");
+                    let head = block(authority.read(&cancel)).unwrap().unwrap();
+                    block(persist(&recorder, &head, &next)).unwrap();
+                }
                 pending(&authority, &reader, &cancel, persisted.id())
             }
         };
@@ -429,7 +608,7 @@ fn exercise(input: Value) -> Value {
         let current_payload = payload_hash(current_payload_text);
         let current_effect = match scenario.current {
             Changed::Effect => effect_id(PROJECT, INVOCATION, EFFECT, "item-elsewhere"),
-            _ => proposal.effect.clone(),
+            _ => persisted.proposal().effect.clone(),
         };
         let current_facts = match scenario.current {
             Changed::Fact => vec![moved_fact.clone()],
@@ -462,6 +641,7 @@ fn exercise(input: Value) -> Value {
                 bounds: &bounds,
                 spend: &spend,
             },
+            &recorder,
         ))
         .unwrap_or_else(|error| panic!("{name}: the decision was refused: {error}"));
         let calls = model.requests().len() as u64;
@@ -475,7 +655,7 @@ fn exercise(input: Value) -> Value {
             precondition: None,
         };
         let approval = match &decision.outcome {
-            Outcome::Approved(approval) => Some(approval.decision()),
+            Outcome::Approved(approval) => Some(approval),
             _ => None,
         };
         let before = destination.applied(&resource);
@@ -513,6 +693,7 @@ fn exercise(input: Value) -> Value {
             json!(decision
                 .declined
                 .iter()
+                .filter(|reply| reply.comment == format!("comment-{name}"))
                 .map(|reply| reason_name(reply.reason))
                 .collect::<Vec<_>>()),
         );
@@ -544,6 +725,30 @@ fn exercise(input: Value) -> Value {
         && outcomes.get("redirect-retry") == Some(&json!("invalidated:request"))
         && applied.get("redirect") == Some(&json!(0))
         && applied.get("redirect-retry") == Some(&json!(0));
+    let redirect_request_stable = match (redirects.get("redirect"), redirects.get("redirect-again"))
+    {
+        (Some((_, first, _)), Some((_, again, _))) => first == again,
+        _ => false,
+    };
+    let redirect_fresh_read = match (asked.get("redirect"), redirects.get("redirect")) {
+        (Some(proposal), Some((_, request, direction))) => {
+            let fresh = world.fresh_authority("fresh");
+            let fresh_reader = ObjectReader::new(&world.fresh_path("fresh")).unwrap();
+            let recorded = block(redirects_of(&fresh, &fresh_reader, &cancel, *proposal));
+            match recorded.as_deref() {
+                Ok([only]) => {
+                    let derived = request_key(
+                        fresh.work(),
+                        std::slice::from_ref(&only.direction),
+                        &[only.direction.id.as_str()],
+                    );
+                    only.request == *request && derived == *request && only.direction == *direction
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
     let unclear_stays_suspended = outcomes.get("unclear") == Some(&json!("suspended:unclear"))
         && interpreted.get("unclear") == Some(&json!(1))
         && applied.get("unclear") == Some(&json!(0))
@@ -566,6 +771,8 @@ fn exercise(input: Value) -> Value {
         "unclear_stays_suspended": unclear_stays_suspended,
         "selected_candidate_regenerated": candidates_before.is_empty()
             || candidates_before != candidates_after,
+        "redirect_request_stable": redirect_request_stable,
+        "redirect_fresh_read": redirect_fresh_read,
         "outcomes": outcomes,
         "applied": applied,
         "interpreted": interpreted,
@@ -587,6 +794,7 @@ fn spelled(decision: &Decision) -> String {
         Outcome::Redirected(_) => "redirected".to_string(),
         Outcome::Suspended(Suspension::Unanswered) => "suspended:unanswered".to_string(),
         Outcome::Suspended(Suspension::Unclear) => "suspended:unclear".to_string(),
+        Outcome::Suspended(Suspension::BudgetExhausted) => "suspended:budget_exhausted".to_string(),
         Outcome::Invalidated { stale } => format!(
             "invalidated:{}",
             stale
@@ -624,7 +832,7 @@ fn retained_candidates(record: &Option<WorkRecord>) -> Vec<String> {
     let mut held: Vec<String> = record
         .iter()
         .flat_map(|record| &record.outputs)
-        .filter(|output| output.key.node.as_str() != DECISION_NODE)
+        .filter(|output| ![DECISION_NODE, REDIRECT_NODE].contains(&output.key.node.as_str()))
         .flat_map(|output| &output.artifacts)
         .filter(|artifact| artifact.kind == ArtifactKind::Candidate)
         .map(|artifact| artifact.object.as_str().to_string())
@@ -636,22 +844,49 @@ fn retained_candidates(record: &Option<WorkRecord>) -> Vec<String> {
 #[derive(Default)]
 struct Channel {
     asked: Mutex<Vec<String>>,
+    replies: Mutex<Vec<Response>>,
+    written: Mutex<u64>,
+}
+
+fn copied(response: &Response) -> Response {
+    Response {
+        source: response.source.clone(),
+        ordinal: response.ordinal,
+        reference: response.reference.clone(),
+        author: response.author.clone(),
+        body: response.body.clone(),
+    }
 }
 
 impl Channel {
-    fn ask(&self, source: &InteractionSource, proposal: Digest) {
-        self.asked.lock().unwrap().push(format!(
-            "{}:{} {proposal}",
+    fn ask(&self, source: &InteractionSource) -> Question {
+        let ordinal = self.next();
+        let reference = format!(
+            "{}:{} question {ordinal}",
             source.channel, source.conversation
-        ));
+        );
+        self.asked.lock().unwrap().push(reference.clone());
+        Question { reference, ordinal }
+    }
+
+    fn next(&self) -> u64 {
+        let mut written = self.written.lock().unwrap();
+        *written += 1;
+        *written
     }
 
     fn asked(&self) -> usize {
         self.asked.lock().unwrap().len()
     }
 
-    fn read(&self, response: Response) -> Vec<Response> {
-        vec![response]
+    fn read(&self, response: Option<Response>) -> Vec<Response> {
+        let written = response.map(|response| Response {
+            ordinal: self.next(),
+            ..response
+        });
+        let mut replies = self.replies.lock().unwrap();
+        replies.extend(written);
+        replies.iter().map(copied).collect()
     }
 }
 
@@ -954,6 +1189,33 @@ impl World {
         .unwrap()
     }
 
+    fn fresh_path(&self, name: &str) -> PathBuf {
+        self._dir.path().join(name)
+    }
+
+    fn fresh_authority(&self, name: &str) -> RecordAuthority {
+        let fresh = self.fresh_path(name);
+        git(
+            self._dir.path(),
+            &["clone", "-q", path(&self.remote), path(&fresh)],
+        );
+        let git = GitCli::new(
+            PathBuf::from("git"),
+            String::new(),
+            "FIDDLE_GITHUB_TOKEN",
+            PATIENT,
+        );
+        block(RecordAuthority::open(
+            &fresh,
+            path(&self.remote),
+            NAMESPACE,
+            self.work.clone(),
+            git,
+            &CancellationToken::new(),
+        ))
+        .unwrap()
+    }
+
     fn candidate(&self, writer: &ObjectWriter, answer: &str) -> ArtifactRef {
         let file = writer
             .blob(
@@ -1039,6 +1301,10 @@ fn exercise_retention() -> Value {
     let proposal_for = |resource: &str| Proposal {
         request: request_key(authority.work(), &[], &[]),
         source: source.clone(),
+        question: Question {
+            reference: format!("question-{resource}"),
+            ordinal: 1,
+        },
         actors: vec![Decider::GitHubAuthor(DECIDER)],
         candidate: selected.clone(),
         effect: effect_id(PROJECT, INVOCATION, EFFECT, resource),
@@ -1050,15 +1316,15 @@ fn exercise_retention() -> Value {
                      clock: &FixedClock,
                      writer: &ObjectWriter,
                      proposal: &Proposal| {
-        block(persist(
-            &authority,
-            &scope,
+        let recorder = Recorder {
+            authority: &authority,
+            scope: &scope,
             clock,
-            &admitted.lease,
-            observed,
+            lease: &admitted.lease,
             writer,
-            proposal,
-        ))
+            reader: &reader,
+        };
+        block(persist(&recorder, observed, proposal))
     };
     let mut measured = serde_json::Map::new();
 
@@ -1190,6 +1456,61 @@ fn exercise_retention() -> Value {
         )))),
     );
 
+    let forged_redirect = |input: &[u8], document: &[u8]| {
+        let bound = writer.blob(ArtifactKind::Evidence, document).unwrap();
+        OutputBinding {
+            key: NodeKey {
+                node: NodeId::parse(REDIRECT_NODE).unwrap(),
+                input: Digest::of_fields("test.redirect", &[input]),
+                ..retained.key.clone()
+            },
+            artifacts: vec![selected.clone(), bound],
+            ..retained.clone()
+        }
+    };
+    let misnamed = json!({
+        "schema": "fiddle.decision.redirect.v1",
+        "proposal": asked.id(),
+        "reference": "reply-misnamed",
+        "request": asked.proposal().request,
+        "direction": "redirect-misnamed",
+        "instruction": "use the staging queue",
+    })
+    .to_string();
+    retain_forged(
+        &authority,
+        &scope,
+        &clock,
+        &admitted,
+        &head(),
+        forged_redirect(b"misnamed", misnamed.as_bytes()),
+    );
+    measured.insert(
+        "redirect_misnamed".into(),
+        json!(state(block(redirects_of(
+            &authority,
+            &reader,
+            &cancel,
+            asked.id()
+        )))),
+    );
+    retain_forged(
+        &authority,
+        &scope,
+        &clock,
+        &admitted,
+        &head(),
+        forged_redirect(b"undecodable", b"not a redirect"),
+    );
+    measured.insert(
+        "redirect_undecodable".into(),
+        json!(state(block(redirects_of(
+            &authority,
+            &reader,
+            &cancel,
+            never.id()
+        )))),
+    );
     Value::Object(measured)
 }
 

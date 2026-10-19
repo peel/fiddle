@@ -6,6 +6,7 @@ use fiddle_core::{
 };
 
 use super::claim::{self, ClaimError, Claimed, ClaimedEffect, Delivery, DispatchBar, Inspection};
+use super::decision::Approval;
 use super::git_record::StoreError;
 use super::lease::{AdmissionLease, ClaimRequest, Clock, LeaseError};
 use super::record::RecordHead;
@@ -94,7 +95,7 @@ pub struct DeliveryRequest<'r> {
     pub lease: &'r AdmissionLease,
     pub step: &'r StepAuthority,
     pub proposal: &'r DeliveryProposal,
-    pub decision: Option<&'r ResolvedDecision>,
+    pub decision: Option<&'r Approval>,
 }
 
 pub struct Grant<C> {
@@ -590,7 +591,10 @@ impl<'a> DeliveryExecutor<'a> {
                 }
             }
         }
-        let approval = match request.decision.map(ResolvedDecision::binding) {
+        let approval = match request
+            .decision
+            .map(|approval| ResolvedDecision::binding(approval.decision()))
+        {
             None => None,
             Some(binding) if binding.effect != effect_id => {
                 return Err(DeliveryError::AwaitingDecision {

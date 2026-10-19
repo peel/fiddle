@@ -8,15 +8,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fiddle_runtime::agent::spend::SpendHook;
 use fiddle_runtime::core::{
-    effect_id, payload_hash, CapabilityId, DecisionBinding, DecisionRequestId, DeploymentRule,
-    Digest, EffectId, EffectName, GenerationId, HumanDecisionRequirement, InterpretedHumanDecision,
-    InvocationRef, RequestKey, WorkKey,
+    effect_id, payload_hash, CapabilityId, DeploymentRule, Digest, EffectId, EffectName,
+    FactBinding, GenerationId, HumanDecisionRequirement, InvocationRef, RequestKey, WorkKey,
 };
-use fiddle_runtime::effect::{registered, DeploymentPolicy, ResolvedDecision};
+use fiddle_runtime::effect::{registered, DeploymentPolicy};
+use fiddle_runtime::factory::artifact::{ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter};
 use fiddle_runtime::factory::claim::{
     run, ArrivalBarred, ClaimError, ClaimOutcome, ClaimPhase, ClaimedEffect, Delivery, DispatchBar,
     Inspection,
+};
+use fiddle_runtime::factory::decision::{
+    decide, pending, persist, Approval, Current, InteractionSource, Interpreter, Outcome, Proposal,
+    Question, Recorder, Response,
 };
 use fiddle_runtime::factory::effect_delivery::{
     Barrier, ByClaim, ByKey, ByRevision, ByValue, ClaimedAdapter, ConditionalAdapter, Conditioned,
@@ -29,6 +34,9 @@ use fiddle_runtime::factory::record::WorkRecord;
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{ContractRequirements, EffectAuthority};
 use fiddle_runtime::git::GitCli;
+use fiddle_runtime::human::interpret::InterpretationBounds;
+use fiddle_runtime::human::validate::Decider;
+use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -237,6 +245,11 @@ fn exercise(input: Value) -> Value {
     let step = step(&[CONVERGENT, KEYED, CONDITIONAL, CLAIMED]);
     let precondition = adapters.revision.destination.current_revision();
 
+    let approver = Approver::new(&world, &authority, &admitted, &clock);
+    let approvals: BTreeMap<&str, Approval> = classes
+        .iter()
+        .map(|class| (*class, approver.approval(class, PAYLOAD)))
+        .collect();
     let mut tampered = Vec::new();
     let mut attempt_tampered = |class: &str, kind: &str, lease: &Admitted, epoch: u64| {
         let payload = match kind {
@@ -244,12 +257,11 @@ fn exercise(input: Value) -> Value {
             _ => PAYLOAD,
         };
         let proposal = proposal(class, payload, epoch, &precondition);
-        let decision = approval(class, PAYLOAD);
         let request = DeliveryRequest {
             lease: &lease.lease,
             step: &step,
             proposal: &proposal,
-            decision: Some(&decision),
+            decision: Some(&approvals[class]),
         };
         let before = adapters.of(class).arrivals().len();
         let outcome = deliver(&executor, class, &request, &adapters);
@@ -276,12 +288,11 @@ fn exercise(input: Value) -> Value {
             let outcomes = (0..2)
                 .map(|_| {
                     let proposal = proposal(class, PAYLOAD, admitted.lease.epoch(), &precondition);
-                    let decision = approval(class, PAYLOAD);
                     let request = DeliveryRequest {
                         lease: &admitted.lease,
                         step: &step,
                         proposal: &proposal,
-                        decision: Some(&decision),
+                        decision: Some(&approvals[class]),
                     };
                     deliver(&executor, class, &request, &adapters)
                 })
@@ -520,7 +531,7 @@ fn every_refusal_comes_before_the_destination_hears_anything() {
                 step_effects: &[&str],
                 rule: DeploymentRule,
                 proposal: DeliveryProposal,
-                decision: Option<ResolvedDecision>| {
+                decision: Option<Approval>| {
         let requirements = self::requirements(requirements);
         let deployment = Rule(rule);
         let scope = scope(&deployment, &cancel);
@@ -546,8 +557,13 @@ fn every_refusal_comes_before_the_destination_hears_anything() {
             precondition: precondition.map(str::to_string),
         }
     };
+    let approver = Approver::new(&world, &authority, &admitted, &clock);
     let approve = |effect: &str, resource: &str, payload: &str| {
-        decided(effect_id(PROJECT, INVOCATION, effect, resource), payload)
+        approver.decided(
+            effect_id(PROJECT, INVOCATION, effect, resource),
+            payload,
+            "fixture",
+        )
     };
 
     let measured = vec![
@@ -1371,21 +1387,23 @@ fn a_claimed_effect_answered_by_another_decision_is_an_identity_conflict() {
     let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
     let step = step(&[CLAIMED]);
     let proposal = proposal("claimed", PAYLOAD, admitted.lease.epoch(), "");
-    let answered = |request: &str| {
-        let decision = decided_by(request, EffectId(legacy_id(CLAIMED)), PAYLOAD);
+    let approver = Approver::new(&world, &authority, &admitted, &clock);
+    let first = approver.decided(EffectId(legacy_id(CLAIMED)), PAYLOAD, "first");
+    let another = approver.decided(EffectId(legacy_id(CLAIMED)), PAYLOAD, "another");
+    let answered = |decision: &Approval| {
         let request = DeliveryRequest {
             lease: &admitted.lease,
             step: &step,
             proposal: &proposal,
-            decision: Some(&decision),
+            decision: Some(decision),
         };
         deliver(&executor, "claimed", &request, &adapters)["outcome"].clone()
     };
     assert_eq!(
         json!({
-            "first": answered("1111111111111111"),
-            "another_decision": answered("2222222222222222"),
-            "same_decision": answered("1111111111111111"),
+            "first": answered(&first),
+            "another_decision": answered(&another),
+            "same_decision": answered(&first),
             "posts": adapters.claim.destination.arrivals().len(),
         }),
         json!({
@@ -1605,25 +1623,136 @@ fn proposal(class: &str, payload: &str, epoch: u64, precondition: &str) -> Deliv
     }
 }
 
-fn approval(class: &str, payload: &str) -> ResolvedDecision {
-    decided(EffectId(legacy_id(effect_of(class))), payload)
+const APPROVED_BRIEF: &str = "deliver the approved candidate";
+
+struct Approver<'a> {
+    authority: &'a RecordAuthority,
+    admitted: &'a Admitted,
+    clock: &'a TestClock,
+    writer: ObjectWriter,
+    reader: ObjectReader,
+    candidate: ArtifactRef,
+    asked: Mutex<u64>,
 }
 
-fn decided(effect: EffectId, payload: &str) -> ResolvedDecision {
-    decided_by("0000000000000000", effect, payload)
-}
+impl<'a> Approver<'a> {
+    fn new(
+        world: &World,
+        authority: &'a RecordAuthority,
+        admitted: &'a Admitted,
+        clock: &'a TestClock,
+    ) -> Approver<'a> {
+        let repository = world.dir.path().join("a");
+        git(&repository, &["config", "user.name", "fiddle test"]);
+        git(
+            &repository,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        let writer = ObjectWriter::new(&repository).unwrap();
+        let reader = ObjectReader::new(&repository).unwrap();
+        let file = writer
+            .blob(ArtifactKind::Json, br#"{"answer":"approved"}"#)
+            .unwrap();
+        let candidate = writer
+            .candidate(&[("answer.json", &file)], "the approved candidate")
+            .unwrap();
+        Approver {
+            authority,
+            admitted,
+            clock,
+            writer,
+            reader,
+            candidate,
+            asked: Mutex::new(0),
+        }
+    }
 
-fn decided_by(request: &str, effect: EffectId, payload: &str) -> ResolvedDecision {
-    ResolvedDecision::approved(
-        DecisionBinding {
-            request: DecisionRequestId(request.to_string()),
+    fn approval(&self, class: &str, payload: &str) -> Approval {
+        self.decided(EffectId(legacy_id(effect_of(class))), payload, "fixture")
+    }
+
+    fn decided(&self, effect: EffectId, payload: &str, tag: &str) -> Approval {
+        let cancel = CancellationToken::new();
+        let deployment = Rule(DeploymentRule::Allow);
+        let scope = scope(&deployment, &cancel);
+        let recorder = Recorder {
+            authority: self.authority,
+            scope: &scope,
+            clock: self.clock,
+            lease: &self.admitted.lease,
+            writer: &self.writer,
+            reader: &self.reader,
+        };
+        let ordinal = {
+            let mut asked = self.asked.lock().unwrap();
+            *asked += 2;
+            *asked
+        };
+        let source = InteractionSource {
+            channel: "github".to_string(),
+            conversation: "fixture/delivery#1".to_string(),
+        };
+        let actors = vec![Decider::GitHubAuthor(1)];
+        let proposal = Proposal {
+            request: RequestKey::derive(self.authority.work(), APPROVED_BRIEF, &[], &[]).unwrap(),
+            source: source.clone(),
+            question: Question {
+                reference: format!("question-{ordinal}"),
+                ordinal,
+            },
+            actors: actors.clone(),
+            candidate: self.candidate.clone(),
             effect,
             payload: payload_hash(payload),
-            head_sha: "deadbeef".to_string(),
-        },
-        &InterpretedHumanDecision::Approve,
-    )
-    .expect("an approval resolves")
+            facts: vec![FactBinding::observe("fixture.facts", "r1", tag.as_bytes()).unwrap()],
+        };
+        let head = block(self.authority.read(&cancel)).unwrap().unwrap();
+        let asked = block(persist(&recorder, &head, &proposal)).unwrap();
+        let asked = block(pending(self.authority, &self.reader, &cancel, asked.id())).unwrap();
+        let current = Current {
+            requirements: APPROVED_BRIEF,
+            directions: &[],
+            selected: &[],
+            candidate: &proposal.candidate,
+            effect: &proposal.effect,
+            payload: &proposal.payload,
+            facts: &proposal.facts,
+            actors: &actors,
+        };
+        let reply = Response {
+            source,
+            ordinal: ordinal + 1,
+            reference: format!("reply-{ordinal}"),
+            author: Decider::GitHubAuthor(1),
+            body: "approve".to_string(),
+        };
+        let model = MockCompletionModel::new([MockTurn::text(
+            r#"{"decision":"approve","redirect":null,"evidence":"approve"}"#,
+        )]);
+        let bounds = InterpretationBounds {
+            max_reply_bytes: 4_096,
+            max_tokens: 256,
+            deadline: Duration::from_secs(30),
+        };
+        let spend = SpendHook::bounded_by(None);
+        let decided = block(decide(
+            &asked,
+            &current,
+            &[reply],
+            Interpreter {
+                model,
+                question: "May fiddle deliver the approved candidate?",
+                bounds: &bounds,
+                spend: &spend,
+            },
+            &recorder,
+        ))
+        .unwrap();
+        match decided.outcome {
+            Outcome::Approved(approval) => approval,
+            _ => panic!("the fixture reply approves the proposal it answers"),
+        }
+    }
 }
 
 fn effect_of(class: &str) -> &'static str {

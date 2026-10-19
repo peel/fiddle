@@ -73,6 +73,7 @@ pub enum Ignored {
     NotAPerson,
     ActorNotAuthorized,
     ForeignSource,
+    NotAnAnswer,
 }
 
 impl Ignored {
@@ -82,6 +83,7 @@ impl Ignored {
             Ignored::NotAPerson => "author is not a person",
             Ignored::ActorNotAuthorized => "actor not authorized",
             Ignored::ForeignSource => "not read from the authorized interaction source",
+            Ignored::NotAnAnswer => "not written between this question and the next one",
         }
     }
 }
@@ -752,6 +754,7 @@ mod tests {
             Ignored::NotAPerson,
             Ignored::ActorNotAuthorized,
             Ignored::ForeignSource,
+            Ignored::NotAnAnswer,
         ]
         .map(|reason| reason.as_str());
         for (at, reason) in spellings.iter().enumerate() {

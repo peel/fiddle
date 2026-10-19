@@ -72,6 +72,12 @@ pub struct Cited {
     pub evidence: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("the shared budget is spent, so the reply was not interpreted: {reason}")]
+pub struct BudgetExhausted {
+    pub reason: String,
+}
+
 impl Cited {
     fn unclear() -> Cited {
         Cited {
@@ -93,7 +99,7 @@ where
     let unbounded = SpendHook::bounded_by(None);
     interpret_cited(model, question, reply, bounds, &unbounded)
         .await
-        .decision
+        .map_or(InterpretedHumanDecision::Unclear, |cited| cited.decision)
 }
 
 pub async fn interpret_cited<M>(
@@ -102,12 +108,12 @@ pub async fn interpret_cited<M>(
     reply: &str,
     bounds: &InterpretationBounds,
     spend: &SpendHook,
-) -> Cited
+) -> Result<Cited, BudgetExhausted>
 where
     M: rig_core::completion::CompletionModel + 'static,
 {
-    if spend.stopped().is_some() {
-        return Cited::unclear();
+    if let Some(reason) = spend.stopped() {
+        return Err(BudgetExhausted { reason });
     }
 
     let reply = truncate(reply, bounds.max_reply_bytes);
@@ -125,15 +131,19 @@ where
     let run = agent.prompt(prompt).max_turns(1).into_future();
 
     let answer = tokio::select! {
-        _ = tokio::time::sleep(bounds.deadline) => return Cited::unclear(),
+        _ = tokio::time::sleep(bounds.deadline) => return Ok(Cited::unclear()),
         result = run => result,
     };
 
+    if let Some(reason) = spend.stopped() {
+        return Err(BudgetExhausted { reason });
+    }
+
     let Ok(answer) = answer else {
-        return Cited::unclear();
+        return Ok(Cited::unclear());
     };
 
-    decide(&answer, &reply)
+    Ok(decide(&answer, &reply))
 }
 
 fn decide(answer: &str, reply: &str) -> Cited {
