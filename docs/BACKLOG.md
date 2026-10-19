@@ -2451,6 +2451,23 @@ Three gaps remain:
 - A failing run settles its envelope as far as it can, and `run` returns the original error. If
   that settlement fails, the envelope stays open, and the next run refuses the record.
 
+Status: Further resolved 2026-10-19 by `fiddle-7yiu` at `bcd3f50`. Two of the three gaps are closed:
+- The default `PureStep::run_accounted` in `crates/fiddle-runtime/src/factory/plan.rs` now refuses
+  a step that declares a producer. A step without a producer still runs through `run`.
+  `the_answer_step_sends_no_model_request_under_a_budget_it_does_not_debit` in
+  `crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs` runs the fixture's `Implement`
+  step under an account. Its model endpoint receives 0 connections.
+- `run` now returns `RunError::SettlementFailed` beside the original error when a settlement
+  fails. The next budgeted run settles each open envelope of its generation from an earlier epoch
+  as unknown, at its full allowance, under its own lease, before it reserves.
+  `a_failed_settlement_is_reported_beside_the_failure_and_a_later_run_settles_it_as_unknown` in
+  `crates/fiddle-runtime/tests/factory_resume.rs` measures this.
+The review now spends from a `Purpose::Verification` envelope. The runner reserves that envelope
+after it settles the implementation envelope, and the write that publishes the accepted evaluation
+settles it. The write that publishes the final plan output settles the implementation envelope.
+When the lease lapsed before a settling write, a successor epoch settles the envelope as unknown.
+The CLI still passes `budget: None`; 6.g (`fiddle-4xoa`) owns that wiring.
+
 ### 2026-10-19 — The resend rule resends a request whose body the gateway read
 `never_arrived` in `crates/fiddle-runtime/src/agent/retry.rs` (line 16) calls a request unsent when
 reqwest reports `is_connect()`, or `is_request()` and not `is_timeout()`. `RetryingModel` sends such
@@ -2480,3 +2497,7 @@ the table by the record as well.
 
 Origin: implementation (bean `fiddle-7yiu`, iteration 2, measured 2026-10-19)
 Tags: #debt #factory #budget
+
+Status: Unresolved at `bcd3f50`. On 2026-10-19 three more runner tests in
+`crates/fiddle-runtime/tests/factory_resume.rs` collided the same way, and each now uses its own
+request (`WHOLE`, `LAPSED`, `SABOTAGED`, `FOREIGN`).
