@@ -2432,3 +2432,51 @@ publishes the accepted output (F5 6.g or F7).
 
 Origin: implementation (bean `fiddle-7yiu`, read off the source 2026-10-19)
 Tags: #debt #factory #budget
+
+Status: Partly resolved 2026-10-19 by `fiddle-7yiu` at `7d22a52`. `runner::Work` now has a
+`budget` field. With a `Budget`, `runner::run` opens the generation account, reserves one envelope
+under its lease, and opens one `RequestAccount` on that envelope. It gives that account to each
+plan step through `PureStep::run_accounted` and to the semantic reviewer through
+`ReviewRequest::account`. The write that publishes the accepted evaluation also settles the
+envelope. `admitted` refuses a record that holds an unsettled envelope. With no `Budget`, it still
+refuses a record that holds any reservation. The runner calls no interpreter.
+`a_budgeted_run_debits_every_model_call_to_one_envelope_settled_with_the_accepted_output` and
+`a_budget_smaller_than_the_run_stops_it_before_the_excess_dispatch` in
+`crates/fiddle-runtime/tests/factory_resume.rs` count these calls at a test gateway.
+Three gaps remain:
+- `run` in `crates/fiddle-cli/src/factory.rs` passes `budget: None`, so the CLI enforces no
+  budget. 6.g (`fiddle-4xoa`) owns that wiring.
+- The default `PureStep::run_accounted` calls `run` and does not use the account. A step that
+  calls a model and does not override `run_accounted` is not debited.
+- A failing run settles its envelope as far as it can, and `run` returns the original error. If
+  that settlement fails, the envelope stays open, and the next run refuses the record.
+
+### 2026-10-19 — The resend rule resends a request whose body the gateway read
+`never_arrived` in `crates/fiddle-runtime/src/agent/retry.rs` (line 16) calls a request unsent when
+reqwest reports `is_connect()`, or `is_request()` and not `is_timeout()`. `RetryingModel` sends such
+a request again. `an_account_opens_only_on_an_open_envelope_its_lease_admits_and_meters_each_request`
+in `crates/fiddle-runtime/tests/factory_paid_paths.rs` runs a gateway that reads the whole body and
+then drops the connection. On 2026-10-19 that error gave `is_request()` true and `is_connect()`
+false, and `never_arrived` returned a reason. Since `7d22a52` the request account keeps that
+allowance, so the resend is charged a second time. The provider can still bill both requests.
+
+Action: resend only on a connect error, as `account::proven_not_sent` does.
+
+Origin: implementation (bean `fiddle-7yiu`, iteration 2, measured 2026-10-19)
+Tags: #debt #agent #budget
+
+### 2026-10-19 — One live request account per envelope identity in a process
+`RequestAccount::open` in `crates/fiddle-runtime/src/agent/account.rs` refuses an envelope that
+already has a live account in the process (`AccountError::Live`). It keys the process table `LIVE`
+by the envelope digest only. `envelope_id` in `crates/fiddle-runtime/src/factory/reservation.rs`
+derives that digest from the generation, the epoch and the label, and not from the record remote.
+Two records with the same work key and request therefore share envelope identities. On
+2026-10-19 two runner tests in one test process, each with its own remote, used the same request,
+and the second test was refused with `AccountError::Live`. The tests now use different
+requests.
+
+Action: decide whether one process can serve two record remotes for the same work. If it can, key
+the table by the record as well.
+
+Origin: implementation (bean `fiddle-7yiu`, iteration 2, measured 2026-10-19)
+Tags: #debt #factory #budget
