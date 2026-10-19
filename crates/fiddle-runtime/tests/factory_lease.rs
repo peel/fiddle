@@ -19,7 +19,9 @@ use fiddle_runtime::factory::record::{
     CompareResult, LeaseEntry, OutputBinding, RecordHead, WorkRecord,
 };
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
-use fiddle_runtime::factory::retain::{retain, retain_under, RetainError, Retention};
+use fiddle_runtime::factory::retain::{
+    retain, retain_under, supersede, supersede_under, RetainError, Retention,
+};
 use fiddle_runtime::git::GitCli;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -275,6 +277,113 @@ fn a_superseded_owner_that_re_offers_an_output_its_head_holds_is_not_retained() 
             "re_offered_after_supersession": "conflict",
             "remote_lease": {"owner": "new", "epoch": 2, "expires_at_ms": 300},
             "successor_epoch": 2,
+        })
+    );
+}
+
+#[test]
+fn a_leased_generation_supersedes_an_output_only_under_its_current_lease() {
+    let world = World::new();
+    let old = world.authority("a");
+    let new = world.authority("b");
+    let clock = TestClock::at(0);
+    let generation = world.generation();
+    let variant = |output: &OutputBinding, label: &str| OutputBinding {
+        key: NodeKey {
+            input: Digest::of_fields("test.variant", &[label.as_bytes()]),
+            ..output.key.clone()
+        },
+        ..output.clone()
+    };
+    let first = admitted(block(acquire(
+        &old,
+        &scope(&CancellationToken::new()),
+        &clock,
+        None,
+        generation,
+        "old",
+        100,
+    )));
+    let held = output_for(&world.clone_of("a"), &world.work, generation, "held");
+    let retained = retain_outcome(block(retain_under(
+        &old,
+        &scope(&CancellationToken::new()),
+        &clock,
+        &first.lease,
+        &first.head,
+        std::slice::from_ref(&held),
+    )));
+    clock.set(200);
+    let replacement = variant(&held, "replacement");
+    let unleased = retain_outcome(block(supersede(
+        &new,
+        &scope(&CancellationToken::new()),
+        &observe(&new),
+        std::slice::from_ref(&held),
+        std::slice::from_ref(&replacement),
+    )));
+    let successor = admitted(block(acquire(
+        &new,
+        &scope(&CancellationToken::new()),
+        &clock,
+        Some(&observe(&new)),
+        generation,
+        "new",
+        100,
+    )));
+    let current = retain_outcome(block(supersede_under(
+        &new,
+        &scope(&CancellationToken::new()),
+        &clock,
+        &successor.lease,
+        &successor.head,
+        std::slice::from_ref(&held),
+        std::slice::from_ref(&replacement),
+    )));
+    let stale_variant = variant(&held, "stale");
+    clock.set(250);
+    let stale = retain_outcome(block(supersede_under(
+        &old,
+        &scope(&CancellationToken::new()),
+        &clock,
+        &first.lease,
+        &observe(&old),
+        std::slice::from_ref(&replacement),
+        std::slice::from_ref(&stale_variant),
+    )));
+    clock.set(400);
+    let expired = retain_outcome(block(supersede_under(
+        &new,
+        &scope(&CancellationToken::new()),
+        &clock,
+        &successor.lease,
+        &observe(&new),
+        std::slice::from_ref(&replacement),
+        std::slice::from_ref(&stale_variant),
+    )));
+    let record = world.remote_record().unwrap();
+    assert_eq!(
+        json!({
+            "retained": retained,
+            "unleased_supersession": unleased,
+            "supersession_under_the_current_lease": current,
+            "supersession_by_the_superseded_owner": stale,
+            "supersession_under_an_expired_lease": expired,
+            "remote_inputs": record
+                .outputs
+                .iter()
+                .map(|output| output.key.input)
+                .collect::<Vec<_>>(),
+            "remote_lease": lease_of(&record, generation),
+        }),
+        json!({
+            "retained": "retained",
+            "unleased_supersession": "leased",
+            "supersession_under_the_current_lease": "retained",
+            "supersession_by_the_superseded_owner": "superseded",
+            "supersession_under_an_expired_lease": "expired",
+            "remote_inputs": [replacement.key.input],
+            "remote_lease": {"owner": "new", "epoch": 2, "expires_at_ms": 300},
         })
     );
 }

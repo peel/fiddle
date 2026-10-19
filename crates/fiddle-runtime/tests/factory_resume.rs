@@ -25,7 +25,8 @@ use fiddle_runtime::factory::plan::{
     branch, fan_out, step, Plan, PlanError, PureStep, StepFailure,
 };
 use fiddle_runtime::factory::record::{
-    ClaimEntry, LeaseEntry, OutputBinding, WorkRecord, RECORD_SCHEMA,
+    ClaimEntry, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, WorkRecord,
+    RECORD_SCHEMA,
 };
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{
@@ -33,8 +34,8 @@ use fiddle_runtime::factory::registry::{
 };
 use fiddle_runtime::factory::retain::{retain, supersede, RetainError, Retention};
 use fiddle_runtime::factory::runner::{
-    self, Acceptance, Admission, Blocking, BuildEffect, ClaimedDestination, Delivered,
-    DeliveryClass, Ran, RunError, Tail, TailEffect, TailStep, Work,
+    self, Acceptance, Admission, Blocking, BuildClaimed, BuildEffect, ClaimedDestination,
+    Delivered, DeliveryClass, Ran, RunError, Tail, TailEffect, TailStep, Work,
 };
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
@@ -49,6 +50,8 @@ const LINK: &str = "fixture.resume_tracker_link";
 const UNDECLARED: &str = "fixture.resume_undeclared";
 const CLAIMED: &str = "fixture.resume_claimed_publish";
 const UNREGISTERED: &str = "fixture.resume_claimed_unregistered";
+const DISPLACING: &str = "fixture.resume_claimed_displacing";
+const TOUCHING: &str = "fixture.resume_claimed_touching";
 const ORACLE_ROOT: &str = "tests/acceptance";
 const CHECK: &str = "tests/acceptance/check.sh";
 const REQUIREMENT: &str = "answer the brief";
@@ -76,6 +79,16 @@ const INSTALLED: &[EffectDescriptor] = &[
     },
     EffectDescriptor {
         name: CLAIMED,
+        minimum: HumanDecisionRequirement::Automatic,
+        construct: unshipped,
+    },
+    EffectDescriptor {
+        name: DISPLACING,
+        minimum: HumanDecisionRequirement::Automatic,
+        construct: unshipped,
+    },
+    EffectDescriptor {
+        name: TOUCHING,
         minimum: HumanDecisionRequirement::Automatic,
         construct: unshipped,
     },
@@ -834,6 +847,8 @@ fn refuse_unsupported_execution_forms_before_dispatch() {
             "unknown-claim": "unsettled",
             "settled-claim-twin": "ran",
             "claimed-unregistered": "unregistered",
+            "displaced-candidate": "displaced",
+            "touched-record-twin": "ran",
             "claimed-held-lease": "lease",
             "claimed-expired-lease-twin": "ran",
             "undeclared-effect": "undeclared",
@@ -854,7 +869,11 @@ fn refuse_unsupported_execution_forms_before_dispatch() {
     assert_eq!(measured["refusals_dispatched"], json!(0), "{measured:#}");
     assert_eq!(
         measured["records_written_by_refusals"],
-        json!(["rejected-candidate", "diverged-effect"]),
+        json!([
+            "displaced-candidate",
+            "rejected-candidate",
+            "diverged-effect"
+        ]),
         "{measured:#}"
     );
     assert_eq!(
@@ -1628,15 +1647,21 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
         .iter()
         .map(|(_, _, kind)| destination(world, kind))
         .collect();
+    let claimants: Vec<Box<BuildClaimed>> = tail
+        .iter()
+        .map(|(_, _, kind)| interfering(world, kind))
+        .collect();
     let steps: Vec<TailStep<'_>> = tail
         .iter()
-        .zip(&builders)
-        .map(|((segment, delivery, kind), build)| TailStep {
+        .zip(builders.iter().zip(&claimants))
+        .map(|((segment, delivery, kind), (build, claimant))| TailStep {
             segment,
             kind: EffectName::shipped(labelled.unwrap_or(kind)),
             delivery: *delivery,
             effect: match *kind {
-                CLAIMED | UNREGISTERED => TailEffect::Claimed(&accepting),
+                CLAIMED | UNREGISTERED | DISPLACING | TOUCHING => {
+                    TailEffect::Claimed(claimant.as_ref())
+                }
                 _ => TailEffect::Applied(build.as_ref()),
             },
         })
@@ -1704,6 +1729,59 @@ impl ClaimedDestination for Accepting {
 
 fn accepting(_delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
     Ok(Box::new(Accepting))
+}
+
+fn interfering(world: &World, kind: &'static str) -> Box<BuildClaimed> {
+    let displace = match kind {
+        DISPLACING => true,
+        TOUCHING => false,
+        _ => return Box::new(accepting),
+    };
+    let remote = world.remote.clone();
+    let interferer = world.attempt("interferer");
+    Box::new(move |delivered: &Delivered<'_>| {
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| interfere(&remote, &interferer, displace))
+                .join()
+                .unwrap()
+        });
+        accepting(delivered)
+    })
+}
+
+fn interfere(remote: &Path, attempt: &Attempt, displace: bool) {
+    let cancel = CancellationToken::new();
+    let authority = block(RecordAuthority::open(
+        &attempt.clone,
+        path(remote),
+        NAMESPACE,
+        work_key(),
+        record_git(),
+        &cancel,
+    ))
+    .unwrap();
+    let scope = RecordScope {
+        capability: CapabilityId(CAPABILITY),
+        project: "fiddle",
+        invocation_ref: INVOCATION,
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    let head = block(authority.read(&cancel)).unwrap().unwrap();
+    let mut record = head.record().clone();
+    match displace {
+        true => record.outputs.clear(),
+        false => {
+            let request = RequestKey(Digest([5; 32]));
+            record.generations.push(GenerationEntry {
+                id: GenerationId::of(&request),
+                request,
+            });
+        }
+    }
+    let stored = block(authority.update(&scope, Some(head.revision()), &record)).unwrap();
+    assert!(matches!(stored, CompareResult::Stored(_)));
 }
 
 struct Unread;
@@ -2140,6 +2218,20 @@ fn exercise_refusals() -> Value {
         None,
         false,
     );
+    for (name, kind) in [
+        ("displaced-candidate", DISPLACING),
+        ("touched-record-twin", TOUCHING),
+    ] {
+        case(
+            name,
+            &|_| echoed(),
+            false,
+            vec![("publish", DeliveryClass::Claimed, kind)],
+            vec![kind],
+            None,
+            false,
+        );
+    }
     for name in ["claimed-held-lease", "claimed-expired-lease-twin"] {
         case(
             name,
@@ -2288,6 +2380,7 @@ fn outcome(ran: &Result<Ran, RunError>) -> String {
         Err(RunError::Unsettled { .. }) => "unsettled".to_string(),
         Err(RunError::Lease(_)) => "lease".to_string(),
         Err(RunError::Unregistered { .. }) => "unregistered".to_string(),
+        Err(RunError::Displaced { .. }) => "displaced".to_string(),
         Err(RunError::Undeclared { .. }) => "undeclared".to_string(),
         Err(RunError::Step(_)) => "step".to_string(),
         Err(RunError::Effect { segment, .. }) => format!("effect:{segment}"),

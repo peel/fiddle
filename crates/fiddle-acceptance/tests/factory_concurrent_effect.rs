@@ -248,7 +248,7 @@ impl World {
             world.dir.path(),
             &["init", "-q", "--bare", "-b", "main", path(&world.remote())],
         );
-        world.base = world.commit_rule();
+        world.base = world.commit_rule("");
         world
     }
 
@@ -256,7 +256,7 @@ impl World {
         self.dir.path().join(format!("{REMOTE_MARK}.git"))
     }
 
-    fn commit_rule(&self) -> String {
+    fn commit_rule(&self, extra: &str) -> String {
         let seed = tempfile::tempdir().unwrap();
         let at = seed.path().join("seed");
         git(
@@ -268,7 +268,7 @@ impl World {
         std::fs::write(
             &check,
             format!(
-                "echo checked >> '{}'\ngrep -q '\"answer\":\"4' output.json\n",
+                "echo checked >> '{}'\ngrep -q '\"answer\":\"4' output.json\n{extra}",
                 self.checks.display()
             ),
         )
@@ -342,6 +342,10 @@ impl World {
     }
 
     fn worker(&self, barrier: Option<&Path>) -> Worker {
+        self.worker_at(&self.base, barrier)
+    }
+
+    fn worker_at(&self, base: &str, barrier: Option<&Path>) -> Worker {
         let dir = tempfile::tempdir().unwrap();
         let clone = dir.path().join(CHECKOUT_MARK);
         git(
@@ -369,7 +373,7 @@ impl World {
             factory_table(),
             toml_string(&clone),
             self.remote().display().to_string(),
-            self.base,
+            base,
         );
         std::fs::write(&config, document).unwrap();
         let mut command = std::process::Command::new(capability_extension_binary());
@@ -670,6 +674,15 @@ fn exercise(input: Value) -> Value {
     let after_control_record = world.record();
     let after_control = world.calls();
 
+    let rerun = world.worker(None).finished();
+    let after_rerun = world.calls();
+
+    let changed = world.commit_rule("test -s output.json\n");
+    let expired_before_recheck = superseded(&world);
+    let rechecked = world.worker_at(&changed, None).finished();
+    let after_recheck_record = world.record();
+    let after_recheck = world.calls();
+
     let publishes = world.sink.publishes();
     let selected: Vec<Value> = retained
         .iter()
@@ -706,7 +719,15 @@ fn exercise(input: Value) -> Value {
         == json!({"model": 1, "reviews": 1, "checks": 1})
         && after_control.since(after_loss) == json!({"model": 0, "reviews": 0, "checks": 0});
 
-    let launched = [&lost, &raced.first, &raced.second, &recovery, &control];
+    let launched = [
+        &lost,
+        &raced.first,
+        &raced.second,
+        &recovery,
+        &control,
+        &rerun,
+        &rechecked,
+    ];
     json!({
         "total_dispatches": publishes.len(),
         "recovery_reason": recovery.payload()["suspension"]["reason"],
@@ -746,6 +767,29 @@ fn exercise(input: Value) -> Value {
             "claims": claims(&after_control_record),
             "epochs": epochs(&after_control_record),
             "calls": after_control.since(after_recovery),
+        },
+        "rerun": {
+            "exit": rerun.code,
+            "outcome": rerun.payload()["outcome"],
+            "effects": rerun.payload()["effects"],
+            "calls": after_rerun.since(after_control),
+        },
+        "rechecked": {
+            "superseded": expired_before_recheck,
+            "exit": rechecked.code,
+            "outcome": rechecked.payload()["outcome"],
+            "evaluation": rechecked.payload()["evaluation"],
+            "effects": rechecked.payload()["effects"],
+            "claims": claims(&after_recheck_record),
+            "epochs": epochs(&after_recheck_record),
+            "acceptance_outputs": after_recheck_record
+                .as_ref()
+                .and_then(|record| record["outputs"].as_array().cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter(|output| output["key"]["node"] == ACCEPTANCE_NODE)
+                .count(),
+            "calls": after_recheck.since(after_rerun),
         },
         "inspections": world.sink.inspections(),
         "marks_printed": launched.iter().any(|run| run.leaked()),
@@ -825,6 +869,31 @@ fn expected_shape(measured: &Value) -> Value {
             "claims": claim("committed", 1, json!("sink-receipt-1")),
             "epochs": [3],
             "calls": {"model": 0, "reviews": 0, "checks": 0},
+        },
+        "rerun": {
+            "exit": 0,
+            "outcome": "retained",
+            "effects": [{"node": SINK_NODE, "reused": true}],
+            "calls": {"model": 0, "reviews": 0, "checks": 0},
+        },
+        "rechecked": {
+            "superseded": true,
+            "exit": 0,
+            "outcome": "retained",
+            "evaluation": {"node": ACCEPTANCE_NODE, "reused": false},
+            "effects": [{
+                "node": SINK_NODE,
+                "reused": false,
+                "claim": {
+                    "phase": "committed",
+                    "receipt": "sink-receipt-1",
+                    "dispatched": false,
+                },
+            }],
+            "claims": claim("committed", 1, json!("sink-receipt-1")),
+            "epochs": [4],
+            "acceptance_outputs": 1,
+            "calls": {"model": 0, "reviews": 1, "checks": 1},
         },
         "inspections": 2,
         "marks_printed": false,

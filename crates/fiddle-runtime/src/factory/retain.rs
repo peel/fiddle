@@ -227,6 +227,45 @@ pub async fn supersede(
     superseded: &[OutputBinding],
     outputs: &[OutputBinding],
 ) -> Result<Retention, RetainError> {
+    superseding(
+        authority,
+        scope,
+        observed,
+        superseded,
+        outputs,
+        Admission::Unleased,
+    )
+    .await
+}
+
+pub async fn supersede_under(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    clock: &dyn Clock,
+    lease: &AdmissionLease,
+    observed: &RecordHead,
+    superseded: &[OutputBinding],
+    outputs: &[OutputBinding],
+) -> Result<Retention, RetainError> {
+    superseding(
+        authority,
+        scope,
+        observed,
+        superseded,
+        outputs,
+        Admission::Leased(lease, clock),
+    )
+    .await
+}
+
+async fn superseding(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    observed: &RecordHead,
+    superseded: &[OutputBinding],
+    outputs: &[OutputBinding],
+    admission: Admission<'_>,
+) -> Result<Retention, RetainError> {
     for old in superseded {
         let held = observed.record().outputs.contains(old);
         let replaced = outputs.iter().any(|output| {
@@ -249,7 +288,7 @@ pub async fn supersede(
             ..observed.record().clone()
         },
     );
-    retain(authority, scope, Some(&kept), outputs).await
+    retained(authority, scope, Some(&kept), outputs, admission).await
 }
 
 fn admissible(

@@ -21,12 +21,12 @@ use super::evaluation::{
     SemanticReviewer, Validator, Verdict,
 };
 use super::git_record::StoreError;
-use super::lease::{acquire, AdmissionLease, Admitted, Clock, LeaseError};
+use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
 use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
-use super::retain::{retain, retain_under, supersede, RetainError, Retention};
+use super::retain::{retain, retain_under, supersede, supersede_under, RetainError, Retention};
 use super::reuse::{assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
@@ -44,6 +44,7 @@ const CONTROLLER: &str = "controller";
 const NOTHING: &str = "none";
 const ACCEPTED: &str = "accepted";
 const ADMISSION_ATTEMPTS: usize = 3;
+const RELEASED_TERM_MS: u64 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryClass {
@@ -239,6 +240,12 @@ pub enum RunError {
         source: Box<DeliveryError>,
     },
 
+    #[error(
+        "the tail step `{segment}` would deliver the candidate of `{node}`, and the record no \
+         longer holds that candidate and its evaluation; run again to observe the record"
+    )]
+    Displaced { segment: String, node: String },
+
     #[error("the tail step `{segment}` was proven not sent, so a later run may send it: {proof}")]
     NotSent { segment: String, proof: String },
 
@@ -328,6 +335,7 @@ struct Reached {
     terminal: NodeId,
     output: Value,
     candidate: ArtifactRef,
+    binding: OutputBinding,
 }
 
 struct Session<'a, 'b> {
@@ -381,7 +389,21 @@ impl Session<'_, '_> {
             superseded.is_empty(),
             leased.then_some(self.admission).flatten(),
         ) {
-            (false, _) => match &self.head {
+            (false, Some(admission)) => {
+                let lease = self.admit(admission).await?;
+                let head = self.head.clone().ok_or(RunError::Empty)?;
+                supersede_under(
+                    self.authority,
+                    self.scope,
+                    admission.clock,
+                    &lease,
+                    &head,
+                    &superseded,
+                    bindings,
+                )
+                .await?
+            }
+            (false, None) => match &self.head {
                 Some(head) => {
                     supersede(self.authority, self.scope, head, &superseded, bindings).await?
                 }
@@ -438,6 +460,42 @@ impl Session<'_, '_> {
                     self.head = Some(head);
                     self.lease = Some(lease.clone());
                     return Ok(lease);
+                }
+                Proceeded::Conflict { .. } => {
+                    self.head = self.authority.read(self.scope.cancel).await?;
+                }
+            }
+        }
+        Err(RunError::Moved {
+            held: self.held.clone(),
+            current: self.head.as_ref().map(|head| head.revision().to_string()),
+        })
+    }
+
+    async fn release(&mut self) -> Result<(), RunError> {
+        let (Some(admission), Some(lease)) = (self.admission, self.lease.take()) else {
+            return Ok(());
+        };
+        for _ in 0..ADMISSION_ATTEMPTS {
+            let Some(head) = self.head.clone() else {
+                return Ok(());
+            };
+            if lease.current(head.record(), admission.clock).is_err() {
+                return Ok(());
+            }
+            match renew(
+                self.authority,
+                self.scope,
+                admission.clock,
+                &head,
+                &lease,
+                RELEASED_TERM_MS,
+            )
+            .await?
+            {
+                Proceeded::Ran(Admitted { head, .. }) => {
+                    self.head = Some(head);
+                    return Ok(());
                 }
                 Proceeded::Conflict { .. } => {
                     self.head = self.authority.read(self.scope.cancel).await?;
@@ -556,14 +614,14 @@ pub async fn run(
         .filter(|node| !executed.contains(node))
         .cloned()
         .collect();
-    let candidate = session
+    let (binding, candidate) = session
         .intact(&keys[&terminal])
         .and_then(|binding| {
             binding
                 .artifacts
                 .iter()
                 .find(|artifact| artifact.kind == ArtifactKind::Candidate)
-                .cloned()
+                .map(|candidate| (binding.clone(), candidate.clone()))
         })
         .ok_or_else(|| RunError::Hydrate {
             node: terminal.as_str().to_string(),
@@ -574,6 +632,7 @@ pub async fn run(
         terminal,
         output,
         candidate,
+        binding,
     };
     let (evaluation, accepted) = match &work.acceptance {
         None => (None, None),
@@ -610,6 +669,7 @@ pub async fn run(
             }
         }
     }
+    session.release().await?;
     let revision = session
         .head
         .as_ref()
@@ -1117,6 +1177,7 @@ async fn delivered(
         terminal,
         output,
         candidate,
+        ..
     } = reached;
     let segment = step.segment.to_string();
     let node = stage(terminal, step.segment)?;
@@ -1196,7 +1257,17 @@ async fn delivered(
             (receipt, None)
         }
         Built::Claimed(destination) => {
-            match claimed(session, tail, step, destination.as_ref(), declared).await? {
+            match claimed(
+                session,
+                tail,
+                step,
+                destination.as_ref(),
+                declared,
+                reached,
+                evaluation,
+            )
+            .await?
+            {
                 (claim, None) => (
                     serde_json::json!({
                         "phase": claim.phase,
@@ -1249,10 +1320,20 @@ async fn claimed(
     step: &TailStep<'_>,
     destination: &dyn ClaimedDestination,
     declared: &[EffectAuthority],
+    reached: &Reached,
+    evaluation: Option<&Digest>,
 ) -> Result<(ClaimStage, Option<Suspended>), RunError> {
     let segment = step.segment.to_string();
     let admission = &tail.admission;
     let lease = session.admit(admission).await?;
+    let held = session.outputs().contains(&reached.binding)
+        && evaluation.is_none_or(|id| session.outputs().iter().any(|output| output.id() == *id));
+    if !held {
+        return Err(RunError::Displaced {
+            segment,
+            node: reached.terminal.as_str().to_string(),
+        });
+    }
     let Some(descriptor) = crate::effect::describe(&step.kind) else {
         return Err(RunError::Unregistered {
             segment,

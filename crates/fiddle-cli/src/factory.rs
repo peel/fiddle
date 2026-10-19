@@ -287,6 +287,7 @@ impl RecordSettings {
             RunError::Lease(lease) => self.lease_refusal(lease),
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
+            RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
             RunError::AgentAfterConstruct(_)
             | RunError::Delivery { .. }
             | RunError::Segment(_)
@@ -921,6 +922,13 @@ pub enum FactoryError {
     )]
     ScratchUnavailable { reason: String },
 
+    #[error("the candidate moved before delivery: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::candidate_displaced),
+        help("run again to observe the record; nothing was claimed or sent")
+    )]
+    CandidateDisplaced { reason: String },
+
     #[error("another worker holds this generation: {reason}")]
     #[diagnostic(
         code(fiddle::factory::admission_held),
@@ -970,6 +978,7 @@ impl FactoryError {
             | FactoryError::FactsUnavailable { .. }
             | FactoryError::TailIncomplete { .. }
             | FactoryError::AdmissionHeld { .. }
+            | FactoryError::CandidateDisplaced { .. }
             | FactoryError::ScratchUnavailable { .. } => Exit::Retryable,
             FactoryError::Rejected { .. } => Exit::Rejected,
             FactoryError::RecordAwaiting { .. } | FactoryError::TailAwaiting { .. } => {
