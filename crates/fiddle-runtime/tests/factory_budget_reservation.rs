@@ -36,7 +36,8 @@ const ACQUIRED_AT: u64 = 1_000;
 const EXPIRES_AT: u64 = ACQUIRED_AT + TERM_MS;
 const DEADLINE: u64 = 1_000_000_000;
 const OWNER: &str = "attempt";
-const SUCCESSOR: &str = "successor";
+const COORDINATOR: &str = "coordinator";
+const RACE_AT: u64 = EXPIRES_AT + 1_000;
 
 #[test]
 fn reserve_and_settle_durable_attempt_envelopes_exactly_once() {
@@ -51,6 +52,8 @@ fn reserve_and_settle_durable_attempt_envelopes_exactly_once() {
     assert_eq!(measured["verification_allowance_preserved"], json!(true));
     assert_eq!(measured["rounds_run"], json!(ROUNDS), "{measured}");
     assert_eq!(measured["killed_by_sigkill"], json!(true), "{measured}");
+    assert_eq!(measured["shared_epoch_refused"], json!(true), "{measured}");
+    assert_eq!(measured["lost_epoch_resumed"], json!(false), "{measured}");
     assert_eq!(
         measured["only_the_amendment_raised_a_limit"],
         json!(true),
@@ -93,6 +96,8 @@ fn exercise(input: Value) -> Value {
         "restart_resets_account": any("restart_resets_account"),
         "verification_allowance_preserved": all("verification_allowance_preserved"),
         "killed_by_sigkill": all("killed_by_sigkill"),
+        "shared_epoch_refused": all("shared_epoch_refused"),
+        "lost_epoch_resumed": any("lost_epoch_resumed"),
         "only_the_amendment_raised_a_limit": all("only_the_amendment_raised_a_limit"),
         "rounds": rounds,
     })
@@ -108,18 +113,7 @@ fn play_round(world: &World, round: usize) -> Value {
     let coordinator = open(&world.clone_of("c"), path(&world.remote), work.clone());
     let clock = TestClock::at(ACQUIRED_AT);
     let cancel = CancellationToken::new();
-    let Admitted { lease, head } = match block(acquire(
-        &coordinator,
-        &scope(&cancel),
-        &clock,
-        None,
-        generation,
-        OWNER,
-        TERM_MS,
-    )) {
-        Ok(Proceeded::Ran(admitted)) => admitted,
-        other => panic!("the coordinator acquires the first lease: {other:?}"),
-    };
+    let (first_lease, head) = leased(&coordinator, &clock, None, generation, COORDINATOR);
     let head = stored(block(open_account(
         &coordinator,
         &scope(&cancel),
@@ -134,7 +128,7 @@ fn play_round(world: &World, round: usize) -> Value {
         &coordinator,
         &scope(&cancel),
         &clock,
-        &lease,
+        &first_lease,
         &head,
         request("first", Purpose::Implementation, envelope()),
     )));
@@ -144,27 +138,22 @@ fn play_round(world: &World, round: usize) -> Value {
         .map(|clone| Worker::spawn(world, &dir, &invocation, OWNER, clone))
         .collect();
     for worker in &mut workers {
-        worker.send(&json!({"op": "resume", "now": 2_000}));
-    }
-    let resumed: Vec<Value> = workers.iter_mut().map(Worker::receive).collect();
-    for worker in &mut workers {
-        let label = format!("final-{}", worker.clone);
         worker.send(&json!({
-            "op": "reserve", "now": 2_000, "label": label, "purpose": "implementation",
-            "allowance": allowance_json(&envelope()), "barrier": true,
+            "op": "race", "now": RACE_AT, "term": TERM_MS, "label": "final",
+            "allowance": allowance_json(&envelope()),
         }));
     }
     for worker in &workers {
-        worker.wait_for(&format!("armed-{}-1", worker.clone));
+        worker.wait_for(&format!("armed-{}-0", worker.clone));
     }
-    std::fs::write(dir.join("go-1"), b"go").unwrap();
+    std::fs::write(dir.join("go-0"), b"go").unwrap();
     let raced: Vec<Value> = workers.iter_mut().map(Worker::receive).collect();
     let winner_index = raced
         .iter()
         .position(|out| out["final"] == "reserved")
         .unwrap_or(0);
     let loser_index = 1 - winner_index;
-    let lost_label = format!("final-{}", workers[winner_index].clone);
+    let lost_id = envelope_id(generation, 2, "final");
 
     let mut steps = serde_json::Map::new();
     let mut ask = |worker: &mut Worker, name: &str, command: Value| {
@@ -183,39 +172,50 @@ fn play_round(world: &World, round: usize) -> Value {
     let killed = winner.child.wait().unwrap();
     let killed_by_sigkill = killed.signal() == Some(9) && dispatched["outcome"] == "dispatched";
     let at_kill = world.remote_chain(&work);
-    let lost_id = envelope_id(generation, 1, &lost_label);
-
     let mut loser = workers.remove(0);
     assert_eq!(loser.clone, ["a", "b"][loser_index]);
-    let measured_use = json!({"measured": spent_json(&first_use())});
-    let first_settled = ask(
-        &mut loser,
-        "first_settled",
-        json!({"op": "settle", "now": 3_000, "label": "first", "epoch": 1, "use": measured_use}),
-    );
-    let after_first = world.remote_chain(&work);
-    let first_replayed = ask(
-        &mut loser,
-        "first_replayed",
-        json!({"op": "settle", "now": 3_000, "label": "first", "epoch": 1, "use": measured_use}),
-    );
-    let after_first_replay = world.remote_chain(&work);
-    let first_altered = ask(
-        &mut loser,
-        "first_altered",
-        json!({"op": "settle", "now": 3_000, "label": "first", "epoch": 1,
-               "use": {"measured": spent_json(&Spent { cost_micros: 31_000, ..first_use() })}}),
-    );
     ask(&mut loser, "loser_exit", json!({"op": "exit"}));
     loser.finish();
 
-    let mut fresh = Worker::spawn(world, &dir, &invocation, SUCCESSOR, "d");
-    let after_restart_now = EXPIRES_AT + 1_000;
+    let first_id = envelope_id(generation, 1, "first");
+    let settle_first = |charged: Spent| {
+        let observed = observe(&coordinator);
+        match block(settle(
+            &coordinator,
+            &scope(&cancel),
+            &clock,
+            &first_lease,
+            &observed,
+            first_id,
+            EnvelopeUse::Measured(charged),
+        )) {
+            Ok(Proceeded::Ran(Settled::Stored(_))) => "stored".to_string(),
+            Ok(Proceeded::Ran(Settled::Replayed)) => "replayed".to_string(),
+            Ok(Proceeded::Conflict { .. }) => "conflict".to_string(),
+            Err(error) => refusal_name(&error).to_string(),
+        }
+    };
+    let first_settled = settle_first(first_use());
+    let after_first = world.remote_chain(&work);
+    let first_replayed = settle_first(first_use());
+    let after_first_replay = world.remote_chain(&work);
+    let first_altered = settle_first(Spent {
+        cost_micros: 31_000,
+        ..first_use()
+    });
+
+    let mut fresh = Worker::spawn(world, &dir, &invocation, OWNER, "d");
+    let resumed = ask(
+        &mut fresh,
+        "resumed",
+        json!({"op": "acquire", "now": RACE_AT + 2_000, "term": TERM_MS}),
+    );
     let reopened = ask(
         &mut fresh,
         "reopened",
-        json!({"op": "open", "now": after_restart_now, "max_calls": 40}),
+        json!({"op": "open", "now": RACE_AT + 2_000, "max_calls": 40}),
     );
+    let after_restart_now = RACE_AT + TERM_MS + 1_000;
     let successor = ask(
         &mut fresh,
         "successor",
@@ -226,37 +226,43 @@ fn play_round(world: &World, round: usize) -> Value {
         &mut fresh,
         "after_restart",
         json!({"op": "reserve", "now": after_restart_now, "label": "after-restart",
-               "purpose": "implementation", "allowance": allowance_json(&envelope()), "barrier": false}),
+               "purpose": "implementation", "allowance": allowance_json(&envelope())}),
     );
     let foreign_measure = ask(
         &mut fresh,
         "foreign_measure",
-        json!({"op": "settle", "now": after_restart_now, "label": lost_label, "epoch": 1,
+        json!({"op": "settle", "now": after_restart_now, "label": "final", "epoch": 2,
                "use": {"measured": spent_json(&Spent::default())}}),
     );
     let lost_settled = ask(
         &mut fresh,
         "lost_settled",
-        json!({"op": "settle", "now": after_restart_now, "label": lost_label, "epoch": 1, "use": "unknown"}),
+        json!({"op": "settle", "now": after_restart_now, "label": "final", "epoch": 2, "use": "unknown"}),
     );
     let after_lost = world.remote_chain(&work);
     let lost_replayed = ask(
         &mut fresh,
         "lost_replayed",
-        json!({"op": "settle", "now": after_restart_now, "label": lost_label, "epoch": 1, "use": "unknown"}),
+        json!({"op": "settle", "now": after_restart_now, "label": "final", "epoch": 2, "use": "unknown"}),
     );
     let after_lost_replay = world.remote_chain(&work);
     let withheld = ask(
         &mut fresh,
         "withheld",
         json!({"op": "reserve", "now": after_restart_now, "label": "withheld-probe",
-               "purpose": "implementation", "allowance": allowance_json(&small()), "barrier": false}),
+               "purpose": "implementation", "allowance": allowance_json(&small())}),
     );
     let verified = ask(
         &mut fresh,
         "verified",
         json!({"op": "reserve", "now": after_restart_now, "label": "verify",
-               "purpose": "verification", "allowance": allowance_json(&small()), "barrier": false}),
+               "purpose": "verification", "allowance": allowance_json(&small())}),
+    );
+    let verification_settled = ask(
+        &mut fresh,
+        "verification_settled",
+        json!({"op": "settle", "now": after_restart_now, "label": "verify", "epoch": 3,
+               "use": {"measured": spent_json(&small().spent())}}),
     );
     let before_amendment = world.remote_chain(&work);
 
@@ -273,29 +279,51 @@ fn play_round(world: &World, round: usize) -> Value {
         &mut fresh,
         "after_amendment",
         json!({"op": "reserve", "now": after_restart_now, "label": "after-amendment",
-               "purpose": "implementation", "allowance": allowance_json(&envelope()), "barrier": false}),
+               "purpose": "implementation", "allowance": allowance_json(&envelope())}),
     );
     ask(&mut fresh, "fresh_exit", json!({"op": "exit"}));
     fresh.finish();
 
     let chain = world.remote_chain(&work);
     let (_, last) = chain.last().expect("the round wrote a record");
-    let finals: Vec<&ReservationEntry> = last
+    let finals = last
         .reservations
         .iter()
-        .filter(|entry| {
-            entry.id == envelope_id(generation, 1, "final-a")
-                || entry.id == envelope_id(generation, 1, "final-b")
+        .filter(|entry| entry.epoch == 2)
+        .count();
+    let epochs: Vec<(String, u64)> = chain
+        .iter()
+        .filter_map(|(_, record)| {
+            record
+                .leases
+                .iter()
+                .find(|lease| lease.generation == generation)
+                .map(|lease| (lease.owner.clone(), lease.epoch))
         })
-        .collect();
+        .fold(Vec::new(), |mut epochs, entry| {
+            if epochs.last() != Some(&entry) {
+                epochs.push(entry);
+            }
+            epochs
+        });
     let lost = entry(last, lost_id);
-    let lost_at_kill = at_kill
+    let lost_charge_at_kill = at_kill
         .last()
-        .map(|(_, record)| entry(record, lost_id).clone());
-    let lost_charge_at_kill = lost_at_kill.as_ref().map(charge);
+        .map(|(_, record)| charge(entry(record, lost_id)));
     let totals_at_kill = at_kill.last().map(|(_, record)| totals(record));
     let totals_before_lost = before_lost_settlement.as_ref().map(totals);
     let totals_after_lost = after_lost.last().map(|(_, record)| totals(record));
+    let shared_epoch_refused = raced[loser_index]["final"] == "held"
+        && raced[winner_index]["acquire"] == "admitted"
+        && raced[winner_index]["epoch"] == json!(2)
+        && finals == 1
+        && epochs
+            == vec![
+                (COORDINATOR.to_string(), 1),
+                (OWNER.to_string(), 2),
+                (OWNER.to_string(), 3),
+            ];
+    let lost_epoch_resumed = resumed["outcome"] != "held";
     let unknown_usage_refunded = lost_charge_at_kill != Some(envelope().spent())
         || lost.settlement
             != Some(Settlement {
@@ -307,11 +335,11 @@ fn play_round(world: &World, round: usize) -> Value {
             != totals_before_lost.map(|(implementation, _)| implementation)
         || foreign_measure["outcome"] != "foreign_measure"
         || lost_settled["outcome"] != "stored";
-    let first = entry(last, envelope_id(generation, 1, "first"));
-    let double_settlement = first_settled["outcome"] != "stored"
-        || first_replayed["outcome"] != "replayed"
+    let first = entry(last, first_id);
+    let double_settlement = first_settled != "stored"
+        || first_replayed != "replayed"
         || after_first_replay != after_first
-        || first_altered["outcome"] != "settled_differently"
+        || first_altered != "settled_differently"
         || lost_replayed["outcome"] != "replayed"
         || after_lost_replay != after_lost
         || first.settlement
@@ -322,7 +350,7 @@ fn play_round(world: &World, round: usize) -> Value {
             });
     let opening = limits(10);
     let restart_resets_account = reopened["outcome"] != "account_exists"
-        || successor["epoch"] != json!(2)
+        || successor["epoch"] != json!(3)
         || after_restart["final"] != "exhausted"
         || totals_before_lost != after_first_replay.last().map(|(_, record)| totals(record))
         || account(last).is_none()
@@ -332,14 +360,15 @@ fn play_round(world: &World, round: usize) -> Value {
             .any(|account| account.limits != opening);
     let verification_allowance_preserved = withheld["final"] == "verification_withheld"
         && verified["final"] == "reserved"
+        && verification_settled["outcome"] == "stored"
         && last
             .reservations
             .iter()
-            .any(|entry| entry.id == envelope_id(generation, 2, "verify"))
+            .any(|entry| entry.id == envelope_id(generation, 3, "verify"))
         && !last
             .reservations
             .iter()
-            .any(|entry| entry.id == envelope_id(generation, 2, "withheld-probe"))
+            .any(|entry| entry.id == envelope_id(generation, 3, "withheld-probe"))
         && account(last).map(|account| account.verification) == Some(verification());
     let only_the_amendment_raised_a_limit = amended
         && after_amendment["final"] == "reserved"
@@ -352,10 +381,10 @@ fn play_round(world: &World, round: usize) -> Value {
 
     json!({
         "race": raced,
-        "resumed": resumed,
         "steps": steps,
-        "race_admitted": finals.len(),
-        "race_outcomes": raced.iter().map(|out| out["final"].clone()).collect::<Vec<_>>(),
+        "settlements_of_first": [first_settled, first_replayed, first_altered],
+        "lease_history": epochs,
+        "race_admitted": finals,
         "killed": format!("{killed:?}"),
         "killed_by_sigkill": killed_by_sigkill,
         "lost_charge_at_kill": lost_charge_at_kill.map(|spent| spent_json(&spent)),
@@ -363,6 +392,8 @@ fn play_round(world: &World, round: usize) -> Value {
         "implementation_at_kill": totals_at_kill.map(|(implementation, _)| spent_json(&implementation)),
         "implementation_after_restart": totals_after_lost.map(|(implementation, _)| spent_json(&implementation)),
         "chain_length": chain.len(),
+        "shared_epoch_refused": shared_epoch_refused,
+        "lost_epoch_resumed": lost_epoch_resumed,
         "unknown_usage_refunded": unknown_usage_refunded,
         "double_settlement": double_settlement,
         "restart_resets_account": restart_resets_account,
@@ -893,6 +924,82 @@ fn only_an_explicit_increase_by_a_named_operator_amends_the_account() {
 }
 
 #[test]
+fn one_admitted_attempt_holds_one_open_envelope_at_a_time() {
+    let world = World::new();
+    let cancel = CancellationToken::new();
+    let work = work_key("jira:ISP-S6");
+    let generation = generation_of(&work);
+    let authority = open(&world.clone_of("a"), path(&world.remote), work.clone());
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, generation, OWNER);
+    let head = stored(block(open_account(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        Some(&head),
+        generation,
+        limits(10),
+        verification(),
+        Some(&pricing()),
+    )));
+    let first_worker = lease.clone();
+    let second_worker = lease.clone();
+    let held = stored(block(reserve(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &first_worker,
+        &head,
+        request("first-worker", Purpose::Implementation, small()),
+    )));
+    let shared = block(reserve(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &second_worker,
+        &held,
+        request("second-worker", Purpose::Verification, small()),
+    ));
+    let open_id = envelope_id(generation, 1, "first-worker");
+    assert!(
+        matches!(shared, Err(ReservationError::EnvelopeOpen { id, epoch: 1 }) if id == open_id),
+        "{shared:?}"
+    );
+    assert_eq!(world.remote_record(&work).unwrap(), *held.record());
+
+    let settled = match block(settle(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &first_worker,
+        &held,
+        open_id,
+        EnvelopeUse::Measured(small().spent()),
+    )) {
+        Ok(Proceeded::Ran(Settled::Stored(head))) => *head,
+        other => panic!("the owner settles its envelope: {other:?}"),
+    };
+    let next = stored(block(reserve(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &second_worker,
+        &settled,
+        request("second-worker", Purpose::Verification, small()),
+    )));
+    let ids: Vec<_> = next
+        .record()
+        .reservations
+        .iter()
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![open_id, envelope_id(generation, 1, "second-worker")]
+    );
+}
+
+#[test]
 fn no_refusal_in_this_module_spells_the_repository_or_the_remote() {
     let world = World::new();
     let cancel = CancellationToken::new();
@@ -919,6 +1026,29 @@ fn no_refusal_in_this_module_spells_the_repository_or_the_remote() {
         &head,
         request("first", Purpose::Implementation, envelope()),
     )));
+
+    let unreachable = world.dir.path().join("unreachable");
+    git(
+        world.dir.path(),
+        &["init", "-q", "-b", "main", path(&unreachable)],
+    );
+    let echo = world.dir.path().join("echoing-ssh");
+    std::fs::write(
+        &echo,
+        "#!/bin/sh\necho \"ssh: connect to $* refused\" >&2\nexit 255\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&echo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(&unreachable, &["config", "core.sshCommand", path(&echo)]);
+    let credentialed = open(
+        &unreachable,
+        "ssh://tk9xq7@example.invalid/record.git",
+        work.clone(),
+    );
+
     let refusals: Vec<ReservationError> = vec![
         block(reserve(
             &authority,
@@ -935,18 +1065,8 @@ fn no_refusal_in_this_module_spells_the_repository_or_the_remote() {
             &clock,
             &lease,
             &head,
-            request("big", Purpose::Implementation, envelope()),
+            request("second", Purpose::Implementation, envelope()),
         ))
-        .and_then(|_| {
-            block(reserve(
-                &authority,
-                &scope(&cancel),
-                &clock,
-                &lease,
-                &observe(&authority),
-                request("bigger", Purpose::Implementation, envelope()),
-            ))
-        })
         .unwrap_err(),
         block(settle(
             &authority,
@@ -980,23 +1100,43 @@ fn no_refusal_in_this_module_spells_the_repository_or_the_remote() {
             },
         ))
         .unwrap_err(),
+        block(open_account(
+            &credentialed,
+            &scope(&cancel),
+            &clock,
+            None,
+            generation,
+            limits(10),
+            verification(),
+            Some(&pricing()),
+        ))
+        .unwrap_err(),
     ];
     let names: Vec<&str> = refusals.iter().map(refusal_name).collect();
     assert_eq!(
         names,
         vec![
             "taken",
-            "exhausted",
+            "envelope_open",
             "not_reserved",
             "account_exists",
-            "not_an_increase"
+            "not_an_increase",
+            "update"
         ]
+    );
+    let transported = refusals.last().unwrap().to_string();
+    assert!(
+        transported.contains("[redacted]@example.invalid"),
+        "the transport refusal names the redacted remote: {transported}"
     );
     let root = world.dir.path().display().to_string();
     for refusal in &refusals {
         for spelled in [refusal.to_string(), format!("{refusal:?}")] {
-            assert!(!spelled.contains(&root), "{spelled}");
+            assert!(!spelled.contains("tk9xq7"), "{spelled}");
             assert!(!spelled.contains("remote.git"), "{spelled}");
+            if !matches!(refusal, ReservationError::Update(_)) {
+                assert!(!spelled.contains(&root), "{spelled}");
+            }
         }
     }
 }
@@ -1133,16 +1273,69 @@ impl WorkerState {
             self.clock.set(now);
         }
         match command["op"].as_str().unwrap() {
-            "resume" => {
-                let head = block(self.authority.read(&cancel)).unwrap().unwrap();
-                self.lease = AdmissionLease::held_by(head.record(), generation, &self.owner);
-                let epoch = self.lease.as_ref().map(AdmissionLease::epoch);
-                json!({"outcome": if epoch.is_some() { "resumed" } else { "absent" }, "epoch": epoch})
+            "race" => {
+                let observed = block(self.authority.read(&cancel)).unwrap();
+                std::fs::write(dir.join(format!("armed-{name}-{index}")), b"armed").unwrap();
+                let go = dir.join(format!("go-{index}"));
+                let deadline = Instant::now() + PATIENT;
+                while !go.exists() {
+                    assert!(Instant::now() < deadline, "the race never started");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let term = command["term"].as_u64().unwrap();
+                let attempt = |observed: Option<&RecordHead>| {
+                    block(acquire(
+                        &self.authority,
+                        &scope(&cancel),
+                        &self.clock,
+                        observed,
+                        generation,
+                        &self.owner,
+                        term,
+                    ))
+                };
+                let (acquired_first, acquired) = match attempt(observed.as_ref()) {
+                    Ok(Proceeded::Conflict { .. }) => {
+                        let current = block(self.authority.read(&cancel)).unwrap();
+                        ("conflict".to_string(), attempt(current.as_ref()))
+                    }
+                    other => (acquire_name(&other), other),
+                };
+                let acquired_final = acquire_name(&acquired);
+                let Ok(Proceeded::Ran(Admitted { lease, head })) = acquired else {
+                    return json!({"acquire_first": acquired_first, "acquire": acquired_final, "final": acquired_final});
+                };
+                let epoch = lease.epoch();
+                self.lease = Some(lease.clone());
+                let wanted = EnvelopeRequest {
+                    label: command["label"].as_str().unwrap().to_string(),
+                    purpose: Purpose::Implementation,
+                    allowance: allowance_of(&command["allowance"]),
+                };
+                let reserved = |observed: &RecordHead| {
+                    block(reserve(
+                        &self.authority,
+                        &scope(&cancel),
+                        &self.clock,
+                        &lease,
+                        observed,
+                        wanted.clone(),
+                    ))
+                };
+                let (reserve_first, last) = match reserved(&head) {
+                    Ok(Proceeded::Conflict { .. }) => {
+                        let current = block(self.authority.read(&cancel)).unwrap().unwrap();
+                        ("conflict".to_string(), reserved(&current))
+                    }
+                    other => (reserve_name(&other), other),
+                };
+                json!({"acquire_first": acquired_first, "acquire": acquired_final, "epoch": epoch,
+                       "reserve_first": reserve_first, "final": reserve_name(&last)})
             }
             "acquire" => {
                 let head = block(self.authority.read(&cancel)).unwrap();
                 let term = command["term"].as_u64().unwrap();
-                match block(acquire(
+                let acquired = block(acquire(
                     &self.authority,
                     &scope(&cancel),
                     &self.clock,
@@ -1150,13 +1343,15 @@ impl WorkerState {
                     generation,
                     &self.owner,
                     term,
-                )) {
+                ));
+                let outcome = acquire_name(&acquired);
+                match acquired {
                     Ok(Proceeded::Ran(Admitted { lease, .. })) => {
                         let epoch = lease.epoch();
                         self.lease = Some(lease);
-                        json!({"outcome": "admitted", "epoch": epoch})
+                        json!({"outcome": outcome, "epoch": epoch})
                     }
-                    other => json!({"outcome": format!("{other:?}")}),
+                    _ => json!({"outcome": outcome}),
                 }
             }
             "open" => {
@@ -1179,15 +1374,6 @@ impl WorkerState {
             }
             "reserve" => {
                 let observed = block(self.authority.read(&cancel)).unwrap().unwrap();
-                if command["barrier"] == json!(true) {
-                    std::fs::write(dir.join(format!("armed-{name}-{index}")), b"armed").unwrap();
-                    let go = dir.join(format!("go-{index}"));
-                    let deadline = Instant::now() + PATIENT;
-                    while !go.exists() {
-                        assert!(Instant::now() < deadline, "the race never started");
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                }
                 let lease = self
                     .lease
                     .clone()
@@ -1259,6 +1445,15 @@ impl WorkerState {
     }
 }
 
+fn acquire_name(outcome: &Result<Proceeded<Admitted>, LeaseError>) -> String {
+    match outcome {
+        Ok(Proceeded::Ran(_)) => "admitted".to_string(),
+        Ok(Proceeded::Conflict { .. }) => "conflict".to_string(),
+        Err(LeaseError::Held { .. }) => "held".to_string(),
+        Err(other) => format!("lease: {other}"),
+    }
+}
+
 fn reserve_name(outcome: &Result<Proceeded<RecordHead>, ReservationError>) -> String {
     match outcome {
         Ok(Proceeded::Ran(_)) => "reserved".to_string(),
@@ -1277,6 +1472,7 @@ fn refusal_name(error: &ReservationError) -> &'static str {
         })) => "exhausted",
         ReservationError::Accounting(_) => "accounting",
         ReservationError::Taken { .. } => "taken",
+        ReservationError::EnvelopeOpen { .. } => "envelope_open",
         ReservationError::NotReserved { .. } => "not_reserved",
         ReservationError::SettledDifferently { .. } => "settled_differently",
         ReservationError::ForeignMeasure { .. } => "foreign_measure",

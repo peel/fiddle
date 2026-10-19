@@ -40,6 +40,12 @@ pub enum ReservationError {
     #[error("the record already holds the envelope {id}; an envelope identity is never reused")]
     Taken { id: Digest },
 
+    #[error(
+        "epoch {epoch} holds the open envelope {id}; an admitted attempt reserves one \
+         envelope at a time and settles it before it reserves another"
+    )]
+    EnvelopeOpen { id: Digest, epoch: u64 },
+
     #[error("the record holds no envelope {id} for this generation")]
     NotReserved { id: Digest },
 
@@ -159,6 +165,14 @@ pub async fn reserve(
     let id = envelope_id(generation, lease.epoch(), &request.label);
     if record.reservations.iter().any(|entry| entry.id == id) {
         return Err(ReservationError::Taken { id });
+    }
+    if let Some(open) = record.reservations.iter().find(|entry| {
+        entry.generation == generation && entry.epoch == lease.epoch() && entry.settlement.is_none()
+    }) {
+        return Err(ReservationError::EnvelopeOpen {
+            id: open.id,
+            epoch: open.epoch,
+        });
     }
     let limits = account.effective();
     if limits.max_cost_micros.is_some() && request.allowance.cost.is_none() {

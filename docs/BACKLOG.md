@@ -2373,3 +2373,34 @@ the factory route a rule table that can name an extension effect.
 
 Origin: implementation (bean `fiddle-rq7e`, read off the source 2026-10-18)
 Tags: #debt #cli #factory #budget #policy
+
+### 2026-10-19 — A measured overrun can use the verification allowance
+`settle` in `crates/fiddle-runtime/src/factory/reservation.rs` (line 254) records a
+measured charge in full, also when the charge is larger than the envelope allowance.
+`reserve` (line 191) withholds the verification allowance only when it admits a new
+implementation envelope. Nothing caps an implementation settlement at its allowance, so an
+implementation overrun can leave less room than the verification allowance. This is read
+off the source. No test refuses a verification envelope that fits inside the verification
+allowance after an overrun.
+
+Action: in 6.c, bound each request inside its envelope so that a measured envelope
+settlement cannot pass its allowance, or decide which of the two gets the remaining room.
+
+Origin: implementation (bean `fiddle-14g4`, iteration 2, read off the source 2026-10-19)
+Tags: #debt #factory #budget
+
+### 2026-10-19 — A record transport refusal names the local repository path
+`StoreError::Unavailable` in `crates/fiddle-runtime/src/factory/git_record.rs` (line 152)
+prints `git {operation} failed in {repository}`. `ReservationError::Update` in
+`crates/fiddle-runtime/src/factory/reservation.rs` (line 75) wraps `RecordUpdateError`
+transparently, so a reservation refusal that comes from the store prints the path too.
+On 2026-10-19 `no_refusal_in_this_module_spells_the_repository_or_the_remote` measured
+`git push failed in /private/tmp/.tmp9H6nCi/unreachable: exit 128: ssh: connect to
+[redacted]@example.invalid git-receive-pack '/record.git' refused`, before that test
+stopped checking the path for the store refusal. The user information was redacted.
+
+Action: decide whether a store error can name the local repository path. If it cannot,
+redact the path in `StoreError`.
+
+Origin: implementation (bean `fiddle-14g4`, iteration 2, measured 2026-10-19)
+Tags: #debt #factory #security
