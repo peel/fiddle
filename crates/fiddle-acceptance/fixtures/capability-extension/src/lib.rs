@@ -605,3 +605,230 @@ fn unsunk(
         reason: "the runner builds this effect from the retained candidate".to_string(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fiddle_runtime::agent::account::{Metering, RequestAccount};
+    use fiddle_runtime::core::{
+        BudgetLimits, CapabilityId, DeploymentRule, GenerationId, InvocationRef, RequestKey, Spent,
+        WorkKey,
+    };
+    use fiddle_runtime::effect::DeploymentPolicy;
+    use fiddle_runtime::factory::budget::{
+        CacheReport, ProviderContract, ReasoningReport, Reservation, UsageShape,
+    };
+    use fiddle_runtime::factory::lease::{acquire, Admitted, Clock};
+    use fiddle_runtime::factory::record::Purpose;
+    use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
+    use fiddle_runtime::factory::reservation::{
+        envelope_id, open_account, reserve, EnvelopeRequest,
+    };
+    use fiddle_runtime::GitCli;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct Allowed;
+
+    impl DeploymentPolicy for Allowed {
+        fn rule_for(&self, _kind: &EffectName) -> DeploymentRule {
+            DeploymentRule::Allow
+        }
+    }
+
+    struct Fixed;
+
+    impl Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            1_000
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "git {args:?}");
+    }
+
+    async fn account(dir: &Path) -> RequestAccount {
+        let remote = dir.join("remote.git");
+        let clone = dir.join("clone");
+        git(
+            dir,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        git(
+            dir,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let invocation = "jira:ISP-X1".parse::<InvocationRef>().unwrap();
+        let work = WorkKey::derive("fiddle", &invocation).unwrap();
+        let generation =
+            GenerationId::of(&RequestKey::derive(&work, "answer the brief", &[], &[]).unwrap());
+        let cancel = CancellationToken::new();
+        let authority = RecordAuthority::open(
+            &clone,
+            remote.to_str().unwrap(),
+            "fiddle/meta",
+            work,
+            GitCli::new(
+                PathBuf::from("git"),
+                String::new(),
+                "",
+                std::time::Duration::from_secs(60),
+            ),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let scope = RecordScope {
+            capability: CapabilityId(ANSWER),
+            project: "fiddle",
+            invocation_ref: "jira:ISP-X1",
+            deployment: &Allowed,
+            cancel: &cancel,
+        };
+        let Ok(Proceeded::Ran(Admitted { lease, head })) = acquire(
+            &authority, &scope, &Fixed, None, generation, "fixture", 60_000,
+        )
+        .await
+        else {
+            panic!("the fixture acquires the lease");
+        };
+        let Ok(Proceeded::Ran(head)) = open_account(
+            &authority,
+            &scope,
+            &Fixed,
+            Some(&head),
+            generation,
+            BudgetLimits {
+                max_calls: 10,
+                max_processed_tokens: 1_000_000,
+                max_cost_micros: None,
+                expires_at_unix_ms: 1_000_000_000,
+            },
+            Spent {
+                calls: 1,
+                processed_tokens: 1_000,
+                cost_micros: 0,
+            },
+            None,
+        )
+        .await
+        else {
+            panic!("the fixture opens the account");
+        };
+        let Ok(Proceeded::Ran(head)) = reserve(
+            &authority,
+            &scope,
+            &Fixed,
+            &lease,
+            &head,
+            EnvelopeRequest {
+                label: "run".to_string(),
+                purpose: Purpose::Implementation,
+                allowance: Reservation {
+                    calls: 5,
+                    processed_tokens: 100_000,
+                    cost: None,
+                },
+            },
+        )
+        .await
+        else {
+            panic!("the fixture reserves an envelope");
+        };
+        RequestAccount::open(
+            &head,
+            &lease,
+            envelope_id(generation, lease.epoch(), "run"),
+            Metering::Tokens(ProviderContract {
+                shape: UsageShape {
+                    cache: CacheReport::BesideInput,
+                    reasoning: ReasoningReport::InsideOutput,
+                },
+                reports_usage: true,
+                caps_output: true,
+            }),
+            Arc::new(Fixed),
+            &cancel,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_answer_step_sends_no_model_request_under_a_budget_it_does_not_debit() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(account(dir.path()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::env::set_var(
+            MODEL_URL,
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watching = stop.clone();
+        let endpoint = std::thread::spawn(move || {
+            let mut connections = 0;
+            while !watching.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        connections += 1;
+                        drop(socket);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            connections
+        });
+        std::env::set_var(TOKEN, "fixture-token");
+        let plan = Plan::new(
+            Brief {
+                text: "42".to_string(),
+            },
+            step("implement", Implement).unwrap(),
+        );
+        let refused = plan
+            .advance_within(&BTreeMap::new(), &|_| false, Some(&account))
+            .err()
+            .map(|error| error.to_string());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            endpoint.join().unwrap(),
+            0,
+            "the model endpoint received a connection from a step the envelope did not debit"
+        );
+        assert_eq!(
+            refused,
+            Some(format!(
+                "the step at `implement` failed: the agent step declares a producer and does \
+                 not debit its model requests, so it does not run under the attempt envelope {}",
+                account.envelope()
+            ))
+        );
+        assert!(account.statement().requests.is_empty());
+    }
+}

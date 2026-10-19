@@ -293,6 +293,7 @@ impl RecordSettings {
             | RunError::Segment(_)
             | RunError::Admission { .. }
             | RunError::OpenEnvelope { .. }
+            | RunError::SettlementFailed { .. }
             | RunError::Reservation(_)
             | RunError::Account(_)
             | RunError::Undeclared { .. }

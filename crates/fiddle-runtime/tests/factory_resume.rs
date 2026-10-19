@@ -30,7 +30,7 @@ use fiddle_runtime::factory::lease::{acquire, renew, Admitted};
 use fiddle_runtime::factory::plan::{
     branch, fan_out, step, Plan, PlanError, PureStep, StepFailure,
 };
-use fiddle_runtime::factory::record::{Basis, Purpose};
+use fiddle_runtime::factory::record::Purpose;
 use fiddle_runtime::factory::record::{
     ClaimEntry, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, WorkRecord,
     RECORD_SCHEMA,
@@ -1435,6 +1435,7 @@ impl DeploymentPolicy for Allowed {
 struct Reviewer {
     log: PathBuf,
     gateway: Option<Gateway>,
+    lapse: Option<Arc<StepClock>>,
 }
 
 #[async_trait]
@@ -1446,7 +1447,7 @@ impl SemanticReviewer for Reviewer {
                 ReviewUnavailable("the budgeted review received no account".to_string())
             })?;
             let asked = MockCompletionModel::new([])
-                .completion_request(format!("review {}", request.binding.candidate.object))
+                .completion_request(format!("{REVIEW} {}", request.binding.candidate.object))
                 .max_tokens(64)
                 .build();
             account
@@ -1454,6 +1455,9 @@ impl SemanticReviewer for Reviewer {
                 .completion(asked)
                 .await
                 .map_err(|error| ReviewUnavailable(error.to_string()))?;
+            if let Some(clock) = &self.lapse {
+                clock.advance(2 * TERM_MS);
+            }
         }
         Ok(Judgment {
             conclusion: Conclusion::Satisfied,
@@ -1607,6 +1611,12 @@ impl World {
     }
 }
 
+impl<'a> Order<'a> {
+    fn with_attempt(self, attempt: &'a Attempt) -> Order<'a> {
+        Order { attempt, ..self }
+    }
+}
+
 struct Order<'a> {
     world: &'a World,
     attempt: &'a Attempt,
@@ -1676,6 +1686,10 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
     let reviewer = Reviewer {
         log: world.logs.join("reviews.log"),
         gateway: budget.as_ref().map(|budgeted| budgeted.gateway.clone()),
+        lapse: budget
+            .as_ref()
+            .filter(|budgeted| budgeted.lapse_after_review)
+            .map(|budgeted| budgeted.clock.clone()),
     };
     let context = EffectContext {
         gh: None,
@@ -1737,13 +1751,18 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
             }),
             budget: budget.map(|budgeted| Budget {
                 owner: "resume",
-                term_ms: 60_000,
-                clock: Arc::new(Wall),
+                term_ms: TERM_MS,
+                clock: budgeted.clock.clone(),
                 limits: run_limits(),
                 verification: run_verification(),
                 allowance: Reservation {
                     calls: budgeted.calls,
                     processed_tokens: 1_000_000,
+                    cost: None,
+                },
+                review: Reservation {
+                    calls: budgeted.review,
+                    processed_tokens: 1_000,
                     cost: None,
                 },
                 metering: Metering::Tokens(contract()),
@@ -2580,6 +2599,14 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
+const TERM_MS: u64 = 60_000;
+const WHOLE: &str = "answer the brief with the whole envelope";
+const LAPSED: &str = "answer the brief across a lapse";
+const SABOTAGED: &str = "answer the brief while the store fails";
+const FOREIGN: &str = "answer the brief after a lost attempt";
+const IMPLEMENT: &str = "PATH:implement";
+const REVIEW: &str = "PATH:review";
+
 #[derive(Clone)]
 struct Gateway {
     dispatched: Arc<Mutex<Vec<String>>>,
@@ -2590,10 +2617,6 @@ impl Gateway {
         Gateway {
             dispatched: Arc::new(Mutex::new(Vec::new())),
         }
-    }
-
-    fn served(&self, caller: &str) {
-        self.dispatched.lock().unwrap().push(caller.to_string());
     }
 
     fn log(&self) -> Vec<String> {
@@ -2614,7 +2637,12 @@ impl CompletionModel for Gateway {
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        self.served("review");
+        let sent = serde_json::to_string(&request).unwrap();
+        let caller = [IMPLEMENT, REVIEW]
+            .into_iter()
+            .find(|mark| sent.contains(mark))
+            .unwrap_or("unmarked");
+        self.dispatched.lock().unwrap().push(caller.to_string());
         MockCompletionModel::new([MockTurn::text("satisfied").with_usage(turn_usage())])
             .completion(request)
             .await
@@ -2633,16 +2661,30 @@ impl CompletionModel for Gateway {
 struct Budgeted {
     gateway: Gateway,
     calls: u64,
+    review: u64,
+    clock: Arc<StepClock>,
+    lapse_after_review: bool,
 }
 
-struct Wall;
+struct StepClock(std::sync::atomic::AtomicU64);
 
-impl Clock for Wall {
-    fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
+impl StepClock {
+    fn now() -> Arc<StepClock> {
+        let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_millis() as u64
+            .as_millis() as u64;
+        Arc::new(StepClock(std::sync::atomic::AtomicU64::new(wall)))
+    }
+
+    fn advance(&self, by_ms: u64) {
+        self.0.fetch_add(by_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for StepClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -2686,6 +2728,7 @@ fn run_verification() -> Spent {
 struct Metered {
     gateway: Gateway,
     turns: u64,
+    sabotage: Option<PathBuf>,
 }
 
 impl PureStep for Metered {
@@ -2716,17 +2759,38 @@ impl PureStep for Metered {
 
     fn run_accounted(&self, input: Brief, account: &RequestAccount) -> Result<Draft, StepFailure> {
         for _ in 0..self.turns {
-            let allowance = account
-                .reserve_request(200, 64, account.now_ms())
-                .map_err(|refused| StepFailure(refused.to_string()))?;
-            self.gateway.served("implement");
-            allowance.settle(&turn_usage());
+            let model = account.model(self.gateway.clone());
+            let request = MockCompletionModel::new([])
+                .completion_request(format!("{IMPLEMENT} {}", input.text))
+                .max_tokens(64)
+                .build();
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap()
+                            .block_on(model.completion(request))
+                    })
+                    .join()
+                    .unwrap()
+            })
+            .map_err(|error| StepFailure(error.to_string()))?;
+        }
+        if let Some(remote) = &self.sabotage {
+            std::fs::rename(remote, remote.with_extension("gone")).unwrap();
+            return Err(StepFailure("the step failed after it spent".to_string()));
         }
         Ok(Draft { answer: input.text })
     }
 }
 
-fn metered(gateway: &Gateway, turns: u64) -> Result<Plan<Value>, PlanError> {
+fn metered(
+    gateway: &Gateway,
+    turns: u64,
+    sabotage: Option<PathBuf>,
+) -> Result<Plan<Value>, PlanError> {
     Ok(Plan::new(
         brief(),
         step(
@@ -2734,34 +2798,44 @@ fn metered(gateway: &Gateway, turns: u64) -> Result<Plan<Value>, PlanError> {
             Metered {
                 gateway: gateway.clone(),
                 turns,
+                sabotage,
             },
         )?,
     )
     .erase())
 }
 
-fn budgeted_order<'a>(
+struct Run<'a> {
     world: &'a World,
     attempt: &'a Attempt,
     requirement: &'a str,
-    gateway: &Gateway,
+    gateway: &'a Gateway,
+    clock: &'a Arc<StepClock>,
     turns: u64,
     calls: u64,
-) -> Order<'a> {
-    Order {
-        world,
-        attempt,
-        requirement,
-        plan: metered(gateway, turns),
-        accepted: true,
-        tail: vec![],
-        declared: vec![],
-        labelled: None,
-        facts: vec![],
-        budget: Some(Budgeted {
-            gateway: gateway.clone(),
-            calls,
-        }),
+    review: u64,
+}
+
+impl Run<'_> {
+    fn order(&self, lapse_after_review: bool, sabotage: Option<PathBuf>) -> Order<'_> {
+        Order {
+            world: self.world,
+            attempt: self.attempt,
+            requirement: self.requirement,
+            plan: metered(self.gateway, self.turns, sabotage),
+            accepted: true,
+            tail: vec![],
+            declared: vec![],
+            labelled: None,
+            facts: vec![],
+            budget: Some(Budgeted {
+                gateway: self.gateway.clone(),
+                calls: self.calls,
+                review: self.review,
+                clock: self.clock.clone(),
+                lapse_after_review,
+            }),
+        }
     }
 }
 
@@ -2772,69 +2846,128 @@ fn reservations_of(record: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+fn envelope_of(record: &Value, label: &str, epoch: u64, requirement: &str) -> Value {
+    let id = json!(envelope_id(generation(requirement), epoch, label).to_string());
+    reservations_of(record)
+        .into_iter()
+        .find(|entry| entry["id"] == id)
+        .unwrap_or(Value::Null)
+}
+
+fn settled_in(history: &[Value], id: &Value) -> usize {
+    history
+        .iter()
+        .position(|record| {
+            reservations_of(record)
+                .iter()
+                .any(|entry| entry["id"] == *id && !entry["settlement"].is_null())
+        })
+        .unwrap()
+}
+
+fn outputs_in(record: &Value) -> usize {
+    record["outputs"].as_array().map_or(0, Vec::len)
+}
+
+fn unknown_at(allowance: &Value) -> Value {
+    json!({
+        "basis": "unknown",
+        "charged": {
+            "calls": allowance["calls"],
+            "processed_tokens": allowance["processed_tokens"],
+            "cost_micros": 0,
+        },
+        "overrun": null,
+    })
+}
+
+fn charged(calls: u64) -> Value {
+    json!({
+        "basis": "measured",
+        "charged": {"calls": calls, "processed_tokens": calls * 170, "cost_micros": 0},
+        "overrun": null,
+    })
+}
+
 #[test]
-fn a_budgeted_run_debits_every_model_call_to_one_envelope_settled_with_the_accepted_output() {
+fn a_budgeted_run_debits_every_model_call_to_its_envelopes_settled_with_its_outputs() {
     let world = World::new();
     let attempt = world.attempt("budgeted");
     let gateway = Gateway::new();
-    let ran = go(budgeted_order(
-        &world,
-        &attempt,
-        REQUIREMENT,
-        &gateway,
-        3,
-        10,
-    ));
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: REQUIREMENT,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 3,
+        calls: 10,
+        review: 1,
+    };
+    let ran = go(run.order(false, None));
     assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
     assert_eq!(
         gateway.log(),
-        ["implement", "implement", "implement", "review"],
-        "the agent step and the semantic reviewer both reach the counted gateway"
+        [IMPLEMENT, IMPLEMENT, IMPLEMENT, REVIEW],
+        "the gateway logs every dispatch of the agent step and of the semantic reviewer"
     );
     let history: Vec<Value> = world.record_history().into_iter().rev().collect();
     let last = history.last().unwrap();
-    let envelopes = reservations_of(last);
     assert_eq!(
-        envelopes.len(),
-        1,
-        "one run reserves one envelope: {envelopes:?}"
+        reservations_of(last).len(),
+        2,
+        "{:?}",
+        reservations_of(last)
     );
-    assert_eq!(
-        envelopes[0]["settlement"],
-        json!({
-            "basis": "measured",
-            "charged": {"calls": 4, "processed_tokens": 4 * 170, "cost_micros": 0},
-            "overrun": null,
-        }),
-        "the envelope is charged every call the gateway served, and nothing else"
-    );
-    let settled_at = history
-        .iter()
-        .position(|record| {
-            !reservations_of(record)[..]
-                .iter()
-                .all(|entry| entry["settlement"].is_null())
-        })
-        .unwrap();
-    let outputs = |record: &Value| record["outputs"].as_array().map_or(0, Vec::len);
-    assert_eq!(
-        outputs(&history[settled_at]),
-        outputs(last),
-        "the settling write holds every output of the run"
+    let implementation = envelope_of(last, "run", 1, REQUIREMENT);
+    let verification = envelope_of(last, "verify", 1, REQUIREMENT);
+    assert_eq!(implementation["purpose"], json!("implementation"));
+    assert_eq!(verification["purpose"], json!("verification"));
+    assert_eq!(implementation["settlement"], charged(3));
+    assert_eq!(verification["settlement"], charged(1));
+    let implemented = settled_in(&history, &implementation["id"]);
+    let verified = settled_in(&history, &verification["id"]);
+    assert!(
+        outputs_in(&history[implemented]) > outputs_in(&history[implemented - 1]),
+        "the write that publishes the agent step's output settles the implementation envelope"
     );
     assert!(
-        outputs(&history[settled_at - 1]) < outputs(&history[settled_at])
-            && reservations_of(&history[settled_at - 1])[0]["settlement"].is_null(),
-        "the write that publishes the accepted evaluation is the write that settles the envelope"
+        outputs_in(&history[verified]) > outputs_in(&history[verified - 1])
+            && outputs_in(&history[verified]) == outputs_in(last),
+        "the write that publishes the accepted evaluation settles the verification envelope"
+    );
+}
+
+#[test]
+fn an_implementation_that_spends_its_whole_envelope_still_gets_its_review() {
+    let world = World::new();
+    let attempt = world.attempt("whole");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: WHOLE,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 3,
+        calls: 3,
+        review: 1,
+    };
+    let ran = go(run.order(false, None));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(gateway.log(), [IMPLEMENT, IMPLEMENT, IMPLEMENT, REVIEW]);
+    let last = world.record_history().into_iter().next().unwrap();
+    let implementation = envelope_of(&last, "run", 1, WHOLE);
+    assert_eq!(
+        implementation["settlement"]["charged"]["calls"], implementation["allowance"]["calls"],
+        "the agent step spent its whole implementation envelope"
     );
     assert_eq!(
-        envelopes[0]["id"],
-        json!(envelope_id(
-            generation(REQUIREMENT),
-            envelopes[0]["epoch"].as_u64().unwrap(),
-            "run"
-        )
-        .to_string())
+        envelope_of(&last, "verify", 1, WHOLE)["settlement"],
+        charged(1),
+        "the review ran on the withheld verification allowance"
     );
 }
 
@@ -2843,15 +2976,19 @@ fn a_budget_smaller_than_the_run_stops_it_before_the_excess_dispatch() {
     let world = World::new();
     let attempt = world.attempt("short");
     let gateway = Gateway::new();
+    let clock = StepClock::now();
     let before = world.calls();
-    let ran = go(budgeted_order(
-        &world,
-        &attempt,
-        CHANGED_REQUIREMENT,
-        &gateway,
-        3,
-        2,
-    ));
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: CHANGED_REQUIREMENT,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 3,
+        calls: 2,
+        review: 1,
+    };
+    let ran = go(run.order(false, None));
     let refusal = match &ran {
         Err(RunError::Step(PlanError::Step { failure, .. })) => failure.0.clone(),
         other => panic!(
@@ -2865,23 +3002,124 @@ fn a_budget_smaller_than_the_run_stops_it_before_the_excess_dispatch() {
     );
     assert_eq!(
         gateway.log(),
-        ["implement", "implement"],
+        [IMPLEMENT, IMPLEMENT],
         "the gateway serves the two calls the envelope allows and never sees the third"
     );
     assert_eq!(world.calls().since(before)["reviews"], json!(0));
     let last = world.record_history().into_iter().next().unwrap();
-    let envelopes = reservations_of(&last);
-    assert_eq!(envelopes.len(), 1);
     assert_eq!(
-        envelopes[0]["settlement"]["charged"],
-        json!({"calls": 2, "processed_tokens": 2 * 170, "cost_micros": 0}),
-        "a failing run settles its envelope at the use it measured: {envelopes:?}"
+        reservations_of(&last).len(),
+        1,
+        "no review envelope is reserved"
     );
-    assert_eq!(envelopes[0]["settlement"]["basis"], json!(Basis::Measured));
+    assert_eq!(
+        envelope_of(&last, "run", 1, CHANGED_REQUIREMENT)["settlement"],
+        charged(2),
+        "a failing run settles its envelope at the use it measured"
+    );
 }
 
 #[test]
-fn a_run_refuses_a_record_that_holds_another_epochs_open_envelope() {
+fn a_lease_that_lapses_between_the_review_and_the_publishing_write_settles_the_review_as_unknown() {
+    let world = World::new();
+    let attempt = world.attempt("lapsed");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: LAPSED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+    };
+    let ran = go(run.order(true, None));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let last = world.record_history().into_iter().next().unwrap();
+    let verification = envelope_of(&last, "verify", 1, LAPSED);
+    assert_eq!(
+        verification["settlement"],
+        unknown_at(&verification["allowance"]),
+        "a successor epoch cannot know the review's use, so it settles it at its full allowance"
+    );
+    assert!(
+        last["leases"][0]["epoch"].as_u64().unwrap() >= 2,
+        "the publishing write ran under a successor epoch: {}",
+        last["leases"]
+    );
+    let again = world.attempt("again");
+    let rerun = go(run.order(false, None).with_attempt(&again));
+    assert_eq!(
+        outcome(&rerun),
+        "ran",
+        "the lapse leaves no open envelope behind: {:?}",
+        rerun.as_ref().err()
+    );
+}
+
+#[test]
+fn a_failed_settlement_is_reported_beside_the_failure_and_a_later_run_settles_it_as_unknown() {
+    let world = World::new();
+    let attempt = world.attempt("sabotaged");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: SABOTAGED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+    };
+    let ran = go(run.order(false, Some(world.remote.clone())));
+    std::fs::rename(world.remote.with_extension("gone"), &world.remote).unwrap();
+    match &ran {
+        Err(RunError::SettlementFailed {
+            error, settlement, ..
+        }) => {
+            assert!(
+                matches!(**error, RunError::Step(_)),
+                "the original failure is kept: {error}"
+            );
+            assert!(
+                !matches!(**settlement, RunError::Step(_)),
+                "the settlement failure is reported beside it: {settlement}"
+            );
+        }
+        other => panic!(
+            "a failed settlement is not dropped: {:?}",
+            other.as_ref().err()
+        ),
+    }
+    let open = envelope_of(
+        &world.record_history().into_iter().next().unwrap(),
+        "run",
+        1,
+        SABOTAGED,
+    );
+    assert!(
+        open["settlement"].is_null(),
+        "the store refused the settlement"
+    );
+    clock.advance(2 * TERM_MS);
+    let later = world.attempt("later");
+    let rerun = go(run.order(false, None).with_attempt(&later));
+    assert_eq!(outcome(&rerun), "ran", "{:?}", rerun.as_ref().err());
+    let last = world.record_history().into_iter().next().unwrap();
+    let lost = envelope_of(&last, "run", 1, SABOTAGED);
+    assert_eq!(
+        lost["settlement"],
+        unknown_at(&lost["allowance"]),
+        "a later run settles the lapsed envelope as unknown under its own lease before it reserves"
+    );
+}
+
+#[test]
+fn a_run_settles_another_epochs_lapsed_open_envelope_as_unknown_before_it_reserves() {
     let world = World::new();
     let prior = world.attempt("prior");
     let cancel = CancellationToken::new();
@@ -2901,9 +3139,16 @@ fn a_run_refuses_a_record_that_holds_another_epochs_open_envelope() {
         deployment: &Allowed,
         cancel: &cancel,
     };
-    let generation = generation(REQUIREMENT);
+    let clock = StepClock::now();
+    let generation = generation(FOREIGN);
     let (lease, head) = match block(acquire(
-        &authority, &scope, &Wall, None, generation, "prior", 60_000,
+        &authority,
+        &scope,
+        clock.as_ref(),
+        None,
+        generation,
+        "prior",
+        TERM_MS,
     )) {
         Ok(Proceeded::Ran(Admitted { lease, head })) => (lease, head),
         other => panic!("the prior attempt acquires the lease: {other:?}"),
@@ -2911,7 +3156,7 @@ fn a_run_refuses_a_record_that_holds_another_epochs_open_envelope() {
     let head = match block(open_account(
         &authority,
         &scope,
-        &Wall,
+        clock.as_ref(),
         Some(&head),
         generation,
         run_limits(),
@@ -2924,7 +3169,7 @@ fn a_run_refuses_a_record_that_holds_another_epochs_open_envelope() {
     let head = match block(reserve(
         &authority,
         &scope,
-        &Wall,
+        clock.as_ref(),
         &lease,
         &head,
         EnvelopeRequest {
@@ -2940,32 +3185,136 @@ fn a_run_refuses_a_record_that_holds_another_epochs_open_envelope() {
         Ok(Proceeded::Ran(head)) => head,
         other => panic!("the prior attempt reserves an envelope: {other:?}"),
     };
-    match block(renew(&authority, &scope, &Wall, &head, &lease, 0)) {
-        Ok(Proceeded::Ran(_)) => {}
-        other => panic!("the prior attempt releases its lease: {other:?}"),
-    }
-    let attempt = world.attempt("after");
     let gateway = Gateway::new();
-    let ran = go(budgeted_order(
-        &world,
-        &attempt,
-        REQUIREMENT,
-        &gateway,
-        1,
-        10,
-    ));
-    let lost = envelope_id(generation, lease.epoch(), "lost");
-    match &ran {
-        Err(RunError::OpenEnvelope { id, epoch }) => {
-            assert_eq!((*id, *epoch), (lost, lease.epoch()));
-        }
-        other => panic!(
-            "another epoch's open envelope refuses the run: {:?}",
-            other.as_ref().err()
-        ),
-    }
+    let held = world.attempt("held");
+    let run = Run {
+        world: &world,
+        attempt: &held,
+        requirement: FOREIGN,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+    };
+    let refused = go(run.order(false, None));
+    assert_eq!(
+        outcome(&refused),
+        "lease",
+        "a live lease keeps its envelope: {:?}",
+        refused.as_ref().err()
+    );
     assert!(
         gateway.log().is_empty(),
         "the refusal comes before any dispatch"
     );
+    match block(renew(&authority, &scope, clock.as_ref(), &head, &lease, 0)) {
+        Ok(Proceeded::Ran(_)) => {}
+        other => panic!("the prior attempt releases its lease: {other:?}"),
+    }
+    let after = world.attempt("after");
+    let ran = go(run.order(false, None).with_attempt(&after));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(gateway.log(), [IMPLEMENT, REVIEW]);
+    let last = world.record_history().into_iter().next().unwrap();
+    let lost = envelope_of(&last, "lost", lease.epoch(), FOREIGN);
+    assert_eq!(
+        lost["settlement"],
+        json!({"basis": "unknown", "charged": {"calls": 2, "processed_tokens": 1000, "cost_micros": 0}, "overrun": null}),
+        "the lapsed envelope is charged its full allowance"
+    );
+}
+
+#[test]
+fn an_unbudgeted_run_refuses_a_record_that_holds_an_open_envelope() {
+    let world = World::new();
+    let prior = world.attempt("prior");
+    let cancel = CancellationToken::new();
+    let authority = block(RecordAuthority::open(
+        &prior.clone,
+        path(&world.remote),
+        NAMESPACE,
+        work_key(),
+        record_git(),
+        &cancel,
+    ))
+    .unwrap();
+    let scope = RecordScope {
+        capability: CapabilityId(CAPABILITY),
+        project: "fiddle",
+        invocation_ref: INVOCATION,
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    let clock = StepClock::now();
+    let generation = generation(REQUIREMENT);
+    let Ok(Proceeded::Ran(Admitted { lease, head })) = block(acquire(
+        &authority,
+        &scope,
+        clock.as_ref(),
+        None,
+        generation,
+        "prior",
+        TERM_MS,
+    )) else {
+        panic!("the prior attempt acquires the lease");
+    };
+    let Ok(Proceeded::Ran(head)) = block(open_account(
+        &authority,
+        &scope,
+        clock.as_ref(),
+        Some(&head),
+        generation,
+        run_limits(),
+        run_verification(),
+        None,
+    )) else {
+        panic!("the prior attempt opens the account");
+    };
+    let Ok(Proceeded::Ran(head)) = block(reserve(
+        &authority,
+        &scope,
+        clock.as_ref(),
+        &lease,
+        &head,
+        EnvelopeRequest {
+            label: "lost".to_string(),
+            purpose: Purpose::Implementation,
+            allowance: Reservation {
+                calls: 2,
+                processed_tokens: 1_000,
+                cost: None,
+            },
+        },
+    )) else {
+        panic!("the prior attempt reserves an envelope");
+    };
+    let Ok(Proceeded::Ran(_)) = block(renew(&authority, &scope, clock.as_ref(), &head, &lease, 0))
+    else {
+        panic!("the prior attempt releases its lease");
+    };
+    let attempt = world.attempt("unbudgeted");
+    let ran = go(Order {
+        world: &world,
+        attempt: &attempt,
+        requirement: REQUIREMENT,
+        plan: implemented(&world.model(&attempt, Mode::Answer)),
+        accepted: true,
+        tail: vec![],
+        declared: vec![],
+        labelled: None,
+        facts: vec![],
+        budget: None,
+    });
+    let lost = envelope_id(generation, lease.epoch(), "lost");
+    match &ran {
+        Err(RunError::OpenEnvelope { id, epoch }) => {
+            assert_eq!((*id, *epoch), (lost, lease.epoch()))
+        }
+        other => panic!(
+            "an unbudgeted run settles nothing: {:?}",
+            other.as_ref().err()
+        ),
+    }
+    assert_eq!(world.calls().model, 0, "the refusal comes before the model");
 }

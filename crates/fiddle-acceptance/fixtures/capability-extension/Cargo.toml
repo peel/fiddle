@@ -20,3 +20,8 @@ fiddle-runtime = { path = "../../../fiddle-runtime" }
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

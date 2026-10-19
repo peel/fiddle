@@ -43,9 +43,16 @@ pub trait PureStep: Send + Sync + 'static {
     fn run_accounted(
         &self,
         input: Self::Input,
-        _account: &RequestAccount,
+        account: &RequestAccount,
     ) -> Result<Self::Output, StepFailure> {
-        self.run(input)
+        match self.producer() {
+            Some(_) => Err(StepFailure(format!(
+                "the agent step declares a producer and does not debit its model requests, so \
+                 it does not run under the attempt envelope {}",
+                account.envelope()
+            ))),
+            None => self.run(input),
+        }
     }
 }
 

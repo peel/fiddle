@@ -321,8 +321,8 @@ impl RequestAccount {
         &self,
         estimated_input: u64,
         maximum_output: u64,
-        now_ms: u64,
     ) -> Result<RequestAllowance, Refused> {
+        let now_ms = self.now_ms();
         let envelope = self.shared.envelope;
         if self.shared.cancel.is_cancelled() {
             return Err(Refused::Cancelled { envelope });
@@ -482,7 +482,7 @@ where
         let estimated_input =
             serde_json::to_vec(&request).map_or(u64::MAX, |sent| sent.len() as u64);
         let allowance = account
-            .reserve_request(estimated_input, maximum_output, account.now_ms())
+            .reserve_request(estimated_input, maximum_output)
             .map_err(Refused::into_error)?;
         let remaining = account.remaining();
         tokio::select! {

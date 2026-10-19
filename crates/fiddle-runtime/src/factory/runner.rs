@@ -20,7 +20,7 @@ use super::effect_delivery::{
 };
 use super::evaluation::{
     self, accept, AcceptanceError, AcceptanceWorker, EvaluationBinding, Oracle, Request,
-    SemanticReviewer, Validator, Verdict,
+    SemanticReview, SemanticReviewer, Validator, Verdict,
 };
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
@@ -30,6 +30,7 @@ use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpd
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
 use super::reservation::{
     envelope_id, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse, ReservationError,
+    Settled,
 };
 use super::retain::{
     retain, retain_settling, retain_under, supersede, supersede_under, RetainError, Retention,
@@ -54,6 +55,7 @@ const NOTHING: &str = "none";
 const ACCEPTED: &str = "accepted";
 const ADMISSION_ATTEMPTS: usize = 3;
 const RUN_ENVELOPE: &str = "run";
+const VERIFY_ENVELOPE: &str = "verify";
 const RELEASED_TERM_MS: u64 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +134,7 @@ pub struct Budget<'a> {
     pub limits: BudgetLimits,
     pub verification: Spent,
     pub allowance: Reservation,
+    pub review: Reservation,
     pub metering: Metering,
 }
 
@@ -276,6 +279,13 @@ pub enum RunError {
     )]
     OpenEnvelope { id: Digest, epoch: u64 },
 
+    #[error("{error}; the attempt envelope {envelope} was not settled: {settlement}")]
+    SettlementFailed {
+        envelope: Digest,
+        error: Box<RunError>,
+        settlement: Box<RunError>,
+    },
+
     #[error(transparent)]
     Reservation(#[from] ReservationError),
 
@@ -384,7 +394,7 @@ struct Session<'a, 'b> {
     admission: Option<&'a Admission<'a>>,
     lease: Option<AdmissionLease>,
     account: Option<RequestAccount>,
-    envelope: Option<Digest>,
+    envelope: Option<(Digest, u64)>,
 }
 
 impl Session<'_, '_> {
@@ -424,14 +434,7 @@ impl Session<'_, '_> {
                 .iter()
                 .any(|lease| lease.generation == self.generation)
         });
-        let settling = match (settles, &self.account, self.envelope) {
-            (true, Some(account), Some(envelope)) => Some(Settling {
-                envelope,
-                used: account.close(),
-            }),
-            _ => None,
-        };
-        let settles = settling.is_some();
+        let settles = settles && self.envelope.is_some();
         let retention = match (
             superseded.is_empty(),
             leased.then_some(self.admission).flatten(),
@@ -439,7 +442,7 @@ impl Session<'_, '_> {
             (_, Some(admission)) if settles => {
                 let lease = self.admit(admission).await?;
                 let head = self.head.clone().ok_or(RunError::Empty)?;
-                let settling = settling.ok_or(RunError::Empty)?;
+                let settling = self.closing(&lease).ok_or(RunError::Empty)?;
                 retain_settling(
                     self.authority,
                     self.scope,
@@ -589,25 +592,72 @@ impl Session<'_, '_> {
         .await?
         {
             Proceeded::Ran(head) => head,
-            Proceeded::Conflict { current } => {
-                return Err(RunError::Moved {
-                    held: self.held.clone(),
-                    current,
-                })
-            }
+            Proceeded::Conflict { current } => return Err(self.moved(current)),
         };
         self.head = Some(head);
         let lease = self.admit(admission).await?;
+        let lapsed: Vec<Digest> = self
+            .head
+            .as_ref()
+            .map(|head| {
+                head.record()
+                    .reservations
+                    .iter()
+                    .filter(|entry| {
+                        entry.generation == self.generation
+                            && entry.settlement.is_none()
+                            && entry.epoch != lease.epoch()
+                    })
+                    .map(|entry| entry.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in lapsed {
+            let head = self.head.clone().ok_or(RunError::Empty)?;
+            match settle(
+                self.authority,
+                self.scope,
+                admission.clock,
+                &lease,
+                &head,
+                id,
+                EnvelopeUse::Unknown,
+            )
+            .await?
+            {
+                Proceeded::Ran(Settled::Stored(head)) => self.head = Some(*head),
+                Proceeded::Ran(Settled::Replayed) => {}
+                Proceeded::Conflict { current } => return Err(self.moved(current)),
+            }
+        }
+        self.open_envelope(
+            budget,
+            RUN_ENVELOPE,
+            Purpose::Implementation,
+            &budget.allowance,
+        )
+        .await
+    }
+
+    async fn open_envelope(
+        &mut self,
+        budget: &Budget<'_>,
+        label: &str,
+        purpose: Purpose,
+        allowance: &Reservation,
+    ) -> Result<(), RunError> {
+        let admission = self.admission.ok_or(RunError::Empty)?;
+        let lease = self.admit(admission).await?;
         let head = self.head.clone().ok_or(RunError::Empty)?;
         let request = EnvelopeRequest {
-            label: RUN_ENVELOPE.to_string(),
-            purpose: Purpose::Implementation,
-            allowance: budget.allowance.clone(),
+            label: label.to_string(),
+            purpose,
+            allowance: allowance.clone(),
         };
         let head = match reserve(
             self.authority,
             self.scope,
-            budget.clock.as_ref(),
+            admission.clock,
             &lease,
             &head,
             request,
@@ -615,14 +665,11 @@ impl Session<'_, '_> {
         .await?
         {
             Proceeded::Ran(head) => head,
-            Proceeded::Conflict { current } => {
-                return Err(RunError::Moved {
-                    held: self.held.clone(),
-                    current,
-                })
-            }
+            Proceeded::Conflict { current } => return Err(self.moved(current)),
         };
-        let envelope = envelope_id(self.generation, lease.epoch(), RUN_ENVELOPE);
+        let envelope = envelope_id(self.generation, lease.epoch(), label);
+        self.account = None;
+        self.envelope = Some((envelope, lease.epoch()));
         let opened = RequestAccount::open(
             &head,
             &lease,
@@ -631,39 +678,42 @@ impl Session<'_, '_> {
             budget.clock.clone(),
             self.scope.cancel,
         );
-        self.envelope = Some(envelope);
         self.head = Some(head);
-        match opened {
-            Ok(account) => {
-                self.account = Some(account);
-                Ok(())
-            }
-            Err(refused) => {
-                self.settle_envelope().await?;
-                Err(refused.into())
-            }
-        }
+        self.account = Some(opened?);
+        Ok(())
     }
 
-    async fn settle_envelope(&mut self) -> Result<(), RunError> {
-        let (Some(envelope), Some(admission)) = (self.envelope, self.admission) else {
-            return Ok(());
-        };
-        let used = self.account.as_ref().map_or(
+    fn closing(&self, lease: &AdmissionLease) -> Option<Settling> {
+        let (envelope, epoch) = self.envelope?;
+        let measured = self.account.as_ref().map_or(
             EnvelopeUse::Measured(Spent::default()),
             RequestAccount::close,
         );
-        let lease = self.lease.clone().ok_or(RunError::Empty)?;
+        Some(Settling {
+            envelope,
+            used: match epoch == lease.epoch() {
+                true => measured,
+                false => EnvelopeUse::Unknown,
+            },
+        })
+    }
+
+    async fn settle_envelope(&mut self) -> Result<(), RunError> {
+        let (Some(_), Some(admission)) = (self.envelope, self.admission) else {
+            return Ok(());
+        };
         self.head = self.authority.read(self.scope.cancel).await?;
+        let lease = self.admit(admission).await?;
         let head = self.head.clone().ok_or(RunError::Empty)?;
+        let settling = self.closing(&lease).ok_or(RunError::Empty)?;
         match settle(
             self.authority,
             self.scope,
             admission.clock,
             &lease,
             &head,
-            envelope,
-            used,
+            settling.envelope,
+            settling.used,
         )
         .await?
         {
@@ -672,10 +722,14 @@ impl Session<'_, '_> {
                 self.head = self.authority.read(self.scope.cancel).await?;
                 Ok(())
             }
-            Proceeded::Conflict { current } => Err(RunError::Moved {
-                held: self.held.clone(),
-                current,
-            }),
+            Proceeded::Conflict { current } => Err(self.moved(current)),
+        }
+    }
+
+    fn moved(&self, current: Option<String>) -> RunError {
+        RunError::Moved {
+            held: self.held.clone(),
+            current,
         }
     }
 
@@ -728,14 +782,24 @@ pub async fn run(
         account: None,
         envelope: None,
     };
-    if let Some(budget) = &work.budget {
-        session.budgeted(budget).await?;
+    let ran = match &work.budget {
+        Some(budget) => match session.budgeted(budget).await {
+            Ok(()) => proceed(&mut session, repository, &work, &nodes).await,
+            Err(refused) => Err(refused),
+        },
+        None => proceed(&mut session, repository, &work, &nodes).await,
+    };
+    match (ran, session.envelope) {
+        (Err(error), Some((envelope, _))) => match session.settle_envelope().await {
+            Ok(()) => Err(error),
+            Err(settlement) => Err(RunError::SettlementFailed {
+                envelope,
+                error: Box::new(error),
+                settlement: Box::new(settlement),
+            }),
+        },
+        (ran, _) => ran,
     }
-    let ran = proceed(&mut session, repository, &work, &nodes).await;
-    if ran.is_err() && session.envelope.is_some() {
-        let _ = session.settle_envelope().await;
-    }
-    ran
 }
 
 async fn proceed(
@@ -790,7 +854,9 @@ async fn proceed(
             )?);
         }
         if !bindings.is_empty() {
-            session.keep(&bindings).await?;
+            session
+                .publish(&bindings, advanced.output.is_some())
+                .await?;
         }
         if let Some(output) = advanced.output {
             finished = Some((output, advanced.visited));
@@ -834,8 +900,15 @@ async fn proceed(
     let (evaluation, accepted) = match &work.acceptance {
         None => (None, None),
         Some(acceptance) => {
-            let (stage, binding) =
-                evaluated(session, repository, &reached, &work.request, acceptance).await?;
+            let (stage, binding) = evaluated(
+                session,
+                repository,
+                &reached,
+                &work.request,
+                acceptance,
+                work.budget.as_ref(),
+            )
+            .await?;
             (Some(stage), Some(binding))
         }
     };
@@ -970,11 +1043,9 @@ fn admitted(
         reservations: record.reservations.len(),
         claims: record.claims.len(),
     };
-    if let Some(open) = record
-        .reservations
-        .iter()
-        .find(|entry| entry.settlement.is_none())
-    {
+    if let Some(open) = record.reservations.iter().find(|entry| {
+        entry.settlement.is_none() && (work.budget.is_none() || entry.generation != generation)
+    }) {
         return Err(RunError::OpenEnvelope {
             id: open.id,
             epoch: open.epoch,
@@ -1261,6 +1332,7 @@ async fn evaluated(
     reached: &Reached,
     request: &RequestKey,
     acceptance: &Acceptance<'_>,
+    budget: Option<&Budget<'_>>,
 ) -> Result<(Stage, Digest), RunError> {
     let candidate = &reached.candidate;
     let node = stage(&reached.terminal, ACCEPTANCE)?;
@@ -1290,6 +1362,18 @@ async fn evaluated(
             Some(verdict) => return Err(RunError::Rejected(verdict.to_string())),
             None => {}
         }
+    }
+    if let (Some(budget), SemanticReview::Required { .. }) = (budget, &acceptance.validator.review)
+    {
+        session.settle_envelope().await?;
+        session
+            .open_envelope(
+                budget,
+                VERIFY_ENVELOPE,
+                Purpose::Verification,
+                &budget.review,
+            )
+            .await?;
     }
     let evaluated = accept(
         &Request {

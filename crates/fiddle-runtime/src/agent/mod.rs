@@ -1007,44 +1007,53 @@ fn classify(
                 spent,
             ),
         },
-        StructuredOutputError::PromptError(prompt) => match *prompt {
-            PromptError::MaxTurnsError { max_turns, .. } => AgentError::Bounded {
-                reason: returns::exhausted(max_turns, spent),
-            },
-            PromptError::PromptCancelled { .. } => AgentError::Cancelled,
-            PromptError::UnknownToolCall {
-                tool_name,
-                available_tools,
-                ..
-            } => AgentError::Protocol {
-                reason: returns::invented(&tool_name, &available_tools, spent),
-            },
-            PromptError::CompletionError(completion)
-                if account::Refused::of(&completion).is_some() =>
-            {
-                stopped_by(
-                    account::Refused::of(&completion).expect("the guard just matched this error"),
-                )
-            }
-            PromptError::CompletionError(completion)
-                if crate::agent::retry::empty_response(&completion).is_some() =>
-            {
-                AgentError::Unanswered {
-                    arrived: crate::agent::retry::empty_response(&completion)
-                        .expect("the guard just matched this error")
-                        .to_string(),
-                    reason: unanswered(max_tokens),
+        StructuredOutputError::PromptError(prompt) => {
+            if let PromptError::CompletionError(completion) = prompt.as_ref() {
+                if let Some(refused) = account::Refused::of(completion) {
+                    return stopped_by(refused);
                 }
             }
-            other => AgentError::Provider {
-                reason: provider_fault(
-                    other.provider_response_status(),
-                    other.provider_response_body(),
-                    &other,
-                    redaction,
-                ),
-            },
+            classify_prompt(*prompt, redaction, spent, max_tokens)
+        }
+        other => AgentError::Provider {
+            reason: provider_fault(
+                other.provider_response_status(),
+                other.provider_response_body(),
+                &other,
+                redaction,
+            ),
         },
+    }
+}
+
+fn classify_prompt(
+    prompt: PromptError,
+    redaction: &Redaction,
+    spent: &Spent,
+    max_tokens: u64,
+) -> AgentError {
+    match prompt {
+        PromptError::MaxTurnsError { max_turns, .. } => AgentError::Bounded {
+            reason: returns::exhausted(max_turns, spent),
+        },
+        PromptError::PromptCancelled { .. } => AgentError::Cancelled,
+        PromptError::UnknownToolCall {
+            tool_name,
+            available_tools,
+            ..
+        } => AgentError::Protocol {
+            reason: returns::invented(&tool_name, &available_tools, spent),
+        },
+        PromptError::CompletionError(completion)
+            if crate::agent::retry::empty_response(&completion).is_some() =>
+        {
+            AgentError::Unanswered {
+                arrived: crate::agent::retry::empty_response(&completion)
+                    .expect("the guard just matched this error")
+                    .to_string(),
+                reason: unanswered(max_tokens),
+            }
+        }
         other => AgentError::Provider {
             reason: provider_fault(
                 other.provider_response_status(),
