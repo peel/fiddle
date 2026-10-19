@@ -22,6 +22,7 @@ pub use tools::{
 };
 pub use transcript::{TranscriptHook, TranscriptModel, Transcripts};
 
+use crate::factory::agent_profile::{Admitted, Terminal, TerminalPayloads};
 use crate::gateway::Redaction;
 use crate::workspace::{declared, DeclaredCommand};
 use rig_agent::agent::{NoToolConfig, OutputMode, WithBuilderTools};
@@ -640,7 +641,7 @@ where
         &budget,
         &preamble,
         brief.task,
-        offer,
+        offer.into(),
         &abilities,
         transcripts,
     );
@@ -723,12 +724,27 @@ where
     Ok(report)
 }
 
+#[derive(Clone, Copy)]
+struct Asked {
+    tool_choice: &'static str,
+    output: &'static str,
+}
+
+impl From<Offer> for Asked {
+    fn from(offer: Offer) -> Asked {
+        Asked {
+            tool_choice: offer.chose(),
+            output: offer.asks_for_output(),
+        }
+    }
+}
+
 fn announced(
     redaction: &Redaction,
     budget: &AgentBudget,
     preamble: &str,
     task: &str,
-    offer: Offer,
+    asked: Asked,
     abilities: &[Ability],
     transcripts: Option<&Transcripts>,
 ) {
@@ -746,8 +762,8 @@ fn announced(
             .text("preamble", preamble)
             .text("task", task)
             .text("tools", &named.join(", "))
-            .text("tool_choice", offer.chose())
-            .text("output", offer.asks_for_output()),
+            .text("tool_choice", asked.tool_choice)
+            .text("output", asked.output),
     );
 }
 
@@ -898,7 +914,7 @@ where
         &budget,
         brief.preamble,
         brief.task,
-        offer,
+        offer.into(),
         &abilities,
         transcripts,
     );
@@ -975,6 +991,121 @@ where
     }
 }
 
+pub async fn conclude<M, P>(
+    model: M,
+    admitted: &Admitted,
+    redaction: &Redaction,
+    host: ToolHost,
+    budget: AgentBudget,
+    brief: Brief<'_>,
+    transcripts: Option<&Transcripts>,
+) -> Result<Terminal<P>, AgentError>
+where
+    M: rig_core::completion::CompletionModel + 'static,
+    P: TerminalPayloads,
+{
+    let abilities = admitted.tools();
+    if abilities.contains(&Ability::Check) {
+        can_run_its_check(&host)?;
+    }
+    announced(
+        redaction,
+        &budget,
+        brief.preamble,
+        brief.task,
+        Asked {
+            tool_choice: admitted.tool_choice().as_str(),
+            output: admitted.output().as_str(),
+        },
+        abilities,
+        transcripts,
+    );
+    let hook = transcripts
+        .map(|transcripts| TranscriptHook::recording(transcripts.clone(), redaction.clone()));
+    let retrying = RetryingModel::bounded(model, RETRIES, redaction, transcripts);
+    let builder = offering(
+        AgentBuilder::new(TranscriptModel::wrapping(retrying, hook.clone()))
+            .preamble(brief.preamble)
+            .max_tokens(budget.max_tokens)
+            .default_max_turns(budget.max_turns)
+            .output_schema_raw(Terminal::<P>::schema())
+            .output_mode(admitted.output().mode())
+            .tool_choice(admitted.tool_choice().choice()),
+        abilities,
+    );
+    let spend = crate::agent::spend::SpendHook::bounded_by(budget.max_tokens_total);
+    let mut builder = builder
+        .add_hook(AuditHook::for_host(&host))
+        .add_hook(spend.clone());
+    if let Some(hook) = hook {
+        builder = builder.add_hook(hook);
+    }
+    let check: returns::TerminalCheck = std::sync::Arc::new(|answered: &str| {
+        Terminal::<P>::parse(answered)
+            .err()
+            .map(|refused| refused.to_string())
+    });
+    let returns = ReturnHook::concluding(check, RETURNS, redaction, transcripts);
+    let agent = builder.add_hook(returns.clone()).build();
+
+    let mut bounded = host.clone();
+    bounded.check.timeout = bounded.check.timeout.min(budget.tool_timeout);
+    bounded.command_timeout = bounded.command_timeout.min(budget.tool_timeout);
+    let mut ctx = ToolContext::new();
+    ctx.insert(bounded);
+
+    let run = agent
+        .prompt(brief.task.to_string())
+        .tool_context(ctx)
+        .max_turns(budget.max_turns)
+        .max_invalid_tool_call_retries(RETURNS)
+        .into_future();
+
+    let answered = tokio::select! {
+        biased;
+        _ = host.cancel.cancelled() => return Err(AgentError::Cancelled),
+        _ = tokio::time::sleep(budget.deadline) => return Err(AgentError::Bounded {
+            reason: format!("the deadline of {:?} elapsed", budget.deadline),
+        }),
+        result = run => match (result, spend.stopped()) {
+            (_, Some(reason)) => return Err(AgentError::Bounded { reason }),
+            (Ok(answered), None) => answered,
+            (Err(error), None) => {
+                return Err(classify(
+                    StructuredOutputError::PromptError(Box::new(error)),
+                    TERMINAL,
+                    redaction,
+                    &returns.spent(),
+                    budget.max_tokens,
+                ))
+            }
+        },
+    };
+    let terminal = Terminal::<P>::parse(&answered).map_err(|refused| AgentError::Protocol {
+        reason: returns::after_returns(
+            format!("the {TERMINAL} did not match its schema: {refused}"),
+            &returns.spent(),
+        ),
+    })?;
+
+    let changed = host
+        .workspace
+        .changed_files()
+        .map_err(|source| AgentError::Provider {
+            reason: format!("the changed-file set could not be derived: {source}"),
+        })?;
+    if changed.len() > budget.max_changed_files {
+        return Err(AgentError::Bounded {
+            reason: format!(
+                "{} files changed, and the cap is {}",
+                changed.len(),
+                budget.max_changed_files
+            ),
+        });
+    }
+    Ok(terminal)
+}
+
 fn unanswered(max_tokens: u64) -> String {
     format!(
         "no text and no tool call arrived. the response ceiling for this run is {max_tokens} \
@@ -986,6 +1117,8 @@ fn unanswered(max_tokens: u64) -> String {
 const REPORT: &str = "report";
 
 const VERDICT: &str = "verdict";
+
+const TERMINAL: &str = "terminal";
 
 fn classify(
     error: StructuredOutputError,

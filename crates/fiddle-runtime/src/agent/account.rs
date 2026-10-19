@@ -138,7 +138,7 @@ pub enum Metering {
 }
 
 impl Metering {
-    fn contract(&self) -> &ProviderContract {
+    pub fn contract(&self) -> &ProviderContract {
         match self {
             Metering::Tokens(contract) => contract,
             Metering::Priced(pricing) => pricing.contract(),

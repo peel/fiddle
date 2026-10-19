@@ -142,7 +142,10 @@ pub struct Held<'a> {
 pub enum Answer {
     Report,
     Verdict,
+    Terminal,
 }
+
+pub type TerminalCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 pub const UNREADABLE: &str = "unreadable_answer";
 
@@ -152,6 +155,10 @@ const ONE_VERDICT_OBJECT: &str = "Send one JSON object and nothing else, with `v
                                   `accepted`, or to `rejected` with at least one sentence in \
                                   `findings`.";
 
+const ONE_TERMINAL_OBJECT: &str = "Send one JSON object and nothing else, with `terminal` set \
+                                   to `finished`, `no_change`, `needs_input` or `rejected`, \
+                                   and with `payload` set to the payload that terminal takes.";
+
 const ONE_REPORT_OBJECT: &str = "Send one JSON object and nothing else, with `changed_files`, \
                                  `summary` and `claimed_complete`.";
 
@@ -159,6 +166,7 @@ pub fn unreadable(answer: Answer, refusal: &str) -> String {
     let ask = match answer {
         Answer::Verdict => ONE_VERDICT_OBJECT,
         Answer::Report => ONE_REPORT_OBJECT,
+        Answer::Terminal => ONE_TERMINAL_OBJECT,
     };
     format!("{NOT_AN_ANSWER} {refusal}. {ask}")
 }
@@ -241,6 +249,7 @@ pub fn exhausted(max_turns: usize, spent: &Spent) -> String {
 #[derive(Clone)]
 pub struct ReturnHook {
     answer: Answer,
+    terminal: Option<TerminalCheck>,
     shown: Arc<Vec<String>>,
     declarations: Declarations,
     described: bool,
@@ -259,6 +268,7 @@ impl ReturnHook {
     ) -> Self {
         ReturnHook {
             answer: Answer::Report,
+            terminal: None,
             shown: Arc::new(held.shown.iter().map(|cve| cve.to_string()).collect()),
             declarations: held.declarations.clone(),
             described: held.described,
@@ -272,6 +282,26 @@ impl ReturnHook {
     pub fn judging(bound: usize, redaction: &Redaction, transcripts: Option<&Transcripts>) -> Self {
         ReturnHook {
             answer: Answer::Verdict,
+            terminal: None,
+            shown: Arc::new(Vec::new()),
+            declarations: Declarations::Unchecked,
+            described: false,
+            bound,
+            spent: Arc::new(Mutex::new(Spent::default())),
+            transcripts: transcripts.cloned(),
+            redaction: redaction.clone(),
+        }
+    }
+
+    pub fn concluding(
+        check: TerminalCheck,
+        bound: usize,
+        redaction: &Redaction,
+        transcripts: Option<&Transcripts>,
+    ) -> Self {
+        ReturnHook {
+            answer: Answer::Terminal,
+            terminal: Some(check),
             shown: Arc::new(Vec::new()),
             declarations: Declarations::Unchecked,
             described: false,
@@ -287,6 +317,7 @@ impl ReturnHook {
         let refusal = match self.answer {
             Answer::Verdict => verdict_refusal(judged(&text).err()?),
             Answer::Report => report_refusal(reported(&text).err()?),
+            Answer::Terminal => (self.terminal.as_ref()?)(&text)?,
         };
         Some(Refusal {
             rule: UNREADABLE,
@@ -341,7 +372,7 @@ impl ReturnHook {
         if let Some(unreadable) = self.unreadable_failure(content) {
             return Some(unreadable);
         }
-        if self.answer == Answer::Verdict {
+        if self.answer != Answer::Report {
             return None;
         }
         let report = report_in(content)?;

@@ -1,3 +1,4 @@
+pub mod agent_profile;
 pub mod artifact;
 pub mod budget;
 pub mod claim;

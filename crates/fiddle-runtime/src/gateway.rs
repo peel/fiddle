@@ -47,6 +47,15 @@ pub enum GatewayModel {
     Messages(anthropic::completion::CompletionModel, Thinking),
 }
 
+impl GatewayModel {
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            GatewayModel::ChatCompletions(_) => Protocol::ChatCompletions,
+            GatewayModel::Messages(..) => Protocol::Messages,
+        }
+    }
+}
+
 fn without_thinking(mut request: CompletionRequest) -> CompletionRequest {
     let disabled = serde_json::json!({ "type": "disabled" });
     request.additional_params = match request.additional_params.take() {
