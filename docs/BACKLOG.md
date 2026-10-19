@@ -2394,7 +2394,8 @@ Tags: #debt #factory #budget
 prints `git {operation} failed in {repository}`. `ReservationError::Update` in
 `crates/fiddle-runtime/src/factory/reservation.rs` (line 75) wraps `RecordUpdateError`
 transparently, so a reservation refusal that comes from the store prints the path too.
-On 2026-10-19 `no_refusal_in_this_module_spells_the_repository_or_the_remote` measured
+On 2026-10-19 the test now named
+`refusals_redact_remote_user_information_and_name_no_repository_path_outside_store_refusals` measured
 `git push failed in /private/tmp/.tmp9H6nCi/unreachable: exit 128: ssh: connect to
 [redacted]@example.invalid git-receive-pack '/record.git' refused`, before that test
 stopped checking the path for the store refusal. The user information was redacted.
