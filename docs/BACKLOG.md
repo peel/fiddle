@@ -2389,6 +2389,19 @@ settlement cannot pass its allowance, or decide which of the two gets the remain
 Origin: implementation (bean `fiddle-14g4`, iteration 2, read off the source 2026-10-19)
 Tags: #debt #factory #budget
 
+Status: Resolved 2026-10-19 by `fiddle-7yiu` at `f174002`. `RequestAccount::reserve_request` in
+`crates/fiddle-runtime/src/agent/account.rs` refuses a request when its reservation does not fit
+the rest of the envelope allowance. A measured settlement can still pass the allowance when a
+provider reports more use than the request reserved. For that case `reserve` in
+`crates/fiddle-runtime/src/factory/reservation.rs` gives the remaining room to verification. When
+it admits a verification envelope, it counts the implementation charge only up to each limit less
+the verification allowance. An implementation overrun thus cannot take the verification allowance,
+and the charged total can pass a limit by the overrun.
+`an_overrun_past_the_free_room_leaves_verification_its_withheld_allowance` in
+`crates/fiddle-runtime/tests/factory_budget_reservation.rs` settles 9 calls on an envelope of 4
+calls, with `max_calls` 10 and a verification allowance of 2 calls. It refuses a verification
+envelope of 3 calls and admits one of 2 calls, so the charged total is 11 calls.
+
 ### 2026-10-19 — A record transport refusal names the local repository path
 `StoreError::Unavailable` in `crates/fiddle-runtime/src/factory/git_record.rs` (line 152)
 prints `git {operation} failed in {repository}`. `ReservationError::Update` in
@@ -2405,3 +2418,17 @@ redact the path in `StoreError`.
 
 Origin: implementation (bean `fiddle-14g4`, iteration 2, measured 2026-10-19)
 Tags: #debt #factory #security
+
+### 2026-10-19 — The factory runner cannot run work that holds an attempt envelope
+`admitted` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Admission` when the
+record holds a reservation, and `run` calls `admitted` before it executes a step. So `runner::run`
+refuses work whose record holds an attempt envelope. Outside the tests, no code in `crates/` calls
+`RequestAccount::open`, so no production path debits a model request yet. A `RequestAccount` also
+cannot settle its envelope in the record write that publishes an accepted output.
+
+Action: let the runner reserve one envelope under its lease, give the account of that envelope to
+each agent step and to the semantic reviewer, and settle the envelope in the record write that
+publishes the accepted output (F5 6.g or F7).
+
+Origin: implementation (bean `fiddle-7yiu`, read off the source 2026-10-19)
+Tags: #debt #factory #budget
