@@ -326,6 +326,7 @@ impl<'a> Run<'a> {
             requirements: self.requirements,
             oracle: &self.oracle,
             validator: &self.validator,
+            account: None,
         };
         tokio::runtime::Runtime::new()
             .unwrap()

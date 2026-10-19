@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::registry::ContractRequirements;
 use super::schema::{self, SchemaError};
 use super::validate::{self, PreflightError, Validated};
+use crate::agent::account::RequestAccount;
 
 pub const MAX_BOUND: u32 = 1024;
 
@@ -38,6 +39,14 @@ pub trait PureStep: Send + Sync + 'static {
     }
 
     fn run(&self, input: Self::Input) -> Result<Self::Output, StepFailure>;
+
+    fn run_accounted(
+        &self,
+        input: Self::Input,
+        _account: &RequestAccount,
+    ) -> Result<Self::Output, StepFailure> {
+        self.run(input)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -161,6 +170,7 @@ struct Execution<'a> {
     fresh: Vec<(NodeId, Value)>,
     pause: Option<&'a Pause<'a>>,
     paused: bool,
+    account: Option<&'a RequestAccount>,
 }
 
 pub type Pause<'a> = dyn Fn(&[(NodeId, Value)]) -> bool + Sync + 'a;
@@ -249,7 +259,11 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
         }
         trace.visited.push(path.clone());
         trace.executed.push(path.clone());
-        let output = step.run(input).map_err(|failure| PlanError::Step {
+        let ran = match trace.account {
+            Some(account) => step.run_accounted(input, account),
+            None => step.run(input),
+        };
+        let output = ran.map_err(|failure| PlanError::Step {
             path: path.as_str().to_string(),
             failure,
         })?;
@@ -501,7 +515,7 @@ impl<T: Payload> Plan<T> {
 
     pub fn run(&self) -> Result<Ran<T>, PlanError> {
         let retained = BTreeMap::new();
-        let advanced = self.execute(&retained, None)?;
+        let advanced = self.execute(&retained, None, None)?;
         match advanced.output {
             Some(output) => Ok(Ran {
                 output,
@@ -516,13 +530,23 @@ impl<T: Payload> Plan<T> {
         retained: &BTreeMap<NodeId, Value>,
         pause: &Pause<'_>,
     ) -> Result<Advanced<T>, PlanError> {
-        self.execute(retained, Some(pause))
+        self.execute(retained, Some(pause), None)
+    }
+
+    pub fn advance_within(
+        &self,
+        retained: &BTreeMap<NodeId, Value>,
+        pause: &Pause<'_>,
+        account: Option<&RequestAccount>,
+    ) -> Result<Advanced<T>, PlanError> {
+        self.execute(retained, Some(pause), account)
     }
 
     fn execute(
         &self,
         retained: &BTreeMap<NodeId, Value>,
         pause: Option<&Pause<'_>>,
+        account: Option<&RequestAccount>,
     ) -> Result<Advanced<T>, PlanError> {
         validate::structure(&self.input_schema, &self.nodes)?;
         let mut trace = Execution {
@@ -532,6 +556,7 @@ impl<T: Payload> Plan<T> {
             fresh: Vec::new(),
             pause,
             paused: false,
+            account,
         };
         let output = match (self.run)(&mut trace) {
             Ok(output) => Some(output),

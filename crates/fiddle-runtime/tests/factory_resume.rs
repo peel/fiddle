@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use fiddle_runtime::agent::account::{Metering, RequestAccount};
 use fiddle_runtime::core::{
-    CapabilityId, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
-    HumanDecisionRequirement, InvocationRef, ProducerProfile, RequestKey, WorkKey,
+    BudgetLimits, CapabilityId, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
+    HumanDecisionRequirement, InvocationRef, ProducerProfile, RequestKey, Spent, WorkKey,
 };
 use fiddle_runtime::effect::{
     install, AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, EffectContext,
@@ -14,6 +16,9 @@ use fiddle_runtime::effect::{
 };
 use fiddle_runtime::evaluate::{Check, Success};
 use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectId};
+use fiddle_runtime::factory::budget::{
+    CacheReport, ProviderContract, ReasoningReport, Reservation, UsageShape,
+};
 use fiddle_runtime::factory::claim::{ClaimPhase, Delivery, Inspection};
 use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
 use fiddle_runtime::factory::evaluation::{
@@ -21,24 +26,33 @@ use fiddle_runtime::factory::evaluation::{
     SemanticReviewer, TrustedHost, Validator,
 };
 use fiddle_runtime::factory::lease::Clock;
+use fiddle_runtime::factory::lease::{acquire, renew, Admitted};
 use fiddle_runtime::factory::plan::{
     branch, fan_out, step, Plan, PlanError, PureStep, StepFailure,
 };
+use fiddle_runtime::factory::record::{Basis, Purpose};
 use fiddle_runtime::factory::record::{
     ClaimEntry, CompareResult, GenerationEntry, LeaseEntry, OutputBinding, WorkRecord,
     RECORD_SCHEMA,
 };
+use fiddle_runtime::factory::record_authority::Proceeded;
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{
     CapabilityDescriptor, ContractRequirements, EffectAuthority,
 };
+use fiddle_runtime::factory::reservation::{envelope_id, open_account, reserve, EnvelopeRequest};
 use fiddle_runtime::factory::retain::{retain, supersede, RetainError, Retention};
 use fiddle_runtime::factory::runner::{
-    self, Acceptance, Admission, Blocking, BuildClaimed, BuildEffect, ClaimedDestination,
+    self, Acceptance, Admission, Blocking, Budget, BuildClaimed, BuildEffect, ClaimedDestination,
     Delivered, DeliveryClass, Ran, RunError, Tail, TailEffect, TailStep, Work,
 };
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
+use rig_core::completion::{
+    CompletionError, CompletionModel, CompletionRequest, CompletionResponse, Usage,
+};
+use rig_core::streaming::StreamingCompletionResponse;
+use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -197,6 +211,7 @@ fn retain_an_agent_output_before_a_later_step_fails() {
         declared: vec![],
         labelled: None,
         facts: vec![],
+        budget: None,
     });
     let after_first = world.calls();
     std::fs::remove_dir_all(&first_attempt.clone).unwrap();
@@ -212,6 +227,7 @@ fn retain_an_agent_output_before_a_later_step_fails() {
         declared: vec![],
         labelled: None,
         facts: vec![],
+        budget: None,
     });
     let after_retry = world.calls();
     assert_eq!(
@@ -310,6 +326,7 @@ fn rerun_with_fact(
         declared: vec![],
         labelled: None,
         facts: vec![fact.clone()],
+        budget: None,
     };
     let first_attempt = world.attempt("first");
     let first = go(order(&first_attempt, &first_fact));
@@ -368,6 +385,7 @@ fn rerun_a_dependent_node_when_its_upstream_output_changes() {
             declared: vec![],
             labelled: None,
             facts: vec![fact.clone()],
+            budget: None,
         };
         let first_attempt = world.attempt("first");
         let first = go(order(
@@ -444,6 +462,7 @@ fn retried_after_a_fact_change(plan: &dyn Fn(&Model) -> Result<Plan<Value>, Plan
         declared: vec![],
         labelled: None,
         facts: vec![fact],
+        budget: None,
     };
     let first_attempt = world.attempt("first");
     let first = go(order(
@@ -582,6 +601,7 @@ fn name_whether_a_lost_or_an_unreadable_artifact_blocks_the_run() {
             declared: vec![],
             labelled: None,
             facts: vec![],
+            budget: None,
         };
         let first = go(order());
         let json = retained_bindings(&world, &attempt.clone)
@@ -635,6 +655,7 @@ fn supersede_only_a_held_output_of_an_offered_node() {
         declared: vec![],
         labelled: None,
         facts: vec![issue_at("r1", "the issue asks for 42")],
+        budget: None,
     });
     assert_eq!(outcome(&first), "ran");
     let cancel = CancellationToken::new();
@@ -751,6 +772,7 @@ fn evaluate_again_when_a_host_check_program_changes() {
             declared: vec![PUBLISH, LINK],
             labelled: None,
             facts: vec![],
+            budget: None,
         };
         let first_attempt = world.attempt("first");
         let first = go(order(&first_attempt));
@@ -800,6 +822,7 @@ fn a_known_rejection_is_not_paid_for_again() {
         declared: vec![PUBLISH, LINK],
         labelled: None,
         facts: vec![],
+        budget: None,
     };
     let before = world.calls();
     let first_attempt = world.attempt("first");
@@ -1411,12 +1434,27 @@ impl DeploymentPolicy for Allowed {
 
 struct Reviewer {
     log: PathBuf,
+    gateway: Option<Gateway>,
 }
 
 #[async_trait]
 impl SemanticReviewer for Reviewer {
     async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
         append(&self.log, request.binding.candidate.object.as_str());
+        if let Some(gateway) = &self.gateway {
+            let account = request.account.ok_or_else(|| {
+                ReviewUnavailable("the budgeted review received no account".to_string())
+            })?;
+            let asked = MockCompletionModel::new([])
+                .completion_request(format!("review {}", request.binding.candidate.object))
+                .max_tokens(64)
+                .build();
+            account
+                .model(gateway.clone())
+                .completion(asked)
+                .await
+                .map_err(|error| ReviewUnavailable(error.to_string()))?;
+        }
         Ok(Judgment {
             conclusion: Conclusion::Satisfied,
             rationale: "the draft names the answer".to_string(),
@@ -1579,6 +1617,7 @@ struct Order<'a> {
     declared: Vec<&'static str>,
     labelled: Option<&'static str>,
     facts: Vec<FactBinding>,
+    budget: Option<Budgeted>,
 }
 
 fn go(order: Order<'_>) -> Result<Ran, RunError> {
@@ -1593,6 +1632,7 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
         declared,
         labelled,
         facts,
+        budget,
     } = order;
     let work = work_key();
     let request = RequestKey::derive(&work, requirement, &[], &[]).unwrap();
@@ -1635,6 +1675,7 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
     let host = TrustedHost::new(&attempt.scratch, PATIENT, cancel.clone());
     let reviewer = Reviewer {
         log: world.logs.join("reviews.log"),
+        gateway: budget.as_ref().map(|budgeted| budgeted.gateway.clone()),
     };
     let context = EffectContext {
         gh: None,
@@ -1693,6 +1734,19 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
                     owner: "resume",
                     term_ms: 60_000,
                 },
+            }),
+            budget: budget.map(|budgeted| Budget {
+                owner: "resume",
+                term_ms: 60_000,
+                clock: Arc::new(Wall),
+                limits: run_limits(),
+                verification: run_verification(),
+                allowance: Reservation {
+                    calls: budgeted.calls,
+                    processed_tokens: 1_000_000,
+                    cost: None,
+                },
+                metering: Metering::Tokens(contract()),
             }),
         },
     ))
@@ -1839,6 +1893,7 @@ fn exercise(input: Value) -> Value {
         declared: vec![PUBLISH, LINK],
         labelled: None,
         facts: vec![],
+        budget: None,
     });
     let after_first = world.calls();
     let first_outcome = outcome(&first);
@@ -1871,6 +1926,7 @@ fn exercise(input: Value) -> Value {
         declared: vec![PUBLISH, LINK],
         labelled: None,
         facts: vec![],
+        budget: None,
     });
     let after_retry = world.calls();
     let published = std::fs::read_to_string(world.destination.join("published")).ok();
@@ -1912,6 +1968,7 @@ fn exercise(input: Value) -> Value {
         declared: vec![PUBLISH, LINK],
         labelled: None,
         facts: vec![],
+        budget: None,
     });
     let after_changed = world.calls();
     let changed_view = match &changed {
@@ -1944,6 +2001,7 @@ fn exercise(input: Value) -> Value {
         declared: vec![PUBLISH, LINK],
         labelled: None,
         facts: vec![],
+        budget: None,
     });
     let after_interrupt = partial.calls();
     let record_refs = partial.record_refs();
@@ -1961,6 +2019,7 @@ fn exercise(input: Value) -> Value {
         declared: vec![PUBLISH, LINK],
         labelled: None,
         facts: vec![],
+        budget: None,
     });
     let after_restart = partial.calls();
     let restart_answer = retained_answer(&partial, &restarted_attempt.clone, REQUIREMENT);
@@ -2065,6 +2124,7 @@ fn exercise_refusals() -> Value {
                 "observed-fact-twin" => vec![issue()],
                 _ => vec![],
             },
+            budget: None,
         });
         let after = isolated.calls();
         let named = outcome(&ran);
@@ -2518,4 +2578,394 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
         .unwrap();
     assert!(output.status.success(), "git {args:?}: {output:?}");
     output.stdout
+}
+
+#[derive(Clone)]
+struct Gateway {
+    dispatched: Arc<Mutex<Vec<String>>>,
+}
+
+impl Gateway {
+    fn new() -> Gateway {
+        Gateway {
+            dispatched: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn served(&self, caller: &str) {
+        self.dispatched.lock().unwrap().push(caller.to_string());
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.dispatched.lock().unwrap().clone()
+    }
+}
+
+impl CompletionModel for Gateway {
+    type Response = <MockCompletionModel as CompletionModel>::Response;
+    type StreamingResponse = <MockCompletionModel as CompletionModel>::StreamingResponse;
+    type Client = ();
+
+    fn make(_client: &Self::Client, _model: impl Into<String>) -> Self {
+        unreachable!("the counted gateway is built by the test")
+    }
+
+    async fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+        self.served("review");
+        MockCompletionModel::new([MockTurn::text("satisfied").with_usage(turn_usage())])
+            .completion(request)
+            .await
+    }
+
+    async fn stream(
+        &self,
+        _request: CompletionRequest,
+    ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+        Err(CompletionError::ProviderError(
+            "the counted gateway does not stream".to_string(),
+        ))
+    }
+}
+
+struct Budgeted {
+    gateway: Gateway,
+    calls: u64,
+}
+
+struct Wall;
+
+impl Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+}
+
+fn turn_usage() -> Usage {
+    Usage {
+        input_tokens: 150,
+        output_tokens: 20,
+        total_tokens: 170,
+        ..Usage::new()
+    }
+}
+
+fn contract() -> ProviderContract {
+    ProviderContract {
+        shape: UsageShape {
+            cache: CacheReport::BesideInput,
+            reasoning: ReasoningReport::InsideOutput,
+        },
+        reports_usage: true,
+        caps_output: true,
+    }
+}
+
+fn run_limits() -> BudgetLimits {
+    BudgetLimits {
+        max_calls: 100,
+        max_processed_tokens: 100_000_000,
+        max_cost_micros: None,
+        expires_at_unix_ms: u64::MAX / 2,
+    }
+}
+
+fn run_verification() -> Spent {
+    Spent {
+        calls: 1,
+        processed_tokens: 1_000,
+        cost_micros: 0,
+    }
+}
+
+struct Metered {
+    gateway: Gateway,
+    turns: u64,
+}
+
+impl PureStep for Metered {
+    type Input = Brief;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft answers the brief")
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Some(ProducerProfile {
+            model: "model".into(),
+            reasoning: "medium".into(),
+            prompt: "implement".into(),
+            tools: vec![],
+            guides: vec![],
+            context_policy: "bounded".into(),
+            feedback: "final_gate".into(),
+        })
+    }
+
+    fn run(&self, _input: Brief) -> Result<Draft, StepFailure> {
+        Err(StepFailure(
+            "the agent step ran without an account, so it sends no request".to_string(),
+        ))
+    }
+
+    fn run_accounted(&self, input: Brief, account: &RequestAccount) -> Result<Draft, StepFailure> {
+        for _ in 0..self.turns {
+            let allowance = account
+                .reserve_request(200, 64, account.now_ms())
+                .map_err(|refused| StepFailure(refused.to_string()))?;
+            self.gateway.served("implement");
+            allowance.settle(&turn_usage());
+        }
+        Ok(Draft { answer: input.text })
+    }
+}
+
+fn metered(gateway: &Gateway, turns: u64) -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(
+        brief(),
+        step(
+            "implement",
+            Metered {
+                gateway: gateway.clone(),
+                turns,
+            },
+        )?,
+    )
+    .erase())
+}
+
+fn budgeted_order<'a>(
+    world: &'a World,
+    attempt: &'a Attempt,
+    requirement: &'a str,
+    gateway: &Gateway,
+    turns: u64,
+    calls: u64,
+) -> Order<'a> {
+    Order {
+        world,
+        attempt,
+        requirement,
+        plan: metered(gateway, turns),
+        accepted: true,
+        tail: vec![],
+        declared: vec![],
+        labelled: None,
+        facts: vec![],
+        budget: Some(Budgeted {
+            gateway: gateway.clone(),
+            calls,
+        }),
+    }
+}
+
+fn reservations_of(record: &Value) -> Vec<Value> {
+    record["reservations"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_budgeted_run_debits_every_model_call_to_one_envelope_settled_with_the_accepted_output() {
+    let world = World::new();
+    let attempt = world.attempt("budgeted");
+    let gateway = Gateway::new();
+    let ran = go(budgeted_order(
+        &world,
+        &attempt,
+        REQUIREMENT,
+        &gateway,
+        3,
+        10,
+    ));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        gateway.log(),
+        ["implement", "implement", "implement", "review"],
+        "the agent step and the semantic reviewer both reach the counted gateway"
+    );
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    let last = history.last().unwrap();
+    let envelopes = reservations_of(last);
+    assert_eq!(
+        envelopes.len(),
+        1,
+        "one run reserves one envelope: {envelopes:?}"
+    );
+    assert_eq!(
+        envelopes[0]["settlement"],
+        json!({
+            "basis": "measured",
+            "charged": {"calls": 4, "processed_tokens": 4 * 170, "cost_micros": 0},
+            "overrun": null,
+        }),
+        "the envelope is charged every call the gateway served, and nothing else"
+    );
+    let settled_at = history
+        .iter()
+        .position(|record| {
+            !reservations_of(record)[..]
+                .iter()
+                .all(|entry| entry["settlement"].is_null())
+        })
+        .unwrap();
+    let outputs = |record: &Value| record["outputs"].as_array().map_or(0, Vec::len);
+    assert_eq!(
+        outputs(&history[settled_at]),
+        outputs(last),
+        "the settling write holds every output of the run"
+    );
+    assert!(
+        outputs(&history[settled_at - 1]) < outputs(&history[settled_at])
+            && reservations_of(&history[settled_at - 1])[0]["settlement"].is_null(),
+        "the write that publishes the accepted evaluation is the write that settles the envelope"
+    );
+    assert_eq!(
+        envelopes[0]["id"],
+        json!(envelope_id(
+            generation(REQUIREMENT),
+            envelopes[0]["epoch"].as_u64().unwrap(),
+            "run"
+        )
+        .to_string())
+    );
+}
+
+#[test]
+fn a_budget_smaller_than_the_run_stops_it_before_the_excess_dispatch() {
+    let world = World::new();
+    let attempt = world.attempt("short");
+    let gateway = Gateway::new();
+    let before = world.calls();
+    let ran = go(budgeted_order(
+        &world,
+        &attempt,
+        CHANGED_REQUIREMENT,
+        &gateway,
+        3,
+        2,
+    ));
+    let refusal = match &ran {
+        Err(RunError::Step(PlanError::Step { failure, .. })) => failure.0.clone(),
+        other => panic!(
+            "the third request is refused inside the step: {:?}",
+            other.as_ref().err()
+        ),
+    };
+    assert!(
+        refusal.contains("max_calls is 2, and this request would bring the total to 3"),
+        "{refusal}"
+    );
+    assert_eq!(
+        gateway.log(),
+        ["implement", "implement"],
+        "the gateway serves the two calls the envelope allows and never sees the third"
+    );
+    assert_eq!(world.calls().since(before)["reviews"], json!(0));
+    let last = world.record_history().into_iter().next().unwrap();
+    let envelopes = reservations_of(&last);
+    assert_eq!(envelopes.len(), 1);
+    assert_eq!(
+        envelopes[0]["settlement"]["charged"],
+        json!({"calls": 2, "processed_tokens": 2 * 170, "cost_micros": 0}),
+        "a failing run settles its envelope at the use it measured: {envelopes:?}"
+    );
+    assert_eq!(envelopes[0]["settlement"]["basis"], json!(Basis::Measured));
+}
+
+#[test]
+fn a_run_refuses_a_record_that_holds_another_epochs_open_envelope() {
+    let world = World::new();
+    let prior = world.attempt("prior");
+    let cancel = CancellationToken::new();
+    let authority = block(RecordAuthority::open(
+        &prior.clone,
+        path(&world.remote),
+        NAMESPACE,
+        work_key(),
+        record_git(),
+        &cancel,
+    ))
+    .unwrap();
+    let scope = RecordScope {
+        capability: CapabilityId(CAPABILITY),
+        project: "fiddle",
+        invocation_ref: INVOCATION,
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    let generation = generation(REQUIREMENT);
+    let (lease, head) = match block(acquire(
+        &authority, &scope, &Wall, None, generation, "prior", 60_000,
+    )) {
+        Ok(Proceeded::Ran(Admitted { lease, head })) => (lease, head),
+        other => panic!("the prior attempt acquires the lease: {other:?}"),
+    };
+    let head = match block(open_account(
+        &authority,
+        &scope,
+        &Wall,
+        Some(&head),
+        generation,
+        run_limits(),
+        run_verification(),
+        None,
+    )) {
+        Ok(Proceeded::Ran(head)) => head,
+        other => panic!("the prior attempt opens the account: {other:?}"),
+    };
+    let head = match block(reserve(
+        &authority,
+        &scope,
+        &Wall,
+        &lease,
+        &head,
+        EnvelopeRequest {
+            label: "lost".to_string(),
+            purpose: Purpose::Implementation,
+            allowance: Reservation {
+                calls: 2,
+                processed_tokens: 1_000,
+                cost: None,
+            },
+        },
+    )) {
+        Ok(Proceeded::Ran(head)) => head,
+        other => panic!("the prior attempt reserves an envelope: {other:?}"),
+    };
+    match block(renew(&authority, &scope, &Wall, &head, &lease, 0)) {
+        Ok(Proceeded::Ran(_)) => {}
+        other => panic!("the prior attempt releases its lease: {other:?}"),
+    }
+    let attempt = world.attempt("after");
+    let gateway = Gateway::new();
+    let ran = go(budgeted_order(
+        &world,
+        &attempt,
+        REQUIREMENT,
+        &gateway,
+        1,
+        10,
+    ));
+    let lost = envelope_id(generation, lease.epoch(), "lost");
+    match &ran {
+        Err(RunError::OpenEnvelope { id, epoch }) => {
+            assert_eq!((*id, *epoch), (lost, lease.epoch()));
+        }
+        other => panic!(
+            "another epoch's open envelope refuses the run: {:?}",
+            other.as_ref().err()
+        ),
+    }
+    assert!(
+        gateway.log().is_empty(),
+        "the refusal comes before any dispatch"
+    );
 }

@@ -292,6 +292,9 @@ impl RecordSettings {
             | RunError::Delivery { .. }
             | RunError::Segment(_)
             | RunError::Admission { .. }
+            | RunError::OpenEnvelope { .. }
+            | RunError::Reservation(_)
+            | RunError::Account(_)
             | RunError::Undeclared { .. }
             | RunError::Unregistered { .. }
             | RunError::Unsettled { .. }
@@ -376,6 +379,7 @@ impl RecordSettings {
             | RetainError::NotSuperseded { .. }
             | RetainError::Leased { .. }
             | RetainError::OutsideLease { .. }
+            | RetainError::Settlement(_)
             | RetainError::Lease(
                 LeaseError::Held { .. }
                 | LeaseError::Superseded { .. }
@@ -1420,6 +1424,7 @@ pub async fn run(
             facts: &bindings,
             acceptance: gated.as_ref().map(Gated::acceptance),
             tail: gated.as_ref().and_then(Gated::tail),
+            budget: None,
         },
     )
     .await

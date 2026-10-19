@@ -1779,6 +1779,7 @@ fn state<T>(result: Result<T, ApprovalError>) -> String {
     match result {
         Ok(_) => "accepted".to_string(),
         Err(ApprovalError::NotACandidate) => "not_a_candidate".to_string(),
+        Err(ApprovalError::Cancelled { .. }) => "cancelled".to_string(),
         Err(ApprovalError::Identity(_)) => "identity".to_string(),
         Err(ApprovalError::Unwritten { .. }) => "unwritten".to_string(),
         Err(ApprovalError::Unretained { .. }) => "unretained".to_string(),

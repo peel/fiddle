@@ -64,6 +64,7 @@ const WORKER: &str = "worker";
 const CANCELLED: &str = "cancelled";
 const OVERDUE: &str = "overdue";
 const APPROVAL: &str = "yes, approve it";
+const BODY_END: &str = "the-whole-body-arrived";
 
 #[test]
 fn debit_every_model_path_before_dispatch_within_its_envelope() {
@@ -338,6 +339,30 @@ async fn opening() {
         "the reservation prices every input token at the dearest input rate and the output \
          ceiling at the output rate; the settlement prices the reported use"
     );
+    gateway.script("dropped", [Step::Dropped]);
+    let dropped = account
+        .model(gateway.clone())
+        .completion(
+            MockCompletionModel::new([])
+                .completion_request(format!("{PATH_MARK}dropped"))
+                .max_tokens(64)
+                .build(),
+        )
+        .await;
+    let Err(dropped) = dropped else {
+        panic!("a dropped connection answers nothing");
+    };
+    assert!(
+        fiddle_runtime::agent::retry::never_arrived(&dropped).is_some(),
+        "the row's own premise: the resend rule calls a connection dropped after the body unsent"
+    );
+    let statement = account.statement();
+    assert_eq!(
+        (statement.requests[1].charge, statement.requests[1].charged),
+        (Charge::Retained, statement.requests[1].reserved),
+        "the gateway read the whole body before it dropped the connection, so the request may \
+         be billed and its allowance stays charged"
+    );
     let head = session.settle_only(&head, priced, &account).await;
 
     let head = stored(
@@ -395,6 +420,129 @@ async fn opening() {
             &lease,
             &head,
             EnvelopeRequest {
+                label: "shared".to_string(),
+                purpose: Purpose::Implementation,
+                allowance: reserve_priced(2, ROOMY_TOKENS, 1_000_000),
+            },
+        )
+        .await,
+    );
+    let shared = envelope_id(generation, lease.epoch(), "shared");
+    let reopen = || {
+        RequestAccount::open(
+            &head,
+            &lease,
+            shared,
+            Metering::Priced(pricing("r1")),
+            clock.clone(),
+            &cancel,
+        )
+    };
+    let first = reopen().expect("the first account opens");
+    let clone = first.clone();
+    assert_eq!(
+        reopen().map(|_| ()).map_err(|error| error.to_string()),
+        Err(format!(
+            "the envelope {shared} already has a live account in this process; its clones \
+             share the one allowance, and a second account would grant it twice"
+        )),
+        "a second open of a live envelope would hold a second full allowance"
+    );
+    drop(first);
+    assert!(
+        reopen().is_err(),
+        "a clone keeps the account live, so the envelope still refuses a second account"
+    );
+    let gateway = Gateway::new(&clone);
+    gateway.script(
+        "shared",
+        [Step::answer(
+            MockTurn::text("shared").with_usage(usage(100, 10)),
+        )],
+    );
+    clone
+        .model(gateway.clone())
+        .completion(
+            MockCompletionModel::new([])
+                .completion_request(format!("{PATH_MARK}shared"))
+                .max_tokens(64)
+                .build(),
+        )
+        .await
+        .expect("the clone pays for its request");
+    clock.set(lease.expires_at_ms());
+    let lapsed = clone
+        .model(gateway.clone())
+        .completion(
+            MockCompletionModel::new([])
+                .completion_request(format!("{PATH_MARK}shared"))
+                .max_tokens(64)
+                .build(),
+        )
+        .await;
+    assert_eq!(
+        lapsed.as_ref().err().and_then(Refused::of),
+        Some(&Refused::LeaseLapsed {
+            envelope: shared,
+            expires_at_ms: lease.expires_at_ms(),
+        }),
+        "a request after the admission lease expired is refused before dispatch"
+    );
+    clock.set(ACQUIRED_AT);
+    let closed_at = clone.close();
+    let closed = clone
+        .model(gateway.clone())
+        .completion(
+            MockCompletionModel::new([])
+                .completion_request(format!("{PATH_MARK}shared"))
+                .max_tokens(64)
+                .build(),
+        )
+        .await;
+    assert_eq!(
+        closed.as_ref().err().and_then(Refused::of),
+        Some(&Refused::Closed { envelope: shared }),
+        "an account closed for settlement sends no further request"
+    );
+    let spent = clone.statement();
+    assert_eq!(
+        closed_at,
+        fiddle_runtime::factory::reservation::EnvelopeUse::Measured(spent.used())
+    );
+    assert_eq!(
+        gateway.log().len(),
+        1,
+        "the gateway never saw the lapsed request"
+    );
+    drop(gateway);
+    drop(clone);
+    let reopened = reopen().expect("with every clone gone, the envelope opens again");
+    assert!(reopened.statement().requests.is_empty());
+    assert_eq!(spent.charged.calls, 1);
+    drop(reopened);
+    let head = match settle(
+        &authority,
+        &scope(&cancel),
+        clock.as_ref(),
+        &lease,
+        &head,
+        shared,
+        fiddle_runtime::factory::reservation::EnvelopeUse::Measured(spent.used()),
+    )
+    .await
+    {
+        Ok(Proceeded::Ran(Settled::Stored(head))) => *head,
+        other => panic!("the shared envelope settles: {other:?}"),
+    };
+
+    let head = stored(
+        reserve(
+            &authority,
+            &scope(&cancel),
+            clock.as_ref(),
+            &lease,
+            &head,
+            EnvelopeRequest {
                 label: "late".to_string(),
                 purpose: Purpose::Implementation,
                 allowance: reserve_priced(2, ROOMY_TOKENS, 1_000_000),
@@ -442,7 +590,56 @@ async fn opening() {
         Err(format!(
             "the envelope {late} was reserved at epoch 1, and the lease holds epoch 2"
         )),
-        "a successor epoch settles a lost envelope as unknown and never spends from it"
+        "a successor epoch opens no account on a lost envelope"
+    );
+    let measured = settle(
+        &authority,
+        &scope(&cancel),
+        clock.as_ref(),
+        &successor,
+        &head,
+        late,
+        fiddle_runtime::factory::reservation::EnvelopeUse::Measured(Spent::default()),
+    )
+    .await;
+    assert!(
+        measured
+            .as_ref()
+            .is_err_and(|refused| refused.to_string().contains("settles it only as unknown")),
+        "a successor epoch cannot know the lost use: {measured:?}"
+    );
+    match settle(
+        &authority,
+        &scope(&cancel),
+        clock.as_ref(),
+        &successor,
+        &head,
+        late,
+        fiddle_runtime::factory::reservation::EnvelopeUse::Unknown,
+    )
+    .await
+    {
+        Ok(Proceeded::Ran(Settled::Stored(_))) => {}
+        other => panic!("the successor settles the lost envelope as unknown: {other:?}"),
+    }
+    let remote = authority
+        .read(&cancel)
+        .await
+        .unwrap()
+        .expect("the record exists")
+        .into_record();
+    let entry = remote
+        .reservations
+        .iter()
+        .find(|entry| entry.id == late)
+        .expect("the remote holds the lost envelope");
+    assert_eq!(
+        entry
+            .settlement
+            .as_ref()
+            .map(|settled| (settled.basis, settled.charged)),
+        Some((Basis::Unknown, entry.allowance.spent())),
+        "a successor epoch settles a lost envelope as unknown, at its full allowance"
     );
 }
 
@@ -564,7 +761,7 @@ async fn measure(shared_max_calls: u64, workspace_tool_calls: usize) -> Value {
     let bounded_served = served(&bounded_log);
     let refused_paths_named_the_shared_bound = implemented.is_ok()
         && worker.is_ok()
-        && names_calls(&interpreted.as_ref().err().map(|e| e.reason.clone()))
+        && names_calls(&interpreted.as_ref().err().cloned())
         && bounded_reason(&retried)
         && bounded_reason(&judged)
         && dispatched_paths(&bounded_log) == [IMPLEMENTATION, WORKER].map(String::from).to_vec();
@@ -701,7 +898,7 @@ async fn measure(shared_max_calls: u64, workspace_tool_calls: usize) -> Value {
         && tight_interpreted
             .as_ref()
             .err()
-            .is_some_and(|refused| refused.reason.contains("max_processed_tokens"))
+            .is_some_and(|refused| refused.contains("max_processed_tokens"))
         && tight_account.statement().requests.is_empty();
     head = session
         .settle(&head, tight, &tight_account, &mut ledger)
@@ -713,6 +910,7 @@ async fn measure(shared_max_calls: u64, workspace_tool_calls: usize) -> Value {
     let gateway = Gateway::new(&flight_account);
     gateway.script(OVERDUE, [Step::Hang]);
     gateway.script(CANCELLED, [Step::Hang]);
+    gateway.script(INTERPRETATION, [Step::Hang]);
     let writes_before_flight = world.record_writes(&work);
     clock.set(DEADLINE - IN_FLIGHT_MS);
     let (overdue_host, _overdue) = test_host();
@@ -738,21 +936,30 @@ async fn measure(shared_max_calls: u64, workspace_tool_calls: usize) -> Value {
         outcome
     });
     gateway.arrived(CANCELLED).await;
+    let interpreting_model = flight_account.model(gateway.clone());
+    let interpreting = tokio::spawn(async move { interpret(interpreting_model).await });
+    gateway.arrived(INTERPRETATION).await;
     flight_account.cancel();
     let cancelled = in_flight.await.unwrap();
+    let interpretation_cancelled = interpreting.await.unwrap();
     let after_cancel = flight_account.statement();
     let cancelled_request_retained = matches!(cancelled, Err(AgentError::Cancelled))
-        && after_cancel.requests.len() == 2
-        && after_cancel.requests[1].charge == Charge::Retained
-        && after_cancel.requests[1].charged == after_cancel.requests[1].reserved
-        && dispatched_paths(&gateway.log()) == [OVERDUE.to_string(), CANCELLED.to_string()];
+        && cancelled_interpretation(&interpretation_cancelled, "in flight")
+        && after_cancel.requests.len() == 3
+        && after_cancel.requests[1..].iter().all(|request| {
+            request.charge == Charge::Retained && request.charged == request.reserved
+        })
+        && dispatched_paths(&gateway.log())
+            == [
+                OVERDUE.to_string(),
+                CANCELLED.to_string(),
+                INTERPRETATION.to_string(),
+            ];
     let refused_after_cancel = interpret(flight_account.model(gateway.clone())).await;
-    let cancelled_account_refuses_before_dispatch = refused_after_cancel
-        .as_ref()
-        .err()
-        .is_some_and(|refused| refused.reason.contains("cancelled"))
-        && gateway.log().len() == 2
-        && flight_account.statement().requests.len() == 2;
+    let cancelled_account_refuses_before_dispatch =
+        cancelled_interpretation(&refused_after_cancel, "was not sent")
+            && gateway.log().len() == 3
+            && flight_account.statement().requests.len() == 3;
     let writes_during_flight = world.record_writes(&work) - writes_before_flight;
     let flight_served = served(&gateway.log());
     let flight_statement = flight_account.statement();
@@ -865,6 +1072,16 @@ fn dispatched_paths(log: &[Dispatch]) -> Vec<String> {
         }
     }
     paths
+}
+
+fn cancelled_interpretation(
+    outcome: &Result<fiddle_runtime::human::interpret::Cited, String>,
+    when: &str,
+) -> bool {
+    outcome.as_ref().err().is_some_and(|refused| {
+        refused.starts_with("the interpretation was cancelled, so the reply was not interpreted")
+            && refused.contains(when)
+    })
 }
 
 fn names_calls(reason: &Option<String>) -> bool {
@@ -1133,12 +1350,7 @@ where
     .await
 }
 
-async fn interpret<M>(
-    model: M,
-) -> Result<
-    fiddle_runtime::human::interpret::Cited,
-    fiddle_runtime::human::interpret::BudgetExhausted,
->
+async fn interpret<M>(model: M) -> Result<fiddle_runtime::human::interpret::Cited, String>
 where
     M: CompletionModel + 'static,
 {
@@ -1154,6 +1366,7 @@ where
         &SpendHook::bounded_by(None),
     )
     .await
+    .map_err(|refused| refused.to_string())
 }
 
 fn redaction() -> Redaction {
@@ -1195,6 +1408,7 @@ impl Step {
 enum Step {
     Answer(Box<MockTurn>),
     Unsent,
+    Dropped,
     Hang,
 }
 
@@ -1294,6 +1508,41 @@ async fn a_refused_connection() -> CompletionError {
     CompletionError::HttpError(rig_core::http_client::Error::Instance(Box::new(refused)))
 }
 
+async fn a_connection_dropped_after_the_body() -> CompletionError {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let reader = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !String::from_utf8_lossy(&received).contains(BODY_END) {
+            let read = socket.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..read]);
+        }
+        received
+    });
+    let dropped = reqwest::Client::new()
+        .post(format!("http://{address}/v1/messages"))
+        .body(format!("{{\"prompt\":\"{BODY_END}\"}}"))
+        .send()
+        .await
+        .expect_err("the gateway closes the connection without an answer");
+    let received = reader.join().unwrap();
+    assert!(
+        String::from_utf8_lossy(&received).contains(BODY_END),
+        "the fixture's own premise: the gateway read the whole body"
+    );
+    assert!(
+        !dropped.is_connect() && dropped.is_request() && !dropped.is_timeout(),
+        "the fixture's own premise: {dropped:?}"
+    );
+    CompletionError::HttpError(rig_core::http_client::Error::Instance(Box::new(dropped)))
+}
+
 impl CompletionModel for Gateway {
     type Response = <MockCompletionModel as CompletionModel>::Response;
     type StreamingResponse = <MockCompletionModel as CompletionModel>::StreamingResponse;
@@ -1329,6 +1578,10 @@ impl CompletionModel for Gateway {
             Some(Step::Unsent) => {
                 self.record(&path, false, false);
                 Err(a_refused_connection().await)
+            }
+            Some(Step::Dropped) => {
+                self.record(&path, true, false);
+                Err(a_connection_dropped_after_the_body().await)
             }
             Some(Step::Hang) => {
                 self.record(&path, true, false);

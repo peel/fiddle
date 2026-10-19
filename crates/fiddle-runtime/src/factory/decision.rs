@@ -14,7 +14,7 @@ use super::record_authority::{RecordAuthority, RecordScope};
 use super::retain::{retain_under, RetainError, Retention};
 use crate::agent::spend::SpendHook;
 use crate::effect::ResolvedDecision;
-use crate::human::interpret::{interpret_cited, Cited, InterpretationBounds};
+use crate::human::interpret::{interpret_cited, Cited, InterpretationBounds, Uninterpreted};
 use crate::human::validate::{Decider, Ignored, IgnoredReply};
 
 pub const DECISION_NODE: &str = "decision/approval";
@@ -152,6 +152,9 @@ impl Document {
 pub enum ApprovalError {
     #[error("the proposal names no candidate commit, so there is nothing to approve")]
     NotACandidate,
+
+    #[error("the reply to the proposal {proposal} was not interpreted, because the attempt was cancelled")]
+    Cancelled { proposal: Digest },
 
     #[error("the proposal cannot be identified: {0}")]
     Identity(#[from] IdentityError),
@@ -557,13 +560,18 @@ where
     .await
     {
         Ok(cited) => cited,
-        Err(_) => {
+        Err(Uninterpreted::BudgetExhausted(_)) => {
             return Ok(decided(
                 Outcome::Suspended(Suspension::BudgetExhausted),
                 answered_by,
                 None,
                 declined,
             ))
+        }
+        Err(Uninterpreted::Cancelled { .. }) => {
+            return Err(ApprovalError::Cancelled {
+                proposal: pending.id,
+            })
         }
     };
     let Cited { decision, evidence } = cited;
@@ -864,5 +872,6 @@ fn unretained(error: &RetainError) -> &'static str {
         }
         RetainError::Update(_) => "the record update was refused",
         RetainError::Store(_) => "the record store failed",
+        RetainError::Settlement(_) => "the attempt envelope could not be settled",
     }
 }

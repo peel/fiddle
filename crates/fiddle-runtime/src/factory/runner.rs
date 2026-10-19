@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use fiddle_core::{
-    DefinitionDigest, Digest, EffectName, FactBinding, GenerationId, IdentityError, NodeId,
-    NodeKey, ProducerDigest, ProducerProfile, RequestKey,
+    BudgetLimits, DefinitionDigest, Digest, EffectName, FactBinding, GenerationId, IdentityError,
+    NodeId, NodeKey, ProducerDigest, ProducerProfile, RequestKey, Spent,
 };
 use serde_json::Value;
 
@@ -11,6 +12,7 @@ use super::artifact::{
     artifact_digest, ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable,
     ResolvedArtifact, WriteError,
 };
+use super::budget::Reservation;
 use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection};
 use super::effect_delivery::{
     Barrier, ByClaim, ClaimedAdapter, DeliveryDescriptor, DeliveryEffects, DeliveryError,
@@ -23,11 +25,18 @@ use super::evaluation::{
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
 use super::plan::{NodeDescriptor, Plan, PlanError};
-use super::record::{OutputBinding, RecordHead, WorkRecord};
+use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
-use super::retain::{retain, retain_under, supersede, supersede_under, RetainError, Retention};
+use super::reservation::{
+    envelope_id, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse, ReservationError,
+};
+use super::retain::{
+    retain, retain_settling, retain_under, supersede, supersede_under, RetainError, Retention,
+    Settling,
+};
 use super::reuse::{assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
+use crate::agent::account::{AccountError, Metering, RequestAccount};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
     StepParams,
@@ -44,6 +53,7 @@ const CONTROLLER: &str = "controller";
 const NOTHING: &str = "none";
 const ACCEPTED: &str = "accepted";
 const ADMISSION_ATTEMPTS: usize = 3;
+const RUN_ENVELOPE: &str = "run";
 const RELEASED_TERM_MS: u64 = 0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -115,6 +125,16 @@ pub struct Tail<'a> {
     pub admission: Admission<'a>,
 }
 
+pub struct Budget<'a> {
+    pub owner: &'a str,
+    pub term_ms: u64,
+    pub clock: Arc<dyn Clock + Send + Sync>,
+    pub limits: BudgetLimits,
+    pub verification: Spent,
+    pub allowance: Reservation,
+    pub metering: Metering,
+}
+
 pub struct Acceptance<'a> {
     pub oracle: &'a Oracle,
     pub validator: &'a Validator,
@@ -130,6 +150,7 @@ pub struct Work<'a> {
     pub facts: &'a [FactBinding],
     pub acceptance: Option<Acceptance<'a>>,
     pub tail: Option<Tail<'a>>,
+    pub budget: Option<Budget<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -249,6 +270,18 @@ pub enum RunError {
     #[error("the tail step `{segment}` was proven not sent, so a later run may send it: {proof}")]
     NotSent { segment: String, proof: String },
 
+    #[error(
+        "the record holds the open attempt envelope {id} of epoch {epoch}; its use is unknown \
+         until that epoch settles it, or a successor settles it as unknown"
+    )]
+    OpenEnvelope { id: Digest, epoch: u64 },
+
+    #[error(transparent)]
+    Reservation(#[from] ReservationError),
+
+    #[error(transparent)]
+    Account(#[from] AccountError),
+
     #[error(transparent)]
     Lease(#[from] LeaseError),
 
@@ -350,6 +383,8 @@ struct Session<'a, 'b> {
     generation: GenerationId,
     admission: Option<&'a Admission<'a>>,
     lease: Option<AdmissionLease>,
+    account: Option<RequestAccount>,
+    envelope: Option<Digest>,
 }
 
 impl Session<'_, '_> {
@@ -367,6 +402,10 @@ impl Session<'_, '_> {
     }
 
     async fn keep(&mut self, bindings: &[OutputBinding]) -> Result<(), RunError> {
+        self.publish(bindings, false).await
+    }
+
+    async fn publish(&mut self, bindings: &[OutputBinding], settles: bool) -> Result<(), RunError> {
         let superseded: Vec<OutputBinding> = self
             .outputs()
             .iter()
@@ -385,10 +424,34 @@ impl Session<'_, '_> {
                 .iter()
                 .any(|lease| lease.generation == self.generation)
         });
+        let settling = match (settles, &self.account, self.envelope) {
+            (true, Some(account), Some(envelope)) => Some(Settling {
+                envelope,
+                used: account.close(),
+            }),
+            _ => None,
+        };
+        let settles = settling.is_some();
         let retention = match (
             superseded.is_empty(),
             leased.then_some(self.admission).flatten(),
         ) {
+            (_, Some(admission)) if settles => {
+                let lease = self.admit(admission).await?;
+                let head = self.head.clone().ok_or(RunError::Empty)?;
+                let settling = settling.ok_or(RunError::Empty)?;
+                retain_settling(
+                    self.authority,
+                    self.scope,
+                    admission.clock,
+                    &lease,
+                    &head,
+                    &superseded,
+                    bindings,
+                    settling,
+                )
+                .await?
+            }
             (false, Some(admission)) => {
                 let lease = self.admit(admission).await?;
                 let head = self.head.clone().ok_or(RunError::Empty)?;
@@ -428,6 +491,9 @@ impl Session<'_, '_> {
         };
         match retention {
             Retention::Retained(_) => {
+                if settles {
+                    self.envelope = None;
+                }
                 self.head = self.authority.read(self.scope.cancel).await?;
                 Ok(())
             }
@@ -508,6 +574,111 @@ impl Session<'_, '_> {
         })
     }
 
+    async fn budgeted(&mut self, budget: &Budget<'_>) -> Result<(), RunError> {
+        let admission = self.admission.ok_or(RunError::Empty)?;
+        let head = match open_account(
+            self.authority,
+            self.scope,
+            budget.clock.as_ref(),
+            self.head.as_ref(),
+            self.generation,
+            budget.limits,
+            budget.verification,
+            budget.metering.pricing(),
+        )
+        .await?
+        {
+            Proceeded::Ran(head) => head,
+            Proceeded::Conflict { current } => {
+                return Err(RunError::Moved {
+                    held: self.held.clone(),
+                    current,
+                })
+            }
+        };
+        self.head = Some(head);
+        let lease = self.admit(admission).await?;
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        let request = EnvelopeRequest {
+            label: RUN_ENVELOPE.to_string(),
+            purpose: Purpose::Implementation,
+            allowance: budget.allowance.clone(),
+        };
+        let head = match reserve(
+            self.authority,
+            self.scope,
+            budget.clock.as_ref(),
+            &lease,
+            &head,
+            request,
+        )
+        .await?
+        {
+            Proceeded::Ran(head) => head,
+            Proceeded::Conflict { current } => {
+                return Err(RunError::Moved {
+                    held: self.held.clone(),
+                    current,
+                })
+            }
+        };
+        let envelope = envelope_id(self.generation, lease.epoch(), RUN_ENVELOPE);
+        let opened = RequestAccount::open(
+            &head,
+            &lease,
+            envelope,
+            budget.metering.clone(),
+            budget.clock.clone(),
+            self.scope.cancel,
+        );
+        self.envelope = Some(envelope);
+        self.head = Some(head);
+        match opened {
+            Ok(account) => {
+                self.account = Some(account);
+                Ok(())
+            }
+            Err(refused) => {
+                self.settle_envelope().await?;
+                Err(refused.into())
+            }
+        }
+    }
+
+    async fn settle_envelope(&mut self) -> Result<(), RunError> {
+        let (Some(envelope), Some(admission)) = (self.envelope, self.admission) else {
+            return Ok(());
+        };
+        let used = self.account.as_ref().map_or(
+            EnvelopeUse::Measured(Spent::default()),
+            RequestAccount::close,
+        );
+        let lease = self.lease.clone().ok_or(RunError::Empty)?;
+        self.head = self.authority.read(self.scope.cancel).await?;
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        match settle(
+            self.authority,
+            self.scope,
+            admission.clock,
+            &lease,
+            &head,
+            envelope,
+            used,
+        )
+        .await?
+        {
+            Proceeded::Ran(_) => {
+                self.envelope = None;
+                self.head = self.authority.read(self.scope.cancel).await?;
+                Ok(())
+            }
+            Proceeded::Conflict { current } => Err(RunError::Moved {
+                held: self.held.clone(),
+                current,
+            }),
+        }
+    }
+
     fn evidence(&self, value: &Value) -> Result<ArtifactRef, RunError> {
         let bytes = serde_json::to_vec(value)
             .map_err(|error| RunError::Unserializable("evidence", error.to_string()))?;
@@ -535,6 +706,11 @@ pub async fn run(
     authority
         .authorize(scope, held.as_deref(), &current)
         .await?;
+    let budgeted = work.budget.as_ref().map(|budget| Admission {
+        clock: budget.clock.as_ref(),
+        owner: budget.owner,
+        term_ms: budget.term_ms,
+    });
     let mut session = Session {
         authority,
         scope,
@@ -545,15 +721,36 @@ pub async fn run(
         producer: controller(work.descriptor)?,
         facts: work.facts,
         generation,
-        admission: work.tail.as_ref().map(|tail| &tail.admission),
+        admission: budgeted
+            .as_ref()
+            .or(work.tail.as_ref().map(|tail| &tail.admission)),
         lease: None,
+        account: None,
+        envelope: None,
     };
+    if let Some(budget) = &work.budget {
+        session.budgeted(budget).await?;
+    }
+    let ran = proceed(&mut session, repository, &work, &nodes).await;
+    if ran.is_err() && session.envelope.is_some() {
+        let _ = session.settle_envelope().await;
+    }
+    ran
+}
+
+async fn proceed(
+    session: &mut Session<'_, '_>,
+    repository: &Path,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+) -> Result<Ran, RunError> {
+    let generation = session.generation;
     let boundary = work.input.to_string();
     let mut executed: Vec<NodeId> = Vec::new();
     let mut finished = None;
     for _ in 0..=nodes.len() {
         let outputs = session.outputs().to_vec();
-        let keys = keyed(&nodes, generation, &boundary, &outputs, &[])?;
+        let keys = keyed(nodes, generation, &boundary, &outputs, &[])?;
         let observed = Current {
             generation,
             inputs: keys
@@ -568,16 +765,16 @@ pub async fn run(
         if !assessment.permits_mutation() {
             return Err(blocked(&assessment));
         }
-        let retained = hydrated(&session, &keys, assessment.nodes())?;
+        let retained = hydrated(session, &keys, assessment.nodes())?;
         let changes = |fresh: &[(NodeId, Value)]| {
-            changes_the_record(&nodes, generation, &boundary, &outputs, fresh)
+            changes_the_record(nodes, generation, &boundary, &outputs, fresh)
         };
         let advanced = work
             .plan
-            .advance(&retained, &changes)
+            .advance_within(&retained, &changes, session.account.as_ref())
             .map_err(RunError::Step)?;
         executed.extend(advanced.executed.iter().cloned());
-        let keys = keyed(&nodes, generation, &boundary, &outputs, &advanced.fresh)?;
+        let keys = keyed(nodes, generation, &boundary, &outputs, &advanced.fresh)?;
         let mut bindings = Vec::with_capacity(advanced.fresh.len());
         for (node, value) in &advanced.fresh {
             let descriptor = nodes
@@ -585,7 +782,7 @@ pub async fn run(
                 .find(|descriptor| descriptor.path == *node)
                 .ok_or_else(|| RunError::Untraced(node.as_str().to_string()))?;
             bindings.push(bound(
-                &session,
+                session,
                 work.descriptor,
                 descriptor,
                 &keys[node],
@@ -604,7 +801,7 @@ pub async fn run(
         return Err(RunError::Unbounded(nodes.len() + 1));
     };
     let terminal = visited.last().cloned().ok_or(RunError::Empty)?;
-    let keys = keyed(&nodes, generation, &boundary, session.outputs(), &[])?;
+    let keys = keyed(nodes, generation, &boundary, session.outputs(), &[])?;
     let outputs: Vec<OutputBinding> = visited
         .iter()
         .filter_map(|node| session.intact(&keys[node]).cloned())
@@ -637,31 +834,18 @@ pub async fn run(
     let (evaluation, accepted) = match &work.acceptance {
         None => (None, None),
         Some(acceptance) => {
-            let (stage, binding) = evaluated(
-                &mut session,
-                repository,
-                &reached,
-                &work.request,
-                acceptance,
-            )
-            .await?;
+            let (stage, binding) =
+                evaluated(session, repository, &reached, &work.request, acceptance).await?;
             (Some(stage), Some(binding))
         }
     };
     let mut effects = Vec::new();
     let mut suspended = None;
     if let Some(tail) = &work.tail {
-        let declared = declared(&work, &nodes);
+        let declared = declared(work, nodes);
         for step in tail.steps {
-            let (stage, suspension) = delivered(
-                &mut session,
-                tail,
-                step,
-                &reached,
-                accepted.as_ref(),
-                &declared,
-            )
-            .await?;
+            let (stage, suspension) =
+                delivered(session, tail, step, &reached, accepted.as_ref(), &declared).await?;
             effects.push(stage);
             if suspension.is_some() {
                 suspended = suspension;
@@ -669,6 +853,7 @@ pub async fn run(
             }
         }
     }
+    session.settle_envelope().await?;
     session.release().await?;
     let revision = session
         .head
@@ -785,10 +970,24 @@ fn admitted(
         reservations: record.reservations.len(),
         claims: record.claims.len(),
     };
-    if !record.reservations.is_empty() {
+    if let Some(open) = record
+        .reservations
+        .iter()
+        .find(|entry| entry.settlement.is_none())
+    {
+        return Err(RunError::OpenEnvelope {
+            id: open.id,
+            epoch: open.epoch,
+        });
+    }
+    if work.budget.is_none() && !record.reservations.is_empty() {
         return Err(refused());
     }
-    match (admission.map(|admission| admission.clock.now_ms()), leased) {
+    let now_ms = match &work.budget {
+        Some(budget) => Some(budget.clock.now_ms()),
+        None => admission.map(|admission| admission.clock.now_ms()),
+    };
+    match (now_ms, leased) {
         (None, Some(_)) => return Err(refused()),
         (Some(now_ms), Some(lease)) if now_ms < lease.expires_at_ms => {
             return Err(RunError::Lease(LeaseError::Held {
@@ -1099,6 +1298,7 @@ async fn evaluated(
             requirements: request,
             oracle: acceptance.oracle,
             validator: acceptance.validator,
+            account: session.account.as_ref(),
         },
         acceptance.worker,
         acceptance.reviewer,
@@ -1114,7 +1314,7 @@ async fn evaluated(
         evidence: vec![],
     };
     let id = binding.id();
-    session.keep(&[binding]).await?;
+    session.publish(&[binding], true).await?;
     if evaluated.verdict != Verdict::Accepted {
         let verdict = serde_json::to_value(&evaluated.verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;

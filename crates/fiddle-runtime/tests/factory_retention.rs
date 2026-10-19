@@ -931,6 +931,7 @@ fn outcome_name(outcome: &Result<Retention, RetainError>) -> String {
         }
         Err(RetainError::Update(error)) => format!("update: {error}"),
         Err(RetainError::Store(error)) => format!("store: {error}"),
+        Err(RetainError::Settlement(error)) => format!("settlement: {error}"),
     }
 }
 

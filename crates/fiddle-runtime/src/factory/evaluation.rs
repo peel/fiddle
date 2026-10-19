@@ -9,6 +9,7 @@ use fiddle_core::{AttemptId, DefinitionDigest, Digest, RequestKey};
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ResolvedArtifact};
+use crate::agent::account::RequestAccount;
 use crate::evaluate::{self, Check, Contract, InWorkspace, Outcome};
 use crate::git::repository_command;
 use crate::workspace::command::host_program;
@@ -185,6 +186,7 @@ pub struct ReviewRequest<'a> {
     pub binding: &'a EvaluationBinding,
     pub clauses: &'a [String],
     pub facts: &'a RuntimeFacts,
+    pub account: Option<&'a RequestAccount>,
 }
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
@@ -311,6 +313,7 @@ pub struct Request<'a> {
     pub requirements: &'a RequestKey,
     pub oracle: &'a Oracle,
     pub validator: &'a Validator,
+    pub account: Option<&'a RequestAccount>,
 }
 
 pub async fn accept(
@@ -369,6 +372,7 @@ pub async fn accept(
                     binding: &binding,
                     clauses,
                     facts: &facts,
+                    account: request.account,
                 })
                 .await
                 .map_err(|unavailable| AcceptanceError::Review(unavailable.0))?;

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use fiddle_core::{BudgetLimits, Digest, Spent};
@@ -8,13 +8,14 @@ use rig_core::completion::{
 use rig_core::streaming::StreamingCompletionResponse;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::retry::never_arrived;
 use crate::factory::budget::{
     self, AccountingError, Pricing, ProviderContract, RequestBound, Reservation,
 };
 use crate::factory::lease::{AdmissionLease, Clock, LeaseError};
 use crate::factory::record::RecordHead;
 use crate::factory::reservation::EnvelopeUse;
+
+static LIVE: Mutex<Vec<(Digest, Weak<Shared>)>> = Mutex::new(Vec::new());
 
 pub const STREAMING_UNACCOUNTED: &str =
     "an accounted model does not stream, because a streamed request is not debited before \
@@ -53,6 +54,12 @@ pub enum AccountError {
         selected: String,
     },
 
+    #[error(
+        "the envelope {id} already has a live account in this process; its clones share the \
+         one allowance, and a second account would grant it twice"
+    )]
+    Live { id: Digest },
+
     #[error(transparent)]
     Accounting(#[from] AccountingError),
 }
@@ -73,6 +80,20 @@ pub enum Refused {
 
     #[error("the attempt envelope {envelope} is cancelled, so the request was not sent")]
     Cancelled { envelope: Digest },
+
+    #[error(
+        "the attempt envelope {envelope} is closed for settlement, so the request was not sent"
+    )]
+    Closed { envelope: Digest },
+
+    #[error(
+        "the admission lease of the attempt envelope {envelope} expired at {expires_at_ms} ms, \
+         so the request was not sent"
+    )]
+    LeaseLapsed {
+        envelope: Digest,
+        expires_at_ms: u64,
+    },
 
     #[error(
         "the attempt envelope {envelope} was cancelled while the request was in flight; its \
@@ -124,7 +145,7 @@ impl Metering {
         }
     }
 
-    fn pricing(&self) -> Option<&Pricing> {
+    pub fn pricing(&self) -> Option<&Pricing> {
         match self {
             Metering::Tokens(_) => None,
             Metering::Priced(pricing) => Some(pricing),
@@ -166,6 +187,7 @@ impl Statement {
 struct Shared {
     envelope: Digest,
     limits: BudgetLimits,
+    lease_expires_at_ms: u64,
     allowance: Spent,
     metering: Metering,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -177,6 +199,7 @@ struct Shared {
 struct Ledger {
     charged: Spent,
     held: Spent,
+    closed: bool,
     requests: Vec<RequestEntry>,
 }
 
@@ -236,17 +259,23 @@ impl RequestAccount {
             expires_at_unix_ms: account.effective().expires_at_unix_ms,
         };
         limits.validate().map_err(AccountingError::from)?;
-        Ok(RequestAccount {
-            shared: Arc::new(Shared {
-                envelope,
-                limits,
-                allowance,
-                metering,
-                clock,
-                cancel: cancel.child_token(),
-                ledger: Mutex::new(Ledger::default()),
-            }),
-        })
+        let mut live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.retain(|(_, account)| account.strong_count() > 0);
+        if live.iter().any(|(id, _)| *id == envelope) {
+            return Err(AccountError::Live { id: envelope });
+        }
+        let shared = Arc::new(Shared {
+            envelope,
+            limits,
+            lease_expires_at_ms: lease.expires_at_ms(),
+            allowance,
+            metering,
+            clock,
+            cancel: cancel.child_token(),
+            ledger: Mutex::new(Ledger::default()),
+        });
+        live.push((envelope, Arc::downgrade(&shared)));
+        Ok(RequestAccount { shared })
     }
 
     pub fn envelope(&self) -> Digest {
@@ -279,6 +308,15 @@ impl RequestAccount {
         EnvelopeUse::Measured(self.statement().used())
     }
 
+    pub fn close(&self) -> EnvelopeUse {
+        self.ledger().closed = true;
+        self.used()
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.shared.clock.now_ms()
+    }
+
     pub fn reserve_request(
         &self,
         estimated_input: u64,
@@ -299,7 +337,16 @@ impl RequestAccount {
         )
         .map_err(bounded)?;
         let wanted = reservation.spent();
+        if now_ms >= self.shared.lease_expires_at_ms {
+            return Err(Refused::LeaseLapsed {
+                envelope,
+                expires_at_ms: self.shared.lease_expires_at_ms,
+            });
+        }
         let mut ledger = self.ledger();
+        if ledger.closed {
+            return Err(Refused::Closed { envelope });
+        }
         let committed = saturating_add(&ledger.charged, &ledger.held);
         self.shared
             .limits
@@ -326,17 +373,15 @@ impl RequestAccount {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn now_ms(&self) -> u64 {
-        self.shared.clock.now_ms()
+    fn deadline_ms(&self) -> u64 {
+        self.shared
+            .limits
+            .expires_at_unix_ms
+            .min(self.shared.lease_expires_at_ms)
     }
 
     fn remaining(&self) -> Duration {
-        Duration::from_millis(
-            self.shared
-                .limits
-                .expires_at_unix_ms
-                .saturating_sub(self.now_ms()),
-        )
+        Duration::from_millis(self.deadline_ms().saturating_sub(self.now_ms()))
     }
 }
 
@@ -367,9 +412,9 @@ impl RequestAllowance {
     }
 
     pub fn retain_unless_proven_not_sent(mut self, error: &CompletionError) -> Charge {
-        match never_arrived(error) {
-            Some(_) => self.resolve(Charge::Released, Spent::default()),
-            None => {
+        match proven_not_sent(error) {
+            true => self.resolve(Charge::Released, Spent::default()),
+            false => {
                 let reserved = self.reservation.spent();
                 self.resolve(Charge::Retained, reserved)
             }
@@ -450,7 +495,7 @@ where
                 drop(allowance);
                 Err(Refused::Overdue {
                     envelope,
-                    expires_at_unix_ms: account.shared.limits.expires_at_unix_ms,
+                    expires_at_unix_ms: account.deadline_ms(),
                 }
                 .into_error())
             }
@@ -476,6 +521,15 @@ where
     fn composes_native_output_with_tools(&self) -> bool {
         self.model.composes_native_output_with_tools()
     }
+}
+
+pub fn proven_not_sent(error: &CompletionError) -> bool {
+    let CompletionError::HttpError(rig_core::http_client::Error::Instance(inner)) = error else {
+        return false;
+    };
+    inner
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_connect)
 }
 
 fn priced_alike(

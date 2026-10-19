@@ -9,6 +9,7 @@ use super::git_record::{merge_disjoint, StoreError};
 use super::lease::{AdmissionLease, Clock, LeaseError};
 use super::record::{CompareResult, OutputBinding, RecordHead, WorkRecord};
 use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
+use super::reservation::{settled, EnvelopeUse, ReservationError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RetainError {
@@ -67,6 +68,9 @@ pub enum RetainError {
 
     #[error(transparent)]
     Store(#[from] StoreError),
+
+    #[error("the publishing write cannot settle the attempt envelope: {0}")]
+    Settlement(Box<ReservationError>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -155,13 +159,27 @@ enum Admission<'a> {
     Leased(&'a AdmissionLease, &'a dyn Clock),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Settling {
+    pub envelope: Digest,
+    pub used: EnvelopeUse,
+}
+
 pub async fn retain(
     authority: &RecordAuthority,
     scope: &RecordScope<'_>,
     observed: Option<&RecordHead>,
     outputs: &[OutputBinding],
 ) -> Result<Retention, RetainError> {
-    retained(authority, scope, observed, outputs, Admission::Unleased).await
+    retained(
+        authority,
+        scope,
+        observed,
+        outputs,
+        Admission::Unleased,
+        None,
+    )
+    .await
 }
 
 pub async fn retain_under(
@@ -178,6 +196,30 @@ pub async fn retain_under(
         Some(observed),
         outputs,
         Admission::Leased(lease, clock),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn retain_settling(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    clock: &dyn Clock,
+    lease: &AdmissionLease,
+    observed: &RecordHead,
+    superseded: &[OutputBinding],
+    outputs: &[OutputBinding],
+    settling: Settling,
+) -> Result<Retention, RetainError> {
+    superseding(
+        authority,
+        scope,
+        observed,
+        superseded,
+        outputs,
+        Admission::Leased(lease, clock),
+        Some(settling),
     )
     .await
 }
@@ -188,6 +230,7 @@ async fn retained(
     observed: Option<&RecordHead>,
     outputs: &[OutputBinding],
     admission: Admission<'_>,
+    settling: Option<Settling>,
 ) -> Result<Retention, RetainError> {
     if outputs.is_empty() {
         return Err(RetainError::NothingOffered);
@@ -206,6 +249,21 @@ async fn retained(
         StoreError::EntryConflict { id, .. } => RetainError::ConflictingOutput { output: id },
         other => RetainError::Store(other),
     })?;
+    let merged = match (settling, admission) {
+        (None, _) => merged,
+        (Some(settling), Admission::Leased(lease, clock)) => {
+            settled(&merged, clock, lease, settling.envelope, settling.used)
+                .map_err(|refused| RetainError::Settlement(Box::new(refused)))?
+                .unwrap_or(merged)
+        }
+        (Some(settling), Admission::Unleased) => {
+            return Err(RetainError::Settlement(Box::new(
+                ReservationError::NotReserved {
+                    id: settling.envelope,
+                },
+            )))
+        }
+    };
     let unchanged = observed.map(RecordHead::record) == Some(&merged);
     if !unchanged || matches!(admission, Admission::Leased(..)) {
         let expected = observed.map(RecordHead::revision);
@@ -234,6 +292,7 @@ pub async fn supersede(
         superseded,
         outputs,
         Admission::Unleased,
+        None,
     )
     .await
 }
@@ -254,6 +313,7 @@ pub async fn supersede_under(
         superseded,
         outputs,
         Admission::Leased(lease, clock),
+        None,
     )
     .await
 }
@@ -265,6 +325,7 @@ async fn superseding(
     superseded: &[OutputBinding],
     outputs: &[OutputBinding],
     admission: Admission<'_>,
+    settling: Option<Settling>,
 ) -> Result<Retention, RetainError> {
     for old in superseded {
         let held = observed.record().outputs.contains(old);
@@ -288,7 +349,7 @@ async fn superseding(
             ..observed.record().clone()
         },
     );
-    retained(authority, scope, Some(&kept), outputs, admission).await
+    retained(authority, scope, Some(&kept), outputs, admission, settling).await
 }
 
 fn admissible(

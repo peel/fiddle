@@ -257,7 +257,27 @@ pub async fn settle(
     id: Digest,
     used: EnvelopeUse,
 ) -> Result<Proceeded<Settled>, ReservationError> {
-    let record = observed.record();
+    let Some(next) = settled(observed.record(), clock, lease, id, used)? else {
+        return Ok(Proceeded::Ran(Settled::Replayed));
+    };
+    Ok(
+        match authority
+            .update(scope, Some(observed.revision()), &next)
+            .await?
+        {
+            CompareResult::Stored(head) => Proceeded::Ran(Settled::Stored(Box::new(head))),
+            CompareResult::Conflict { current } => Proceeded::Conflict { current },
+        },
+    )
+}
+
+pub(crate) fn settled(
+    record: &WorkRecord,
+    clock: &dyn Clock,
+    lease: &AdmissionLease,
+    id: Digest,
+    used: EnvelopeUse,
+) -> Result<Option<WorkRecord>, ReservationError> {
     let position = record
         .reservations
         .iter()
@@ -288,21 +308,13 @@ pub async fn settle(
         },
     };
     match &entry.settlement {
-        Some(existing) if *existing == settlement => return Ok(Proceeded::Ran(Settled::Replayed)),
+        Some(existing) if *existing == settlement => return Ok(None),
         Some(_) => return Err(ReservationError::SettledDifferently { id }),
         None => {}
     }
     let mut next = record.clone();
     next.reservations[position].settlement = Some(settlement);
-    Ok(
-        match authority
-            .update(scope, Some(observed.revision()), &next)
-            .await?
-        {
-            CompareResult::Stored(head) => Proceeded::Ran(Settled::Stored(Box::new(head))),
-            CompareResult::Conflict { current } => Proceeded::Conflict { current },
-        },
-    )
+    Ok(Some(next))
 }
 
 pub async fn amend(

@@ -79,6 +79,15 @@ pub struct BudgetExhausted {
     pub reason: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Uninterpreted {
+    #[error(transparent)]
+    BudgetExhausted(#[from] BudgetExhausted),
+
+    #[error("the interpretation was cancelled, so the reply was not interpreted: {reason}")]
+    Cancelled { reason: String },
+}
+
 impl Cited {
     fn unclear() -> Cited {
         Cited {
@@ -109,12 +118,12 @@ pub async fn interpret_cited<M>(
     reply: &str,
     bounds: &InterpretationBounds,
     spend: &SpendHook,
-) -> Result<Cited, BudgetExhausted>
+) -> Result<Cited, Uninterpreted>
 where
     M: rig_core::completion::CompletionModel + 'static,
 {
     if let Some(reason) = spend.stopped() {
-        return Err(BudgetExhausted { reason });
+        return Err(BudgetExhausted { reason }.into());
     }
 
     let reply = truncate(reply, bounds.max_reply_bytes);
@@ -137,13 +146,15 @@ where
     };
 
     if let Some(reason) = spend.stopped() {
-        return Err(BudgetExhausted { reason });
+        return Err(BudgetExhausted { reason }.into());
     }
 
     if let Err(PromptError::CompletionError(error)) = &answer {
         if let Some(refused) = Refused::of(error) {
-            return Err(BudgetExhausted {
-                reason: refused.to_string(),
+            let reason = refused.to_string();
+            return Err(match refused.cancelled() {
+                true => Uninterpreted::Cancelled { reason },
+                false => BudgetExhausted { reason }.into(),
             });
         }
     }
