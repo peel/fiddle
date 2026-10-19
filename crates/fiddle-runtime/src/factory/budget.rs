@@ -22,12 +22,6 @@ pub enum AccountingError {
 
     #[error("the provider total is {reported} tokens; the normalized usage holds {normalized}")]
     TotalMismatch { reported: u64, normalized: u64 },
-
-    #[error("the reservation is priced at revision `{reserved}`; settlement offers `{offered}`")]
-    RevisionMismatch { reserved: String, offered: String },
-
-    #[error("the reservation is priced, and settlement has no price profile")]
-    PriceMissing,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -167,10 +161,15 @@ pub fn admit_money(
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reported {
     Usage(Usage),
     Missing,
+    Unreadable(AccountingError),
+}
+
+pub fn reported(shape: UsageShape, usage: &rig_core::completion::Usage) -> Reported {
+    normalize(shape, usage).unwrap_or_else(Reported::Unreadable)
 }
 
 pub fn normalize(
@@ -236,6 +235,7 @@ pub struct RequestBound {
 pub struct EstimatedCost {
     pub micros: u64,
     pub revision: PriceRevision,
+    pub rates: TokenRates,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -277,6 +277,7 @@ pub struct Debit {
     pub processed_tokens: u64,
     pub cost: Option<Cost>,
     pub usage: Option<Usage>,
+    pub overrun: Option<Spent>,
 }
 
 impl Debit {
@@ -285,6 +286,13 @@ impl Debit {
             calls: self.calls,
             processed_tokens: self.processed_tokens,
             cost_micros: self.cost.as_ref().map_or(0, Cost::micros),
+        }
+    }
+
+    fn measured_against(self, reservation: &Reservation) -> Debit {
+        Debit {
+            overrun: overrun(&self.spent(), &reservation.spent()),
+            ..self
         }
     }
 }
@@ -310,6 +318,7 @@ pub fn reserve(
             dearest.charge(&ceiling).map(|micros| EstimatedCost {
                 micros,
                 revision: pricing.profile.revision.clone(),
+                rates,
             })
         })
         .transpose()?;
@@ -324,10 +333,9 @@ pub fn settle(
     reservation: &Reservation,
     reported: Reported,
     provider_charge_micros: Option<u64>,
-    pricing: Option<&Pricing>,
 ) -> Result<Debit, AccountingError> {
     let usage = match reported {
-        Reported::Missing => {
+        Reported::Missing | Reported::Unreadable(_) => {
             return Ok(Debit {
                 calls: reservation.calls,
                 processed_tokens: reservation.processed_tokens,
@@ -336,39 +344,39 @@ pub fn settle(
                     None => reservation.cost.clone().map(Cost::Estimated),
                 },
                 usage: None,
-            })
+                overrun: None,
+            }
+            .measured_against(reservation))
         }
         Reported::Usage(usage) => usage,
     };
     let cost = match (provider_charge_micros, &reservation.cost) {
         (Some(micros), _) => Some(Cost::Reported { micros }),
         (None, None) => None,
-        (None, Some(reserved)) => Some(Cost::Estimated(estimate(reserved, pricing, &usage)?)),
+        (None, Some(reserved)) => Some(Cost::Estimated(EstimatedCost {
+            micros: reserved.rates.charge(&usage)?,
+            ..reserved.clone()
+        })),
     };
     Ok(Debit {
         calls: reservation.calls,
         processed_tokens: usage.processed_tokens()?,
         cost,
         usage: Some(usage),
-    })
+        overrun: None,
+    }
+    .measured_against(reservation))
 }
 
-fn estimate(
-    reserved: &EstimatedCost,
-    pricing: Option<&Pricing>,
-    usage: &Usage,
-) -> Result<EstimatedCost, AccountingError> {
-    let profile = &pricing.ok_or(AccountingError::PriceMissing)?.profile;
-    if profile.revision != reserved.revision {
-        return Err(AccountingError::RevisionMismatch {
-            reserved: reserved.revision.0.clone(),
-            offered: profile.revision.0.clone(),
-        });
-    }
-    Ok(EstimatedCost {
-        micros: profile.rates.charge(usage)?,
-        revision: profile.revision.clone(),
-    })
+pub fn overrun(charged: &Spent, allowed: &Spent) -> Option<Spent> {
+    let excess = Spent {
+        calls: charged.calls.saturating_sub(allowed.calls),
+        processed_tokens: charged
+            .processed_tokens
+            .saturating_sub(allowed.processed_tokens),
+        cost_micros: charged.cost_micros.saturating_sub(allowed.cost_micros),
+    };
+    (excess != Spent::default()).then_some(excess)
 }
 
 fn add(quantity: &'static str, left: u64, right: u64) -> Result<u64, AccountingError> {

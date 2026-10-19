@@ -1,10 +1,12 @@
 use std::collections::BTreeSet;
 
 use fiddle_core::{
-    Digest, FactBinding, GenerationId, NodeKey, ProducerDigest, RequestKey, WorkKey,
+    BudgetLimits, Digest, FactBinding, GenerationId, NodeKey, ProducerDigest, RequestKey, Spent,
+    WorkKey,
 };
 
 use super::artifact::ArtifactRef;
+use super::budget::Reservation;
 use super::claim::{ClaimPhase, DispatchBar};
 
 pub const RECORD_SCHEMA: &str = "fiddle.record.v1";
@@ -77,14 +79,70 @@ pub struct LeaseEntry {
     pub expires_at_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Purpose {
+    Implementation,
+    Verification,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    Measured,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settlement {
+    pub basis: Basis,
+    pub charged: Spent,
+    pub overrun: Option<Spent>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReservationEntry {
     pub id: Digest,
     pub generation: GenerationId,
     pub epoch: u64,
-    pub calls: u64,
-    pub processed_tokens: u64,
+    pub purpose: Purpose,
+    pub allowance: Reservation,
+    pub settlement: Option<Settlement>,
+}
+
+impl ReservationEntry {
+    pub fn charged(&self) -> Spent {
+        self.settlement
+            .as_ref()
+            .map_or_else(|| self.allowance.spent(), |settled| settled.charged)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Amendment {
+    pub operator: String,
+    pub reason: String,
+    pub limits: BudgetLimits,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountEntry {
+    pub generation: GenerationId,
+    pub limits: BudgetLimits,
+    pub verification: Spent,
+    pub amendments: Vec<Amendment>,
+}
+
+impl AccountEntry {
+    pub fn effective(&self) -> &BudgetLimits {
+        self.amendments
+            .last()
+            .map_or(&self.limits, |amendment| &amendment.limits)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -112,6 +170,8 @@ pub struct WorkRecord {
     pub leases: Vec<LeaseEntry>,
     pub reservations: Vec<ReservationEntry>,
     pub claims: Vec<ClaimEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountEntry>,
 }
 
 #[derive(serde::Deserialize)]
@@ -129,6 +189,7 @@ impl WorkRecord {
             leases: vec![],
             reservations: vec![],
             claims: vec![],
+            accounts: vec![],
         }
     }
 
@@ -176,7 +237,11 @@ impl WorkRecord {
             "reservation",
             self.reservations.iter().map(|entry| entry.id),
         )?;
-        unique("claim", self.claims.iter().map(|entry| entry.id))
+        unique("claim", self.claims.iter().map(|entry| entry.id))?;
+        unique(
+            "account",
+            self.accounts.iter().map(|entry| entry.generation.0),
+        )
     }
 }
 

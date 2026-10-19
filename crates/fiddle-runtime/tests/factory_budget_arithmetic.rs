@@ -1,7 +1,7 @@
 use fiddle_runtime::core::{BudgetError, BudgetLimits, Limit, Spent, TokenRates, Usage};
 use fiddle_runtime::factory::budget::{
-    admit_money, normalize, reserve, settle, AccountingError, CacheReport, Cost, PriceProfile,
-    Pricing, ProviderContract, ReasoningReport, Reported, RequestBound, UsageShape,
+    admit_money, normalize, reported, reserve, settle, AccountingError, CacheReport, Cost,
+    PriceProfile, Pricing, ProviderContract, ReasoningReport, Reported, RequestBound, UsageShape,
 };
 use rig_core::completion::Usage as ProviderUsage;
 use serde_json::{json, Value};
@@ -499,8 +499,7 @@ fn settlement_keeps_reported_charges_apart_from_estimates() {
         output: 30,
     };
 
-    let estimated =
-        settle(&reservation, Reported::Usage(usage), None, Some(&pricing)).expect("settled");
+    let estimated = settle(&reservation, Reported::Usage(usage), None).expect("settled");
     assert_eq!(estimated.processed_tokens, 160);
     match estimated.cost {
         Some(Cost::Estimated(ref cost)) => {
@@ -509,18 +508,13 @@ fn settlement_keeps_reported_charges_apart_from_estimates() {
         }
         ref other => panic!("an unreported charge is an estimate: {other:?}"),
     }
+    assert_eq!(estimated.overrun, None);
 
-    let reported = settle(
-        &reservation,
-        Reported::Usage(usage),
-        Some(455),
-        Some(&pricing),
-    )
-    .expect("settled");
+    let reported = settle(&reservation, Reported::Usage(usage), Some(455)).expect("settled");
     assert_eq!(reported.cost, Some(Cost::Reported { micros: 455 }));
     assert_eq!(reported.spent().cost_micros, 455);
 
-    let lost = settle(&reservation, Reported::Missing, None, Some(&pricing)).expect("settled");
+    let lost = settle(&reservation, Reported::Missing, None).expect("settled");
     assert_eq!(lost.calls, 1);
     assert_eq!(
         lost.processed_tokens, 1_200,
@@ -528,23 +522,203 @@ fn settlement_keeps_reported_charges_apart_from_estimates() {
     );
     assert_eq!(lost.cost, reservation.cost.clone().map(Cost::Estimated));
     assert_eq!(lost.usage, None);
+}
 
+#[test]
+fn a_reservation_settles_at_the_price_it_recorded_after_the_profile_changes() {
+    let reservation = reserve(
+        RequestBound {
+            max_input_tokens: 1_000,
+            max_output_tokens: 200,
+        },
+        Some(&pricing("r1")),
+    )
+    .expect("in range");
     assert_eq!(
-        settle(
-            &reservation,
-            Reported::Usage(usage),
-            None,
-            Some(&self::pricing("r2"))
+        reservation.cost.as_ref().map(|cost| cost.rates),
+        Some(spec_rates())
+    );
+    let encoded = serde_json::to_value(&reservation).unwrap();
+    assert_eq!(
+        encoded["cost"]["rates"],
+        json!({"fresh_input": 4, "cache_read": 1, "cache_write": 5, "output": 8})
+    );
+    let decoded: fiddle_runtime::factory::budget::Reservation =
+        serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, reservation);
+
+    let dearer = Pricing::conservative(
+        profile(
+            "r2",
+            TokenRates {
+                fresh_input: 40,
+                cache_read: 10,
+                cache_write: 50,
+                output: 80,
+            },
         ),
-        Err(AccountingError::RevisionMismatch {
-            reserved: "r1".to_string(),
-            offered: "r2".to_string()
+        ProviderContract {
+            shape: CACHE_BESIDE,
+            reports_usage: true,
+            caps_output: true,
+        },
+    )
+    .expect("conservative");
+    let usage = Usage {
+        fresh_input: 10,
+        cache_read: 100,
+        cache_write: 20,
+        output: 30,
+    };
+    let fresh = reserve(
+        RequestBound {
+            max_input_tokens: 1_000,
+            max_output_tokens: 200,
+        },
+        Some(&dearer),
+    )
+    .expect("in range");
+    let old = settle(&decoded, Reported::Usage(usage), None).expect("settled");
+    let new = settle(&fresh, Reported::Usage(usage), None).expect("settled");
+    match (old.cost, new.cost) {
+        (Some(Cost::Estimated(old)), Some(Cost::Estimated(new))) => {
+            assert_eq!((old.micros, old.revision.as_str()), (480, "r1"));
+            assert_eq!((new.micros, new.revision.as_str()), (4_800, "r2"));
+        }
+        other => panic!("both settle as estimates: {other:?}"),
+    }
+}
+
+#[test]
+fn usage_that_cannot_be_normalized_after_dispatch_consumes_the_reservation() {
+    let pricing = pricing("r1");
+    let reservation = reserve(
+        RequestBound {
+            max_input_tokens: 1_000,
+            max_output_tokens: 200,
+        },
+        Some(&pricing),
+    )
+    .expect("in range");
+    let cases = [
+        (
+            CACHE_BESIDE,
+            provider(10, 100, 20, 30, 0, 999),
+            "total_mismatch",
+        ),
+        (
+            CACHE_AND_REASONING_INSIDE,
+            provider(10, 100, 20, 30, 0, 0),
+            "cache_exceeds_input",
+        ),
+        (
+            CACHE_BESIDE,
+            provider(10, 0, 0, 30, 31, 0),
+            "reasoning_exceeds_output",
+        ),
+    ];
+    for (shape, usage, expected) in cases {
+        let unreadable = reported(shape, &usage);
+        let name = match &unreadable {
+            Reported::Unreadable(AccountingError::TotalMismatch { .. }) => "total_mismatch",
+            Reported::Unreadable(AccountingError::CacheExceedsInput { .. }) => {
+                "cache_exceeds_input"
+            }
+            Reported::Unreadable(AccountingError::ReasoningExceedsOutput { .. }) => {
+                "reasoning_exceeds_output"
+            }
+            other => panic!("{expected}: the usage is unreadable, not {other:?}"),
+        };
+        assert_eq!(name, expected);
+        let debit = settle(&reservation, unreadable, None).expect("settled");
+        assert_eq!(
+            (debit.calls, debit.processed_tokens, debit.usage),
+            (1, 1_200, None),
+            "{expected}"
+        );
+        assert_eq!(
+            debit.cost,
+            reservation.cost.clone().map(Cost::Estimated),
+            "{expected}"
+        );
+    }
+    assert_eq!(
+        reported(CACHE_BESIDE, &provider(10, 100, 20, 30, 0, 160)),
+        Reported::Usage(Usage {
+            fresh_input: 10,
+            cache_read: 100,
+            cache_write: 20,
+            output: 30,
         })
     );
+}
+
+#[test]
+fn usage_past_the_reservation_is_settled_in_full_and_names_its_overrun() {
+    let reservation = reserve(
+        RequestBound {
+            max_input_tokens: 100,
+            max_output_tokens: 20,
+        },
+        Some(&pricing("r1")),
+    )
+    .expect("in range");
+    assert_eq!(reservation.spent().cost_micros, 100 * 5 + 20 * 8);
+    let usage = Usage {
+        fresh_input: 110,
+        cache_read: 0,
+        cache_write: 0,
+        output: 20,
+    };
+    let debit = settle(&reservation, Reported::Usage(usage), None).expect("settled");
+    assert_eq!(debit.processed_tokens, 130);
+    assert_eq!(debit.spent().cost_micros, 110 * 4 + 20 * 8);
     assert_eq!(
-        settle(&reservation, Reported::Usage(usage), None, None),
-        Err(AccountingError::PriceMissing)
+        debit.overrun,
+        Some(Spent {
+            calls: 0,
+            processed_tokens: 10,
+            cost_micros: 0
+        })
     );
+    let charged = settle(&reservation, Reported::Usage(usage), Some(700)).expect("settled");
+    assert_eq!(
+        charged.overrun,
+        Some(Spent {
+            calls: 0,
+            processed_tokens: 10,
+            cost_micros: 40
+        })
+    );
+    let within = Usage {
+        fresh_input: 100,
+        output: 20,
+        ..usage
+    };
+    assert_eq!(
+        settle(&reservation, Reported::Usage(within), None)
+            .expect("settled")
+            .overrun,
+        None
+    );
+}
+
+fn provider(
+    input: u64,
+    cached: u64,
+    written: u64,
+    output: u64,
+    reasoning: u64,
+    total: u64,
+) -> ProviderUsage {
+    let mut usage = ProviderUsage::new();
+    usage.input_tokens = input;
+    usage.cached_input_tokens = cached;
+    usage.cache_creation_input_tokens = written;
+    usage.output_tokens = output;
+    usage.reasoning_tokens = reasoning;
+    usage.total_tokens = total;
+    usage
 }
 
 fn usage_of(value: &Value) -> Usage {

@@ -11,6 +11,7 @@ pub mod plan;
 pub mod record;
 pub mod record_authority;
 pub mod registry;
+pub mod reservation;
 pub mod retain;
 pub mod reuse;
 pub mod runner;

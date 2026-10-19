@@ -84,6 +84,21 @@ impl AdmissionLease {
         self.expires_at_ms
     }
 
+    pub fn held_by(
+        record: &WorkRecord,
+        generation: GenerationId,
+        owner: &str,
+    ) -> Option<AdmissionLease> {
+        held(record, generation)
+            .filter(|entry| entry.owner == owner)
+            .map(|entry| AdmissionLease {
+                generation,
+                owner: entry.owner.clone(),
+                epoch: entry.epoch,
+                expires_at_ms: entry.expires_at_ms,
+            })
+    }
+
     pub fn current(&self, record: &WorkRecord, clock: &dyn Clock) -> Result<(), LeaseError> {
         let now_ms = clock.now_ms();
         match held(record, self.generation) {

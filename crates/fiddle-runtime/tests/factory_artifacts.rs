@@ -3,17 +3,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use fiddle_runtime::core::{
-    DefinitionContract, DefinitionDigest, Digest, FactBinding, GenerationId, InvocationRef, NodeId,
-    NodeKey, ProducerDigest, ProducerProfile, RequestKey, WorkKey,
+    BudgetLimits, DefinitionContract, DefinitionDigest, Digest, FactBinding, GenerationId,
+    InvocationRef, NodeId, NodeKey, ProducerDigest, ProducerProfile, RequestKey, Spent, WorkKey,
 };
 use fiddle_runtime::factory::artifact::{
     artifact_digest, ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader,
     RepositoryUnavailable, ResolvedArtifact, MAX_JSON_BYTES,
 };
+use fiddle_runtime::factory::budget::Reservation;
 use fiddle_runtime::factory::claim::ClaimPhase;
 use fiddle_runtime::factory::record::{
-    ClaimEntry, GenerationEntry, LeaseEntry, OutputBinding, RecordError, ReservationEntry,
-    WorkRecord, MAX_RECORD_BYTES, RECORD_SCHEMA,
+    AccountEntry, ClaimEntry, GenerationEntry, LeaseEntry, OutputBinding, Purpose, RecordError,
+    ReservationEntry, WorkRecord, MAX_RECORD_BYTES, RECORD_SCHEMA,
 };
 use serde_json::{json, Value};
 
@@ -67,6 +68,7 @@ fn refuse_malformed_unbounded_duplicated_and_unreadable_records_and_artifacts() 
             "duplicate_generations_decoded": "duplicate_entry",
             "duplicate_leases_decoded": "duplicate_entry",
             "duplicate_reservations_decoded": "duplicate_entry",
+            "duplicate_accounts_decoded": "duplicate_entry",
             "encoded_over_limit": "record_too_large",
             "encoded_v99": "unsupported_schema",
             "distinct_claims_decoded": "accepted",
@@ -178,7 +180,7 @@ fn exercise_bounds() -> Value {
         record_outcome(duplicated.encode()),
     );
 
-    for collection in ["generations", "leases", "reservations"] {
+    for collection in ["generations", "leases", "reservations", "accounts"] {
         let mut wire = serde_json::to_value(&record).unwrap();
         let entry = wire[collection][0].clone();
         wire[collection] = json!([entry, entry]);
@@ -474,8 +476,13 @@ fn record_with(repo: &Repo, artifacts: Vec<ArtifactRef>) -> WorkRecord {
             id: Digest::of_fields("test.reservation", &[b"first"]),
             generation,
             epoch: 1,
-            calls: 4,
-            processed_tokens: 1_000,
+            purpose: Purpose::Implementation,
+            allowance: Reservation {
+                calls: 4,
+                processed_tokens: 1_000,
+                cost: None,
+            },
+            settlement: None,
         }],
         claims: vec![ClaimEntry {
             id: Digest::of_fields("test.claim", &[b"first"]),
@@ -487,6 +494,21 @@ fn record_with(repo: &Repo, artifacts: Vec<ArtifactRef>) -> WorkRecord {
             phase: ClaimPhase::Prepared,
             receipt: None,
             bar: None,
+        }],
+        accounts: vec![AccountEntry {
+            generation,
+            limits: BudgetLimits {
+                max_calls: 10,
+                max_processed_tokens: 10_000,
+                max_cost_micros: None,
+                expires_at_unix_ms: 1_000_000,
+            },
+            verification: Spent {
+                calls: 2,
+                processed_tokens: 2_000,
+                cost_micros: 0,
+            },
+            amendments: vec![],
         }],
     }
 }

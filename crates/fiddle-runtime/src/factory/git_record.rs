@@ -1113,6 +1113,9 @@ pub fn merge_disjoint(current: &WorkRecord, ours: &WorkRecord) -> Result<WorkRec
         |entry| entry.id,
     )?;
     union(&mut merged.claims, &ours.claims, "claim", |entry| entry.id)?;
+    union(&mut merged.accounts, &ours.accounts, "account", |entry| {
+        entry.generation.0
+    })?;
     Ok(merged)
 }
 

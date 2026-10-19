@@ -1541,6 +1541,7 @@ fn entry_for(repository: &Path, work: &WorkKey, name: &str) -> (WorkRecord, Crea
             receipt: None,
             bar: None,
         }],
+        accounts: vec![],
     };
     (
         record,

@@ -2355,6 +2355,7 @@ fn seed(world: &World, attempt: &Attempt, leases: Vec<LeaseEntry>, claims: Vec<C
         leases,
         reservations: vec![],
         claims,
+        accounts: vec![],
     };
     block(authority.update(&scope, None, &record)).unwrap();
 }
