@@ -1,4 +1,5 @@
 pub mod artifact;
+pub mod budget;
 pub mod claim;
 pub mod completion;
 pub mod decision;

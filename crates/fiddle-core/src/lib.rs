@@ -1,4 +1,5 @@
 pub mod assessment;
+pub mod budget;
 pub mod decision;
 pub mod effect;
 pub mod factory_identity;
@@ -14,6 +15,7 @@ pub use assessment::{
     assess, correlation_key, derive_next, CapabilityAssessment, NextAction, CHECKS, CVE_MITIGATE,
     FIXTURE_REPAIR, PROPOSE_CHANGE, PUBLISH_CHANGE, PULL_REQUEST, STUB_MARK, TOIL,
 };
+pub use budget::{BudgetError, BudgetLimits, Limit, Spent, TokenRates, Usage};
 pub use decision::{
     decision_request_id, parse_marker, render_marker, ActorRef, DecisionBinding, DecisionRequestId,
     HumanDecisionRequest, InterpretedHumanDecision, MarkerError, MARKER_VERSION,
