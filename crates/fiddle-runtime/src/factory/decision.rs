@@ -193,7 +193,6 @@ pub struct Pending {
     id: Digest,
     revision: String,
     proposal: Proposal,
-    until: Option<u64>,
 }
 
 impl Pending {
@@ -207,10 +206,6 @@ impl Pending {
 
     pub fn proposal(&self) -> &Proposal {
         &self.proposal
-    }
-
-    pub fn until(&self) -> Option<u64> {
-        self.until
     }
 }
 
@@ -270,7 +265,6 @@ pub async fn persist(
             id,
             revision: retained.revision().to_string(),
             proposal: canonical,
-            until: None,
         }),
         Ok(Retention::Conflict { .. }) => Err(ApprovalError::Conflict { proposal: id }),
         Err(error) => Err(ApprovalError::Unretained {
@@ -311,7 +305,21 @@ pub async fn pending(
         });
     };
     let proposal = read_proposal(reader, output)?;
-    let mut until = None;
+    Ok(Pending {
+        work: authority.work().clone(),
+        id,
+        revision: head.revision().to_string(),
+        proposal,
+    })
+}
+
+fn next_question(
+    head: &RecordHead,
+    reader: &ObjectReader,
+    id: Digest,
+    proposal: &Proposal,
+) -> Result<Option<u64>, ApprovalError> {
+    let mut bound: Option<u64> = None;
     for other in &head.record().outputs {
         if other.key.node.as_str() != DECISION_NODE || other.key.input == id {
             continue;
@@ -321,21 +329,15 @@ pub async fn pending(
             Err(ApprovalError::Diverged { .. }) => continue,
             Err(error) => return Err(error),
         };
-        let later =
-            asked.source == proposal.source && asked.question.ordinal > proposal.question.ordinal;
-        if later {
-            until = Some(until.map_or(asked.question.ordinal, |held: u64| {
+        let bounds =
+            asked.source == proposal.source && asked.question.ordinal >= proposal.question.ordinal;
+        if bounds {
+            bound = Some(bound.map_or(asked.question.ordinal, |held| {
                 held.min(asked.question.ordinal)
             }));
         }
     }
-    Ok(Pending {
-        work: authority.work().clone(),
-        id,
-        revision: head.revision().to_string(),
-        proposal,
-        until,
-    })
+    Ok(bound)
 }
 
 fn read_proposal(reader: &ObjectReader, output: &OutputBinding) -> Result<Proposal, ApprovalError> {
@@ -349,10 +351,10 @@ fn read_proposal(reader: &ObjectReader, output: &OutputBinding) -> Result<Propos
         && proposal == proposal.canonical()
         && proposal.candidate == candidate
         && proposal.facts == output.facts;
-    match holds {
-        true => Ok(proposal),
-        false => Err(ApprovalError::Diverged { proposal: id }),
+    if !holds {
+        return Err(ApprovalError::Diverged { proposal: id });
     }
+    Ok(proposal)
 }
 
 fn documented(
@@ -413,6 +415,7 @@ pub enum Stale {
     Effect,
     Payload,
     Fact { source: String },
+    Redirected,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -421,6 +424,7 @@ pub enum Suspension {
     Unanswered,
     Unclear,
     BudgetExhausted,
+    Conflicting,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -431,11 +435,16 @@ pub struct SourceRef {
 
 pub struct Approval {
     decision: ResolvedDecision,
+    proposal: Digest,
 }
 
 impl Approval {
     pub fn decision(&self) -> &ResolvedDecision {
         &self.decision
+    }
+
+    pub fn proposal(&self) -> Digest {
+        self.proposal
     }
 }
 
@@ -472,14 +481,27 @@ where
     M: rig_core::completion::CompletionModel + 'static,
 {
     let proposal = &pending.proposal;
-    let (admitted, declined) = authoritative(pending, current, responses);
+    let head = recorder
+        .authority
+        .read(recorder.scope.cancel)
+        .await
+        .map_err(|_| ApprovalError::Unread {
+            proposal: pending.id,
+            cause: "the record could not be read",
+        })?
+        .ok_or(ApprovalError::NotPending {
+            proposal: pending.id,
+            count: 0,
+        })?;
+    let bound = next_question(&head, recorder.reader, pending.id, proposal)?;
+    let (admitted, declined) = authoritative(proposal, bound, current, responses);
     let decided = |outcome, answered_by, evidence, declined| Decision {
         outcome,
         answered_by,
         evidence,
         declined,
     };
-    let Some(acted_on) = admitted.last() else {
+    let Some(acted_on) = admitted.iter().max_by_key(|reply| reply.ordinal).copied() else {
         return Ok(decided(
             Outcome::Suspended(Suspension::Unanswered),
             None,
@@ -487,6 +509,18 @@ where
             declined,
         ));
     };
+    let latest = admitted
+        .iter()
+        .filter(|reply| reply.ordinal == acted_on.ordinal)
+        .count();
+    if latest > 1 {
+        return Ok(decided(
+            Outcome::Suspended(Suspension::Conflicting),
+            None,
+            None,
+            declined,
+        ));
+    }
     let answered_by = Some(SourceRef {
         source: acted_on.source.clone(),
         reference: acted_on.reference.clone(),
@@ -500,22 +534,18 @@ where
             declined,
         ));
     }
-    let recorded = redirects(
-        recorder.authority,
-        recorder.reader,
-        recorder.scope.cancel,
-        pending.id,
-    )
-    .await?
-    .into_iter()
-    .find(|redirect| redirect.reference == acted_on.reference);
-    if let Some(redirect) = recorded {
-        return Ok(decided(
-            Outcome::Redirected(redirect),
-            answered_by,
-            None,
-            declined,
-        ));
+    let recorded = redirects_in(&head, recorder.reader, pending.id)?;
+    if !recorded.is_empty() {
+        let outcome = match recorded
+            .into_iter()
+            .find(|redirect| redirect.reference == acted_on.reference)
+        {
+            Some(redirect) => Outcome::Redirected(redirect),
+            None => Outcome::Invalidated {
+                stale: vec![Stale::Redirected],
+            },
+        };
+        return Ok(decided(outcome, answered_by, None, declined));
     }
     let cited = match interpret_cited(
         interpreter.model,
@@ -546,7 +576,10 @@ where
                 head_sha: proposal.candidate.object.as_str().to_string(),
             };
             match ResolvedDecision::approved(binding, &InterpretedHumanDecision::Approve) {
-                Some(decision) => Outcome::Approved(Approval { decision }),
+                Some(decision) => Outcome::Approved(Approval {
+                    decision,
+                    proposal: pending.id,
+                }),
                 None => Outcome::Suspended(Suspension::Unclear),
             }
         }
@@ -560,11 +593,11 @@ where
 }
 
 fn authoritative<'r>(
-    pending: &Pending,
+    proposal: &Proposal,
+    bound: Option<u64>,
     current: &Current<'_>,
     responses: &'r [Response],
 ) -> (Vec<&'r Response>, Vec<IgnoredReply>) {
-    let proposal = &pending.proposal;
     let mut admitted = Vec::new();
     let mut declined = Vec::new();
     for response in responses {
@@ -574,7 +607,7 @@ fn authoritative<'r>(
             reason,
         };
         let answers = response.ordinal > proposal.question.ordinal
-            && pending.until.is_none_or(|next| response.ordinal < next);
+            && bound.is_none_or(|next| response.ordinal < next);
         if response.source != proposal.source {
             declined.push(decline(Ignored::ForeignSource));
         } else if !answers {
@@ -687,7 +720,7 @@ async fn redirected(
     let output = OutputBinding {
         key: NodeKey {
             generation: recorder.lease.generation(),
-            node: NodeId::parse(REDIRECT_NODE)?,
+            node: NodeId::parse(&redirect_node(id))?,
             definition: definition(proposal, "redirect", REDIRECT_SCHEMA)?,
             input: redirect_id(id, reference),
         },
@@ -733,31 +766,41 @@ async fn redirected(
     }
 }
 
+pub fn redirect_node(proposal: Digest) -> String {
+    format!("{REDIRECT_NODE}/{proposal}")
+}
+
 pub async fn redirects(
     authority: &RecordAuthority,
     reader: &ObjectReader,
     cancel: &CancellationToken,
     proposal: Digest,
 ) -> Result<Vec<Redirect>, ApprovalError> {
-    let head = authority
-        .read(cancel)
-        .await
-        .map_err(|_| ApprovalError::Unread {
+    match authority.read(cancel).await {
+        Ok(Some(head)) => redirects_in(&head, reader, proposal),
+        Ok(None) => Ok(vec![]),
+        Err(_) => Err(ApprovalError::Unread {
             proposal,
             cause: "the record could not be read",
-        })?;
+        }),
+    }
+}
+
+fn redirects_in(
+    head: &RecordHead,
+    reader: &ObjectReader,
+    proposal: Digest,
+) -> Result<Vec<Redirect>, ApprovalError> {
+    let node = redirect_node(proposal);
     let mut found = Vec::new();
-    for output in head.iter().flat_map(|head| &head.record().outputs) {
-        if output.key.node.as_str() != REDIRECT_NODE {
+    for output in &head.record().outputs {
+        if output.key.node.as_str() != node {
             continue;
         }
         let (_, document) = documented(reader, output)?;
         let Ok(document) = serde_json::from_slice::<RedirectDocument>(&document) else {
             return Err(ApprovalError::Diverged { proposal });
         };
-        if document.proposal != proposal {
-            continue;
-        }
         let direction = direction_of(proposal, &document.reference);
         let holds = document.schema == REDIRECT_SCHEMA
             && output.key.input == redirect_id(proposal, &document.reference)

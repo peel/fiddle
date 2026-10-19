@@ -246,10 +246,9 @@ fn exercise(input: Value) -> Value {
     let precondition = adapters.revision.destination.current_revision();
 
     let approver = Approver::new(&world, &authority, &admitted, &clock);
-    let approvals: BTreeMap<&str, Approval> = classes
-        .iter()
-        .map(|class| (*class, approver.approval(class, PAYLOAD)))
-        .collect();
+    for class in &classes {
+        approver.approval(class, PAYLOAD);
+    }
     let mut tampered = Vec::new();
     let mut attempt_tampered = |class: &str, kind: &str, lease: &Admitted, epoch: u64| {
         let payload = match kind {
@@ -261,10 +260,10 @@ fn exercise(input: Value) -> Value {
             lease: &lease.lease,
             step: &step,
             proposal: &proposal,
-            decision: Some(&approvals[class]),
+            decision: Some(approver.approval(class, PAYLOAD)),
         };
         let before = adapters.of(class).arrivals().len();
-        let outcome = deliver(&executor, class, &request, &adapters);
+        let outcome = deliver(&executor, class, request, &adapters);
         let arrived = adapters.of(class).arrivals().len() - before;
         tampered.push(json!({"class": class, "tamper": kind, "outcome": outcome["outcome"], "arrived": arrived}));
     };
@@ -292,9 +291,9 @@ fn exercise(input: Value) -> Value {
                         lease: &admitted.lease,
                         step: &step,
                         proposal: &proposal,
-                        decision: Some(&approvals[class]),
+                        decision: Some(approver.approval(class, PAYLOAD)),
                     };
-                    deliver(&executor, class, &request, &adapters)
+                    deliver(&executor, class, request, &adapters)
                 })
                 .collect();
             (*class, outcomes)
@@ -443,7 +442,7 @@ fn protocol(
 fn deliver(
     executor: &DeliveryExecutor<'_>,
     class: &str,
-    request: &DeliveryRequest<'_>,
+    request: DeliveryRequest<'_>,
     adapters: &Adapters,
 ) -> Value {
     match class {
@@ -541,10 +540,10 @@ fn every_refusal_comes_before_the_destination_hears_anything() {
             lease: &admitted.lease,
             step: &step,
             proposal: &proposal,
-            decision: decision.as_ref(),
+            decision,
         };
         let before = adapters.total_arrivals();
-        let outcome = deliver(&executor, class, &request, &adapters);
+        let outcome = deliver(&executor, class, request, &adapters);
         json!({"case": name, "outcome": outcome["outcome"], "arrived": adapters.total_arrivals() - before})
     };
     let all = [CONVERGENT, KEYED, CONDITIONAL, CLAIMED, REVIEWED, ESCALATED];
@@ -885,15 +884,15 @@ fn a_convergent_write_the_destination_does_not_keep_is_unconverged() {
     let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
     let step = step(&[CONVERGENT]);
     let proposal = proposal("convergent", PAYLOAD, admitted.lease.epoch(), "");
-    let request = DeliveryRequest {
+    let request = || DeliveryRequest {
         lease: &admitted.lease,
         step: &step,
         proposal: &proposal,
         decision: None,
     };
-    let lossy = deliver(&executor, "convergent", &request, &adapters);
+    let lossy = deliver(&executor, "convergent", request(), &adapters);
     adapters.value.destination.set_mode(Mode::Normal);
-    let kept = deliver(&executor, "convergent", &request, &adapters);
+    let kept = deliver(&executor, "convergent", request(), &adapters);
     let methods: Vec<String> = adapters
         .value
         .destination
@@ -984,7 +983,7 @@ fn bar_case(barrier: Barrier) -> Value {
             proposal: &proposal,
             decision: None,
         };
-        deliver(&executor, "claimed", &request, &adapters)["outcome"].clone()
+        deliver(&executor, "claimed", request, &adapters)["outcome"].clone()
     };
 
     destination.set_mode(Mode::Close);
@@ -1069,7 +1068,7 @@ fn a_claimed_precondition_is_taken_exactly_behind_a_precondition_barrier() {
             decision: None,
         };
         let before = adapters.claim.destination.arrivals().len();
-        let outcome = deliver(&executor, "claimed", &request, &adapters)["outcome"].clone();
+        let outcome = deliver(&executor, "claimed", request, &adapters)["outcome"].clone();
         json!([
             outcome,
             adapters.claim.destination.arrivals().len() - before
@@ -1116,17 +1115,17 @@ fn a_deadline_that_passes_before_dispatch_dispatches_nothing() {
     let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
     let step = step(&[CLAIMED]);
     let proposal = proposal("claimed", PAYLOAD, admitted.lease.epoch(), "");
-    let request = DeliveryRequest {
+    let request = || DeliveryRequest {
         lease: &admitted.lease,
         step: &step,
         proposal: &proposal,
         decision: None,
     };
-    let outcome = deliver(&executor, "claimed", &request, &adapters);
+    let outcome = deliver(&executor, "claimed", request(), &adapters);
     adapters
         .claim
         .set_barrier(Barrier::Deadline { window_ms: 1 });
-    let corrected = deliver(&executor, "claimed", &request, &adapters);
+    let corrected = deliver(&executor, "claimed", request(), &adapters);
     assert_eq!(
         json!({
             "outcome": outcome["outcome"],
@@ -1303,7 +1302,7 @@ fn a_destination_failure_carries_its_category_and_never_the_adapter_text() {
         proposal: &proposal,
         decision: None,
     };
-    let error = block(executor.converge(&request, &LeakyAdapter))
+    let error = block(executor.converge(request, &LeakyAdapter))
         .expect_err("an unreachable destination settles nothing");
     let spelled = format!("{error} {error:?}");
     let secrets: Vec<&str> = [USERINFO, "hunter2", BEARER, "Bearer", "destination.invalid"]
@@ -1345,16 +1344,16 @@ fn a_conditional_write_whose_answer_was_lost_is_kept_as_stale() {
         admitted.lease.epoch(),
         &precondition,
     );
-    let request = DeliveryRequest {
+    let request = || DeliveryRequest {
         lease: &admitted.lease,
         step: &step,
         proposal: &proposal,
         decision: None,
     };
     adapters.revision.destination.set_mode(Mode::Close);
-    let lost = deliver(&executor, "conditional", &request, &adapters);
+    let lost = deliver(&executor, "conditional", request(), &adapters);
     adapters.revision.destination.set_mode(Mode::Normal);
-    let retried = deliver(&executor, "conditional", &request, &adapters);
+    let retried = deliver(&executor, "conditional", request(), &adapters);
     let held = adapters.revision.destination.held();
     assert_eq!(
         json!({
@@ -1390,20 +1389,20 @@ fn a_claimed_effect_answered_by_another_decision_is_an_identity_conflict() {
     let approver = Approver::new(&world, &authority, &admitted, &clock);
     let first = approver.decided(EffectId(legacy_id(CLAIMED)), PAYLOAD, "first");
     let another = approver.decided(EffectId(legacy_id(CLAIMED)), PAYLOAD, "another");
-    let answered = |decision: &Approval| {
+    let answered = |decision: Approval| {
         let request = DeliveryRequest {
             lease: &admitted.lease,
             step: &step,
             proposal: &proposal,
             decision: Some(decision),
         };
-        deliver(&executor, "claimed", &request, &adapters)["outcome"].clone()
+        deliver(&executor, "claimed", request, &adapters)["outcome"].clone()
     };
     assert_eq!(
         json!({
-            "first": answered(&first),
-            "another_decision": answered(&another),
-            "same_decision": answered(&first),
+            "first": answered(first),
+            "another_decision": answered(another),
+            "same_decision": answered(approver.decided(EffectId(legacy_id(CLAIMED)), PAYLOAD, "first")),
             "posts": adapters.claim.destination.arrivals().len(),
         }),
         json!({
@@ -1437,7 +1436,7 @@ fn a_native_key_names_the_payload_it_was_granted_for() {
             proposal: &proposal,
             decision: None,
         };
-        deliver(&executor, "native-key", &request, &adapters)["receipt"].clone()
+        deliver(&executor, "native-key", request, &adapters)["receipt"].clone()
     };
     let receipts = [sent(PAYLOAD), sent("revised-body"), sent(PAYLOAD)];
     let keys: Vec<Option<String>> = adapters
@@ -1633,6 +1632,7 @@ struct Approver<'a> {
     reader: ObjectReader,
     candidate: ArtifactRef,
     asked: Mutex<u64>,
+    proposals: Mutex<BTreeMap<(String, String, String), Proposal>>,
 }
 
 impl<'a> Approver<'a> {
@@ -1664,6 +1664,7 @@ impl<'a> Approver<'a> {
             reader,
             candidate,
             asked: Mutex::new(0),
+            proposals: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1683,16 +1684,21 @@ impl<'a> Approver<'a> {
             writer: &self.writer,
             reader: &self.reader,
         };
-        let ordinal = {
-            let mut asked = self.asked.lock().unwrap();
-            *asked += 2;
-            *asked
-        };
         let source = InteractionSource {
             channel: "github".to_string(),
             conversation: "fixture/delivery#1".to_string(),
         };
         let actors = vec![Decider::GitHubAuthor(1)];
+        let key = (effect.0.clone(), payload.to_string(), tag.to_string());
+        let cached = self.proposals.lock().unwrap().get(&key).cloned();
+        if let Some(proposal) = cached {
+            return self.approve(&recorder, &cancel, &proposal);
+        }
+        let ordinal = {
+            let mut asked = self.asked.lock().unwrap();
+            *asked += 2;
+            *asked
+        };
         let proposal = Proposal {
             request: RequestKey::derive(self.authority.work(), APPROVED_BRIEF, &[], &[]).unwrap(),
             source: source.clone(),
@@ -1707,8 +1713,20 @@ impl<'a> Approver<'a> {
             facts: vec![FactBinding::observe("fixture.facts", "r1", tag.as_bytes()).unwrap()],
         };
         let head = block(self.authority.read(&cancel)).unwrap().unwrap();
-        let asked = block(persist(&recorder, &head, &proposal)).unwrap();
-        let asked = block(pending(self.authority, &self.reader, &cancel, asked.id())).unwrap();
+        block(persist(&recorder, &head, &proposal)).unwrap();
+        self.proposals.lock().unwrap().insert(key, proposal.clone());
+        self.approve(&recorder, &cancel, &proposal)
+    }
+
+    fn approve(
+        &self,
+        recorder: &Recorder<'_>,
+        cancel: &CancellationToken,
+        proposal: &Proposal,
+    ) -> Approval {
+        let asked = block(pending(self.authority, &self.reader, cancel, proposal.id())).unwrap();
+        let actors = proposal.actors.clone();
+        let ordinal = proposal.question.ordinal;
         let current = Current {
             requirements: APPROVED_BRIEF,
             directions: &[],
@@ -1720,7 +1738,7 @@ impl<'a> Approver<'a> {
             actors: &actors,
         };
         let reply = Response {
-            source,
+            source: proposal.source.clone(),
             ordinal: ordinal + 1,
             reference: format!("reply-{ordinal}"),
             author: Decider::GitHubAuthor(1),
@@ -1745,7 +1763,7 @@ impl<'a> Approver<'a> {
                 bounds: &bounds,
                 spend: &spend,
             },
-            &recorder,
+            recorder,
         ))
         .unwrap();
         match decided.outcome {

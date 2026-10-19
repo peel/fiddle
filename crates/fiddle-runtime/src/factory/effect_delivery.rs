@@ -6,7 +6,7 @@ use fiddle_core::{
 };
 
 use super::claim::{self, ClaimError, Claimed, ClaimedEffect, Delivery, DispatchBar, Inspection};
-use super::decision::Approval;
+use super::decision::{redirect_node, Approval};
 use super::git_record::StoreError;
 use super::lease::{AdmissionLease, ClaimRequest, Clock, LeaseError};
 use super::record::RecordHead;
@@ -95,7 +95,7 @@ pub struct DeliveryRequest<'r> {
     pub lease: &'r AdmissionLease,
     pub step: &'r StepAuthority,
     pub proposal: &'r DeliveryProposal,
-    pub decision: Option<&'r Approval>,
+    pub decision: Option<Approval>,
 }
 
 pub struct Grant<C> {
@@ -397,11 +397,11 @@ impl<'a> DeliveryExecutor<'a> {
 
     pub async fn converge<A: ConvergentAdapter>(
         &self,
-        request: &DeliveryRequest<'_>,
+        request: DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<Converged, DeliveryError> {
         let authorized = self
-            .authorize(request, DeliveryClass::Convergent, false)
+            .authorize(&request, DeliveryClass::Convergent, false)
             .await?;
         let grant = authorized.grant(request.proposal, ByValue(()));
         if holds(adapter, &grant).await? {
@@ -421,11 +421,11 @@ impl<'a> DeliveryExecutor<'a> {
 
     pub async fn send<A: KeyedAdapter>(
         &self,
-        request: &DeliveryRequest<'_>,
+        request: DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<String, DeliveryError> {
         let authorized = self
-            .authorize(request, DeliveryClass::NativeKey, false)
+            .authorize(&request, DeliveryClass::NativeKey, false)
             .await?;
         let key = Digest::of_fields(
             NATIVE_KEY,
@@ -441,7 +441,7 @@ impl<'a> DeliveryExecutor<'a> {
 
     pub async fn write<A: ConditionalAdapter>(
         &self,
-        request: &DeliveryRequest<'_>,
+        request: DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<String, DeliveryError> {
         let Some(expected) = request.proposal.precondition.clone() else {
@@ -452,7 +452,7 @@ impl<'a> DeliveryExecutor<'a> {
             });
         };
         let authorized = self
-            .authorize(request, DeliveryClass::Conditional, true)
+            .authorize(&request, DeliveryClass::Conditional, true)
             .await?;
         let grant = authorized.grant(request.proposal, ByRevision { expected });
         match adapter
@@ -470,7 +470,7 @@ impl<'a> DeliveryExecutor<'a> {
 
     pub async fn claim<A: ClaimedAdapter>(
         &self,
-        request: &DeliveryRequest<'_>,
+        request: DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<Proceeded<Claimed>, DeliveryError> {
         let barrier = adapter.barrier();
@@ -484,7 +484,7 @@ impl<'a> DeliveryExecutor<'a> {
             });
         }
         let authorized = self
-            .authorize(request, DeliveryClass::Claimed, conditioned)
+            .authorize(&request, DeliveryClass::Claimed, conditioned)
             .await?;
         let claim = Digest::of_fields(CLAIM_ID, &[authorized.effect_id.0.as_bytes()]);
         let bar = match barrier {
@@ -593,6 +593,7 @@ impl<'a> DeliveryExecutor<'a> {
         }
         let approval = match request
             .decision
+            .as_ref()
             .map(|approval| ResolvedDecision::binding(approval.decision()))
         {
             None => None,
@@ -630,6 +631,23 @@ impl<'a> DeliveryExecutor<'a> {
             }));
         };
         request.lease.current(head.record(), self.clock)?;
+        if let Some(approval) = &request.decision {
+            let redirected = redirect_node(approval.proposal());
+            if head
+                .record()
+                .outputs
+                .iter()
+                .any(|output| output.key.node.as_str() == redirected)
+            {
+                return Err(DeliveryError::AwaitingDecision {
+                    effect,
+                    reason: format!(
+                        "the proposal {} that this approval answers has been redirected",
+                        approval.proposal()
+                    ),
+                });
+            }
+        }
         Ok(Authorized {
             effect,
             effect_id,

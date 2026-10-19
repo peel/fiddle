@@ -54,6 +54,7 @@ const QUESTION: &str = "May fiddle apply the retained candidate to the queue?";
 const DECIDER: u64 = 4_201;
 const STRANGER: u64 = 9_999;
 const TOKENS_PER_READING: u64 = 17;
+const EARLY: &str = "not before the release freeze";
 
 static LINKED: &[DeliveryDescriptor] = &[DeliveryDescriptor {
     name: EFFECT,
@@ -86,6 +87,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "redirect": "redirected",
             "redirect-again": "redirected",
             "redirect-retry": "invalidated:request",
+            "redirect-blind": "invalidated:redirected",
             "unclear": "suspended:unclear",
         }),
         "{measured}"
@@ -101,6 +103,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": 0,
             "redirect": 0,
             "redirect-retry": 0,
+            "redirect-blind": 0,
             "redirect-again": 0,
             "unclear": 0,
         }),
@@ -117,6 +120,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": 0,
             "redirect": 1,
             "redirect-retry": 0,
+            "redirect-blind": 0,
             "redirect-again": 0,
             "unclear": 1,
         }),
@@ -133,6 +137,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": [],
             "redirect": [],
             "redirect-retry": [],
+            "redirect-blind": [],
             "redirect-again": [],
             "unclear": [],
         }),
@@ -149,6 +154,7 @@ fn validate_exact_approval_bindings_and_authoritative_redirection() {
             "changed-fact": "awaiting_decision",
             "redirect": "awaiting_decision",
             "redirect-retry": "awaiting_decision",
+            "redirect-blind": "awaiting_decision",
             "redirect-again": "awaiting_decision",
             "unclear": "awaiting_decision",
         }),
@@ -247,7 +253,7 @@ fn a_redirect_is_named_by_its_reply_and_read_back_by_a_fresh_process() {
 #[test]
 fn a_hand_built_decision_cannot_reach_the_delivery_executor() {
     let control = compile_probe(&delivery_probe("None"));
-    let forged = compile_probe(&delivery_probe("Some(&forged)"));
+    let forged = compile_probe(&delivery_probe("Some(forged)"));
     let stderr = String::from_utf8_lossy(&forged.stderr);
     assert!(
         control.status.success(),
@@ -282,7 +288,7 @@ pub fn probe(lease: &AdmissionLease, step: &StepAuthority, proposal: &DeliveryPr
     )
     .unwrap();
     let request = DeliveryRequest {{ lease, step, proposal, decision: {decision} }};
-    let _ = (request.decision.is_some(), forged.binding());
+    let _ = request.decision.is_some();
 }}
 "
     )
@@ -346,6 +352,133 @@ fn compile_probe(source: &str) -> std::process::Output {
 }
 
 #[test]
+fn a_recorded_redirect_refuses_every_later_reply_on_its_proposal() {
+    let measured = exercise(json!({"responses":["redirect"]}));
+    assert_eq!(
+        measured["outcomes"]["redirect-blind"],
+        json!("invalidated:redirected"),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["applied"]["redirect-blind"],
+        json!(0),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["interpreted"]["redirect-blind"],
+        json!(0),
+        "{measured}"
+    );
+    assert_eq!(measured["writes"], json!(0), "{measured}");
+}
+
+#[test]
+fn the_next_question_is_read_from_the_record_when_the_reply_is_decided() {
+    let measured =
+        exercise(json!({"responses":["valid-approve","answered-after-read","same-ordinal"]}));
+    assert_eq!(
+        measured["outcomes"],
+        json!({
+            "valid-approve": "approved",
+            "answered-after-read": "suspended:unanswered",
+            "same-ordinal": "suspended:unanswered",
+        }),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["applied"],
+        json!({"valid-approve": 1, "answered-after-read": 0, "same-ordinal": 0}),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["declined"],
+        json!({
+            "valid-approve": [],
+            "answered-after-read": ["not_an_answer"],
+            "same-ordinal": ["not_an_answer"],
+        }),
+        "{measured}"
+    );
+}
+
+#[test]
+fn the_reply_read_is_the_latest_by_position_and_a_tie_reads_none() {
+    let measured = exercise(json!({"responses":["out-of-order","tied-replies"]}));
+    assert_eq!(
+        measured["read_early"]["out-of-order"],
+        json!(false),
+        "the channel listed the later reply first: {measured}"
+    );
+    assert_eq!(
+        measured["outcomes"],
+        json!({"out-of-order": "approved", "tied-replies": "suspended:conflicting"}),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["interpreted"],
+        json!({"out-of-order": 1, "tied-replies": 0}),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["applied"],
+        json!({"out-of-order": 1, "tied-replies": 0}),
+        "{measured}"
+    );
+}
+
+#[test]
+fn an_approval_whose_proposal_was_redirected_before_delivery_is_refused() {
+    let measured = exercise(json!({"responses":["approved-then-redirected"]}));
+    assert_eq!(
+        measured["outcomes"]["approved-then-redirected"],
+        json!("approved"),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["followed"]["approved-then-redirected"],
+        json!("redirected"),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["deliveries"]["approved-then-redirected"],
+        json!("awaiting_decision"),
+        "{measured}"
+    );
+    assert_eq!(measured["writes"], json!(0), "{measured}");
+}
+
+#[test]
+fn an_approval_is_presented_to_the_executor_once() {
+    let once = compile_probe(&presenting(
+        "let _ = executor.converge(request, adapter).await;",
+    ));
+    let twice = compile_probe(&presenting(
+        "let _ = executor.converge(request, adapter).await;\n    let _ = executor.converge(request, adapter).await;",
+    ));
+    let stderr = String::from_utf8_lossy(&twice.stderr);
+    assert!(
+        once.status.success(),
+        "the control probe delivers one request: {}",
+        String::from_utf8_lossy(&once.stderr)
+    );
+    assert!(
+        !twice.status.success() && stderr.contains("E0382") && stderr.contains("request"),
+        "a request and the approval it carries are spent by one delivery: {stderr}"
+    );
+}
+
+fn presenting(body: &str) -> String {
+    format!(
+        "\
+use fiddle_runtime::factory::effect_delivery::{{ConvergentAdapter, DeliveryExecutor, DeliveryRequest}};
+pub async fn probe<A: ConvergentAdapter>(executor: &DeliveryExecutor<'_>, request: DeliveryRequest<'_>, adapter: &A) {{
+    {body}
+}}
+"
+    )
+}
+
+#[test]
 fn a_proposal_is_read_back_only_as_it_was_retained() {
     let measured = exercise_retention();
     assert_eq!(
@@ -362,6 +495,7 @@ fn a_proposal_is_read_back_only_as_it_was_retained() {
             "as_retained": "pending",
             "redirect_misnamed": "diverged",
             "redirect_undecodable": "diverged",
+            "redirect_foreign_corrupt": "accepted",
         })
     );
 }
@@ -426,6 +560,12 @@ fn scenario(name: &'static str, source: &InteractionSource) -> Scenario {
         ),
         "earlier-approve" => (None, approve, Changed::Nothing),
         "answered-later" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
+        "answered-after-read" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
+        "same-ordinal" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
+        "out-of-order" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
+        "tied-replies" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
+        "approved-then-redirected" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
+        "redirect-blind" => (from(source, DECIDER, "approve"), approve, Changed::Nothing),
         "unclear" => (
             from(source, DECIDER, "maybe after lunch?"),
             r#"{"decision":"unclear","redirect":null,"evidence":"maybe after lunch?"}"#,
@@ -522,12 +662,18 @@ fn exercise(input: Value) -> Value {
             "unclear" => "unclear",
             "earlier-approve" => "earlier-approve",
             "answered-later" => "answered-later",
+            "answered-after-read" => "answered-after-read",
+            "same-ordinal" => "same-ordinal",
+            "out-of-order" => "out-of-order",
+            "tied-replies" => "tied-replies",
+            "approved-then-redirected" => "approved-then-redirected",
             other => panic!("`{other}` is not a response this exercise can send"),
         };
         order.push(name);
         if name == "redirect" {
             order.push("redirect-again");
             order.push("redirect-retry");
+            order.push("redirect-blind");
         }
     }
 
@@ -536,6 +682,8 @@ fn exercise(input: Value) -> Value {
     let mut interpreted = serde_json::Map::new();
     let mut declined = serde_json::Map::new();
     let mut deliveries = serde_json::Map::new();
+    let mut read_early = serde_json::Map::new();
+    let mut followed = serde_json::Map::new();
     let mut redirects: BTreeMap<&str, (RequestKey, RequestKey, Direction)> = BTreeMap::new();
     let mut unclear_pending: Option<(Pending, bool)> = None;
     let mut readings = 0u64;
@@ -544,7 +692,7 @@ fn exercise(input: Value) -> Value {
     for name in &order {
         let scenario = scenario(name, &source);
         let resource = match *name {
-            "redirect-retry" | "redirect-again" => "item-redirect".to_string(),
+            "redirect-retry" | "redirect-again" | "redirect-blind" => "item-redirect".to_string(),
             other => format!("item-{other}"),
         };
         let recorder = Recorder {
@@ -566,8 +714,8 @@ fn exercise(input: Value) -> Value {
             facts: vec![fact.clone()],
         };
         let persisted = match *name {
-            "redirect-retry" | "redirect-again" => {
-                pending(&authority, &reader, &cancel, asked["redirect"])
+            "redirect-retry" | "redirect-again" | "redirect-blind" => {
+                block(pending(&authority, &reader, &cancel, asked["redirect"]))
             }
             _ => {
                 let proposal = asked_for(channel.ask(&source), &resource);
@@ -577,15 +725,27 @@ fn exercise(input: Value) -> Value {
                         panic!("{name}: the proposal was not persisted: {error}")
                     });
                 asked.insert(name, persisted.id());
-                if *name == "answered-later" {
-                    let next = asked_for(channel.ask(&source), "item-answered-later-next");
+                let early = block(pending(&authority, &reader, &cancel, persisted.id()));
+                let later_question = match *name {
+                    "answered-later" | "answered-after-read" => Some(channel.ask(&source)),
+                    "same-ordinal" => Some(Question {
+                        reference: "a second question at the same position".to_string(),
+                        ordinal: proposal.question.ordinal,
+                    }),
+                    _ => None,
+                };
+                if let Some(question) = later_question {
+                    let next = asked_for(question, &format!("{resource}-next"));
                     let head = block(authority.read(&cancel)).unwrap().unwrap();
                     block(persist(&recorder, &head, &next)).unwrap();
                 }
-                pending(&authority, &reader, &cancel, persisted.id())
+                match *name {
+                    "answered-after-read" => early,
+                    _ => block(pending(&authority, &reader, &cancel, persisted.id())),
+                }
             }
         };
-        let persisted = block(persisted).unwrap_or_else(|error| {
+        let persisted = persisted.unwrap_or_else(|error| {
             panic!("{name}: the persisted proposal could not be read back: {error}")
         });
 
@@ -624,7 +784,28 @@ fn exercise(input: Value) -> Value {
             facts: &current_facts,
             actors: &actors,
         };
-        let responses = channel.read(scenario.response);
+        let responses = match *name {
+            "out-of-order" => {
+                let early = Response {
+                    body: EARLY.to_string(),
+                    reference: "comment-out-of-order-early".to_string(),
+                    ..copied(scenario.response.as_ref().unwrap())
+                };
+                channel.read(Some(early));
+                let mut all = channel.read(scenario.response);
+                all.reverse();
+                all
+            }
+            "tied-replies" => {
+                let first = channel.read(scenario.response);
+                let tied = first.last().map(|reply| Response {
+                    reference: "comment-tied-replies-twin".to_string(),
+                    ..copied(reply)
+                });
+                channel.append(tied)
+            }
+            _ => channel.read(scenario.response),
+        };
         let model = MockCompletionModel::new([MockTurn::text(scenario.answer).with_usage(Usage {
             input_tokens: TOKENS_PER_READING,
             output_tokens: 0,
@@ -644,7 +825,41 @@ fn exercise(input: Value) -> Value {
             &recorder,
         ))
         .unwrap_or_else(|error| panic!("{name}: the decision was refused: {error}"));
-        let calls = model.requests().len() as u64;
+        let mut calls = model.requests().len() as u64;
+        let sent = serde_json::to_string(&model.requests()).unwrap();
+        read_early.insert(name.to_string(), json!(sent.contains(EARLY)));
+        if *name == "approved-then-redirected" {
+            let redirecting = Response {
+                body: "use the staging queue instead".to_string(),
+                reference: "comment-approved-then-redirected-later".to_string(),
+                ..copied(responses.last().unwrap())
+            };
+            let responses = channel.read(Some(redirecting));
+            let model = MockCompletionModel::new([MockTurn::text(
+                r#"{"decision":"redirect","redirect":"use the staging queue","evidence":"use the staging queue instead"}"#,
+            )
+            .with_usage(Usage {
+                input_tokens: TOKENS_PER_READING,
+                output_tokens: 0,
+                total_tokens: TOKENS_PER_READING,
+                ..Usage::new()
+            })]);
+            let later = block(decide(
+                &persisted,
+                &current,
+                &responses,
+                Interpreter {
+                    model: model.clone(),
+                    question: QUESTION,
+                    bounds: &bounds,
+                    spend: &spend,
+                },
+                &recorder,
+            ))
+            .unwrap();
+            calls += model.requests().len() as u64;
+            followed.insert(name.to_string(), json!(spelled(&later)));
+        }
         readings += calls;
 
         let delivery = DeliveryProposal {
@@ -654,22 +869,6 @@ fn exercise(input: Value) -> Value {
             epoch: admitted.lease.epoch(),
             precondition: None,
         };
-        let approval = match &decision.outcome {
-            Outcome::Approved(approval) => Some(approval),
-            _ => None,
-        };
-        let before = destination.applied(&resource);
-        let delivered = block(executor.converge(
-            &DeliveryRequest {
-                lease: &admitted.lease,
-                step: &step,
-                proposal: &delivery,
-                decision: approval,
-            },
-            &adapter,
-        ));
-        let after = destination.applied(&resource);
-
         if let Outcome::Redirected(redirect) = &decision.outcome {
             redirects.insert(
                 name,
@@ -680,14 +879,7 @@ fn exercise(input: Value) -> Value {
                 ),
             );
         }
-        if *name == "unclear" {
-            let still = block(pending(&authority, &reader, &cancel, persisted.id()));
-            unclear_pending = Some((persisted.clone(), still.is_ok_and(|held| held == persisted)));
-        }
-
         outcomes.insert(name.to_string(), json!(spelled(&decision)));
-        applied.insert(name.to_string(), json!(after - before));
-        interpreted.insert(name.to_string(), json!(calls));
         declined.insert(
             name.to_string(),
             json!(decision
@@ -697,6 +889,29 @@ fn exercise(input: Value) -> Value {
                 .map(|reply| reason_name(reply.reason))
                 .collect::<Vec<_>>()),
         );
+        let approval = match decision.outcome {
+            Outcome::Approved(approval) => Some(approval),
+            _ => None,
+        };
+        let before = destination.applied(&resource);
+        let delivered = block(executor.converge(
+            DeliveryRequest {
+                lease: &admitted.lease,
+                step: &step,
+                proposal: &delivery,
+                decision: approval,
+            },
+            &adapter,
+        ));
+        let after = destination.applied(&resource);
+
+        if *name == "unclear" {
+            let still = block(pending(&authority, &reader, &cancel, persisted.id()));
+            unclear_pending = Some((persisted.clone(), still.is_ok_and(|held| held == persisted)));
+        }
+
+        applied.insert(name.to_string(), json!(after - before));
+        interpreted.insert(name.to_string(), json!(calls));
         deliveries.insert(
             name.to_string(),
             json!(match &delivered {
@@ -778,6 +993,8 @@ fn exercise(input: Value) -> Value {
         "interpreted": interpreted,
         "declined": declined,
         "deliveries": deliveries,
+        "read_early": read_early,
+        "followed": followed,
         "writes": writes.len(),
         "asked": channel.asked(),
         "persisted_proposals": decisions,
@@ -795,6 +1012,7 @@ fn spelled(decision: &Decision) -> String {
         Outcome::Suspended(Suspension::Unanswered) => "suspended:unanswered".to_string(),
         Outcome::Suspended(Suspension::Unclear) => "suspended:unclear".to_string(),
         Outcome::Suspended(Suspension::BudgetExhausted) => "suspended:budget_exhausted".to_string(),
+        Outcome::Suspended(Suspension::Conflicting) => "suspended:conflicting".to_string(),
         Outcome::Invalidated { stale } => format!(
             "invalidated:{}",
             stale
@@ -805,6 +1023,7 @@ fn spelled(decision: &Decision) -> String {
                     Stale::Effect => "effect",
                     Stale::Payload => "payload",
                     Stale::Fact { .. } => "fact",
+                    Stale::Redirected => "redirected",
                 })
                 .collect::<Vec<_>>()
                 .join("+")
@@ -832,7 +1051,10 @@ fn retained_candidates(record: &Option<WorkRecord>) -> Vec<String> {
     let mut held: Vec<String> = record
         .iter()
         .flat_map(|record| &record.outputs)
-        .filter(|output| ![DECISION_NODE, REDIRECT_NODE].contains(&output.key.node.as_str()))
+        .filter(|output| {
+            output.key.node.as_str() != DECISION_NODE
+                && !output.key.node.as_str().starts_with(REDIRECT_NODE)
+        })
         .flat_map(|output| &output.artifacts)
         .filter(|artifact| artifact.kind == ArtifactKind::Candidate)
         .map(|artifact| artifact.object.as_str().to_string())
@@ -877,6 +1099,12 @@ impl Channel {
 
     fn asked(&self) -> usize {
         self.asked.lock().unwrap().len()
+    }
+
+    fn append(&self, response: Option<Response>) -> Vec<Response> {
+        let mut replies = self.replies.lock().unwrap();
+        replies.extend(response);
+        replies.iter().map(copied).collect()
     }
 
     fn read(&self, response: Option<Response>) -> Vec<Response> {
@@ -1456,11 +1684,11 @@ fn exercise_retention() -> Value {
         )))),
     );
 
-    let forged_redirect = |input: &[u8], document: &[u8]| {
+    let forged_redirect = |proposal: Digest, input: &[u8], document: &[u8]| {
         let bound = writer.blob(ArtifactKind::Evidence, document).unwrap();
         OutputBinding {
             key: NodeKey {
-                node: NodeId::parse(REDIRECT_NODE).unwrap(),
+                node: NodeId::parse(&format!("{REDIRECT_NODE}/{proposal}")).unwrap(),
                 input: Digest::of_fields("test.redirect", &[input]),
                 ..retained.key.clone()
             },
@@ -1483,7 +1711,7 @@ fn exercise_retention() -> Value {
         &clock,
         &admitted,
         &head(),
-        forged_redirect(b"misnamed", misnamed.as_bytes()),
+        forged_redirect(asked.id(), b"misnamed", misnamed.as_bytes()),
     );
     measured.insert(
         "redirect_misnamed".into(),
@@ -1500,7 +1728,17 @@ fn exercise_retention() -> Value {
         &clock,
         &admitted,
         &head(),
-        forged_redirect(b"undecodable", b"not a redirect"),
+        forged_redirect(never.id(), b"undecodable", b"not a redirect"),
+    );
+    let clean = proposal_for("item-clean");
+    measured.insert(
+        "redirect_foreign_corrupt".into(),
+        json!(state(block(redirects_of(
+            &authority,
+            &reader,
+            &cancel,
+            clean.id()
+        )))),
     );
     measured.insert(
         "redirect_undecodable".into(),
