@@ -23,8 +23,8 @@ pub use tools::{
 pub use transcript::{TranscriptHook, TranscriptModel, Transcripts};
 
 use crate::factory::agent_profile::{Admitted, Terminal, TerminalPayloads};
-use crate::gateway::Redaction;
-use crate::workspace::{declared, DeclaredCommand};
+use crate::gateway::{Redaction, Transport};
+use crate::workspace::{declared, DeclaredCommand, WorkspacePath};
 use rig_agent::agent::{NoToolConfig, OutputMode, WithBuilderTools};
 use rig_agent::completion::{Prompt, PromptError, StructuredOutputError};
 use rig_agent::tool::{Tool, ToolContext};
@@ -991,6 +991,20 @@ where
     }
 }
 
+pub struct Concluded<P: TerminalPayloads> {
+    pub terminal: Terminal<P>,
+    pub changed: Vec<WorkspacePath>,
+}
+
+impl<P: TerminalPayloads> std::fmt::Debug for Concluded<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Concluded")
+            .field("terminal", &self.terminal)
+            .field("changed", &self.changed)
+            .finish()
+    }
+}
+
 pub async fn conclude<M, P>(
     model: M,
     admitted: &Admitted,
@@ -999,11 +1013,21 @@ pub async fn conclude<M, P>(
     budget: AgentBudget,
     brief: Brief<'_>,
     transcripts: Option<&Transcripts>,
-) -> Result<Terminal<P>, AgentError>
+) -> Result<Concluded<P>, AgentError>
 where
-    M: rig_core::completion::CompletionModel + 'static,
+    M: rig_core::completion::CompletionModel + Transport + 'static,
     P: TerminalPayloads,
 {
+    if model.protocol() != admitted.protocol() {
+        return Err(AgentError::Unrunnable {
+            reason: format!(
+                "the attempt was admitted for the {} protocol, and its model speaks {}. No \
+                 model call was made",
+                admitted.protocol().name(),
+                model.protocol().name()
+            ),
+        });
+    }
     let abilities = admitted.tools();
     if abilities.contains(&Ability::Check) {
         can_run_its_check(&host)?;
@@ -1103,7 +1127,7 @@ where
             ),
         });
     }
-    Ok(terminal)
+    Ok(Concluded { terminal, changed })
 }
 
 fn unanswered(max_tokens: u64) -> String {

@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::budget::ProviderContract;
+use super::budget::{CacheReport, ProviderContract, ReasoningReport, UsageShape};
 use crate::agent::account::Metering;
 use crate::agent::Ability;
 use crate::gateway::Protocol;
@@ -324,6 +324,38 @@ pub struct TransportProfile {
     pub cancellation: Cancellation,
 }
 
+impl TransportProfile {
+    pub fn supported(protocol: Protocol) -> TransportProfile {
+        let tool_choices = BTreeSet::from([
+            ToolChoiceMode::Auto,
+            ToolChoiceMode::None,
+            ToolChoiceMode::Required,
+        ]);
+        let outputs = BTreeSet::from([OutputProtocol::Native, OutputProtocol::Prompted]);
+        let (cache, native_output_with_tools) = match protocol {
+            Protocol::ChatCompletions => (CacheReport::InsideInput, false),
+            Protocol::Messages => (CacheReport::BesideInput, true),
+        };
+        TransportProfile {
+            protocol,
+            tools: true,
+            tool_choices,
+            outputs,
+            native_output_with_tools,
+            usage: ProviderContract {
+                shape: UsageShape {
+                    cache,
+                    reasoning: ReasoningReport::InsideOutput,
+                },
+                reports_usage: true,
+                caps_output: true,
+            },
+            caches: protocol.caches(),
+            cancellation: Cancellation::DropsRequest,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TerminalAttempt {
     pub output: OutputProtocol,
@@ -529,6 +561,76 @@ mod tests {
                 !rendered.contains(SENTINEL),
                 "a refusal quoted the answer it refused: {rendered}"
             );
+        }
+    }
+
+    #[test]
+    fn each_supported_usage_contract_reads_what_rig_reports_for_its_protocol() {
+        use crate::factory::budget::{normalize, AccountingError, Reported};
+        use rig_core::completion::GetTokenUsage;
+
+        let messages: rig_core::providers::anthropic::completion::Usage =
+            serde_json::from_value(serde_json::json!({
+                "input_tokens": 12,
+                "cache_read_input_tokens": 1800,
+                "cache_creation_input_tokens": 40,
+                "output_tokens": 3,
+            }))
+            .unwrap();
+        let chat: rig_core::providers::openai::completion::Usage =
+            serde_json::from_value(serde_json::json!({
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 40},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            }))
+            .unwrap();
+        let messages_contract = TransportProfile::supported(Protocol::Messages).usage;
+        let chat_contract = TransportProfile::supported(Protocol::ChatCompletions).usage;
+
+        assert_eq!(
+            normalize(&messages_contract, &messages.token_usage()),
+            Ok(Reported::Usage(fiddle_core::Usage {
+                fresh_input: 12,
+                cache_read: 1800,
+                cache_write: 40,
+                output: 3,
+            }))
+        );
+        assert_eq!(
+            normalize(&chat_contract, &chat.token_usage()),
+            Ok(Reported::Usage(fiddle_core::Usage {
+                fresh_input: 60,
+                cache_read: 40,
+                cache_write: 0,
+                output: 20,
+            }))
+        );
+        assert_eq!(
+            normalize(&chat_contract, &messages.token_usage()),
+            Err(AccountingError::CacheExceedsInput {
+                cache: 1840,
+                input: 12
+            }),
+            "the chat contract misreads a Messages usage, so each protocol needs its own"
+        );
+    }
+
+    #[test]
+    fn the_supported_profiles_state_what_rig_sends() {
+        let chat = TransportProfile::supported(Protocol::ChatCompletions);
+        let messages = TransportProfile::supported(Protocol::Messages);
+        assert!(
+            !chat.native_output_with_tools,
+            "rig defers response_format until a tool result exists, so a first chat turn with \
+             tools carries no schema"
+        );
+        assert!(messages.native_output_with_tools);
+        assert_eq!(chat.caches, Protocol::ChatCompletions.caches());
+        assert_eq!(messages.caches, Protocol::Messages.caches());
+        for profile in [&chat, &messages] {
+            assert!(profile.usage.bounds_requests().is_ok());
         }
     }
 

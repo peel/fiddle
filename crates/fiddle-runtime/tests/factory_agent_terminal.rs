@@ -24,10 +24,10 @@ use fiddle_runtime::factory::agent_profile::{
 use fiddle_runtime::factory::artifact::{
     ArtifactKind, ObjectReader, ObjectWriter, ResolvedArtifact,
 };
-use fiddle_runtime::factory::budget::{CacheReport, ProviderContract, ReasoningReport, UsageShape};
 use fiddle_runtime::factory::record::OutputBinding;
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::retain::{retain, Retention};
+use fiddle_runtime::gateway::Transport;
 use fiddle_runtime::workspace::{Workspace, WorkspaceCommand};
 use fiddle_runtime::{completion_model, GitCli, Protocol, Thinking};
 use serde_json::{json, Value};
@@ -56,8 +56,10 @@ fn permit_typed_terminal_results_across_supported_transports() {
     assert_eq!(
         measured["legal_terminals"],
         json!({
-            "chat-completions": ["finished", "no_change", "needs_input", "rejected"],
-            "messages": ["finished", "no_change", "needs_input", "rejected"],
+            "chat-completions-native": ["finished", "no_change", "needs_input", "rejected"],
+            "chat-completions-prompted": ["finished", "no_change", "needs_input", "rejected"],
+            "messages-native": ["finished", "no_change", "needs_input", "rejected"],
+            "messages-prompted": ["finished", "no_change", "needs_input", "rejected"],
         }),
         "{measured:#}"
     );
@@ -128,16 +130,53 @@ fn permit_typed_terminal_results_across_supported_transports() {
         "{measured:#}"
     );
     assert_eq!(
+        measured["model_bound"],
+        json!({
+            "messages_model": {"outcome": "unrunnable", "requests": 0},
+            "chat_model": {"outcome": "no_change", "requests": 1},
+        }),
+        "{measured:#}"
+    );
+    for protocol in ["chat-completions", "messages"] {
+        assert_eq!(
+            measured["first_requests"][protocol]["without_schema"],
+            json!(0),
+            "every admitted {protocol} attempt carries the terminal schema on its first request: \
+             {measured:#}"
+        );
+    }
+    assert_eq!(
+        measured["first_requests"],
+        json!({
+            "chat-completions": {"seen": 23, "without_schema": 0},
+            "messages": {"seen": 10, "without_schema": 0},
+        }),
+        "the schema check read the first request of every admitted attempt: {measured:#}"
+    );
+    assert_eq!(
+        measured["reported_changes_agree"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
         measured["record_nodes"],
         json!([
-            "terminal/chat-completions-finished",
-            "terminal/chat-completions-needs_input",
-            "terminal/chat-completions-no_change",
-            "terminal/chat-completions-rejected",
-            "terminal/messages-finished",
-            "terminal/messages-needs_input",
-            "terminal/messages-no_change",
-            "terminal/messages-rejected",
+            "terminal/chat-completions-native-finished",
+            "terminal/chat-completions-native-needs_input",
+            "terminal/chat-completions-native-no_change",
+            "terminal/chat-completions-native-rejected",
+            "terminal/chat-completions-prompted-finished",
+            "terminal/chat-completions-prompted-needs_input",
+            "terminal/chat-completions-prompted-no_change",
+            "terminal/chat-completions-prompted-rejected",
+            "terminal/messages-native-finished",
+            "terminal/messages-native-needs_input",
+            "terminal/messages-native-no_change",
+            "terminal/messages-native-rejected",
+            "terminal/messages-prompted-finished",
+            "terminal/messages-prompted-needs_input",
+            "terminal/messages-prompted-no_change",
+            "terminal/messages-prompted-rejected",
             "terminal/returned-then-accepted",
         ]),
         "{measured:#}"
@@ -209,8 +248,26 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
     let mut legal = serde_json::Map::new();
     let mut all_legal = true;
     for (name, profile, attempt) in [
-        ("chat-completions", chat_profile(), chat_attempt()),
-        ("messages", messages_profile(), messages_attempt()),
+        (
+            "chat-completions-prompted",
+            chat_profile(),
+            tooled(OutputProtocol::Prompted),
+        ),
+        (
+            "chat-completions-native",
+            chat_profile(),
+            toolless(OutputProtocol::Native),
+        ),
+        (
+            "messages-native",
+            messages_profile(),
+            tooled(OutputProtocol::Native),
+        ),
+        (
+            "messages-prompted",
+            messages_profile(),
+            tooled(OutputProtocol::Prompted),
+        ),
     ] {
         let mut accepted = Vec::new();
         for kind in &kinds {
@@ -219,9 +276,11 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
             let attempted = run(&strict, &profile, attempt.clone(), None).await;
             let log = strict.log();
             forced += log.forced;
-            offered_everywhere &= log.all_offered_workspace_tools();
+            if !attempt.tools.is_empty() {
+                offered_everywhere &= log.all_offered_workspace_tools();
+            }
             let held = match attempted {
-                Ok(Concluded {
+                Ok(Attempted {
                     outcome: Ok(terminal),
                     changed_files,
                 }) => {
@@ -300,7 +359,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
             json!(
                 matches!(
                     admitted,
-                    Ok(Concluded {
+                    Ok(Attempted {
                         outcome: Ok(Terminal::NoChange(_)),
                         changed_files: 0
                     })
@@ -317,14 +376,14 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
         let log = strict.log();
         forced += log.forced;
         let (refused, quotes) = match &attempted {
-            Ok(Concluded {
+            Ok(Attempted {
                 outcome: Err(error),
                 ..
             }) => {
                 let rendered = format!("{error}\n{error:?}");
                 (agent_error_name(error), rendered.contains(SENTINEL))
             }
-            Ok(Concluded {
+            Ok(Attempted {
                 outcome: Ok(terminal),
                 ..
             }) => {
@@ -361,7 +420,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
     let log = strict.log();
     forced += log.forced;
     let returned_then_accepted = match attempted {
-        Ok(Concluded {
+        Ok(Attempted {
             outcome: Ok(terminal),
             ..
         }) => {
@@ -382,6 +441,27 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
         "over_cap": changes_then_finishes(0).await,
         "unrunnable_check": unrunnable_check().await,
     });
+
+    let model_bound = json!({
+        "messages_model": model_mismatch(Protocol::Messages).await,
+        "chat_model": model_mismatch(Protocol::ChatCompletions).await,
+    });
+
+    let mut first_requests = serde_json::Map::new();
+    for (protocol, carrying) in SCHEMA_ON_FIRST_REQUEST.lock().unwrap().iter() {
+        let tally = first_requests
+            .entry(protocol.to_string())
+            .or_insert_with(|| json!({"seen": 0, "without_schema": 0}));
+        tally["seen"] = json!(tally["seen"].as_u64().unwrap() + 1);
+        if !carrying {
+            tally["without_schema"] = json!(tally["without_schema"].as_u64().unwrap() + 1);
+        }
+    }
+    let reported_changes_agree = REPORTED_CHANGES_AGREE
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|agree| *agree);
 
     let recorded = world.retain_and_read(&retained).await;
     let record_nodes: Vec<&String> = recorded.iter().map(|(node, _)| node).collect();
@@ -411,6 +491,9 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
         "malformed": malformed,
         "returned_then_accepted": returned_then_accepted,
         "bounds": bounds,
+        "model_bound": model_bound,
+        "first_requests": first_requests,
+        "reported_changes_agree": reported_changes_agree,
         "record_nodes": record_nodes,
         "record_holds_the_accepted_terminals": holds_accepted,
     })
@@ -499,11 +582,11 @@ async fn changes_then_finishes(max_changed_files: usize) -> Value {
     .await;
     let log = strict.log();
     let outcome = match attempted {
-        Ok(Concluded {
+        Ok(Attempted {
             outcome: Ok(terminal),
             changed_files,
         }) => json!({"terminal": terminal.kind().as_str(), "changed_files": changed_files}),
-        Ok(Concluded {
+        Ok(Attempted {
             outcome: Err(error),
             changed_files,
         }) => json!({"refused": agent_error_name(&error), "changed_files": changed_files}),
@@ -524,17 +607,94 @@ async fn unrunnable_check() -> Value {
     )
     .await;
     let refused = match attempted {
-        Ok(Concluded {
+        Ok(Attempted {
             outcome: Err(error),
             ..
         }) => agent_error_name(&error),
-        Ok(Concluded { outcome: Ok(_), .. }) => "accepted",
+        Ok(Attempted { outcome: Ok(_), .. }) => "accepted",
         Err(refusal) => profile_error_name(&refusal),
     };
     json!({"refused": refused, "requests": strict.log().requests.len()})
 }
 
-struct Concluded {
+static SCHEMA_ON_FIRST_REQUEST: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+
+static REPORTED_CHANGES_AGREE: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+fn carries_terminal_schema(body: &Value) -> bool {
+    let mut carriers = vec![
+        body["response_format"]["json_schema"]["schema"].to_string(),
+        body["output_config"]["format"]["schema"].to_string(),
+    ];
+    let texts = |content: &Value| -> Vec<String> {
+        match content {
+            Value::String(text) => vec![text.clone()],
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|part| part["text"].as_str().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    carriers.extend(texts(&body["system"]));
+    for message in body["messages"].as_array().into_iter().flatten() {
+        if message["role"] == "system" {
+            carriers.extend(texts(&message["content"]));
+        }
+    }
+    carriers.iter().any(|carrier| {
+        TerminalKind::ALL
+            .iter()
+            .all(|kind| carrier.contains(&format!("\"const\":\"{}\"", kind.as_str())))
+    })
+}
+
+async fn model_mismatch(model_protocol: Protocol) -> Value {
+    let strict = Strict::serve(
+        TransportProfile::supported(model_protocol),
+        vec![Reply::Text(no_change().to_string())],
+    )
+    .await;
+    let gateway = completion_model(
+        model_protocol,
+        Thinking::Default,
+        &strict.base_url,
+        CREDENTIAL.to_string(),
+        "LITELLM_API_KEY",
+        "a-model",
+    )
+    .expect("a loopback model builds");
+    let admitted = preflight(
+        &chat_profile(),
+        Protocol::ChatCompletions,
+        chat_attempt(),
+        None,
+    )
+    .expect("the chat profile admits the chat attempt");
+    let (host, guard) = test_host("git");
+    let outcome = conclude::<_, Toil>(
+        gateway.model,
+        &admitted,
+        &gateway.redaction,
+        host.clone(),
+        budget(),
+        Brief {
+            preamble: PREAMBLE,
+            task: TASK,
+        },
+        None,
+    )
+    .await;
+    drop(host);
+    drop(guard);
+    let outcome = match outcome {
+        Ok(concluded) => concluded.terminal.kind().as_str(),
+        Err(error) => agent_error_name(&error),
+    };
+    json!({"outcome": outcome, "requests": strict.log().requests.len()})
+}
+
+struct Attempted {
     outcome: Result<Terminal<Toil>, AgentError>,
     changed_files: usize,
 }
@@ -544,7 +704,7 @@ async fn run(
     declared: &TransportProfile,
     attempt: TerminalAttempt,
     metering: Option<&Metering>,
-) -> Result<Concluded, ProfileError> {
+) -> Result<Attempted, ProfileError> {
     run_with(strict, declared, attempt, metering, budget(), "git").await
 }
 
@@ -555,7 +715,7 @@ async fn run_with(
     metering: Option<&Metering>,
     budget: AgentBudget,
     check: &str,
-) -> Result<Concluded, ProfileError> {
+) -> Result<Attempted, ProfileError> {
     let gateway = completion_model(
         strict.profile.protocol,
         Thinking::Default,
@@ -580,6 +740,7 @@ async fn run_with(
         None,
     )
     .await;
+    let mut reported_agree = true;
     let changed_files = host
         .workspace
         .changed_files()
@@ -587,7 +748,23 @@ async fn run_with(
         .len();
     drop(host);
     drop(guard);
-    Ok(Concluded {
+    let first = strict
+        .log()
+        .requests
+        .first()
+        .map(|logged| logged.body.clone());
+    if let Some(body) = first {
+        SCHEMA_ON_FIRST_REQUEST.lock().unwrap().push((
+            strict.profile.protocol.name(),
+            carries_terminal_schema(&body),
+        ));
+    }
+    let outcome = outcome.map(|concluded| {
+        reported_agree &= concluded.changed.len() == changed_files;
+        concluded.terminal
+    });
+    REPORTED_CHANGES_AGREE.lock().unwrap().push(reported_agree);
+    Ok(Attempted {
         outcome,
         changed_files,
     })
@@ -655,46 +832,38 @@ fn declaring(
 }
 
 fn unsupported_cases() -> Vec<Unsupported> {
-    let native_on_messages = TerminalAttempt {
-        output: OutputProtocol::Native,
-        ..messages_attempt()
-    };
-    let mut composing = native_messages_profile();
-    composing.native_output_with_tools = false;
+    let mut prompted_only = messages_profile();
+    prompted_only.outputs = BTreeSet::from([OutputProtocol::Prompted]);
     let mut forcing_only = chat_profile();
     forcing_only.tool_choices = BTreeSet::from([ToolChoiceMode::Required]);
-    let mut also_auto = forcing_only.clone();
-    also_auto.tool_choices.insert(ToolChoiceMode::Auto);
     let mut toolless = chat_profile();
     toolless.tools = false;
     let mut caching_chat = chat_profile();
     caching_chat.caches = true;
     let mut uncancellable = chat_profile();
     uncancellable.cancellation = Cancellation::Unsupported;
-    let mut unreported = contract(CacheReport::InsideInput);
-    unreported.reports_usage = false;
     let mut caching_unreported = messages_profile();
-    caching_unreported.usage = unreported;
+    caching_unreported.usage.reports_usage = false;
     vec![
         same(
             "output",
+            prompted_only,
+            tooled(OutputProtocol::Native),
             messages_profile(),
-            native_on_messages.clone(),
-            native_messages_profile(),
-            native_on_messages.clone(),
+            tooled(OutputProtocol::Native),
         ),
         same(
             "native_with_tools",
-            composing,
-            native_on_messages.clone(),
-            native_messages_profile(),
-            native_on_messages,
+            chat_profile(),
+            tooled(OutputProtocol::Native),
+            chat_profile(),
+            tooled(OutputProtocol::Prompted),
         ),
         same(
             "tool_choice",
             forcing_only,
             chat_attempt(),
-            also_auto,
+            chat_profile(),
             chat_attempt(),
         ),
         same(
@@ -717,10 +886,7 @@ fn unsupported_cases() -> Vec<Unsupported> {
         declaring(
             "protocol",
             messages_profile(),
-            TerminalAttempt {
-                output: OutputProtocol::Prompted,
-                ..chat_attempt()
-            },
+            chat_attempt(),
             None,
             chat_profile(),
             None,
@@ -745,9 +911,9 @@ fn unsupported_cases() -> Vec<Unsupported> {
             "metering",
             chat_profile(),
             chat_attempt(),
-            Some(Metering::Tokens(contract(CacheReport::BesideInput))),
+            Some(Metering::Tokens(messages_profile().usage)),
             chat_profile(),
-            Some(Metering::Tokens(contract(CacheReport::InsideInput))),
+            Some(Metering::Tokens(chat_profile().usage)),
         ),
         Unsupported {
             name: "cache_unreported",
@@ -765,77 +931,40 @@ fn unsupported_cases() -> Vec<Unsupported> {
     ]
 }
 
-fn contract(cache: CacheReport) -> ProviderContract {
-    ProviderContract {
-        shape: UsageShape {
-            cache,
-            reasoning: ReasoningReport::InsideOutput,
-        },
-        reports_usage: true,
-        caps_output: true,
-    }
-}
-
-fn every_choice() -> BTreeSet<ToolChoiceMode> {
-    BTreeSet::from([
-        ToolChoiceMode::Auto,
-        ToolChoiceMode::None,
-        ToolChoiceMode::Required,
-    ])
-}
-
 fn chat_profile() -> TransportProfile {
-    TransportProfile {
-        protocol: Protocol::ChatCompletions,
-        tools: true,
-        tool_choices: every_choice(),
-        outputs: BTreeSet::from([OutputProtocol::Native, OutputProtocol::Prompted]),
-        native_output_with_tools: true,
-        usage: contract(CacheReport::InsideInput),
-        caches: false,
-        cancellation: Cancellation::DropsRequest,
-    }
+    TransportProfile::supported(Protocol::ChatCompletions)
 }
 
 fn messages_profile() -> TransportProfile {
-    TransportProfile {
-        protocol: Protocol::Messages,
-        tools: true,
-        tool_choices: every_choice(),
-        outputs: BTreeSet::from([OutputProtocol::Prompted]),
-        native_output_with_tools: false,
-        usage: contract(CacheReport::BesideInput),
-        caches: true,
-        cancellation: Cancellation::DropsRequest,
-    }
-}
-
-fn native_messages_profile() -> TransportProfile {
-    TransportProfile {
-        outputs: BTreeSet::from([OutputProtocol::Native, OutputProtocol::Prompted]),
-        native_output_with_tools: true,
-        ..messages_profile()
-    }
+    TransportProfile::supported(Protocol::Messages)
 }
 
 fn workspace_tools() -> Vec<Ability> {
     Offer::Repair.abilities(false)
 }
 
-fn chat_attempt() -> TerminalAttempt {
+fn tooled(output: OutputProtocol) -> TerminalAttempt {
     TerminalAttempt {
-        output: OutputProtocol::Native,
+        output,
         tool_choice: ToolChoiceMode::Auto,
         tools: workspace_tools(),
         cancellable: true,
     }
 }
 
-fn messages_attempt() -> TerminalAttempt {
+fn toolless(output: OutputProtocol) -> TerminalAttempt {
     TerminalAttempt {
-        output: OutputProtocol::Prompted,
-        ..chat_attempt()
+        tools: Vec::new(),
+        ..tooled(output)
     }
+}
+
+fn chat_attempt() -> TerminalAttempt {
+    tooled(OutputProtocol::Prompted)
+}
+
+fn messages_attempt() -> TerminalAttempt {
+    tooled(OutputProtocol::Native)
 }
 
 fn profile_error_name(error: &ProfileError) -> &'static str {

@@ -47,8 +47,12 @@ pub enum GatewayModel {
     Messages(anthropic::completion::CompletionModel, Thinking),
 }
 
-impl GatewayModel {
-    pub fn protocol(&self) -> Protocol {
+pub trait Transport {
+    fn protocol(&self) -> Protocol;
+}
+
+impl Transport for GatewayModel {
+    fn protocol(&self) -> Protocol {
         match self {
             GatewayModel::ChatCompletions(_) => Protocol::ChatCompletions,
             GatewayModel::Messages(..) => Protocol::Messages,

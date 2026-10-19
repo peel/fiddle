@@ -14,6 +14,7 @@ use crate::factory::budget::{
 use crate::factory::lease::{AdmissionLease, Clock, LeaseError};
 use crate::factory::record::RecordHead;
 use crate::factory::reservation::EnvelopeUse;
+use crate::gateway::{Protocol, Transport};
 
 static LIVE: Mutex<Vec<(Digest, Weak<Shared>)>> = Mutex::new(Vec::new());
 
@@ -454,6 +455,12 @@ pub struct Accounted<M> {
 impl<M> Accounted<M> {
     pub fn account(&self) -> &RequestAccount {
         &self.account
+    }
+}
+
+impl<M: Transport> Transport for Accounted<M> {
+    fn protocol(&self) -> Protocol {
+        self.model.protocol()
     }
 }
 
