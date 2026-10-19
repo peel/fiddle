@@ -424,6 +424,31 @@ pub enum ProfileError {
 
     #[error("the profile's usage contract is not the contract the attempt account meters with")]
     Metering,
+
+    #[error("the profile claims {0} that the {1} transport does not support")]
+    Widened(&'static str, &'static str),
+}
+
+fn widened(declared: &TransportProfile, supported: &TransportProfile) -> Option<&'static str> {
+    let claims = [
+        (declared.tools && !supported.tools, "tools"),
+        (
+            !declared.tool_choices.is_subset(&supported.tool_choices),
+            "a tool choice",
+        ),
+        (
+            !declared.outputs.is_subset(&supported.outputs),
+            "a structured output",
+        ),
+        (
+            declared.native_output_with_tools && !supported.native_output_with_tools,
+            "native structured output with tools",
+        ),
+        (declared.caches && !supported.caches, "a prompt cache"),
+    ];
+    claims
+        .into_iter()
+        .find_map(|(claimed, claim)| claimed.then_some(claim))
 }
 
 pub fn preflight(
@@ -443,6 +468,9 @@ pub fn preflight(
     }
     if profile.caches && !profile.usage.reports_usage {
         return Err(ProfileError::CacheUnreported);
+    }
+    if let Some(claim) = widened(profile, &TransportProfile::supported(transport)) {
+        return Err(ProfileError::Widened(claim, transport.name()));
     }
     if attempt.tool_choice.forces_a_tool() {
         return Err(ProfileError::ForcedToolCall(attempt.tool_choice.as_str()));
@@ -632,6 +660,48 @@ mod tests {
         for profile in [&chat, &messages] {
             assert!(profile.usage.bounds_requests().is_ok());
         }
+    }
+
+    #[test]
+    fn a_declared_profile_is_refused_for_each_claim_past_what_is_supported() {
+        let supported = TransportProfile::supported(Protocol::Messages);
+        assert_eq!(widened(&supported, &supported), None);
+
+        let mut narrow = supported.clone();
+        narrow.tools = false;
+        narrow.tool_choices = BTreeSet::from([ToolChoiceMode::Auto]);
+        narrow.outputs = BTreeSet::from([OutputProtocol::Prompted]);
+        narrow.native_output_with_tools = false;
+        narrow.caches = false;
+        assert_eq!(
+            widened(&narrow, &supported),
+            None,
+            "a profile narrower than the transport claims nothing more"
+        );
+
+        let past = |widen: fn(&mut TransportProfile)| {
+            let mut declared = narrow.clone();
+            widen(&mut declared);
+            widened(&declared, &narrow)
+        };
+        assert_eq!(past(|p| p.tools = true), Some("tools"));
+        assert_eq!(
+            past(|p| {
+                p.tool_choices.insert(ToolChoiceMode::None);
+            }),
+            Some("a tool choice")
+        );
+        assert_eq!(
+            past(|p| {
+                p.outputs.insert(OutputProtocol::Native);
+            }),
+            Some("a structured output")
+        );
+        assert_eq!(
+            past(|p| p.native_output_with_tools = true),
+            Some("native structured output with tools")
+        );
+        assert_eq!(past(|p| p.caches = true), Some("a prompt cache"));
     }
 
     #[test]

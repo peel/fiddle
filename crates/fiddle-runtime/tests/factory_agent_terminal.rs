@@ -81,6 +81,7 @@ fn permit_typed_terminal_results_across_supported_transports() {
             "protocol": "protocol",
             "tool_choice": "tool_choice",
             "tools": "tools",
+            "widened": "widened",
         }),
         "{measured:#}"
     );
@@ -97,6 +98,7 @@ fn permit_typed_terminal_results_across_supported_transports() {
             "protocol": true,
             "tool_choice": true,
             "tools": true,
+            "widened": true,
         }),
         "{measured:#}"
     );
@@ -141,17 +143,17 @@ fn permit_typed_terminal_results_across_supported_transports() {
         assert_eq!(
             measured["first_requests"][protocol]["without_schema"],
             json!(0),
-            "every admitted {protocol} attempt carries the terminal schema on its first request: \
+            "every {protocol} attempt that sent a request carried the terminal schema on its first one: \
              {measured:#}"
         );
     }
     assert_eq!(
         measured["first_requests"],
         json!({
-            "chat-completions": {"seen": 23, "without_schema": 0},
+            "chat-completions": {"seen": 25, "without_schema": 0},
             "messages": {"seen": 10, "without_schema": 0},
         }),
-        "the schema check read the first request of every admitted attempt: {measured:#}"
+        "the schema check read the first request of every attempt that sent one: {measured:#}"
     );
     assert_eq!(
         measured["reported_changes_agree"],
@@ -240,6 +242,7 @@ fn exercise(input: Value) -> Value {
 }
 
 async fn measure(kinds: Vec<TerminalKind>) -> Value {
+    let mut tally = Tally::default();
     let world = World::new();
     let mut retained: Vec<(String, Value)> = Vec::new();
     let mut forced = 0;
@@ -274,6 +277,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
             let sent = legal_terminal(*kind);
             let strict = Strict::serve(profile.clone(), vec![Reply::Text(sent.to_string())]).await;
             let attempted = run(&strict, &profile, attempt.clone(), None).await;
+            tally.note(&attempted);
             let log = strict.log();
             forced += log.forced;
             if !attempt.tools.is_empty() {
@@ -283,6 +287,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
                 Ok(Attempted {
                     outcome: Ok(terminal),
                     changed_files,
+                    ..
                 }) => {
                     let value = terminal
                         .to_value()
@@ -322,6 +327,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
             case.metering.as_ref(),
         )
         .await;
+        tally.note(&refused);
         unsupported_paid += strict.log().requests.len();
         forced += strict.log().forced;
         refusals.insert(
@@ -345,6 +351,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
             corrected.metering.as_ref(),
         )
         .await;
+        tally.note(&admitted);
         let log = strict.log();
         forced += log.forced;
         if case.name == "output" {
@@ -361,7 +368,8 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
                     admitted,
                     Ok(Attempted {
                         outcome: Ok(Terminal::NoChange(_)),
-                        changed_files: 0
+                        changed_files: 0,
+                        ..
                     })
                 ) && log.requests.len() == 1
                     && log.refused == 0
@@ -373,6 +381,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
     for (name, answer) in malformed_answers() {
         let strict = Strict::serve(chat_profile(), vec![Reply::Text(answer.clone())]).await;
         let attempted = run(&strict, &chat_profile(), chat_attempt(), None).await;
+        tally.note(&attempted);
         let log = strict.log();
         forced += log.forced;
         let (refused, quotes) = match &attempted {
@@ -417,6 +426,7 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
     )
     .await;
     let attempted = run(&strict, &chat_profile(), chat_attempt(), None).await;
+    tally.note(&attempted);
     let log = strict.log();
     forced += log.forced;
     let returned_then_accepted = match attempted {
@@ -437,31 +447,19 @@ async fn measure(kinds: Vec<TerminalKind>) -> Value {
     };
 
     let bounds = json!({
-        "changes_then_finishes": changes_then_finishes(16).await,
-        "over_cap": changes_then_finishes(0).await,
-        "unrunnable_check": unrunnable_check().await,
+        "changes_then_finishes": changes_then_finishes(16, &mut tally).await,
+        "over_cap": changes_then_finishes(0, &mut tally).await,
+        "unrunnable_check": unrunnable_check(&mut tally).await,
     });
 
     let model_bound = json!({
-        "messages_model": model_mismatch(Protocol::Messages).await,
-        "chat_model": model_mismatch(Protocol::ChatCompletions).await,
+        "messages_model": model_mismatch(Protocol::Messages, &mut tally).await,
+        "chat_model": model_mismatch(Protocol::ChatCompletions, &mut tally).await,
     });
 
-    let mut first_requests = serde_json::Map::new();
-    for (protocol, carrying) in SCHEMA_ON_FIRST_REQUEST.lock().unwrap().iter() {
-        let tally = first_requests
-            .entry(protocol.to_string())
-            .or_insert_with(|| json!({"seen": 0, "without_schema": 0}));
-        tally["seen"] = json!(tally["seen"].as_u64().unwrap() + 1);
-        if !carrying {
-            tally["without_schema"] = json!(tally["without_schema"].as_u64().unwrap() + 1);
-        }
-    }
-    let reported_changes_agree = REPORTED_CHANGES_AGREE
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|agree| *agree);
+    let first_requests = tally.first_requests();
+    let reported_changes_agree = !tally.reported_changes_agree.is_empty()
+        && tally.reported_changes_agree.iter().all(|agree| *agree);
 
     let recorded = world.retain_and_read(&retained).await;
     let record_nodes: Vec<&String> = recorded.iter().map(|(node, _)| node).collect();
@@ -552,7 +550,7 @@ fn malformed_answers() -> Vec<(&'static str, String)> {
     ]
 }
 
-async fn changes_then_finishes(max_changed_files: usize) -> Value {
+async fn changes_then_finishes(max_changed_files: usize, tally: &mut Tally) -> Value {
     let finished = json!({
         "terminal": "finished",
         "payload": {"summary": "returned one", "changed_files": ["src/lib.rs"]},
@@ -578,24 +576,28 @@ async fn changes_then_finishes(max_changed_files: usize) -> Value {
             ..budget()
         },
         "git",
+        None,
     )
     .await;
+    tally.note(&attempted);
     let log = strict.log();
     let outcome = match attempted {
         Ok(Attempted {
             outcome: Ok(terminal),
             changed_files,
+            ..
         }) => json!({"terminal": terminal.kind().as_str(), "changed_files": changed_files}),
         Ok(Attempted {
             outcome: Err(error),
             changed_files,
+            ..
         }) => json!({"refused": agent_error_name(&error), "changed_files": changed_files}),
         Err(refusal) => json!({"refused": profile_error_name(&refusal)}),
     };
     json!({"outcome": outcome, "requests": log.requests.len(), "forced": log.forced})
 }
 
-async fn unrunnable_check() -> Value {
+async fn unrunnable_check(tally: &mut Tally) -> Value {
     let strict = Strict::serve(chat_profile(), vec![Reply::Text(no_change().to_string())]).await;
     let attempted = run_with(
         &strict,
@@ -604,8 +606,10 @@ async fn unrunnable_check() -> Value {
         None,
         budget(),
         "fiddle-no-such-check-program",
+        None,
     )
     .await;
+    tally.note(&attempted);
     let refused = match attempted {
         Ok(Attempted {
             outcome: Err(error),
@@ -616,10 +620,6 @@ async fn unrunnable_check() -> Value {
     };
     json!({"refused": refused, "requests": strict.log().requests.len()})
 }
-
-static SCHEMA_ON_FIRST_REQUEST: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
-
-static REPORTED_CHANGES_AGREE: Mutex<Vec<bool>> = Mutex::new(Vec::new());
 
 fn carries_terminal_schema(body: &Value) -> bool {
     let mut carriers = vec![
@@ -649,47 +649,33 @@ fn carries_terminal_schema(body: &Value) -> bool {
     })
 }
 
-async fn model_mismatch(model_protocol: Protocol) -> Value {
+async fn model_mismatch(model_protocol: Protocol, tally: &mut Tally) -> Value {
     let strict = Strict::serve(
         TransportProfile::supported(model_protocol),
         vec![Reply::Text(no_change().to_string())],
     )
     .await;
-    let gateway = completion_model(
-        model_protocol,
-        Thinking::Default,
-        &strict.base_url,
-        CREDENTIAL.to_string(),
-        "LITELLM_API_KEY",
-        "a-model",
-    )
-    .expect("a loopback model builds");
-    let admitted = preflight(
+    let attempted = run_with(
+        &strict,
         &chat_profile(),
-        Protocol::ChatCompletions,
         chat_attempt(),
         None,
-    )
-    .expect("the chat profile admits the chat attempt");
-    let (host, guard) = test_host("git");
-    let outcome = conclude::<_, Toil>(
-        gateway.model,
-        &admitted,
-        &gateway.redaction,
-        host.clone(),
         budget(),
-        Brief {
-            preamble: PREAMBLE,
-            task: TASK,
-        },
-        None,
+        "git",
+        Some(Protocol::ChatCompletions),
     )
     .await;
-    drop(host);
-    drop(guard);
-    let outcome = match outcome {
-        Ok(concluded) => concluded.terminal.kind().as_str(),
-        Err(error) => agent_error_name(&error),
+    tally.note(&attempted);
+    let outcome = match attempted {
+        Ok(Attempted {
+            outcome: Ok(terminal),
+            ..
+        }) => terminal.kind().as_str(),
+        Ok(Attempted {
+            outcome: Err(error),
+            ..
+        }) => agent_error_name(&error),
+        Err(refusal) => profile_error_name(&refusal),
     };
     json!({"outcome": outcome, "requests": strict.log().requests.len()})
 }
@@ -697,6 +683,39 @@ async fn model_mismatch(model_protocol: Protocol) -> Value {
 struct Attempted {
     outcome: Result<Terminal<Toil>, AgentError>,
     changed_files: usize,
+    first_request: Option<(&'static str, bool)>,
+    reported_changes_agree: bool,
+}
+
+#[derive(Default)]
+struct Tally {
+    first_requests: Vec<(&'static str, bool)>,
+    reported_changes_agree: Vec<bool>,
+}
+
+impl Tally {
+    fn note(&mut self, attempted: &Result<Attempted, ProfileError>) {
+        let Ok(attempted) = attempted else {
+            return;
+        };
+        self.first_requests.extend(attempted.first_request);
+        self.reported_changes_agree
+            .push(attempted.reported_changes_agree);
+    }
+
+    fn first_requests(&self) -> Value {
+        let mut first_requests = serde_json::Map::new();
+        for (protocol, carrying) in &self.first_requests {
+            let tally = first_requests
+                .entry(protocol.to_string())
+                .or_insert_with(|| json!({"seen": 0, "without_schema": 0}));
+            tally["seen"] = json!(tally["seen"].as_u64().unwrap() + 1);
+            if !carrying {
+                tally["without_schema"] = json!(tally["without_schema"].as_u64().unwrap() + 1);
+            }
+        }
+        Value::Object(first_requests)
+    }
 }
 
 async fn run(
@@ -705,7 +724,7 @@ async fn run(
     attempt: TerminalAttempt,
     metering: Option<&Metering>,
 ) -> Result<Attempted, ProfileError> {
-    run_with(strict, declared, attempt, metering, budget(), "git").await
+    run_with(strict, declared, attempt, metering, budget(), "git", None).await
 }
 
 async fn run_with(
@@ -715,6 +734,7 @@ async fn run_with(
     metering: Option<&Metering>,
     budget: AgentBudget,
     check: &str,
+    admit_as: Option<Protocol>,
 ) -> Result<Attempted, ProfileError> {
     let gateway = completion_model(
         strict.profile.protocol,
@@ -725,7 +745,8 @@ async fn run_with(
         "a-model",
     )
     .expect("a loopback model builds");
-    let admitted = preflight(declared, gateway.model.protocol(), attempt, metering)?;
+    let transport = admit_as.unwrap_or(gateway.model.protocol());
+    let admitted = preflight(declared, transport, attempt, metering)?;
     let (host, guard) = test_host(check);
     let outcome = conclude::<_, Toil>(
         gateway.model,
@@ -740,7 +761,6 @@ async fn run_with(
         None,
     )
     .await;
-    let mut reported_agree = true;
     let changed_files = host
         .workspace
         .changed_files()
@@ -748,25 +768,20 @@ async fn run_with(
         .len();
     drop(host);
     drop(guard);
-    let first = strict
-        .log()
-        .requests
-        .first()
-        .map(|logged| logged.body.clone());
-    if let Some(body) = first {
-        SCHEMA_ON_FIRST_REQUEST.lock().unwrap().push((
+    let first_request = strict.log().requests.first().map(|logged| {
+        (
             strict.profile.protocol.name(),
-            carries_terminal_schema(&body),
-        ));
-    }
-    let outcome = outcome.map(|concluded| {
-        reported_agree &= concluded.changed.len() == changed_files;
-        concluded.terminal
+            carries_terminal_schema(&logged.body),
+        )
     });
-    REPORTED_CHANGES_AGREE.lock().unwrap().push(reported_agree);
+    let reported_changes_agree = outcome
+        .as_ref()
+        .map_or(true, |concluded| concluded.changed.len() == changed_files);
     Ok(Attempted {
-        outcome,
+        outcome: outcome.map(|concluded| concluded.terminal),
         changed_files,
+        first_request,
+        reported_changes_agree,
     })
 }
 
@@ -844,7 +859,22 @@ fn unsupported_cases() -> Vec<Unsupported> {
     uncancellable.cancellation = Cancellation::Unsupported;
     let mut caching_unreported = messages_profile();
     caching_unreported.usage.reports_usage = false;
+    let mut widened = chat_profile();
+    widened.native_output_with_tools = true;
     vec![
+        Unsupported {
+            name: "widened",
+            wire: chat_profile(),
+            declared: widened,
+            attempt: tooled(OutputProtocol::Native),
+            metering: None,
+            corrected: Corrected {
+                wire: chat_profile(),
+                declared: chat_profile(),
+                attempt: tooled(OutputProtocol::Prompted),
+                metering: None,
+            },
+        },
         same(
             "output",
             prompted_only,
@@ -979,6 +1009,7 @@ fn profile_error_name(error: &ProfileError) -> &'static str {
         ProfileError::Cache(_) => "cache",
         ProfileError::CacheUnreported => "cache_unreported",
         ProfileError::Metering => "metering",
+        ProfileError::Widened(..) => "widened",
     }
 }
 
