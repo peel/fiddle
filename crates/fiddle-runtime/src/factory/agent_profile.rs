@@ -7,9 +7,12 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
+use fiddle_core::{DefinitionDigest, Digest, ProducerDigest};
+
 use super::budget::{CacheReport, ProviderContract, ReasoningReport, UsageShape};
 use crate::agent::account::Metering;
 use crate::agent::Ability;
+use crate::evaluate::Check;
 use crate::gateway::Protocol;
 
 pub const TERMINAL: &str = "terminal";
@@ -500,6 +503,348 @@ pub fn preflight(
         protocol: transport,
         attempt,
     })
+}
+
+const PROFILE: &str = "factory.agent_profile";
+
+pub const CURRENT: &str = "current";
+
+const CAPABILITY: &str = "capability";
+
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DevelopmentFeedback {
+    FinalGate,
+    OnDemand,
+    OnFailure,
+}
+
+impl DevelopmentFeedback {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DevelopmentFeedback::FinalGate => "final_gate",
+            DevelopmentFeedback::OnDemand => "on_demand",
+            DevelopmentFeedback::OnFailure => "on_failure",
+        }
+    }
+}
+
+impl std::fmt::Display for DevelopmentFeedback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct AgentProfileId(pub String);
+
+impl std::fmt::Display for AgentProfileId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Sensor {
+    pub name: String,
+    pub clauses: Vec<String>,
+    pub check: Check,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentProfile {
+    pub id: AgentProfileId,
+    pub model: String,
+    pub reasoning: String,
+    pub guides: Vec<String>,
+    pub context_policy: String,
+    pub feedback: DevelopmentFeedback,
+    pub tools: Vec<Ability>,
+    pub sensors: Vec<String>,
+    pub repairs: u32,
+    pub acceptance: DefinitionDigest,
+}
+
+impl AgentProfile {
+    pub fn current(acceptance: DefinitionDigest) -> AgentProfile {
+        AgentProfile {
+            id: AgentProfileId(CURRENT.to_string()),
+            model: CAPABILITY.to_string(),
+            reasoning: CAPABILITY.to_string(),
+            guides: vec![],
+            context_policy: CAPABILITY.to_string(),
+            feedback: DevelopmentFeedback::FinalGate,
+            tools: vec![],
+            sensors: vec![],
+            repairs: 0,
+            acceptance,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Approval {
+    pub tools: Vec<Ability>,
+    pub sensors: Vec<Sensor>,
+    pub acceptance: DefinitionDigest,
+    pub repairs: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ProfileRefusal {
+    #[error("the agent profile `{0}` is registered twice")]
+    Duplicate(AgentProfileId),
+
+    #[error("no registered agent profile has the selected name")]
+    Unknown,
+
+    #[error("the agent profile `{profile}` offers the tool {tool}, which the capability does not approve")]
+    Tool {
+        profile: AgentProfileId,
+        tool: &'static str,
+    },
+
+    #[error("the agent profile `{profile}` names the sensor `{sensor}`, which the capability does not declare")]
+    Sensor {
+        profile: AgentProfileId,
+        sensor: String,
+    },
+
+    #[error("the capability declares the sensor `{0}` twice")]
+    DuplicateSensor(String),
+
+    #[error(
+        "the agent profile `{profile}` selects {feedback} feedback, which withholds development \
+         sensors, and it names {sensors} of them"
+    )]
+    Withheld {
+        profile: AgentProfileId,
+        feedback: DevelopmentFeedback,
+        sensors: usize,
+    },
+
+    #[error(
+        "the agent profile `{profile}` allows {repairs} repair attempts, and the capability \
+         approves at most {bound}"
+    )]
+    Repairs {
+        profile: AgentProfileId,
+        repairs: u32,
+        bound: u32,
+    },
+
+    #[error(
+        "the agent profile `{profile}` selects {feedback} feedback with {repairs} repair \
+         attempts: on_failure needs at least one, and the other cadences allow none"
+    )]
+    Cadence {
+        profile: AgentProfileId,
+        feedback: DevelopmentFeedback,
+        repairs: u32,
+    },
+
+    #[error(
+        "the agent profile `{profile}` is approved against another acceptance gate; every \
+         profile runs the capability's own gate, unchanged"
+    )]
+    Gate { profile: AgentProfileId },
+}
+
+#[derive(Clone, Debug)]
+pub struct Selected {
+    profile: AgentProfile,
+    sensors: Vec<Sensor>,
+    revision: ProducerDigest,
+}
+
+impl Selected {
+    pub fn profile(&self) -> &AgentProfile {
+        &self.profile
+    }
+
+    pub fn id(&self) -> &AgentProfileId {
+        &self.profile.id
+    }
+
+    pub fn revision(&self) -> ProducerDigest {
+        self.revision
+    }
+
+    pub fn feedback(&self) -> DevelopmentFeedback {
+        self.profile.feedback
+    }
+
+    pub fn sensors(&self) -> &[Sensor] {
+        &self.sensors
+    }
+
+    pub fn repairs(&self) -> u32 {
+        self.profile.repairs
+    }
+
+    pub fn admit(&self, gate: DefinitionDigest) -> Result<(), ProfileRefusal> {
+        match self.profile.acceptance == gate {
+            true => Ok(()),
+            false => Err(ProfileRefusal::Gate {
+                profile: self.profile.id.clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Profiles {
+    registered: Vec<Selected>,
+}
+
+impl Profiles {
+    pub fn register(
+        approval: &Approval,
+        default: AgentProfile,
+        others: Vec<AgentProfile>,
+    ) -> Result<Profiles, ProfileRefusal> {
+        let mut declared: Vec<&str> = Vec::with_capacity(approval.sensors.len());
+        for sensor in &approval.sensors {
+            if declared.contains(&sensor.name.as_str()) {
+                return Err(ProfileRefusal::DuplicateSensor(sensor.name.clone()));
+            }
+            declared.push(&sensor.name);
+        }
+        let mut registered: Vec<Selected> = Vec::with_capacity(others.len() + 1);
+        for profile in std::iter::once(default).chain(others) {
+            if registered.iter().any(|held| held.profile.id == profile.id) {
+                return Err(ProfileRefusal::Duplicate(profile.id));
+            }
+            registered.push(approved(approval, profile)?);
+        }
+        Ok(Profiles { registered })
+    }
+
+    pub fn default_profile(&self) -> &Selected {
+        &self.registered[0]
+    }
+
+    pub fn select(&self, id: &AgentProfileId) -> Result<Selected, ProfileRefusal> {
+        self.registered
+            .iter()
+            .find(|held| held.profile.id == *id)
+            .cloned()
+            .ok_or(ProfileRefusal::Unknown)
+    }
+
+    pub fn revisions(&self) -> Vec<(AgentProfileId, ProducerDigest)> {
+        self.registered
+            .iter()
+            .map(|held| (held.profile.id.clone(), held.revision))
+            .collect()
+    }
+}
+
+fn approved(approval: &Approval, profile: AgentProfile) -> Result<Selected, ProfileRefusal> {
+    let id = || profile.id.clone();
+    if let Some(tool) = profile
+        .tools
+        .iter()
+        .find(|tool| !approval.tools.contains(tool))
+    {
+        return Err(ProfileRefusal::Tool {
+            profile: id(),
+            tool: tool.name(),
+        });
+    }
+    let mut sensors = Vec::with_capacity(profile.sensors.len());
+    for name in &profile.sensors {
+        let sensor = approval
+            .sensors
+            .iter()
+            .find(|sensor| sensor.name == *name)
+            .ok_or_else(|| ProfileRefusal::Sensor {
+                profile: id(),
+                sensor: name.clone(),
+            })?;
+        sensors.push(sensor.clone());
+    }
+    if profile.feedback != DevelopmentFeedback::OnDemand && !sensors.is_empty() {
+        return Err(ProfileRefusal::Withheld {
+            profile: id(),
+            feedback: profile.feedback,
+            sensors: sensors.len(),
+        });
+    }
+    let repairing = profile.feedback == DevelopmentFeedback::OnFailure;
+    if repairing != (profile.repairs > 0) {
+        return Err(ProfileRefusal::Cadence {
+            profile: id(),
+            feedback: profile.feedback,
+            repairs: profile.repairs,
+        });
+    }
+    if profile.repairs > approval.repairs {
+        return Err(ProfileRefusal::Repairs {
+            profile: id(),
+            repairs: profile.repairs,
+            bound: approval.repairs,
+        });
+    }
+    if profile.acceptance != approval.acceptance {
+        return Err(ProfileRefusal::Gate { profile: id() });
+    }
+    let revision = revision(&profile, &sensors);
+    Ok(Selected {
+        profile,
+        sensors,
+        revision,
+    })
+}
+
+fn revision(profile: &AgentProfile, sensors: &[Sensor]) -> ProducerDigest {
+    let AgentProfile {
+        id,
+        model,
+        reasoning,
+        guides,
+        context_policy,
+        feedback,
+        tools,
+        sensors: _,
+        repairs,
+        acceptance,
+    } = profile;
+    let mut tools: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+    tools.sort_unstable();
+    tools.dedup();
+    let mut fields: Vec<Vec<u8>> = vec![
+        id.0.clone().into_bytes(),
+        model.clone().into_bytes(),
+        reasoning.clone().into_bytes(),
+        guides.len().to_string().into_bytes(),
+    ];
+    fields.extend(guides.iter().map(|guide| guide.clone().into_bytes()));
+    fields.push(context_policy.clone().into_bytes());
+    fields.push(feedback.as_str().as_bytes().to_vec());
+    fields.push(tools.len().to_string().into_bytes());
+    fields.extend(tools.iter().map(|tool| tool.as_bytes().to_vec()));
+    fields.push(sensors.len().to_string().into_bytes());
+    for sensor in sensors {
+        fields.push(sensor.name.clone().into_bytes());
+        fields.push(sensor.clauses.len().to_string().into_bytes());
+        fields.extend(
+            sensor
+                .clauses
+                .iter()
+                .map(|clause| clause.clone().into_bytes()),
+        );
+        fields.push(sensor.check.program.clone().into_bytes());
+        fields.push(sensor.check.success.as_str().as_bytes().to_vec());
+        fields.push(sensor.check.args.len().to_string().into_bytes());
+        fields.extend(sensor.check.args.iter().map(|arg| arg.clone().into_bytes()));
+    }
+    fields.push(repairs.to_string().into_bytes());
+    fields.push(acceptance.0 .0.to_vec());
+    let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    ProducerDigest(Digest::of_fields(PROFILE, &fields))
 }
 
 #[cfg(test)]

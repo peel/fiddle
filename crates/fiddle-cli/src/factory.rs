@@ -13,6 +13,9 @@ use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
     ExecutionStep, Recurrence, RegistryError,
 };
+use fiddle_runtime::factory::agent_profile::{
+    self, AgentProfileId, Approval, Profiles, Selected, CURRENT,
+};
 use fiddle_runtime::factory::artifact::ObjectId;
 use fiddle_runtime::factory::claim::ClaimError;
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
@@ -310,6 +313,8 @@ impl RecordSettings {
             | RunError::Hydrate { .. }
             | RunError::Unserializable(..)
             | RunError::Acceptance(_)
+            | RunError::Profile(_)
+            | RunError::Cadence(_)
             | RunError::Write(_)
             | RunError::Identity(_) => FactoryError::Failed { reason },
         }
@@ -496,6 +501,7 @@ impl Clock for WallClock {
 struct Gated {
     oracle: Oracle,
     validator: Validator,
+    profile: Selected,
     host: TrustedHost,
     reviewer: &'static dyn SemanticReviewer,
     steps: Vec<TailStep<'static>>,
@@ -511,6 +517,7 @@ impl Gated {
             validator: &self.validator,
             worker: &self.host,
             reviewer: self.reviewer,
+            profile: &self.profile,
         }
     }
 
@@ -1238,12 +1245,15 @@ fn gated(
     std::fs::create_dir_all(&scratch).map_err(|error| FactoryError::ScratchUnavailable {
         reason: error.kind().to_string(),
     })?;
+    let validator = (gate.validator)();
+    let profile = selected_profile(factory.agent_profile, &validator)?;
     Ok(Gated {
         oracle: Oracle {
             base,
             root: linked.root.clone(),
         },
-        validator: (gate.validator)(),
+        validator,
+        profile,
         host: TrustedHost::new(&scratch, ACCEPTANCE_TIMEOUT, cancel.clone()),
         reviewer: gate.reviewer,
         steps: (gate.tail)(),
@@ -1257,6 +1267,34 @@ fn gated(
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+fn selected_profile(
+    selection: AgentProfile,
+    validator: &Validator,
+) -> Result<Selected, FactoryError> {
+    let failed = |reason: String| FactoryError::Failed { reason };
+    let acceptance = validator
+        .digest()
+        .map_err(|error| failed(error.to_string()))?;
+    let approval = Approval {
+        tools: vec![],
+        sensors: vec![],
+        acceptance,
+        repairs: 0,
+    };
+    let profiles = Profiles::register(
+        &approval,
+        agent_profile::AgentProfile::current(acceptance),
+        vec![],
+    )
+    .map_err(|refusal| failed(refusal.to_string()))?;
+    let id = match selection {
+        AgentProfile::Current => AgentProfileId(CURRENT.to_string()),
+    };
+    profiles
+        .select(&id)
+        .map_err(|refusal| failed(refusal.to_string()))
 }
 
 pub async fn inspect(

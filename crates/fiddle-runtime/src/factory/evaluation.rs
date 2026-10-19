@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use fiddle_core::{AttemptId, DefinitionDigest, Digest, RequestKey};
 use tokio_util::sync::CancellationToken;
 
+use super::agent_profile::{ProfileRefusal, Selected, Sensor};
 use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ResolvedArtifact};
 use crate::agent::account::RequestAccount;
 use crate::evaluate::{self, Check, Contract, InWorkspace, Outcome};
@@ -409,6 +410,205 @@ pub async fn accept(
         judgment,
         verdict,
     })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct GateFailure {
+    pub verdict: Verdict,
+    pub failed: Vec<CheckFact>,
+}
+
+impl GateFailure {
+    fn of(evaluated: &Evaluated) -> GateFailure {
+        GateFailure {
+            verdict: evaluated.verdict.clone(),
+            failed: evaluated
+                .facts
+                .checks
+                .iter()
+                .filter(|check| !check.passed)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct Reading {
+    pub sensor: String,
+    pub clauses: Vec<String>,
+    pub check: CheckFact,
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum SensorRefused {
+    #[error("the selected agent profile does not offer the requested sensor")]
+    NotOffered,
+
+    #[error(transparent)]
+    Acceptance(#[from] AcceptanceError),
+}
+
+pub struct Sensors<'a> {
+    repository: &'a Path,
+    oracle: &'a Oracle,
+    offered: &'a [Sensor],
+    worker: &'a dyn AcceptanceWorker,
+}
+
+impl Sensors<'_> {
+    pub fn offered(&self) -> Vec<&str> {
+        self.offered
+            .iter()
+            .map(|sensor| sensor.name.as_str())
+            .collect()
+    }
+
+    pub async fn sense(
+        &self,
+        name: &str,
+        candidate: &ArtifactRef,
+    ) -> Result<Reading, SensorRefused> {
+        let sensor = self
+            .offered
+            .iter()
+            .find(|sensor| sensor.name == name)
+            .ok_or(SensorRefused::NotOffered)?;
+        approved_program(&sensor.check.program, &self.oracle.root)?;
+        let candidate = resolved_candidate(self.repository, candidate)?;
+        let oracle = read_oracle(self.repository, self.oracle)?;
+        let ran = self
+            .worker
+            .run(&Job {
+                repository: self.repository,
+                candidate: &candidate,
+                root: &self.oracle.root,
+                oracle: &oracle,
+                checks: std::slice::from_ref(&sensor.check),
+            })
+            .await?;
+        let check = ran
+            .checks
+            .into_iter()
+            .next()
+            .ok_or(AcceptanceError::NoChecks)?;
+        Ok(Reading {
+            sensor: sensor.name.clone(),
+            clauses: sensor.clauses.clone(),
+            check,
+        })
+    }
+}
+
+pub struct Turn<'a> {
+    pub attempt: u32,
+    pub sensors: &'a Sensors<'a>,
+    pub failure: Option<&'a GateFailure>,
+    pub account: Option<&'a RequestAccount>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NoCandidate;
+
+#[async_trait]
+pub trait Developer: Sync {
+    async fn attempt(&self, turn: &Turn<'_>) -> Result<ArtifactRef, NoCandidate>;
+
+    fn debits_account(&self) -> bool {
+        false
+    }
+}
+
+pub struct Development<'a> {
+    pub repository: &'a Path,
+    pub requirements: &'a RequestKey,
+    pub oracle: &'a Oracle,
+    pub validator: &'a Validator,
+    pub profile: &'a Selected,
+    pub account: Option<&'a RequestAccount>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Developed {
+    pub attempts: Vec<Evaluated>,
+}
+
+impl Developed {
+    pub fn accepted(&self) -> Option<&Evaluated> {
+        self.attempts
+            .last()
+            .filter(|evaluated| evaluated.verdict == Verdict::Accepted)
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum DevelopmentError {
+    #[error(transparent)]
+    Profile(#[from] ProfileRefusal),
+
+    #[error(
+        "the producer does not debit its model requests, so it does not run under the attempt \
+         envelope {0}"
+    )]
+    Undebited(Digest),
+
+    #[error("development attempt {0} produced no candidate")]
+    NoCandidate(u32),
+
+    #[error(transparent)]
+    Acceptance(#[from] AcceptanceError),
+}
+
+pub async fn develop(
+    development: &Development<'_>,
+    developer: &dyn Developer,
+    worker: &dyn AcceptanceWorker,
+    reviewer: &dyn SemanticReviewer,
+) -> Result<Developed, DevelopmentError> {
+    let profile = development.profile;
+    profile.admit(development.validator.digest()?)?;
+    if let (Some(account), false) = (development.account, developer.debits_account()) {
+        return Err(DevelopmentError::Undebited(account.envelope()));
+    }
+    let sensors = Sensors {
+        repository: development.repository,
+        oracle: development.oracle,
+        offered: profile.sensors(),
+        worker,
+    };
+    let mut attempts: Vec<Evaluated> = Vec::new();
+    let mut failure: Option<GateFailure> = None;
+    for attempt in 0..=profile.repairs() {
+        let candidate = developer
+            .attempt(&Turn {
+                attempt,
+                sensors: &sensors,
+                failure: failure.as_ref(),
+                account: development.account,
+            })
+            .await
+            .map_err(|NoCandidate| DevelopmentError::NoCandidate(attempt))?;
+        let evaluated = accept(
+            &Request {
+                repository: development.repository,
+                candidate: &candidate,
+                requirements: development.requirements,
+                oracle: development.oracle,
+                validator: development.validator,
+                account: development.account,
+            },
+            worker,
+            reviewer,
+        )
+        .await?;
+        let accepted = evaluated.verdict == Verdict::Accepted;
+        failure = (!accepted).then(|| GateFailure::of(&evaluated));
+        attempts.push(evaluated);
+        if accepted {
+            break;
+        }
+    }
+    Ok(Developed { attempts })
 }
 
 pub fn rules(repository: &Path, oracle: &Oracle) -> Result<Digest, AcceptanceError> {

@@ -6,8 +6,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use fiddle_runtime::agent::account::{Metering, RequestAccount};
 use fiddle_runtime::core::{
-    BudgetLimits, CapabilityId, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
-    HumanDecisionRequirement, InvocationRef, ProducerProfile, RequestKey, Spent, WorkKey,
+    BudgetLimits, CapabilityId, DefinitionDigest, DeploymentRule, Digest, EffectName, FactBinding,
+    GenerationId, HumanDecisionRequirement, InvocationRef, ProducerProfile, RequestKey, Spent,
+    WorkKey,
 };
 use fiddle_runtime::effect::{
     install, AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, EffectContext,
@@ -15,6 +16,9 @@ use fiddle_runtime::effect::{
     Executor, IntegrationOperation, ObservedState, StepParams,
 };
 use fiddle_runtime::evaluate::{Check, Success};
+use fiddle_runtime::factory::agent_profile::{
+    AgentProfile, Approval, DevelopmentFeedback, Profiles,
+};
 use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectId};
 use fiddle_runtime::factory::budget::{
     CacheReport, ProviderContract, ReasoningReport, Reservation, UsageShape,
@@ -806,6 +810,75 @@ fn evaluate_again_when_a_host_check_program_changes() {
                 "retry": "ran",
                 "retry_calls": {"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 1},
                 "evaluation_reused": true,
+            },
+        })
+    );
+}
+
+#[test]
+fn a_profile_the_runner_cannot_honour_is_refused_before_any_step_runs() {
+    fn pinned_elsewhere(_: DefinitionDigest) -> AgentProfile {
+        AgentProfile::current(DefinitionDigest(Digest::of_fields("another.gate", &[])))
+    }
+    fn repairing(gate: DefinitionDigest) -> AgentProfile {
+        AgentProfile {
+            feedback: DevelopmentFeedback::OnFailure,
+            repairs: 1,
+            ..AgentProfile::current(gate)
+        }
+    }
+    fn sensing(gate: DefinitionDigest) -> AgentProfile {
+        AgentProfile {
+            feedback: DevelopmentFeedback::OnDemand,
+            ..AgentProfile::current(gate)
+        }
+    }
+    let cases: [(&str, Chosen); 4] = [
+        ("pinned-elsewhere", pinned_elsewhere),
+        ("on-failure", repairing),
+        ("on-demand", sensing),
+        ("current", AgentProfile::current),
+    ];
+    let mut measured = serde_json::Map::new();
+    for (case, chosen) in cases {
+        let world = World::new();
+        let attempt = world.attempt("first");
+        let before = world.calls();
+        let ran = go_as(
+            Order {
+                world: &world,
+                attempt: &attempt,
+                requirement: REQUIREMENT,
+                plan: implemented(&world.model(&attempt, Mode::Answer)),
+                accepted: true,
+                tail: delivering(),
+                declared: vec![PUBLISH, LINK],
+                labelled: None,
+                facts: vec![],
+                budget: None,
+            },
+            chosen,
+        );
+        measured.insert(
+            case.to_string(),
+            json!({
+                "outcome": outcome(&ran),
+                "calls": world.calls().since(before),
+                "record_refs": world.record_refs(),
+            }),
+        );
+    }
+    let untouched = json!({"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 0});
+    assert_eq!(
+        Value::Object(measured),
+        json!({
+            "pinned-elsewhere": {"outcome": "profile", "calls": untouched, "record_refs": 0},
+            "on-failure": {"outcome": "cadence:on_failure", "calls": untouched, "record_refs": 0},
+            "on-demand": {"outcome": "cadence:on_demand", "calls": untouched, "record_refs": 0},
+            "current": {
+                "outcome": "ran",
+                "calls": {"model": 1, "checks": 1, "reviews": 1, "publish": 1, "link": 1},
+                "record_refs": 1,
             },
         })
     );
@@ -1637,6 +1710,12 @@ struct Order<'a> {
 }
 
 fn go(order: Order<'_>) -> Result<Ran, RunError> {
+    go_as(order, AgentProfile::current)
+}
+
+type Chosen = fn(DefinitionDigest) -> AgentProfile;
+
+fn go_as(order: Order<'_>, chosen: Chosen) -> Result<Ran, RunError> {
     registered();
     let Order {
         world,
@@ -1688,6 +1767,20 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
             clauses: vec!["the draft answers the brief".to_string()],
         },
     };
+    let chosen = chosen(validator.digest().unwrap());
+    let profile = Profiles::register(
+        &Approval {
+            tools: vec![],
+            sensors: vec![],
+            acceptance: chosen.acceptance,
+            repairs: chosen.repairs,
+        },
+        chosen.clone(),
+        vec![],
+    )
+    .unwrap()
+    .select(&chosen.id)
+    .unwrap();
     let host = TrustedHost::new(&attempt.scratch, PATIENT, cancel.clone());
     let reviewer = Reviewer {
         log: world.logs.join("reviews.log"),
@@ -1744,6 +1837,7 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
                 validator: &validator,
                 worker: &host,
                 reviewer: &reviewer,
+                profile: &profile,
             }),
             tail: Some(Tail {
                 context: &context,
@@ -2473,6 +2567,8 @@ fn outcome(ran: &Result<Ran, RunError>) -> String {
         Err(RunError::Undeclared { .. }) => "undeclared".to_string(),
         Err(RunError::Step(_)) => "step".to_string(),
         Err(RunError::Effect { segment, .. }) => format!("effect:{segment}"),
+        Err(RunError::Profile(_)) => "profile".to_string(),
+        Err(RunError::Cadence(feedback)) => format!("cadence:{feedback}"),
         Err(other) => format!("other: {other}"),
     }
 }

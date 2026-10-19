@@ -8,6 +8,7 @@ use fiddle_core::{
 };
 use serde_json::Value;
 
+use super::agent_profile::{DevelopmentFeedback, ProfileRefusal, Selected};
 use super::artifact::{
     artifact_digest, ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable,
     ResolvedArtifact, WriteError,
@@ -143,6 +144,7 @@ pub struct Acceptance<'a> {
     pub validator: &'a Validator,
     pub worker: &'a dyn AcceptanceWorker,
     pub reviewer: &'a dyn SemanticReviewer,
+    pub profile: &'a Selected,
 }
 
 pub struct Work<'a> {
@@ -285,6 +287,15 @@ pub enum RunError {
         error: Box<RunError>,
         settlement: Box<RunError>,
     },
+
+    #[error(transparent)]
+    Profile(#[from] ProfileRefusal),
+
+    #[error(
+        "the agent profile selects {0} feedback, and this runner offers its steps no development \
+         sensor and no repair path: select a final_gate profile"
+    )]
+    Cadence(DevelopmentFeedback),
 
     #[error(transparent)]
     Reservation(#[from] ReservationError),
@@ -946,6 +957,12 @@ async fn proceed(
 }
 
 fn supported(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> {
+    if let Some(acceptance) = &work.acceptance {
+        acceptance.profile.admit(acceptance.validator.digest()?)?;
+        if acceptance.profile.feedback() != DevelopmentFeedback::FinalGate {
+            return Err(RunError::Cadence(acceptance.profile.feedback()));
+        }
+    }
     let enclosed: BTreeSet<&NodeId> = nodes
         .iter()
         .filter(|node| !node.within.is_empty())
