@@ -791,6 +791,92 @@ fn an_overrun_is_charged_in_full_and_named_on_the_settlement() {
 }
 
 #[test]
+fn an_overrun_past_the_free_room_leaves_verification_its_withheld_allowance() {
+    let world = World::new();
+    let cancel = CancellationToken::new();
+    let work = work_key("jira:ISP-S7");
+    let generation = generation_of(&work);
+    let authority = open(&world.clone_of("a"), path(&world.remote), work.clone());
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, generation, OWNER);
+    let head = stored(block(open_account(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        Some(&head),
+        generation,
+        limits(10),
+        verification(),
+        Some(&pricing()),
+    )));
+    let head = stored(block(reserve(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &lease,
+        &head,
+        request("first", Purpose::Implementation, envelope()),
+    )));
+    let free_room = 10 - verification().calls - envelope().calls;
+    let used = Spent {
+        calls: 9,
+        processed_tokens: 4_000,
+        cost_micros: 41_000,
+    };
+    assert!(
+        used.calls - envelope().calls > free_room,
+        "the row's own premise: the overrun is larger than the free room"
+    );
+    let head = match block(settle(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &lease,
+        &head,
+        envelope_id(generation, 1, "first"),
+        EnvelopeUse::Measured(used),
+    )) {
+        Ok(Proceeded::Ran(Settled::Stored(head))) => *head,
+        other => panic!("the owner settles its envelope: {other:?}"),
+    };
+    assert_eq!(totals(&world.remote_record(&work).unwrap()).0, used);
+
+    let past_the_allowance = block(reserve(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &lease,
+        &head,
+        request("verify-more", Purpose::Verification, priced(3)),
+    ));
+    assert_eq!(
+        past_the_allowance.as_ref().err().map(ToString::to_string),
+        Some(
+            "max_calls leaves the verification envelopes 2 after an implementation overrun, \
+             and this verification envelope would bring their total to 3"
+                .to_string()
+        ),
+        "{past_the_allowance:?}"
+    );
+    let verified = stored(block(reserve(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &lease,
+        &head,
+        request("verify", Purpose::Verification, small()),
+    )));
+    let remote = world.remote_record(&work).unwrap();
+    assert_eq!(remote, *verified.record());
+    assert_eq!(
+        totals(&remote),
+        (used, small().spent()),
+        "the verification envelope that fits the withheld allowance is admitted after an \
+         overrun that took the free room and part of the allowance"
+    );
+}
+
+#[test]
 fn only_an_explicit_increase_by_a_named_operator_amends_the_account() {
     let world = World::new();
     let cancel = CancellationToken::new();
@@ -1488,6 +1574,7 @@ fn refusal_name(error: &ReservationError) -> &'static str {
         ReservationError::NoAccount { .. } => "no_account",
         ReservationError::AccountExists { .. } => "account_exists",
         ReservationError::VerificationWithheld { .. } => "verification_withheld",
+        ReservationError::VerificationAllowance { .. } => "verification_allowance",
         ReservationError::Accounting(AccountingError::Budget(BudgetError::Exhausted {
             ..
         })) => "exhausted",

@@ -22,6 +22,9 @@ pub enum AccountingError {
 
     #[error("the provider total is {reported} tokens; the normalized usage holds {normalized}")]
     TotalMismatch { reported: u64, normalized: u64 },
+
+    #[error("the provider contract cannot bound a request: {0}")]
+    UnboundedRequest(&'static str),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -117,6 +120,23 @@ pub struct ProviderContract {
     pub caps_output: bool,
 }
 
+impl ProviderContract {
+    pub fn bounds_requests(&self) -> Result<(), AccountingError> {
+        if !self.caps_output {
+            return Err(AccountingError::UnboundedRequest(
+                "the provider does not enforce a maximum output token count",
+            ));
+        }
+        if self.shape.reasoning == ReasoningReport::BesideOutput {
+            return Err(AccountingError::UnboundedRequest(
+                "the provider reports reasoning beside output, so its output cap does not \
+                 bound reasoning",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Pricing {
     profile: PriceProfile,
@@ -133,11 +153,14 @@ impl Pricing {
                 "the provider does not report usage for each request",
             ));
         }
-        if !contract.caps_output {
-            return Err(AccountingError::UnsupportedMoneyBound(
-                "the provider does not enforce a maximum output token count",
-            ));
-        }
+        contract
+            .bounds_requests()
+            .map_err(|refused| match refused {
+                AccountingError::UnboundedRequest(reason) => {
+                    AccountingError::UnsupportedMoneyBound(reason)
+                }
+                other => other,
+            })?;
         Ok(Pricing { profile, contract })
     }
 
@@ -168,15 +191,16 @@ pub enum Reported {
     Unreadable(AccountingError),
 }
 
-pub fn reported(shape: UsageShape, usage: &rig_core::completion::Usage) -> Reported {
-    normalize(shape, usage).unwrap_or_else(Reported::Unreadable)
+pub fn reported(contract: &ProviderContract, usage: &rig_core::completion::Usage) -> Reported {
+    normalize(contract, usage).unwrap_or_else(Reported::Unreadable)
 }
 
 pub fn normalize(
-    shape: UsageShape,
+    contract: &ProviderContract,
     usage: &rig_core::completion::Usage,
 ) -> Result<Reported, AccountingError> {
-    if *usage == rig_core::completion::Usage::new() {
+    let shape = contract.shape;
+    if !contract.reports_usage || *usage == rig_core::completion::Usage::new() {
         return Ok(Reported::Missing);
     }
     let cache = add(

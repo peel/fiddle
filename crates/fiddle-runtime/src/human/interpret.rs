@@ -1,7 +1,8 @@
+use crate::agent::account::Refused;
 use crate::agent::spend::SpendHook;
 use fiddle_core::decision::InterpretedHumanDecision;
 use fiddle_core::Published;
-use rig_agent::completion::Prompt;
+use rig_agent::completion::{Prompt, PromptError};
 use rig_agent::AgentBuilder;
 use std::future::IntoFuture;
 use std::time::Duration;
@@ -137,6 +138,14 @@ where
 
     if let Some(reason) = spend.stopped() {
         return Err(BudgetExhausted { reason });
+    }
+
+    if let Err(PromptError::CompletionError(error)) = &answer {
+        if let Some(refused) = Refused::of(error) {
+            return Err(BudgetExhausted {
+                reason: refused.to_string(),
+            });
+        }
     }
 
     let Ok(answer) = answer else {

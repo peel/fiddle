@@ -117,7 +117,7 @@ fn three_provider_usage_shapes_normalize_to_one_disjoint_vector() {
         ),
         ("reasoning beside output", REASONING_BESIDE, gemini),
     ] {
-        let normalized = normalize(shape, &reported);
+        let normalized = normalize(&reporting(shape), &reported);
         assert_eq!(
             normalized,
             Ok(Reported::Usage(expected)),
@@ -142,7 +142,7 @@ fn a_shape_that_counts_cache_twice_is_refused_by_the_provider_total() {
         ..ProviderUsage::new()
     };
     assert_eq!(
-        normalize(CACHE_BESIDE, &openai),
+        normalize(&reporting(CACHE_BESIDE), &openai),
         Err(AccountingError::TotalMismatch {
             reported: 160,
             normalized: 280
@@ -157,7 +157,7 @@ fn a_shape_that_counts_cache_twice_is_refused_by_the_provider_total() {
         ..ProviderUsage::new()
     };
     assert_eq!(
-        normalize(CACHE_AND_REASONING_INSIDE, &gemini),
+        normalize(&reporting(CACHE_AND_REASONING_INSIDE), &gemini),
         Err(AccountingError::TotalMismatch {
             reported: 160,
             normalized: 148
@@ -174,7 +174,7 @@ fn counters_that_cannot_hold_their_parts_are_refused() {
         ..ProviderUsage::new()
     };
     assert_eq!(
-        normalize(CACHE_AND_REASONING_INSIDE, &cache_past_input),
+        normalize(&reporting(CACHE_AND_REASONING_INSIDE), &cache_past_input),
         Err(AccountingError::CacheExceedsInput {
             cache: 100,
             input: 50
@@ -187,7 +187,10 @@ fn counters_that_cannot_hold_their_parts_are_refused() {
         ..ProviderUsage::new()
     };
     assert_eq!(
-        normalize(CACHE_AND_REASONING_INSIDE, &reasoning_past_output),
+        normalize(
+            &reporting(CACHE_AND_REASONING_INSIDE),
+            &reasoning_past_output
+        ),
         Err(AccountingError::ReasoningExceedsOutput {
             reasoning: 4,
             output: 3
@@ -198,7 +201,7 @@ fn counters_that_cannot_hold_their_parts_are_refused() {
 #[test]
 fn a_response_with_no_counters_is_missing_usage_not_zero_usage() {
     assert_eq!(
-        normalize(CACHE_BESIDE, &ProviderUsage::new()),
+        normalize(&reporting(CACHE_BESIDE), &ProviderUsage::new()),
         Ok(Reported::Missing)
     );
     let one = ProviderUsage {
@@ -206,7 +209,7 @@ fn a_response_with_no_counters_is_missing_usage_not_zero_usage() {
         ..ProviderUsage::new()
     };
     assert_eq!(
-        normalize(CACHE_BESIDE, &one),
+        normalize(&reporting(CACHE_BESIDE), &one),
         Ok(Reported::Usage(Usage {
             fresh_input: 0,
             cache_read: 0,
@@ -433,12 +436,29 @@ fn a_money_limit_needs_a_conservative_provider_contract() {
             caps_output: false,
             ..complete
         },
+        ProviderContract {
+            shape: REASONING_BESIDE,
+            ..complete
+        },
     ] {
         assert!(matches!(
             Pricing::conservative(profile("r1", rates), contract),
             Err(AccountingError::UnsupportedMoneyBound(_))
         ));
     }
+    assert_eq!(
+        ProviderContract {
+            shape: REASONING_BESIDE,
+            ..complete
+        }
+        .bounds_requests(),
+        Err(AccountingError::UnboundedRequest(
+            "the provider reports reasoning beside output, so its output cap does not bound \
+             reasoning"
+        )),
+        "an output cap that leaves reasoning out cannot bound a request, priced or not"
+    );
+    assert_eq!(complete.bounds_requests(), Ok(()));
     assert_eq!(
         PriceProfile::new("", "USD", rates),
         Err(AccountingError::EmptyField("revision"))
@@ -618,7 +638,7 @@ fn usage_that_cannot_be_normalized_after_dispatch_consumes_the_reservation() {
         ),
     ];
     for (shape, usage, expected) in cases {
-        let unreadable = reported(shape, &usage);
+        let unreadable = reported(&reporting(shape), &usage);
         let name = match &unreadable {
             Reported::Unreadable(AccountingError::TotalMismatch { .. }) => "total_mismatch",
             Reported::Unreadable(AccountingError::CacheExceedsInput { .. }) => {
@@ -643,7 +663,7 @@ fn usage_that_cannot_be_normalized_after_dispatch_consumes_the_reservation() {
         );
     }
     assert_eq!(
-        reported(CACHE_BESIDE, &provider(10, 100, 20, 30, 0, 160)),
+        reported(&reporting(CACHE_BESIDE), &provider(10, 100, 20, 30, 0, 160)),
         Reported::Usage(Usage {
             fresh_input: 10,
             cache_read: 100,
@@ -777,4 +797,26 @@ fn limits(max_cost_micros: Option<u64>) -> BudgetLimits {
         max_cost_micros,
         expires_at_unix_ms: 10_000,
     }
+}
+
+fn reporting(shape: UsageShape) -> ProviderContract {
+    ProviderContract {
+        shape,
+        reports_usage: true,
+        caps_output: true,
+    }
+}
+
+#[test]
+fn a_contract_that_reports_no_usage_normalizes_every_answer_to_missing() {
+    let silent = ProviderContract {
+        reports_usage: false,
+        ..reporting(CACHE_BESIDE)
+    };
+    let counted = provider(10, 100, 20, 30, 0, 160);
+    assert_eq!(normalize(&silent, &counted), Ok(Reported::Missing));
+    assert!(matches!(
+        normalize(&reporting(CACHE_BESIDE), &counted),
+        Ok(Reported::Usage(_))
+    ));
 }

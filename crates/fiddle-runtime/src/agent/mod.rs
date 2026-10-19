@@ -1,3 +1,4 @@
+pub mod account;
 pub mod audit;
 pub mod retry;
 pub mod returns;
@@ -1019,6 +1020,13 @@ fn classify(
                 reason: returns::invented(&tool_name, &available_tools, spent),
             },
             PromptError::CompletionError(completion)
+                if account::Refused::of(&completion).is_some() =>
+            {
+                stopped_by(
+                    account::Refused::of(&completion).expect("the guard just matched this error"),
+                )
+            }
+            PromptError::CompletionError(completion)
                 if crate::agent::retry::empty_response(&completion).is_some() =>
             {
                 AgentError::Unanswered {
@@ -1044,6 +1052,15 @@ fn classify(
                 &other,
                 redaction,
             ),
+        },
+    }
+}
+
+fn stopped_by(refused: &account::Refused) -> AgentError {
+    match refused.cancelled() {
+        true => AgentError::Cancelled,
+        false => AgentError::Bounded {
+            reason: refused.to_string(),
         },
     }
 }

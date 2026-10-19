@@ -34,6 +34,16 @@ pub enum ReservationError {
         withheld: u64,
     },
 
+    #[error(
+        "{limit} leaves the verification envelopes {allowance} after an implementation \
+         overrun, and this verification envelope would bring their total to {wanted}"
+    )]
+    VerificationAllowance {
+        limit: Limit,
+        wanted: u64,
+        allowance: u64,
+    },
+
     #[error(transparent)]
     Accounting(#[from] AccountingError),
 
@@ -184,7 +194,25 @@ pub async fn reserve(
     let committed = implementation.checked_add(&verification)?;
     match request.purpose {
         Purpose::Verification => {
-            limits.admit(&committed, &wanted, now_ms)?;
+            let room = withheld_room(limits, &account.verification);
+            let implementation_within = floor(&implementation, &room);
+            let counted = implementation_within.checked_add(&verification)?;
+            limits
+                .admit(&counted, &wanted, now_ms)
+                .map_err(|refused| match refused {
+                    BudgetError::Exhausted { limit, wanted, max }
+                        if quantity(&implementation_within, limit)
+                            != quantity(&implementation, limit) =>
+                    {
+                        let taken = quantity(&implementation_within, limit);
+                        ReservationError::VerificationAllowance {
+                            limit,
+                            wanted: wanted.saturating_sub(taken),
+                            allowance: max.saturating_sub(taken),
+                        }
+                    }
+                    refused => refused.into(),
+                })?;
         }
         Purpose::Implementation => {
             let withheld =
@@ -335,6 +363,26 @@ fn ceiling(left: &Spent, right: &Spent) -> Spent {
         calls: left.calls.max(right.calls),
         processed_tokens: left.processed_tokens.max(right.processed_tokens),
         cost_micros: left.cost_micros.max(right.cost_micros),
+    }
+}
+
+fn withheld_room(limits: &BudgetLimits, verification: &Spent) -> Spent {
+    Spent {
+        calls: limits.max_calls.saturating_sub(verification.calls),
+        processed_tokens: limits
+            .max_processed_tokens
+            .saturating_sub(verification.processed_tokens),
+        cost_micros: limits
+            .max_cost_micros
+            .map_or(u64::MAX, |max| max.saturating_sub(verification.cost_micros)),
+    }
+}
+
+fn floor(left: &Spent, right: &Spent) -> Spent {
+    Spent {
+        calls: left.calls.min(right.calls),
+        processed_tokens: left.processed_tokens.min(right.processed_tokens),
+        cost_micros: left.cost_micros.min(right.cost_micros),
     }
 }
 
