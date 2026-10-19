@@ -1025,7 +1025,7 @@ pub fn factory_run_json(report: &RunReport) -> String {
         serde_json::json!({
             "invocation_ref": report.reference,
             "capability": report.capability,
-            "outcome": "retained",
+            "outcome": run_outcome(report),
             "identities": {
                 "work": report.work,
                 "request": report.request,
@@ -1040,15 +1040,36 @@ pub fn factory_run_json(report: &RunReport) -> String {
             "outputs": report.outputs.iter().map(output_json).collect::<Vec<_>>(),
             "evaluation": report.evaluation.as_ref().map(stage_json),
             "effects": report.effects.iter().map(stage_json).collect::<Vec<_>>(),
+            "suspension": report.suspended.as_ref().map(|suspension| serde_json::json!({
+                "node": suspension.node,
+                "reason": suspension.reason,
+                "detail": suspension.detail,
+                "inspection": suspension.inspection,
+            })),
         }),
     )
 }
 
+fn run_outcome(report: &RunReport) -> &'static str {
+    match report.suspended {
+        None => "retained",
+        Some(_) => "suspended",
+    }
+}
+
 fn stage_json(stage: &fiddle_runtime::factory::runner::Stage) -> serde_json::Value {
-    serde_json::json!({
+    let mut entry = serde_json::json!({
         "node": stage.node,
         "reused": stage.reused,
-    })
+    });
+    if let Some(claim) = &stage.claim {
+        entry["claim"] = serde_json::json!({
+            "phase": claim.phase,
+            "receipt": claim.receipt,
+            "dispatched": claim.dispatched,
+        });
+    }
+    entry
 }
 
 fn stage_line(label: &str, stage: &fiddle_runtime::factory::runner::Stage) -> String {
@@ -1056,14 +1077,25 @@ fn stage_line(label: &str, stage: &fiddle_runtime::factory::runner::Stage) -> St
         true => "reused",
         false => "ran",
     };
-    format!("\n  {label:<11} = {} {reused}", stage.node.as_str())
+    let claimed = stage.claim.as_ref().map_or(String::new(), |claim| {
+        let phase = serde_json::to_value(claim.phase)
+            .ok()
+            .and_then(|phase| phase.as_str().map(str::to_string))
+            .unwrap_or_default();
+        format!(" claim {phase}")
+    });
+    format!(
+        "\n  {label:<11} = {} {reused}{claimed}",
+        stage.node.as_str()
+    )
 }
 
 pub fn factory_run_human(report: &RunReport) -> String {
     let mut out = format!(
-        "invocation {}\n  capability  = {}\n  outcome     = retained\n  generation  = {}\n  record      = {} revision {}",
+        "invocation {}\n  capability  = {}\n  outcome     = {}\n  generation  = {}\n  record      = {} revision {}",
         report.reference,
         report.capability,
+        run_outcome(report),
         report.generation.0,
         report.record_ref,
         report.revision,
@@ -1080,6 +1112,17 @@ pub fn factory_run_human(report: &RunReport) -> String {
     }
     for effect in &report.effects {
         out.push_str(&stage_line("effect", effect));
+    }
+    if let Some(suspension) = &report.suspended {
+        out.push_str(&format!(
+            "\n  suspended   = {} {}: {}",
+            suspension.node.as_str(),
+            suspension.reason,
+            suspension.detail
+        ));
+        for reference in &suspension.inspection {
+            out.push_str(&format!("\n  inspect     = {reference}"));
+        }
     }
     out
 }

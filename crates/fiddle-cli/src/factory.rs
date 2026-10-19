@@ -6,17 +6,19 @@ use std::time::Duration;
 use clap::Parser;
 use fiddle_core::{
     DefinitionDigest, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
-    HumanDecisionRequirement, IdentityError, InvocationRef, InvocationRefError, NodeId, RequestKey,
-    RunOutcome, WorkKey,
+    HumanDecisionRequirement, IdentityError, InvocationRef, InvocationRefError, NodeId, Published,
+    RequestKey, RunOutcome, WorkKey,
 };
 use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
     ExecutionStep, Recurrence, RegistryError,
 };
 use fiddle_runtime::factory::artifact::ObjectId;
+use fiddle_runtime::factory::claim::ClaimError;
+use fiddle_runtime::factory::effect_delivery::DeliveryError;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
-use fiddle_runtime::factory::lease::LeaseError;
+use fiddle_runtime::factory::lease::{Clock, LeaseError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
 use fiddle_runtime::factory::record::OutputBinding;
 use fiddle_runtime::factory::record_authority::{
@@ -27,7 +29,9 @@ use fiddle_runtime::factory::registry::{
     Registered, Registration,
 };
 use fiddle_runtime::factory::retain::RetainError;
-use fiddle_runtime::factory::runner::{self, Blocking, RunError, Stage, Tail, TailStep, Work};
+use fiddle_runtime::factory::runner::{
+    self, Admission, Blocking, RunError, Stage, Suspension, Tail, TailStep, Work,
+};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
@@ -280,11 +284,17 @@ impl RecordSettings {
                 Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
                 Recurrence::Permanent => FactoryError::Failed { reason },
             },
+            RunError::Lease(lease) => self.lease_refusal(lease),
+            RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
+            RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
             RunError::AgentAfterConstruct(_)
             | RunError::Delivery { .. }
             | RunError::Segment(_)
             | RunError::Admission { .. }
             | RunError::Undeclared { .. }
+            | RunError::Unregistered { .. }
+            | RunError::Unsettled { .. }
+            | RunError::Link(_)
             | RunError::Diverged { .. }
             | RunError::Reuse(_)
             | RunError::Step(_)
@@ -296,6 +306,47 @@ impl RecordSettings {
             | RunError::Acceptance(_)
             | RunError::Write(_)
             | RunError::Identity(_) => FactoryError::Failed { reason },
+        }
+    }
+
+    fn lease_refusal(&self, error: LeaseError) -> FactoryError {
+        let reason = self.redacted(&error.to_string());
+        match error {
+            LeaseError::Held { .. }
+            | LeaseError::Superseded { .. }
+            | LeaseError::Expired { .. } => FactoryError::AdmissionHeld { reason },
+            LeaseError::Update(update) => self.update_refusal(update),
+            LeaseError::EpochExhausted { .. }
+            | LeaseError::TermOverflow { .. }
+            | LeaseError::ClaimTaken { .. } => FactoryError::Failed { reason },
+        }
+    }
+
+    fn claim_refusal(&self, error: DeliveryError, reason: String) -> FactoryError {
+        match error {
+            DeliveryError::AwaitingDecision { .. } => FactoryError::TailAwaiting { reason },
+            DeliveryError::Destination { .. } => FactoryError::TailIncomplete { reason },
+            DeliveryError::Lease(lease) | DeliveryError::Claim(ClaimError::Lease(lease)) => {
+                self.lease_refusal(lease)
+            }
+            DeliveryError::Claim(ClaimError::Update(update)) => self.update_refusal(update),
+            DeliveryError::Store(store) => self.store_refusal(store),
+            DeliveryError::Unlinked { .. }
+            | DeliveryError::ClassMismatch { .. }
+            | DeliveryError::Outside { .. }
+            | DeliveryError::Denied { .. }
+            | DeliveryError::PayloadDiverged { .. }
+            | DeliveryError::EpochDiverged { .. }
+            | DeliveryError::Precondition { .. }
+            | DeliveryError::Stale { .. }
+            | DeliveryError::Unconverged { .. }
+            | DeliveryError::Claim(
+                ClaimError::IdentityConflict { .. }
+                | ClaimError::Contested { .. }
+                | ClaimError::Reclaimed { .. }
+                | ClaimError::Vanished { .. }
+                | ClaimError::Unbound { .. },
+            ) => FactoryError::Failed { reason },
         }
     }
 
@@ -423,6 +474,18 @@ impl EffectTrace for Untraced {
     fn step(&self, _kind: &EffectName, _step: ExecutionStep) {}
 }
 
+struct WallClock;
+
+impl Clock for WallClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            })
+    }
+}
+
 struct Gated {
     oracle: Oracle,
     validator: Validator,
@@ -430,6 +493,8 @@ struct Gated {
     reviewer: &'static dyn SemanticReviewer,
     steps: Vec<TailStep<'static>>,
     context: EffectContext,
+    owner: String,
+    term_ms: u64,
 }
 
 impl Gated {
@@ -447,6 +512,11 @@ impl Gated {
             context: &self.context,
             trace: &Untraced,
             steps: &self.steps,
+            admission: Admission {
+                clock: &WallClock,
+                owner: &self.owner,
+                term_ms: self.term_ms,
+            },
         })
     }
 }
@@ -851,6 +921,13 @@ pub enum FactoryError {
     )]
     ScratchUnavailable { reason: String },
 
+    #[error("another worker holds this generation: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::admission_held),
+        help("run again after the admission lease expires; the record keeps each accepted output")
+    )]
+    AdmissionHeld { reason: String },
+
     #[error("the effect tail did not complete: {reason}")]
     #[diagnostic(
         code(fiddle::factory::tail_incomplete),
@@ -892,6 +969,7 @@ impl FactoryError {
             | FactoryError::RecordMoved { .. }
             | FactoryError::FactsUnavailable { .. }
             | FactoryError::TailIncomplete { .. }
+            | FactoryError::AdmissionHeld { .. }
             | FactoryError::ScratchUnavailable { .. } => Exit::Retryable,
             FactoryError::Rejected { .. } => Exit::Rejected,
             FactoryError::RecordAwaiting { .. } | FactoryError::TailAwaiting { .. } => {
@@ -982,6 +1060,18 @@ pub struct RunReport {
     pub outputs: Vec<OutputBinding>,
     pub evaluation: Option<Stage>,
     pub effects: Vec<Stage>,
+    pub suspended: Option<Suspension>,
+}
+
+impl RunReport {
+    pub fn outcome(&self) -> RunOutcome {
+        match &self.suspended {
+            None => RunOutcome::Completed,
+            Some(suspension) => RunOutcome::Suspended {
+                reason: Published::of(suspension.reason),
+            },
+        }
+    }
 }
 
 fn requirements_of<'a>(
@@ -1123,6 +1213,7 @@ fn approved_base(
 
 fn gated(
     config: &Config,
+    factory: &Factory,
     linked: &LinkedGate,
     base: ObjectId,
     cancel: &CancellationToken,
@@ -1148,6 +1239,8 @@ fn gated(
             work: config.stub.root.clone(),
             cancel: cancel.clone(),
         },
+        owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
+        term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
     })
 }
 
@@ -1291,7 +1384,7 @@ pub async fn run(
         .await
         .map_err(|error| store.store_refusal(error))?;
     let gated = match (gate, base) {
-        (Some(gate), Some(base)) => Some(gated(config, gate, base, &cancel)?),
+        (Some(gate), Some(base)) => Some(gated(config, factory, gate, base, &cancel)?),
         _ => None,
     };
     let steps = gated
@@ -1335,6 +1428,7 @@ pub async fn run(
         outputs: ran.outputs,
         evaluation: ran.evaluation,
         effects: ran.effects,
+        suspended: ran.suspended,
     })
 }
 
@@ -1453,9 +1547,9 @@ pub fn main(application: &Application) -> ExitCode {
         })
         .and_then(|runtime| runtime.block_on(serve(&cli, application)));
     match served {
-        Ok(answer) => {
+        Ok((answer, outcome)) => {
             println!("{answer}");
-            ExitCode::from(crate::exit::code(Exit::Ran(&RunOutcome::Completed)))
+            ExitCode::from(crate::exit::code(Exit::Ran(&outcome)))
         }
         Err(error) => {
             eprintln!("{}", render::diagnostic(&error));
@@ -1464,7 +1558,10 @@ pub fn main(application: &Application) -> ExitCode {
     }
 }
 
-async fn serve(cli: &cli::Cli, application: &Application) -> Result<String, FactoryError> {
+async fn serve(
+    cli: &cli::Cli,
+    application: &Application,
+) -> Result<(String, RunOutcome), FactoryError> {
     match &cli.command {
         cli::Command::Inspect {
             invocation_ref,
@@ -1484,6 +1581,7 @@ async fn serve(cli: &cli::Cli, application: &Application) -> Result<String, Fact
                 *json,
             )
             .await
+            .map(|answer| (answer, RunOutcome::Completed))
         }
         cli::Command::Run {
             invocation_ref,
@@ -1503,10 +1601,11 @@ async fn serve(cli: &cli::Cli, application: &Application) -> Result<String, Fact
                 input.as_deref(),
             )
             .await?;
-            Ok(match json {
+            let answer = match json {
                 true => render::factory_run_json(&report),
                 false => render::factory_run_human(&report),
-            })
+            };
+            Ok((answer, report.outcome()))
         }
         cli::Command::Config { .. } => Err(FactoryError::Unserved),
     }
@@ -1631,6 +1730,83 @@ mod tests {
             [
                 ("tail_incomplete", 11),
                 ("tail_awaiting", 10),
+                ("failed", 20),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_admission_and_claim_failure_maps_to_its_own_error_and_exit() {
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let kind = || EffectName::shipped("fixture.sink_publish");
+        let generation = Digest([3; 32]);
+        let held = || LeaseError::Held {
+            generation,
+            owner: "another worker".to_string(),
+            epoch: 1,
+            expires_at_ms: 2,
+            now_ms: 1,
+        };
+        let claim = |source| RunError::Claim {
+            segment: "sink-publish".to_string(),
+            source: Box::new(source),
+        };
+        let mapped = |error: RunError| {
+            let error = store.run_refusal(error);
+            let named = match &error {
+                FactoryError::AdmissionHeld { .. } => "admission_held",
+                FactoryError::TailIncomplete { .. } => "tail_incomplete",
+                FactoryError::TailAwaiting { .. } => "tail_awaiting",
+                FactoryError::Failed { .. } => "failed",
+                _ => "other",
+            };
+            (named, crate::exit::code(error.exit()))
+        };
+        assert_eq!(
+            [
+                mapped(RunError::Lease(held())),
+                mapped(RunError::Lease(LeaseError::Superseded {
+                    generation,
+                    held: 1,
+                    current: Some(2),
+                })),
+                mapped(claim(DeliveryError::Lease(held()))),
+                mapped(claim(DeliveryError::Claim(ClaimError::Lease(held())))),
+                mapped(claim(DeliveryError::AwaitingDecision {
+                    effect: kind(),
+                    reason: "a reason".to_string(),
+                })),
+                mapped(claim(DeliveryError::Destination {
+                    effect: kind(),
+                    fault: fiddle_runtime::factory::effect_delivery::Fault::Unreachable,
+                })),
+                mapped(claim(DeliveryError::Claim(ClaimError::IdentityConflict {
+                    id: generation,
+                    part: "payload",
+                }))),
+                mapped(RunError::NotSent {
+                    segment: "sink-publish".to_string(),
+                    proof: "refused".to_string(),
+                }),
+                mapped(RunError::Unsettled {
+                    segment: "tracker-link".to_string(),
+                    effect: kind(),
+                    phase: fiddle_runtime::factory::claim::ClaimPhase::Applying,
+                }),
+            ],
+            [
+                ("admission_held", 11),
+                ("admission_held", 11),
+                ("admission_held", 11),
+                ("admission_held", 11),
+                ("tail_awaiting", 10),
+                ("tail_incomplete", 11),
+                ("failed", 20),
+                ("tail_incomplete", 11),
                 ("failed", 20),
             ]
         );

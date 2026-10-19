@@ -11,16 +11,22 @@ use super::artifact::{
     artifact_digest, ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable,
     ResolvedArtifact, WriteError,
 };
+use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection};
+use super::effect_delivery::{
+    Barrier, ByClaim, ClaimedAdapter, DeliveryDescriptor, DeliveryEffects, DeliveryError,
+    DeliveryExecutor, DeliveryProposal, DeliveryRequest, Grant, LinkError, StepAuthority,
+};
 use super::evaluation::{
     self, accept, AcceptanceError, AcceptanceWorker, EvaluationBinding, Oracle, Request,
     SemanticReviewer, Validator, Verdict,
 };
 use super::git_record::StoreError;
+use super::lease::{acquire, AdmissionLease, Admitted, Clock, LeaseError};
 use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, RecordHead, WorkRecord};
-use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
-use super::registry::CapabilityDescriptor;
-use super::retain::{retain, supersede, RetainError, Retention};
+use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
+use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
+use super::retain::{retain, retain_under, supersede, RetainError, Retention};
 use super::reuse::{assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
@@ -37,6 +43,7 @@ const ACCEPTANCE: &str = "acceptance";
 const CONTROLLER: &str = "controller";
 const NOTHING: &str = "none";
 const ACCEPTED: &str = "accepted";
+const ADMISSION_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryClass {
@@ -65,17 +72,46 @@ pub struct Delivered<'a> {
 pub type BuildEffect =
     dyn Fn(&Delivered<'_>) -> Result<Box<dyn DynEffect>, EffectError> + Send + Sync;
 
+pub type BuildClaimed =
+    dyn Fn(&Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> + Send + Sync;
+
+#[async_trait::async_trait]
+pub trait ClaimedDestination: Send + Sync {
+    fn barrier(&self) -> Barrier;
+
+    fn resource(&self) -> String;
+
+    fn payload(&self) -> String;
+
+    async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery;
+
+    async fn inspect(&self, grant: &Grant<ByClaim>) -> Inspection;
+}
+
+#[derive(Clone, Copy)]
+pub enum TailEffect<'a> {
+    Applied(&'a BuildEffect),
+    Claimed(&'a BuildClaimed),
+}
+
 pub struct TailStep<'a> {
     pub segment: &'a str,
     pub kind: EffectName,
     pub delivery: DeliveryClass,
-    pub effect: &'a BuildEffect,
+    pub effect: TailEffect<'a>,
+}
+
+pub struct Admission<'a> {
+    pub clock: &'a dyn Clock,
+    pub owner: &'a str,
+    pub term_ms: u64,
 }
 
 pub struct Tail<'a> {
     pub context: &'a EffectContext,
     pub trace: &'a dyn EffectTrace,
     pub steps: &'a [TailStep<'a>],
+    pub admission: Admission<'a>,
 }
 
 pub struct Acceptance<'a> {
@@ -106,6 +142,22 @@ pub enum Blocking {
 pub struct Stage {
     pub node: NodeId,
     pub reused: bool,
+    pub claim: Option<ClaimStage>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimStage {
+    pub phase: ClaimPhase,
+    pub receipt: Option<String>,
+    pub dispatched: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Suspension {
+    pub node: NodeId,
+    pub reason: &'static str,
+    pub detail: String,
+    pub inspection: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -117,6 +169,7 @@ pub struct Ran {
     pub outputs: Vec<OutputBinding>,
     pub evaluation: Option<Stage>,
     pub effects: Vec<Stage>,
+    pub suspended: Option<Suspension>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -134,8 +187,9 @@ pub enum RunError {
     AgentAfterConstruct(String),
 
     #[error(
-        "the tail step `{segment}` declares {} delivery; this runner dispatches only \
-         convergent effects until effect claims exist",
+        "the tail step `{segment}` declares {} delivery; this runner applies convergent \
+         effects and delivers claimed effects through a claim, and the step supplies no \
+         delivery of that class",
         .delivery.as_str()
     )]
     Delivery {
@@ -148,7 +202,8 @@ pub enum RunError {
 
     #[error(
         "the record holds {leases} admission leases, {reservations} reservations and {claims} \
-         effect claims, and this runner does not honour them yet"
+         effect claims, and this run honours none of them: it takes a lease only for a \
+         claimed tail step, and it honours no reservation"
     )]
     Admission {
         leases: usize,
@@ -160,6 +215,38 @@ pub enum RunError {
         "the tail step `{segment}` performs `{effect}`, which the capability does not declare"
     )]
     Undeclared { segment: String, effect: EffectName },
+
+    #[error(
+        "the tail step `{segment}` performs `{effect}`, and no effect descriptor the \
+         application links names it"
+    )]
+    Unregistered { segment: String, effect: EffectName },
+
+    #[error(
+        "the record holds a {phase:?} claim on `{effect}`, and the tail step `{segment}` \
+         would apply that effect outside the claim; an unresolved write is never repeated"
+    )]
+    Unsettled {
+        segment: String,
+        effect: EffectName,
+        phase: ClaimPhase,
+    },
+
+    #[error("the tail step `{segment}` was not delivered: {source}")]
+    Claim {
+        segment: String,
+        #[source]
+        source: Box<DeliveryError>,
+    },
+
+    #[error("the tail step `{segment}` was proven not sent, so a later run may send it: {proof}")]
+    NotSent { segment: String, proof: String },
+
+    #[error(transparent)]
+    Lease(#[from] LeaseError),
+
+    #[error(transparent)]
+    Link(#[from] LinkError),
 
     #[error("the tail step `{segment}` declares `{declared}` and built an effect that performs `{built}`")]
     Diverged {
@@ -253,6 +340,8 @@ struct Session<'a, 'b> {
     producer: ProducerDigest,
     facts: &'a [FactBinding],
     generation: GenerationId,
+    admission: Option<&'a Admission<'a>>,
+    lease: Option<AdmissionLease>,
 }
 
 impl Session<'_, '_> {
@@ -282,11 +371,38 @@ impl Session<'_, '_> {
             })
             .cloned()
             .collect();
-        let retention = match (&self.head, superseded.is_empty()) {
-            (Some(head), false) => {
-                supersede(self.authority, self.scope, head, &superseded, bindings).await?
+        let leased = self.head.as_ref().is_some_and(|head| {
+            head.record()
+                .leases
+                .iter()
+                .any(|lease| lease.generation == self.generation)
+        });
+        let retention = match (
+            superseded.is_empty(),
+            leased.then_some(self.admission).flatten(),
+        ) {
+            (false, _) => match &self.head {
+                Some(head) => {
+                    supersede(self.authority, self.scope, head, &superseded, bindings).await?
+                }
+                None => retain(self.authority, self.scope, None, bindings).await?,
+            },
+            (true, Some(admission)) => {
+                let lease = self.admit(admission).await?;
+                let head = self.head.clone().ok_or(RunError::Empty)?;
+                retain_under(
+                    self.authority,
+                    self.scope,
+                    admission.clock,
+                    &lease,
+                    &head,
+                    bindings,
+                )
+                .await?
             }
-            _ => retain(self.authority, self.scope, self.head.as_ref(), bindings).await?,
+            (true, None) => {
+                retain(self.authority, self.scope, self.head.as_ref(), bindings).await?
+            }
         };
         match retention {
             Retention::Retained(_) => {
@@ -298,6 +414,40 @@ impl Session<'_, '_> {
                 current,
             }),
         }
+    }
+
+    async fn admit(&mut self, admission: &Admission<'_>) -> Result<AdmissionLease, RunError> {
+        if let (Some(lease), Some(head)) = (&self.lease, &self.head) {
+            if lease.current(head.record(), admission.clock).is_ok() {
+                return Ok(lease.clone());
+            }
+        }
+        for _ in 0..ADMISSION_ATTEMPTS {
+            match acquire(
+                self.authority,
+                self.scope,
+                admission.clock,
+                self.head.as_ref(),
+                self.generation,
+                admission.owner,
+                admission.term_ms,
+            )
+            .await?
+            {
+                Proceeded::Ran(Admitted { lease, head }) => {
+                    self.head = Some(head);
+                    self.lease = Some(lease.clone());
+                    return Ok(lease);
+                }
+                Proceeded::Conflict { .. } => {
+                    self.head = self.authority.read(self.scope.cancel).await?;
+                }
+            }
+        }
+        Err(RunError::Moved {
+            held: self.held.clone(),
+            current: self.head.as_ref().map(|head| head.revision().to_string()),
+        })
     }
 
     fn evidence(&self, value: &Value) -> Result<ArtifactRef, RunError> {
@@ -322,11 +472,11 @@ pub async fn run(
         .as_ref()
         .map(|head| head.record().clone())
         .unwrap_or_else(|| WorkRecord::empty(authority.work().clone()));
-    admitted(&current)?;
+    let generation = GenerationId::of(&work.request);
+    admitted(&work, &current, generation)?;
     authority
         .authorize(scope, held.as_deref(), &current)
         .await?;
-    let generation = GenerationId::of(&work.request);
     let mut session = Session {
         authority,
         scope,
@@ -337,6 +487,8 @@ pub async fn run(
         producer: controller(work.descriptor)?,
         facts: work.facts,
         generation,
+        admission: work.tail.as_ref().map(|tail| &tail.admission),
+        lease: None,
     };
     let boundary = work.input.to_string();
     let mut executed: Vec<NodeId> = Vec::new();
@@ -438,9 +590,24 @@ pub async fn run(
         }
     };
     let mut effects = Vec::new();
+    let mut suspended = None;
     if let Some(tail) = &work.tail {
+        let declared = declared(&work, &nodes);
         for step in tail.steps {
-            effects.push(delivered(&mut session, tail, step, &reached, accepted.as_ref()).await?);
+            let (stage, suspension) = delivered(
+                &mut session,
+                tail,
+                step,
+                &reached,
+                accepted.as_ref(),
+                &declared,
+            )
+            .await?;
+            effects.push(stage);
+            if suspension.is_some() {
+                suspended = suspension;
+                break;
+            }
         }
     }
     let revision = session
@@ -456,6 +623,7 @@ pub async fn run(
         outputs,
         evaluation,
         effects,
+        suspended,
     })
 }
 
@@ -493,21 +661,28 @@ fn supported(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> 
         if !legal || !segments.insert(step.segment) {
             return Err(RunError::Segment(step.segment.to_string()));
         }
-        if step.delivery != DeliveryClass::Convergent {
-            return Err(RunError::Delivery {
+        match (step.delivery, step.effect) {
+            (DeliveryClass::Convergent, TailEffect::Applied(_))
+            | (DeliveryClass::Claimed, TailEffect::Claimed(_)) => {}
+            _ => {
+                return Err(RunError::Delivery {
+                    segment: step.segment.to_string(),
+                    delivery: step.delivery,
+                })
+            }
+        }
+        if !declared(work, nodes)
+            .iter()
+            .any(|entry| entry.effect == step.kind)
+        {
+            return Err(RunError::Undeclared {
                 segment: step.segment.to_string(),
-                delivery: step.delivery,
+                effect: step.kind.clone(),
             });
         }
-        let declared = work
-            .descriptor
-            .requirements
-            .authority
-            .iter()
-            .chain(nodes.iter().flat_map(|node| &node.requirements.authority))
-            .any(|entry| entry.effect == step.kind);
-        if !declared {
-            return Err(RunError::Undeclared {
+        if step.delivery == DeliveryClass::Claimed && crate::effect::describe(&step.kind).is_none()
+        {
+            return Err(RunError::Unregistered {
                 segment: step.segment.to_string(),
                 effect: step.kind.clone(),
             });
@@ -516,15 +691,69 @@ fn supported(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> 
     Ok(())
 }
 
-fn admitted(record: &WorkRecord) -> Result<(), RunError> {
-    match record.leases.is_empty() && record.reservations.is_empty() && record.claims.is_empty() {
-        true => Ok(()),
-        false => Err(RunError::Admission {
-            leases: record.leases.len(),
-            reservations: record.reservations.len(),
-            claims: record.claims.len(),
-        }),
+fn declared(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Vec<EffectAuthority> {
+    work.descriptor
+        .requirements
+        .authority
+        .iter()
+        .chain(nodes.iter().flat_map(|node| &node.requirements.authority))
+        .cloned()
+        .collect()
+}
+
+fn admitted(
+    work: &Work<'_>,
+    record: &WorkRecord,
+    generation: GenerationId,
+) -> Result<(), RunError> {
+    let steps = work.tail.iter().flat_map(|tail| tail.steps);
+    let admission = work
+        .tail
+        .as_ref()
+        .filter(|tail| {
+            tail.steps
+                .iter()
+                .any(|step| step.delivery == DeliveryClass::Claimed)
+        })
+        .map(|tail| &tail.admission);
+    let leased = record
+        .leases
+        .iter()
+        .find(|lease| lease.generation == generation);
+    let refused = || RunError::Admission {
+        leases: record.leases.len(),
+        reservations: record.reservations.len(),
+        claims: record.claims.len(),
+    };
+    if !record.reservations.is_empty() {
+        return Err(refused());
     }
+    match (admission.map(|admission| admission.clock.now_ms()), leased) {
+        (None, Some(_)) => return Err(refused()),
+        (Some(now_ms), Some(lease)) if now_ms < lease.expires_at_ms => {
+            return Err(RunError::Lease(LeaseError::Held {
+                generation: generation.0,
+                owner: lease.owner.clone(),
+                epoch: lease.epoch,
+                expires_at_ms: lease.expires_at_ms,
+                now_ms,
+            }))
+        }
+        _ => {}
+    }
+    for step in steps.filter(|step| step.delivery != DeliveryClass::Claimed) {
+        if let Some(claim) = record.claims.iter().find(|claim| {
+            claim.operation == step.kind.as_str()
+                && matches!(claim.phase, ClaimPhase::Applying | ClaimPhase::Unknown)
+        }) {
+            return Err(RunError::Unsettled {
+                segment: step.segment.to_string(),
+                effect: step.kind.clone(),
+                phase: claim.phase,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn controller(descriptor: &CapabilityDescriptor) -> Result<ProducerDigest, IdentityError> {
@@ -790,7 +1019,14 @@ async fn evaluated(
     if let Some(binding) = session.intact(&expected) {
         match verdict(&session.reader, binding) {
             Some(verdict) if verdict == ACCEPTED => {
-                return Ok((Stage { node, reused: true }, binding.id()))
+                return Ok((
+                    Stage {
+                        node,
+                        reused: true,
+                        claim: None,
+                    },
+                    binding.id(),
+                ))
             }
             Some(verdict) => return Err(RunError::Rejected(verdict.to_string())),
             None => {}
@@ -828,6 +1064,7 @@ async fn evaluated(
         Stage {
             node,
             reused: false,
+            claim: None,
         },
         id,
     ))
@@ -847,13 +1084,35 @@ fn verdict(reader: &ObjectReader, binding: &OutputBinding) -> Option<Value> {
         })
 }
 
+enum Built {
+    Applied(Box<dyn DynEffect>),
+    Claimed(Box<dyn ClaimedDestination>),
+}
+
+struct Destined<'d>(&'d dyn ClaimedDestination);
+
+impl ClaimedAdapter for Destined<'_> {
+    fn barrier(&self) -> Barrier {
+        self.0.barrier()
+    }
+
+    async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
+        self.0.dispatch(grant).await
+    }
+
+    async fn inspect(&self, grant: &Grant<ByClaim>) -> Inspection {
+        self.0.inspect(grant).await
+    }
+}
+
 async fn delivered(
     session: &mut Session<'_, '_>,
     tail: &Tail<'_>,
     step: &TailStep<'_>,
     reached: &Reached,
     evaluation: Option<&Digest>,
-) -> Result<Stage, RunError> {
+    declared: &[EffectAuthority],
+) -> Result<(Stage, Option<Suspension>), RunError> {
     let Reached {
         terminal,
         output,
@@ -861,19 +1120,26 @@ async fn delivered(
     } = reached;
     let segment = step.segment.to_string();
     let node = stage(terminal, step.segment)?;
-    let effect =
-        (step.effect)(&Delivered { output, candidate }).map_err(|source| RunError::Effect {
-            segment: segment.clone(),
-            source,
-        })?;
-    let kind = effect.kind();
-    if kind != step.kind {
-        return Err(RunError::Diverged {
-            segment,
-            declared: step.kind.clone(),
-            built: kind,
-        });
-    }
+    let unbuilt = |source| RunError::Effect {
+        segment: segment.clone(),
+        source,
+    };
+    let delivering = Delivered { output, candidate };
+    let built = match step.effect {
+        TailEffect::Applied(build) => {
+            let effect = build(&delivering).map_err(unbuilt)?;
+            let kind = effect.kind();
+            if kind != step.kind {
+                return Err(RunError::Diverged {
+                    segment,
+                    declared: step.kind.clone(),
+                    built: kind,
+                });
+            }
+            Built::Applied(effect)
+        }
+        TailEffect::Claimed(build) => Built::Claimed(build(&delivering).map_err(unbuilt)?),
+    };
     let spelled = output.to_string();
     let mut fields: Vec<&[u8]> = vec![
         candidate.object.as_str().as_bytes(),
@@ -888,38 +1154,75 @@ async fn delivered(
             TAIL_DEFINITION,
             &[
                 step.segment.as_bytes(),
-                kind.as_str().as_bytes(),
+                step.kind.as_str().as_bytes(),
                 step.delivery.as_str().as_bytes(),
             ],
         )),
         input: Digest::of_fields(TAIL_INPUT, &fields),
     };
     if session.intact(&key).is_some() {
-        return Ok(Stage { node, reused: true });
+        return Ok((
+            Stage {
+                node,
+                reused: true,
+                claim: None,
+            },
+            None,
+        ));
     }
-    let executor = Executor::new(
-        session.scope.capability,
-        session.scope.project.to_string(),
-        session.scope.invocation_ref.to_string(),
-        session.scope.deployment,
-        tail.context,
-        tail.trace,
-        ReadRetry::none(),
-    );
-    let receipt: ErasedReceipt = effect
-        .run(
-            &executor,
-            &StepParams::for_capability(session.scope.capability),
-        )
-        .await
-        .map_err(|source| RunError::Effect {
-            segment: segment.clone(),
-            source,
-        })?;
-    let evidence = session.evidence(
-        &serde_json::to_value(&receipt)
-            .map_err(|error| RunError::Unserializable("receipt", error.to_string()))?,
-    )?;
+    let (receipt, claim) = match built {
+        Built::Applied(effect) => {
+            let executor = Executor::new(
+                session.scope.capability,
+                session.scope.project.to_string(),
+                session.scope.invocation_ref.to_string(),
+                session.scope.deployment,
+                tail.context,
+                tail.trace,
+                ReadRetry::none(),
+            );
+            let receipt: ErasedReceipt = effect
+                .run(
+                    &executor,
+                    &StepParams::for_capability(session.scope.capability),
+                )
+                .await
+                .map_err(|source| RunError::Effect {
+                    segment: segment.clone(),
+                    source,
+                })?;
+            let receipt = serde_json::to_value(&receipt)
+                .map_err(|error| RunError::Unserializable("receipt", error.to_string()))?;
+            (receipt, None)
+        }
+        Built::Claimed(destination) => {
+            match claimed(session, tail, step, destination.as_ref(), declared).await? {
+                (claim, None) => (
+                    serde_json::json!({
+                        "phase": claim.phase,
+                        "receipt": claim.receipt,
+                    }),
+                    Some(claim),
+                ),
+                (claim, Some((reason, detail, inspection))) => {
+                    return Ok((
+                        Stage {
+                            node: node.clone(),
+                            reused: false,
+                            claim: Some(claim),
+                        },
+                        Some(Suspension {
+                            node,
+                            reason,
+                            detail,
+                            inspection,
+                        }),
+                    ))
+                }
+            }
+        }
+    };
+    let evidence = session.evidence(&receipt)?;
     let binding = OutputBinding {
         key,
         producer: session.producer,
@@ -928,8 +1231,106 @@ async fn delivered(
         evidence: vec![],
     };
     session.keep(&[binding]).await?;
-    Ok(Stage {
-        node,
-        reused: false,
-    })
+    Ok((
+        Stage {
+            node,
+            reused: false,
+            claim,
+        },
+        None,
+    ))
+}
+
+type Suspended = (&'static str, String, Vec<String>);
+
+async fn claimed(
+    session: &mut Session<'_, '_>,
+    tail: &Tail<'_>,
+    step: &TailStep<'_>,
+    destination: &dyn ClaimedDestination,
+    declared: &[EffectAuthority],
+) -> Result<(ClaimStage, Option<Suspended>), RunError> {
+    let segment = step.segment.to_string();
+    let admission = &tail.admission;
+    let lease = session.admit(admission).await?;
+    let Some(descriptor) = crate::effect::describe(&step.kind) else {
+        return Err(RunError::Unregistered {
+            segment,
+            effect: step.kind.clone(),
+        });
+    };
+    let effects = DeliveryEffects::link(&[DeliveryDescriptor {
+        name: descriptor.name,
+        minimum: descriptor.minimum,
+        delivery: DeliveryClass::Claimed,
+    }])?;
+    let requirements = ContractRequirements {
+        facts: vec![],
+        authority: declared.to_vec(),
+        resources: vec![],
+        acceptance: String::new(),
+    };
+    let executor = DeliveryExecutor::new(
+        &effects,
+        &requirements,
+        session.authority,
+        session.scope,
+        admission.clock,
+    );
+    let proposal = DeliveryProposal {
+        effect: step.kind.clone(),
+        resource: destination.resource(),
+        payload: destination.payload(),
+        epoch: lease.epoch(),
+        precondition: None,
+    };
+    let delivered = executor
+        .claim(
+            DeliveryRequest {
+                lease: &lease,
+                step: &StepAuthority {
+                    effects: vec![step.kind.clone()],
+                },
+                proposal: &proposal,
+                decision: None,
+            },
+            &Destined(destination),
+        )
+        .await
+        .map_err(|source| RunError::Claim {
+            segment: segment.clone(),
+            source: Box::new(source),
+        })?;
+    let Claimed { outcome, head } = match delivered {
+        Proceeded::Ran(claimed) => claimed,
+        Proceeded::Conflict { current } => {
+            return Err(RunError::Moved {
+                held: session.held.clone(),
+                current,
+            })
+        }
+    };
+    session.head = Some(head);
+    let committed = |receipt, dispatched| ClaimStage {
+        phase: ClaimPhase::Committed,
+        receipt,
+        dispatched,
+    };
+    match outcome {
+        ClaimOutcome::Dispatched { receipt } => Ok((committed(Some(receipt), true), None)),
+        ClaimOutcome::Observed { receipt } => Ok((committed(receipt, false), None)),
+        ClaimOutcome::NotSent { proof } => Err(RunError::NotSent { segment, proof }),
+        ClaimOutcome::Suspended {
+            reason,
+            detail,
+            inspection,
+        } => Ok((
+            ClaimStage {
+                phase: ClaimPhase::Unknown,
+                receipt: None,
+                dispatched: false,
+            },
+            Some((reason, detail, inspection)),
+        )),
+    }
 }

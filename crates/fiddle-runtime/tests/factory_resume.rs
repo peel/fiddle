@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use fiddle_runtime::core::{
-    CapabilityId, DeploymentRule, EffectName, FactBinding, GenerationId, HumanDecisionRequirement,
-    InvocationRef, ProducerProfile, RequestKey, WorkKey,
+    CapabilityId, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
+    HumanDecisionRequirement, InvocationRef, ProducerProfile, RequestKey, WorkKey,
 };
 use fiddle_runtime::effect::{
     install, AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, EffectContext,
@@ -14,22 +14,27 @@ use fiddle_runtime::effect::{
 };
 use fiddle_runtime::evaluate::{Check, Success};
 use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectId};
+use fiddle_runtime::factory::claim::{ClaimPhase, Delivery, Inspection};
+use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, Oracle, ReviewRequest, ReviewUnavailable, SemanticReview,
     SemanticReviewer, TrustedHost, Validator,
 };
+use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::plan::{
     branch, fan_out, step, Plan, PlanError, PureStep, StepFailure,
 };
-use fiddle_runtime::factory::record::{LeaseEntry, OutputBinding, WorkRecord, RECORD_SCHEMA};
+use fiddle_runtime::factory::record::{
+    ClaimEntry, LeaseEntry, OutputBinding, WorkRecord, RECORD_SCHEMA,
+};
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{
     CapabilityDescriptor, ContractRequirements, EffectAuthority,
 };
 use fiddle_runtime::factory::retain::{retain, supersede, RetainError, Retention};
 use fiddle_runtime::factory::runner::{
-    self, Acceptance, Blocking, BuildEffect, Delivered, DeliveryClass, Ran, RunError, Tail,
-    TailStep, Work,
+    self, Acceptance, Admission, Blocking, BuildEffect, ClaimedDestination, Delivered,
+    DeliveryClass, Ran, RunError, Tail, TailEffect, TailStep, Work,
 };
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
@@ -42,6 +47,8 @@ const CAPABILITY: &str = "fixture.resume";
 const PUBLISH: &str = "fixture.resume_publish";
 const LINK: &str = "fixture.resume_tracker_link";
 const UNDECLARED: &str = "fixture.resume_undeclared";
+const CLAIMED: &str = "fixture.resume_claimed_publish";
+const UNREGISTERED: &str = "fixture.resume_claimed_unregistered";
 const ORACLE_ROOT: &str = "tests/acceptance";
 const CHECK: &str = "tests/acceptance/check.sh";
 const REQUIREMENT: &str = "answer the brief";
@@ -64,6 +71,11 @@ const INSTALLED: &[EffectDescriptor] = &[
     },
     EffectDescriptor {
         name: UNDECLARED,
+        minimum: HumanDecisionRequirement::Automatic,
+        construct: unshipped,
+    },
+    EffectDescriptor {
+        name: CLAIMED,
         minimum: HumanDecisionRequirement::Automatic,
         construct: unshipped,
     },
@@ -818,6 +830,12 @@ fn refuse_unsupported_execution_forms_before_dispatch() {
             "tail-renamed-twin": "ran",
             "leased-record": "admission",
             "unleased-record-twin": "ran",
+            "unsettled-claim": "unsettled",
+            "unknown-claim": "unsettled",
+            "settled-claim-twin": "ran",
+            "claimed-unregistered": "unregistered",
+            "claimed-held-lease": "lease",
+            "claimed-expired-lease-twin": "ran",
             "undeclared-effect": "undeclared",
             "declared-effect-twin": "ran",
             "unobserved-fact": "blocked:facts",
@@ -1617,7 +1635,10 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
             segment,
             kind: EffectName::shipped(labelled.unwrap_or(kind)),
             delivery: *delivery,
-            effect: build.as_ref(),
+            effect: match *kind {
+                CLAIMED | UNREGISTERED => TailEffect::Claimed(&accepting),
+                _ => TailEffect::Applied(build.as_ref()),
+            },
         })
         .collect();
     let input = serde_json::to_value(brief()).unwrap();
@@ -1642,9 +1663,55 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
                 context: &context,
                 trace: &Silent,
                 steps: &steps,
+                admission: Admission {
+                    clock: &Unread,
+                    owner: "resume",
+                    term_ms: 60_000,
+                },
             }),
         },
     ))
+}
+
+struct Accepting;
+
+#[async_trait::async_trait]
+impl ClaimedDestination for Accepting {
+    fn barrier(&self) -> Barrier {
+        Barrier::Unbarred
+    }
+
+    fn resource(&self) -> String {
+        "fixture:accepting".to_string()
+    }
+
+    fn payload(&self) -> String {
+        "the accepted payload".to_string()
+    }
+
+    async fn dispatch(&self, _grant: &Grant<ByClaim>) -> Delivery {
+        Delivery::Delivered {
+            receipt: "accepted".to_string(),
+        }
+    }
+
+    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+        Inspection::Unresolved {
+            reason: "the fixture keeps no log".to_string(),
+        }
+    }
+}
+
+fn accepting(_delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    Ok(Box::new(Accepting))
+}
+
+struct Unread;
+
+impl Clock for Unread {
+    fn now_ms(&self) -> u64 {
+        0
+    }
 }
 
 fn destination(world: &World, kind: &'static str) -> Box<BuildEffect> {
@@ -1865,8 +1932,38 @@ fn exercise_refusals() -> Value {
                     leased: bool| {
         let isolated = World::new();
         let attempt = isolated.attempt(name);
-        if leased {
-            lease(&isolated, &attempt);
+        let held = |expires_at_ms| {
+            vec![LeaseEntry {
+                generation: generation(REQUIREMENT),
+                owner: "another worker".to_string(),
+                epoch: 1,
+                expires_at_ms,
+            }]
+        };
+        let claimed = |phase| {
+            vec![ClaimEntry {
+                id: Digest([7; 32]),
+                operation: PUBLISH.to_string(),
+                resource: "destination".to_string(),
+                payload: Digest([9; 32]),
+                approval: None,
+                epoch: 1,
+                phase,
+                receipt: (phase == ClaimPhase::Committed).then(|| "receipt".to_string()),
+                bar: None,
+            }]
+        };
+        let (leases, claims) = match name {
+            "unsettled-claim" => (vec![], claimed(ClaimPhase::Applying)),
+            "unknown-claim" => (vec![], claimed(ClaimPhase::Unknown)),
+            "settled-claim-twin" => (vec![], claimed(ClaimPhase::Committed)),
+            "claimed-held-lease" => (held(u64::MAX), vec![]),
+            "claimed-expired-lease-twin" => (held(0), vec![]),
+            _ if leased => (held(u64::MAX), vec![]),
+            _ => (vec![], vec![]),
+        };
+        if !leases.is_empty() || !claims.is_empty() {
+            seed(&isolated, &attempt, leases, claims);
         }
         let refs_before = isolated.record_refs();
         let before = isolated.calls();
@@ -2023,6 +2120,37 @@ fn exercise_refusals() -> Value {
         None,
         false,
     );
+    for name in ["unsettled-claim", "unknown-claim", "settled-claim-twin"] {
+        case(
+            name,
+            &|_| echoed(),
+            false,
+            convergent.clone(),
+            vec![PUBLISH],
+            None,
+            false,
+        );
+    }
+    case(
+        "claimed-unregistered",
+        &|_| echoed(),
+        false,
+        vec![("publish", DeliveryClass::Claimed, UNREGISTERED)],
+        vec![UNREGISTERED],
+        None,
+        false,
+    );
+    for name in ["claimed-held-lease", "claimed-expired-lease-twin"] {
+        case(
+            name,
+            &|model: &Model| implemented(model),
+            true,
+            vec![("publish", DeliveryClass::Claimed, CLAIMED)],
+            vec![CLAIMED],
+            None,
+            false,
+        );
+    }
     case(
         "undeclared-effect",
         &|_| echoed(),
@@ -2108,7 +2236,7 @@ fn exercise_refusals() -> Value {
     })
 }
 
-fn lease(world: &World, attempt: &Attempt) {
+fn seed(world: &World, attempt: &Attempt, leases: Vec<LeaseEntry>, claims: Vec<ClaimEntry>) {
     let work = work_key();
     let cancel = CancellationToken::new();
     let authority = block(RecordAuthority::open(
@@ -2132,14 +2260,9 @@ fn lease(world: &World, attempt: &Attempt) {
         work,
         generations: vec![],
         outputs: vec![],
-        leases: vec![LeaseEntry {
-            generation: generation(REQUIREMENT),
-            owner: "another worker".to_string(),
-            epoch: 1,
-            expires_at_ms: u64::MAX,
-        }],
+        leases,
         reservations: vec![],
-        claims: vec![],
+        claims,
     };
     block(authority.update(&scope, None, &record)).unwrap();
 }
@@ -2162,6 +2285,9 @@ fn outcome(ran: &Result<Ran, RunError>) -> String {
         ),
         Err(RunError::Rejected(_)) => "rejected".to_string(),
         Err(RunError::Admission { .. }) => "admission".to_string(),
+        Err(RunError::Unsettled { .. }) => "unsettled".to_string(),
+        Err(RunError::Lease(_)) => "lease".to_string(),
+        Err(RunError::Unregistered { .. }) => "unregistered".to_string(),
         Err(RunError::Undeclared { .. }) => "undeclared".to_string(),
         Err(RunError::Step(_)) => "step".to_string(),
         Err(RunError::Effect { segment, .. }) => format!("effect:{segment}"),

@@ -6,6 +6,7 @@ use fiddle_runtime::effect::EffectDescriptor;
 static EFFECTS: &[EffectDescriptor] = &[
     capability_extension::PUBLISH_EFFECT,
     capability_extension::TRACKER_EFFECT,
+    capability_extension::SINK_EFFECT,
 ];
 
 static FACTS: &[FactSource] = &[FactSource {
@@ -13,13 +14,22 @@ static FACTS: &[FactSource] = &[FactSource {
     path: "facts/fixture.text",
 }];
 
-static GATES: &[Gate] = &[Gate {
-    capability: capability_extension::ANSWER,
-    root: capability_extension::ORACLE_ROOT,
-    validator: capability_extension::validator,
-    reviewer: &capability_extension::Reviewer,
-    tail: capability_extension::tail,
-}];
+static GATES: &[Gate] = &[
+    Gate {
+        capability: capability_extension::ANSWER,
+        root: capability_extension::ORACLE_ROOT,
+        validator: capability_extension::validator,
+        reviewer: &capability_extension::Reviewer,
+        tail: capability_extension::tail,
+    },
+    Gate {
+        capability: capability_extension::RELEASE,
+        root: capability_extension::ORACLE_ROOT,
+        validator: capability_extension::validator,
+        reviewer: &capability_extension::Reviewer,
+        tail: capability_extension::release_tail,
+    },
+];
 
 static APPLICATION: Application = Application {
     effects: EFFECTS,

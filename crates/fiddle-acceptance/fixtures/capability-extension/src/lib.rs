@@ -4,6 +4,8 @@ use fiddle_runtime::effect::{
     EffectOutcome, EffectPhase, Executor, IntegrationOperation, ObservedState, StepParams,
 };
 use fiddle_runtime::evaluate::{Check, Success};
+use fiddle_runtime::factory::claim::{Delivery, Inspection};
+use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
     Validator,
@@ -12,7 +14,9 @@ use fiddle_runtime::factory::plan::{step, Plan, PlanError, PureStep, StepFailure
 use fiddle_runtime::factory::registry::{
     Capability, ContractRequirements, EffectAuthority, Registration, ResourceClaim,
 };
-use fiddle_runtime::factory::runner::{Delivered, DeliveryClass, TailStep};
+use fiddle_runtime::factory::runner::{
+    ClaimedDestination, Delivered, DeliveryClass, TailEffect, TailStep,
+};
 
 pub const PUBLISH: &str = "fixture.publish";
 
@@ -84,6 +88,7 @@ pub fn registrations() -> Vec<Registration> {
     vec![
         Registration::new(|| Ok(Echo)),
         Registration::new(|| Ok(Answer)),
+        Registration::new(|| Ok(Release)),
     ]
 }
 
@@ -252,7 +257,7 @@ pub fn tail() -> Vec<TailStep<'static>> {
         segment: TRACKER_SEGMENT,
         kind: EffectName::shipped(TRACKER_LINK),
         delivery: DeliveryClass::Convergent,
-        effect: &link,
+        effect: TailEffect::Applied(&link),
     }]
 }
 
@@ -403,4 +408,200 @@ fn ask(variable: &str, request: &serde_json::Value) -> Result<String, String> {
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| format!("the endpoint {variable} names gave no message content"))
+}
+
+pub const RELEASE: &str = "fixture.release";
+
+pub const SINK_PUBLISH: &str = "fixture.sink_publish";
+
+pub const SINK_EFFECT: EffectDescriptor = EffectDescriptor {
+    name: SINK_PUBLISH,
+    minimum: HumanDecisionRequirement::Automatic,
+    construct: unsunk,
+};
+
+pub const SINK_SEGMENT: &str = "sink-publish";
+
+pub const SINK_URL: &str = "CAPABILITY_EXTENSION_SINK";
+
+pub const BARRIER: &str = "CAPABILITY_EXTENSION_BARRIER";
+
+pub const BARRIER_PARTIES: &str = "parties";
+
+pub const BARRIER_ARRIVED: &str = "arrived-";
+
+const SINK_RESOURCE: &str = "fixture:sink";
+
+#[derive(Capability)]
+#[capability(id = "fixture.release", version = 1, input = Brief, output = Draft)]
+pub struct Release;
+
+impl Release {
+    fn requirements() -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![EffectAuthority {
+                effect: EffectName::shipped(SINK_PUBLISH),
+                minimum: HumanDecisionRequirement::Automatic,
+            }],
+            resources: vec![],
+            acceptance:
+                "the draft answers the brief and the sink takes the accepted candidate once"
+                    .to_string(),
+        }
+    }
+
+    fn compose(&self, input: Brief) -> Result<Plan<Draft>, PlanError> {
+        Ok(Plan::new(input, step("implement", Implement)?))
+    }
+}
+
+pub fn release_tail() -> Vec<TailStep<'static>> {
+    vec![TailStep {
+        segment: SINK_SEGMENT,
+        kind: EffectName::shipped(SINK_PUBLISH),
+        delivery: DeliveryClass::Claimed,
+        effect: TailEffect::Claimed(&sink),
+    }]
+}
+
+fn sink(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    arrive().map_err(|reason| EffectError::Unbuildable {
+        kind: EffectName::shipped(SINK_PUBLISH),
+        reason,
+    })?;
+    Ok(Box::new(SinkPublish {
+        payload: serde_json::json!({
+            "candidate": delivered.candidate.object,
+            "digest": delivered.candidate.digest,
+        })
+        .to_string(),
+    }))
+}
+
+fn arrive() -> Result<(), String> {
+    let Ok(barrier) = std::env::var(BARRIER) else {
+        return Ok(());
+    };
+    let barrier = std::path::PathBuf::from(barrier);
+    let unreadable = |_| format!("the barrier {BARRIER} names cannot be read");
+    let parties: usize = std::fs::read_to_string(barrier.join(BARRIER_PARTIES))
+        .map_err(unreadable)?
+        .trim()
+        .parse()
+        .map_err(|_| format!("the barrier {BARRIER} names holds no party count"))?;
+    std::fs::write(
+        barrier.join(format!("{BARRIER_ARRIVED}{}", std::process::id())),
+        "",
+    )
+    .map_err(unreadable)?;
+    for _ in 0..HOLD_POLLS {
+        let arrived = std::fs::read_dir(&barrier)
+            .map_err(unreadable)?
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(BARRIER_ARRIVED)
+            })
+            .count();
+        if arrived >= parties {
+            return Ok(());
+        }
+        std::thread::sleep(HOLD_POLL);
+    }
+    Err(format!("the barrier {BARRIER} names did not fill"))
+}
+
+struct SinkPublish {
+    payload: String,
+}
+
+#[async_trait::async_trait]
+impl ClaimedDestination for SinkPublish {
+    fn barrier(&self) -> Barrier {
+        Barrier::Unbarred
+    }
+
+    fn resource(&self) -> String {
+        SINK_RESOURCE.to_string()
+    }
+
+    fn payload(&self) -> String {
+        self.payload.clone()
+    }
+
+    async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
+        match exchange("/publish", grant.payload()) {
+            Exchanged::Refused => Delivery::NotSent {
+                proof: "the sink refused the connection before any byte was sent".to_string(),
+            },
+            Exchanged::Broken => Delivery::Unknown {
+                reason: "the sink took the request and gave no receipt".to_string(),
+            },
+            Exchanged::Answered(receipt) => Delivery::Delivered { receipt },
+        }
+    }
+
+    async fn inspect(&self, grant: &Grant<ByClaim>) -> Inspection {
+        match exchange("/inspect", grant.payload()) {
+            Exchanged::Answered(answer) => match answer.strip_prefix("received ") {
+                Some(receipt) => Inspection::Committed {
+                    receipt: receipt.to_string(),
+                },
+                None => Inspection::Unresolved {
+                    reason: "the sink cannot say whether it took the payload".to_string(),
+                },
+            },
+            Exchanged::Refused | Exchanged::Broken => Inspection::Unresolved {
+                reason: "the sink did not answer the inspection".to_string(),
+            },
+        }
+    }
+}
+
+enum Exchanged {
+    Refused,
+    Broken,
+    Answered(String),
+}
+
+fn exchange(path: &str, body: &str) -> Exchanged {
+    use std::io::{Read, Write};
+    let Some(authority) = std::env::var(SINK_URL)
+        .ok()
+        .and_then(|base| base.strip_prefix("http://").map(str::to_string))
+    else {
+        return Exchanged::Refused;
+    };
+    let Ok(mut stream) = std::net::TcpStream::connect(&authority) else {
+        return Exchanged::Refused;
+    };
+    let sent = write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut response = String::new();
+    if sent.is_err() || stream.read_to_string(&mut response).is_err() {
+        return Exchanged::Broken;
+    }
+    match response.split_once("\r\n\r\n") {
+        Some((head, answer)) if head.starts_with("HTTP/1.1 200") => {
+            Exchanged::Answered(answer.to_string())
+        }
+        _ => Exchanged::Broken,
+    }
+}
+
+fn unsunk(
+    _executor: &Executor<'_>,
+    _params: &StepParams,
+) -> Result<Box<dyn DynEffect>, EffectError> {
+    Err(EffectError::Unbuildable {
+        kind: EffectName::shipped(SINK_PUBLISH),
+        reason: "the runner builds this effect from the retained candidate".to_string(),
+    })
 }
