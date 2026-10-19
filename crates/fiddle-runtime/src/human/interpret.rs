@@ -1,3 +1,4 @@
+use crate::agent::spend::SpendHook;
 use fiddle_core::decision::InterpretedHumanDecision;
 use fiddle_core::Published;
 use rig_agent::completion::Prompt;
@@ -66,6 +67,20 @@ enum Verdict {
     Unclear,
 }
 
+pub struct Cited {
+    pub decision: InterpretedHumanDecision,
+    pub evidence: Option<String>,
+}
+
+impl Cited {
+    fn unclear() -> Cited {
+        Cited {
+            decision: InterpretedHumanDecision::Unclear,
+            evidence: None,
+        }
+    }
+}
+
 pub async fn interpret<M>(
     model: M,
     question: &str,
@@ -75,12 +90,33 @@ pub async fn interpret<M>(
 where
     M: rig_core::completion::CompletionModel + 'static,
 {
+    let unbounded = SpendHook::bounded_by(None);
+    interpret_cited(model, question, reply, bounds, &unbounded)
+        .await
+        .decision
+}
+
+pub async fn interpret_cited<M>(
+    model: M,
+    question: &str,
+    reply: &str,
+    bounds: &InterpretationBounds,
+    spend: &SpendHook,
+) -> Cited
+where
+    M: rig_core::completion::CompletionModel + 'static,
+{
+    if spend.stopped().is_some() {
+        return Cited::unclear();
+    }
+
     let reply = truncate(reply, bounds.max_reply_bytes);
 
     let agent = AgentBuilder::new(model)
         .preamble(PREAMBLE)
         .max_tokens(bounds.max_tokens)
         .default_max_turns(1)
+        .add_hook(spend.clone())
         .build();
 
     let prompt =
@@ -89,27 +125,27 @@ where
     let run = agent.prompt(prompt).max_turns(1).into_future();
 
     let answer = tokio::select! {
-        _ = tokio::time::sleep(bounds.deadline) => return InterpretedHumanDecision::Unclear,
+        _ = tokio::time::sleep(bounds.deadline) => return Cited::unclear(),
         result = run => result,
     };
 
     let Ok(answer) = answer else {
-        return InterpretedHumanDecision::Unclear;
+        return Cited::unclear();
     };
 
     decide(&answer, &reply)
 }
 
-fn decide(answer: &str, reply: &str) -> InterpretedHumanDecision {
+fn decide(answer: &str, reply: &str) -> Cited {
     let Ok(parsed) = serde_json::from_str::<Reply>(answer.trim()) else {
-        return InterpretedHumanDecision::Unclear;
+        return Cited::unclear();
     };
 
     if parsed.evidence.is_empty() || !reply.contains(&parsed.evidence) {
-        return InterpretedHumanDecision::Unclear;
+        return Cited::unclear();
     }
 
-    match (parsed.decision, parsed.redirect) {
+    let decision = match (parsed.decision, parsed.redirect) {
         (Verdict::Redirect, Some(instruction)) if !instruction.trim().is_empty() => {
             InterpretedHumanDecision::Redirect {
                 instruction: Published::of(truncate(&instruction, REDIRECT_INSTRUCTION_LIMIT)),
@@ -121,7 +157,12 @@ fn decide(answer: &str, reply: &str) -> InterpretedHumanDecision {
             reason: Published::of(&parsed.evidence),
         },
         (Verdict::Unclear, None) => InterpretedHumanDecision::Unclear,
-    }
+    };
+    let evidence = match decision {
+        InterpretedHumanDecision::Unclear => None,
+        _ => Some(parsed.evidence),
+    };
+    Cited { decision, evidence }
 }
 
 fn truncate(text: &str, limit: usize) -> String {

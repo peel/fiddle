@@ -72,6 +72,7 @@ pub enum Ignored {
     RequestComment,
     NotAPerson,
     ActorNotAuthorized,
+    ForeignSource,
 }
 
 impl Ignored {
@@ -80,11 +81,13 @@ impl Ignored {
             Ignored::RequestComment => "the request comment is not a reply to itself",
             Ignored::NotAPerson => "author is not a person",
             Ignored::ActorNotAuthorized => "actor not authorized",
+            Ignored::ForeignSource => "not read from the authorized interaction source",
         }
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Decider {
     GitHubAuthor(u64),
     JiraAccount(String),
@@ -748,6 +751,7 @@ mod tests {
             Ignored::RequestComment,
             Ignored::NotAPerson,
             Ignored::ActorNotAuthorized,
+            Ignored::ForeignSource,
         ]
         .map(|reason| reason.as_str());
         for (at, reason) in spellings.iter().enumerate() {

@@ -1,6 +1,7 @@
 pub mod artifact;
 pub mod claim;
 pub mod completion;
+pub mod decision;
 pub mod effect_delivery;
 pub mod evaluation;
 pub mod git_record;

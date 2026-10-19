@@ -201,6 +201,7 @@ alone; gemini was removed after two consecutive authentication failures.
 - An effect name is rejected at two moments: config load refuses a policy key naming no registered effect, and `Executor::walk` refuses an unregistered proposal before its first traced step (ADR 075).
 - An effect's identity records the work, not the name it was told. `Executor::walk` compares the proposed kind and the proposed target against the operation that will perform them, before it derives an identity, and refuses a mismatch as `EffectError::IdentityDiverged`.
 - An unknown answer is resolved by reading the world, never by repeating the write (ADR 032).
+- An interpreted reply is a model judgment, and a valid schema does not prove the reading right: `factory::decision::decide` re-checks the retained bindings outside the model, and the executor's human-decision rule still applies.
 - A locator may be inherited, an authority may not. Three spawn sites keep three environments and share one bound, `process.rs::run_bounded` (ADR 029).
 - Containment is checked syntactically, then against the resolved path. `.git` is refused at any depth (ADR 031).
 - What counts as a change comes from the committed ignore rules, snapshotted before the attempt (ADR 030).
