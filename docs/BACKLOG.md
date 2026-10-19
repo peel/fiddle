@@ -2520,6 +2520,11 @@ Correction 2026-10-19: the line above says three more runner tests. It names fou
 collided. At `4386895` three more tests use their own requests (`WHOLE_GREEDY`, `BEFORE_CHANGE`,
 `AFTER_CHANGE`). The entry stays open.
 
+Correction 2026-10-19: those three requests are in two tests.
+`WHOLE_GREEDY` is in `an_implementation_that_spends_its_whole_envelope_still_gets_its_review`.
+`BEFORE_CHANGE` and `AFTER_CHANGE` are in
+`a_dead_run_of_one_generation_does_not_block_a_budgeted_run_of_another`.
+
 ### 2026-10-19 — The race and crash acceptance test fails under host load
 `the_race_and_crash_hold_in_every_one_of_twenty_repetitions` in
 `crates/fiddle-acceptance/tests/factory_concurrent_effect.rs` failed in two full runs of the
@@ -2529,6 +2534,12 @@ epoch 4 for generation … expired at 1792429160133 ms, and the clock reads 1792
 host load average was 52 at the time. The same test passed alone on the same tree, and the run
 measured 20 of 20 repetitions held. The commit changes no path that runs without a `Budget`, and
 this test runs without one.
+
+Correction 2026-10-19: the load average of 52 above was not recorded in a log. The lead then ran
+the full `fiddle-acceptance` suite at `4386895` and at `48f7b61`. Both runs had 435 passed and 1
+failed, of 33 binaries, and this test failed in both with a lease at epoch 4 that expired before the
+clock. `uptime` in those logs read load averages of 82.52 and 57.25. So the failure is present
+before `4386895`.
 
 Action: decide whether the lease term in this test must allow a slow host, or whether the test must
 renew its lease while a check runs.
