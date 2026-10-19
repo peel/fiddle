@@ -1043,9 +1043,11 @@ fn admitted(
         reservations: record.reservations.len(),
         claims: record.claims.len(),
     };
-    if let Some(open) = record.reservations.iter().find(|entry| {
-        entry.settlement.is_none() && (work.budget.is_none() || entry.generation != generation)
-    }) {
+    if let Some(open) = record
+        .reservations
+        .iter()
+        .find(|entry| entry.settlement.is_none() && work.budget.is_none())
+    {
         return Err(RunError::OpenEnvelope {
             id: open.id,
             epoch: open.epoch,

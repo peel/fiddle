@@ -196,6 +196,24 @@ pub struct ReviewUnavailable(pub String);
 #[async_trait]
 pub trait SemanticReviewer: Sync {
     async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable>;
+
+    fn debits_account(&self) -> bool {
+        false
+    }
+}
+
+pub async fn review_within(
+    reviewer: &dyn SemanticReviewer,
+    request: &ReviewRequest<'_>,
+) -> Result<Judgment, ReviewUnavailable> {
+    match (request.account, reviewer.debits_account()) {
+        (Some(account), false) => Err(ReviewUnavailable(format!(
+            "the semantic reviewer does not debit its model requests, so it does not run under \
+             the attempt envelope {}",
+            account.envelope()
+        ))),
+        _ => reviewer.review(request).await,
+    }
 }
 
 pub struct Job<'a> {
@@ -367,15 +385,17 @@ pub async fn accept(
         (_, false) => (None, Verdict::Rejected { failed }),
         (SemanticReview::NotDeclared, true) => (None, Verdict::Accepted),
         (SemanticReview::Required { clauses }, true) => {
-            let judgment = reviewer
-                .review(&ReviewRequest {
+            let judgment = review_within(
+                reviewer,
+                &ReviewRequest {
                     binding: &binding,
                     clauses,
                     facts: &facts,
                     account: request.account,
-                })
-                .await
-                .map_err(|unavailable| AcceptanceError::Review(unavailable.0))?;
+                },
+            )
+            .await
+            .map_err(|unavailable| AcceptanceError::Review(unavailable.0))?;
             let verdict = match judgment.conclusion {
                 Conclusion::Satisfied => Verdict::Accepted,
                 Conclusion::Unsatisfied => Verdict::Unsatisfied,

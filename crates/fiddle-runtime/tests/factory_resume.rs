@@ -40,7 +40,9 @@ use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{
     CapabilityDescriptor, ContractRequirements, EffectAuthority,
 };
-use fiddle_runtime::factory::reservation::{envelope_id, open_account, reserve, EnvelopeRequest};
+use fiddle_runtime::factory::reservation::{
+    envelope_id, open_account, reserve, EnvelopeRequest, ReservationError,
+};
 use fiddle_runtime::factory::retain::{retain, supersede, RetainError, Retention};
 use fiddle_runtime::factory::runner::{
     self, Acceptance, Admission, Blocking, Budget, BuildClaimed, BuildEffect, ClaimedDestination,
@@ -1440,6 +1442,10 @@ struct Reviewer {
 
 #[async_trait]
 impl SemanticReviewer for Reviewer {
+    fn debits_account(&self) -> bool {
+        self.gateway.is_some()
+    }
+
     async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
         append(&self.log, request.binding.candidate.object.as_str());
         if let Some(gateway) = &self.gateway {
@@ -1753,7 +1759,10 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
                 owner: "resume",
                 term_ms: TERM_MS,
                 clock: budgeted.clock.clone(),
-                limits: run_limits(),
+                limits: BudgetLimits {
+                    max_calls: budgeted.max_calls,
+                    ..run_limits()
+                },
                 verification: run_verification(),
                 allowance: Reservation {
                     calls: budgeted.calls,
@@ -2604,6 +2613,9 @@ const WHOLE: &str = "answer the brief with the whole envelope";
 const LAPSED: &str = "answer the brief across a lapse";
 const SABOTAGED: &str = "answer the brief while the store fails";
 const FOREIGN: &str = "answer the brief after a lost attempt";
+const WHOLE_GREEDY: &str = "answer the brief with more than the free room";
+const BEFORE_CHANGE: &str = "answer the brief before a requirement change";
+const AFTER_CHANGE: &str = "answer the brief after a requirement change";
 const IMPLEMENT: &str = "PATH:implement";
 const REVIEW: &str = "PATH:review";
 
@@ -2662,6 +2674,7 @@ struct Budgeted {
     gateway: Gateway,
     calls: u64,
     review: u64,
+    max_calls: u64,
     clock: Arc<StepClock>,
     lapse_after_review: bool,
 }
@@ -2814,6 +2827,7 @@ struct Run<'a> {
     turns: u64,
     calls: u64,
     review: u64,
+    max_calls: u64,
 }
 
 impl Run<'_> {
@@ -2832,6 +2846,7 @@ impl Run<'_> {
                 gateway: self.gateway.clone(),
                 calls: self.calls,
                 review: self.review,
+                max_calls: self.max_calls,
                 clock: self.clock.clone(),
                 lapse_after_review,
             }),
@@ -2904,6 +2919,7 @@ fn a_budgeted_run_debits_every_model_call_to_its_envelopes_settled_with_its_outp
         turns: 3,
         calls: 10,
         review: 1,
+        max_calls: 100,
     };
     let ran = go(run.order(false, None));
     assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
@@ -2954,6 +2970,7 @@ fn an_implementation_that_spends_its_whole_envelope_still_gets_its_review() {
         turns: 3,
         calls: 3,
         review: 1,
+        max_calls: 4,
     };
     let ran = go(run.order(false, None));
     assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
@@ -2968,6 +2985,33 @@ fn an_implementation_that_spends_its_whole_envelope_still_gets_its_review() {
         envelope_of(&last, "verify", 1, WHOLE)["settlement"],
         charged(1),
         "the review ran on the withheld verification allowance"
+    );
+    let greedy = world.attempt("greedy");
+    let refused = go(Run {
+        attempt: &greedy,
+        requirement: WHOLE_GREEDY,
+        calls: 4,
+        ..run
+    }
+    .order(false, None));
+    assert!(
+        matches!(
+            &refused,
+            Err(RunError::Reservation(
+                ReservationError::VerificationWithheld {
+                    limit: fiddle_runtime::core::Limit::Calls,
+                    withheld: 1,
+                    ..
+                }
+            ))
+        ),
+        "with max_calls 4, an implementation envelope of 4 would take the withheld call: {:?}",
+        refused.as_ref().err()
+    );
+    assert_eq!(
+        gateway.log().len(),
+        4,
+        "the refused implementation envelope sends nothing"
     );
 }
 
@@ -2987,6 +3031,7 @@ fn a_budget_smaller_than_the_run_stops_it_before_the_excess_dispatch() {
         turns: 3,
         calls: 2,
         review: 1,
+        max_calls: 100,
     };
     let ran = go(run.order(false, None));
     let refusal = match &ran {
@@ -3034,6 +3079,7 @@ fn a_lease_that_lapses_between_the_review_and_the_publishing_write_settles_the_r
         turns: 1,
         calls: 10,
         review: 1,
+        max_calls: 100,
     };
     let ran = go(run.order(true, None));
     assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
@@ -3049,14 +3095,18 @@ fn a_lease_that_lapses_between_the_review_and_the_publishing_write_settles_the_r
         "the publishing write ran under a successor epoch: {}",
         last["leases"]
     );
+    let open: Vec<Value> = reservations_of(&last)
+        .into_iter()
+        .filter(|entry| entry["settlement"].is_null())
+        .collect();
+    assert_eq!(
+        (reservations_of(&last).len(), open),
+        (2, vec![]),
+        "the lapse leaves no open envelope behind"
+    );
     let again = world.attempt("again");
     let rerun = go(run.order(false, None).with_attempt(&again));
-    assert_eq!(
-        outcome(&rerun),
-        "ran",
-        "the lapse leaves no open envelope behind: {:?}",
-        rerun.as_ref().err()
-    );
+    assert_eq!(outcome(&rerun), "ran", "{:?}", rerun.as_ref().err());
 }
 
 #[test]
@@ -3074,6 +3124,7 @@ fn a_failed_settlement_is_reported_beside_the_failure_and_a_later_run_settles_it
         turns: 1,
         calls: 10,
         review: 1,
+        max_calls: 100,
     };
     let ran = go(run.order(false, Some(world.remote.clone())));
     std::fs::rename(world.remote.with_extension("gone"), &world.remote).unwrap();
@@ -3196,6 +3247,7 @@ fn a_run_settles_another_epochs_lapsed_open_envelope_as_unknown_before_it_reserv
         turns: 1,
         calls: 10,
         review: 1,
+        max_calls: 100,
     };
     let refused = go(run.order(false, None));
     assert_eq!(
@@ -3317,4 +3369,122 @@ fn an_unbudgeted_run_refuses_a_record_that_holds_an_open_envelope() {
         ),
     }
     assert_eq!(world.calls().model, 0, "the refusal comes before the model");
+}
+
+#[test]
+fn a_dead_run_of_one_generation_does_not_block_a_budgeted_run_of_another() {
+    let world = World::new();
+    let dead = world.attempt("dead");
+    let cancel = CancellationToken::new();
+    let authority = block(RecordAuthority::open(
+        &dead.clone,
+        path(&world.remote),
+        NAMESPACE,
+        work_key(),
+        record_git(),
+        &cancel,
+    ))
+    .unwrap();
+    let scope = RecordScope {
+        capability: CapabilityId(CAPABILITY),
+        project: "fiddle",
+        invocation_ref: INVOCATION,
+        deployment: &Allowed,
+        cancel: &cancel,
+    };
+    let clock = StepClock::now();
+    let before = generation(BEFORE_CHANGE);
+    let Ok(Proceeded::Ran(Admitted { lease, head })) = block(acquire(
+        &authority,
+        &scope,
+        clock.as_ref(),
+        None,
+        before,
+        "dead",
+        TERM_MS,
+    )) else {
+        panic!("the dead attempt acquires its lease");
+    };
+    let Ok(Proceeded::Ran(head)) = block(open_account(
+        &authority,
+        &scope,
+        clock.as_ref(),
+        Some(&head),
+        before,
+        run_limits(),
+        run_verification(),
+        None,
+    )) else {
+        panic!("the dead attempt opens its account");
+    };
+    let Ok(Proceeded::Ran(_)) = block(reserve(
+        &authority,
+        &scope,
+        clock.as_ref(),
+        &lease,
+        &head,
+        EnvelopeRequest {
+            label: "run".to_string(),
+            purpose: Purpose::Implementation,
+            allowance: Reservation {
+                calls: 2,
+                processed_tokens: 1_000,
+                cost: None,
+            },
+        },
+    )) else {
+        panic!("the dead attempt reserves its envelope and then dies");
+    };
+    let gateway = Gateway::new();
+    let changed = world.attempt("changed");
+    let run = Run {
+        world: &world,
+        attempt: &changed,
+        requirement: AFTER_CHANGE,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let ran = go(run.order(false, None));
+    assert_eq!(
+        outcome(&ran),
+        "ran",
+        "the changed requirement is a generation of its own: {:?}",
+        ran.as_ref().err()
+    );
+    assert_eq!(gateway.log(), [IMPLEMENT, REVIEW]);
+    let last = world.record_history().into_iter().next().unwrap();
+    assert!(
+        envelope_of(&last, "run", lease.epoch(), BEFORE_CHANGE)["settlement"].is_null(),
+        "a lease of the other generation neither settles nor spends the dead envelope"
+    );
+    assert_eq!(
+        envelope_of(&last, "run", 1, AFTER_CHANGE)["settlement"],
+        charged(1)
+    );
+    assert_eq!(
+        envelope_of(&last, "verify", 1, AFTER_CHANGE)["settlement"],
+        charged(1)
+    );
+    let accounts = last["accounts"].as_array().unwrap();
+    assert_eq!(accounts.len(), 2, "each generation keeps its own account");
+    clock.advance(2 * TERM_MS);
+    let resumed = world.attempt("resumed");
+    let rerun = go(Run {
+        attempt: &resumed,
+        requirement: BEFORE_CHANGE,
+        ..run
+    }
+    .order(false, None));
+    assert_eq!(outcome(&rerun), "ran", "{:?}", rerun.as_ref().err());
+    let last = world.record_history().into_iter().next().unwrap();
+    let lost = envelope_of(&last, "run", lease.epoch(), BEFORE_CHANGE);
+    assert_eq!(
+        lost["settlement"],
+        unknown_at(&lost["allowance"]),
+        "a lease of the dead generation settles its envelope as unknown"
+    );
 }

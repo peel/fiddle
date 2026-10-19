@@ -611,13 +611,15 @@ mod tests {
     use super::*;
     use fiddle_runtime::agent::account::{Metering, RequestAccount};
     use fiddle_runtime::core::{
-        BudgetLimits, CapabilityId, DeploymentRule, GenerationId, InvocationRef, RequestKey, Spent,
-        WorkKey,
+        BudgetLimits, CapabilityId, DefinitionDigest, DeploymentRule, Digest, GenerationId,
+        InvocationRef, RequestKey, Spent, WorkKey,
     };
     use fiddle_runtime::effect::DeploymentPolicy;
+    use fiddle_runtime::factory::artifact::{ArtifactKind, ArtifactRef, ObjectId};
     use fiddle_runtime::factory::budget::{
         CacheReport, ProviderContract, ReasoningReport, Reservation, UsageShape,
     };
+    use fiddle_runtime::factory::evaluation::{review_within, EvaluationBinding, RuntimeFacts};
     use fiddle_runtime::factory::lease::{acquire, Admitted, Clock};
     use fiddle_runtime::factory::record::Purpose;
     use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
@@ -657,7 +659,7 @@ mod tests {
         assert!(status.status.success(), "git {args:?}");
     }
 
-    async fn account(dir: &Path) -> RequestAccount {
+    async fn account(dir: &Path, reference: &'static str) -> RequestAccount {
         let remote = dir.join("remote.git");
         let clone = dir.join("clone");
         git(
@@ -680,7 +682,7 @@ mod tests {
                 clone.to_str().unwrap(),
             ],
         );
-        let invocation = "jira:ISP-X1".parse::<InvocationRef>().unwrap();
+        let invocation = reference.parse::<InvocationRef>().unwrap();
         let work = WorkKey::derive("fiddle", &invocation).unwrap();
         let generation =
             GenerationId::of(&RequestKey::derive(&work, "answer the brief", &[], &[]).unwrap());
@@ -703,7 +705,7 @@ mod tests {
         let scope = RecordScope {
             capability: CapabilityId(ANSWER),
             project: "fiddle",
-            invocation_ref: "jira:ISP-X1",
+            invocation_ref: reference,
             deployment: &Allowed,
             cancel: &cancel,
         };
@@ -782,28 +784,8 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(account(dir.path()));
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        std::env::set_var(
-            MODEL_URL,
-            format!("http://{}/v1", listener.local_addr().unwrap()),
-        );
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let watching = stop.clone();
-        let endpoint = std::thread::spawn(move || {
-            let mut connections = 0;
-            while !watching.load(std::sync::atomic::Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((socket, _)) => {
-                        connections += 1;
-                        drop(socket);
-                    }
-                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                }
-            }
-            connections
-        });
+            .block_on(account(dir.path(), "jira:ISP-X1"));
+        let (stop, endpoint) = counting(MODEL_URL);
         std::env::set_var(TOKEN, "fixture-token");
         let plan = Plan::new(
             Brief {
@@ -830,5 +812,93 @@ mod tests {
             ))
         );
         assert!(account.statement().requests.is_empty());
+    }
+
+    #[test]
+    fn the_reviewer_sends_no_model_request_under_a_budget_it_does_not_debit() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let account = runtime.block_on(account(dir.path(), "jira:ISP-X2"));
+        let (stop, endpoint) = counting(REVIEWER_URL);
+        std::env::set_var(TOKEN, "fixture-token");
+        let object = ObjectId::parse("0123456789abcdef0123456789abcdef01234567").unwrap();
+        let binding = EvaluationBinding {
+            candidate: ArtifactRef {
+                object: object.clone(),
+                digest: Digest([1; 32]),
+                kind: ArtifactKind::Candidate,
+            },
+            requirements: Digest([2; 32]),
+            rules: Digest([3; 32]),
+            validator: DefinitionDigest(Digest([4; 32])),
+            environment: Digest([5; 32]),
+        };
+        let facts = RuntimeFacts {
+            base: object.clone(),
+            candidate: object,
+            files: vec![],
+            oracle_edits: vec![],
+            checks: vec![],
+        };
+        let clauses = vec!["the draft answers the brief".to_string()];
+        let refused = runtime
+            .block_on(review_within(
+                &Reviewer,
+                &ReviewRequest {
+                    binding: &binding,
+                    clauses: &clauses,
+                    facts: &facts,
+                    account: Some(&account),
+                },
+            ))
+            .err();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            endpoint.join().unwrap(),
+            0,
+            "the reviewer endpoint received a connection from a review the envelope did not debit"
+        );
+        assert_eq!(
+            refused,
+            Some(ReviewUnavailable(format!(
+                "the semantic reviewer does not debit its model requests, so it does not run \
+                 under the attempt envelope {}",
+                account.envelope()
+            )))
+        );
+        assert!(account.statement().requests.is_empty());
+    }
+
+    fn counting(
+        variable: &str,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<usize>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::env::set_var(
+            variable,
+            format!("http://{}/v1", listener.local_addr().unwrap()),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watching = stop.clone();
+        let endpoint = std::thread::spawn(move || {
+            let mut connections = 0;
+            while !watching.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        connections += 1;
+                        drop(socket);
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+            connections
+        });
+        (stop, endpoint)
     }
 }

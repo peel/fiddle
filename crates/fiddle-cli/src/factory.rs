@@ -263,7 +263,9 @@ impl RecordSettings {
             RunError::Update(update) => self.update_refusal(update),
             RunError::Retain(retain) => self.retain_refusal(retain),
             RunError::Moved { held, current } => FactoryError::RecordMoved { held, current },
-            RunError::Repository(_) => FactoryError::RecordUnavailable { reason },
+            RunError::Repository(_) | RunError::SettlementFailed { .. } => {
+                FactoryError::RecordUnavailable { reason }
+            }
             RunError::Blocked {
                 cause: Blocking::Facts,
                 ..
@@ -293,7 +295,6 @@ impl RecordSettings {
             | RunError::Segment(_)
             | RunError::Admission { .. }
             | RunError::OpenEnvelope { .. }
-            | RunError::SettlementFailed { .. }
             | RunError::Reservation(_)
             | RunError::Account(_)
             | RunError::Undeclared { .. }
@@ -1774,6 +1775,7 @@ mod tests {
             let error = store.run_refusal(error);
             let named = match &error {
                 FactoryError::AdmissionHeld { .. } => "admission_held",
+                FactoryError::RecordUnavailable { .. } => "record_unavailable",
                 FactoryError::TailIncomplete { .. } => "tail_incomplete",
                 FactoryError::TailAwaiting { .. } => "tail_awaiting",
                 FactoryError::Failed { .. } => "failed",
@@ -1812,6 +1814,14 @@ mod tests {
                     effect: kind(),
                     phase: fiddle_runtime::factory::claim::ClaimPhase::Applying,
                 }),
+                mapped(RunError::SettlementFailed {
+                    envelope: generation,
+                    error: Box::new(RunError::Empty),
+                    settlement: Box::new(RunError::Moved {
+                        held: None,
+                        current: None,
+                    }),
+                }),
             ],
             [
                 ("admission_held", 11),
@@ -1823,6 +1833,7 @@ mod tests {
                 ("failed", 20),
                 ("tail_incomplete", 11),
                 ("failed", 20),
+                ("record_unavailable", 11),
             ]
         );
     }
