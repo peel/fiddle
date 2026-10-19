@@ -2468,6 +2468,20 @@ settles it. The write that publishes the final plan output settles the implement
 When the lease lapsed before a settling write, a successor epoch settles the envelope as unknown.
 The CLI still passes `budget: None`; 6.g (`fiddle-4xoa`) owns that wiring.
 
+Status: Further resolved 2026-10-19 by `fiddle-7yiu` at `4386895`. `admitted` in
+`crates/fiddle-runtime/src/factory/runner.rs` now refuses an unsettled envelope only for a run with
+no `Budget`. A budgeted run of one generation ignores an open envelope of another generation. This
+is safe for these reasons: each generation has its own account entry; `reservation::reserve` sums
+only its own generation's envelopes; the lease and the `RequestAccount` belong to one generation.
+The open envelope stays unsettled until a budgeted run of its own generation settles it as
+unknown. `a_dead_run_of_one_generation_does_not_block_a_budgeted_run_of_another` in
+`crates/fiddle-runtime/tests/factory_resume.rs` measures this. The semantic reviewer path now fails
+closed: `evaluation::review_within` refuses a reviewer that does not override
+`SemanticReviewer::debits_account` when the request carries an account.
+`the_reviewer_sends_no_model_request_under_a_budget_it_does_not_debit` in
+`crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs` runs the fixture `Reviewer`,
+and its endpoint receives 0 connections.
+
 ### 2026-10-19 — The resend rule resends a request whose body the gateway read
 `never_arrived` in `crates/fiddle-runtime/src/agent/retry.rs` (line 16) calls a request unsent when
 reqwest reports `is_connect()`, or `is_request()` and not `is_timeout()`. `RetryingModel` sends such
@@ -2501,3 +2515,23 @@ Tags: #debt #factory #budget
 Status: Unresolved at `bcd3f50`. On 2026-10-19 three more runner tests in
 `crates/fiddle-runtime/tests/factory_resume.rs` collided the same way, and each now uses its own
 request (`WHOLE`, `LAPSED`, `SABOTAGED`, `FOREIGN`).
+
+Correction 2026-10-19: the line above says three more runner tests. It names four, and four
+collided. At `4386895` three more tests use their own requests (`WHOLE_GREEDY`, `BEFORE_CHANGE`,
+`AFTER_CHANGE`). The entry stays open.
+
+### 2026-10-19 — The race and crash acceptance test fails under host load
+`the_race_and_crash_hold_in_every_one_of_twenty_repetitions` in
+`crates/fiddle-acceptance/tests/factory_concurrent_effect.rs` failed in two full runs of the
+`fiddle-acceptance` suite at the tree of `4386895`. Each run had 435 passed and 1 failed, of 33
+binaries. In the failing repetitions the `rechecked` worker exited 11. Its stderr read "the lease at
+epoch 4 for generation … expired at 1792429160133 ms, and the clock reads 1792429160236 ms". The
+host load average was 52 at the time. The same test passed alone on the same tree, and the run
+measured 20 of 20 repetitions held. The commit changes no path that runs without a `Budget`, and
+this test runs without one.
+
+Action: decide whether the lease term in this test must allow a slow host, or whether the test must
+renew its lease while a check runs.
+
+Origin: implementation (bean `fiddle-7yiu`, iteration 4, measured 2026-10-19)
+Tags: #flaky #acceptance #factory
