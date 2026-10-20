@@ -45,6 +45,7 @@ use fiddle_runtime::factory::runner::{
     self, Admission, Blocking, RunError, Stage, Suspension, Tail, TailStep, Work,
 };
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
+pub use fiddle_runtime::factory::worker::IsolationProfile;
 use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
@@ -123,6 +124,20 @@ struct FactoryDocument {
     provider: Option<ProviderDocument>,
     #[serde(default)]
     prices: Option<PricesDocument>,
+    #[serde(default)]
+    confined: Option<ConfinedTable>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfinedTable {
+    pub image: config::EnvRef,
+    pub cpus: u64,
+    pub memory_bytes: u64,
+    pub pids: u64,
+    pub tmp_bytes: u64,
+    #[serde(default)]
+    pub caches: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -657,22 +672,6 @@ enum Mode {
     Observed,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum IsolationProfile {
-    TrustedHost,
-    Confined,
-}
-
-impl IsolationProfile {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            IsolationProfile::TrustedHost => "trusted-host",
-            IsolationProfile::Confined => "confined",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(try_from = "String")]
 pub struct AgentSelection(String);
@@ -755,13 +754,31 @@ impl TryFrom<FactoryDocument> for Factory {
             acceptance,
             provider,
             prices,
+            confined,
         } = document;
         ref_prefix(&record_prefix)?;
-        if isolation_profile == IsolationProfile::Confined {
-            return Err(Rule::from(
-                "factory.isolation_profile = \"confined\" is unavailable in this build: \
-                 confinement lands with its own feature, so name \"trusted-host\"",
-            ));
+        match (isolation_profile, confined) {
+            (IsolationProfile::TrustedHost, None) => {}
+            (IsolationProfile::TrustedHost, Some(_)) => {
+                return Err(Rule::from(
+                    "[factory.confined] declares a worker container, and \
+                     factory.isolation_profile = \"trusted-host\" runs commands on the host: \
+                     remove the table, or name \"confined\"",
+                ))
+            }
+            (IsolationProfile::Confined, None) => {
+                return Err(Rule::from(
+                    "factory.isolation_profile = \"confined\" needs a [factory.confined] table \
+                     naming image, cpus, memory_bytes, pids and tmp_bytes",
+                ))
+            }
+            (IsolationProfile::Confined, Some(confined)) => {
+                contained(&confined)?;
+                return Err(Rule::from(
+                    "factory.isolation_profile = \"confined\" is unavailable in this build: \
+                     confinement lands with its own feature, so name \"trusted-host\"",
+                ));
+            }
         }
         let provider = provider.map(provided).transpose()?;
         let prices = prices.map(priced).transpose()?;
@@ -878,6 +895,28 @@ impl TryFrom<FactoryDocument> for Factory {
             prices,
             pricing,
         })
+    }
+}
+
+fn contained(confined: &ConfinedTable) -> Result<(), Rule> {
+    for (key, limit) in [
+        ("factory.confined.cpus", confined.cpus),
+        ("factory.confined.memory_bytes", confined.memory_bytes),
+        ("factory.confined.pids", confined.pids),
+        ("factory.confined.tmp_bytes", confined.tmp_bytes),
+    ] {
+        if limit == 0 {
+            return Err(Rule::from(format!(
+                "{key} is 0, a bound no work can satisfy: name a positive limit"
+            )));
+        }
+    }
+    match confined.caches.values().all(|source| source.is_absolute()) {
+        true => Ok(()),
+        false => Err(Rule::from(
+            "factory.confined.caches names a relative path: name each dependency cache by an \
+             absolute path on this host",
+        )),
     }
 }
 
@@ -3307,6 +3346,71 @@ mod tests {
         );
     }
 
+    const CONFINED: &str = "[factory.confined]\n\
+        image = { env = \"FIDDLE_WORKER_IMAGE\" }\n\
+        cpus = 2\n\
+        memory_bytes = 1073741824\n\
+        pids = 256\n\
+        tmp_bytes = 67108864\n\
+        [factory.confined.caches]\n\
+        cargo = \"/var/cache/fiddle/cargo\"\n";
+
+    #[test]
+    fn the_confined_table_is_required_exactly_for_confined_and_checked_before_the_build_refuses_it()
+    {
+        let confined = DOCUMENT.replace("\"trusted-host\"", "\"confined\"");
+        let cases = [
+            (
+                format!("{confined}{CONFINED}"),
+                "\"confined\" is unavailable in this build",
+            ),
+            (
+                confined.clone(),
+                "needs a [factory.confined] table naming image, cpus, memory_bytes, pids and \
+                 tmp_bytes",
+            ),
+            (
+                format!("{DOCUMENT}{CONFINED}"),
+                "[factory.confined] declares a worker container",
+            ),
+            (
+                format!("{confined}{}", CONFINED.replace("cpus = 2", "cpus = 0")),
+                "factory.confined.cpus is 0",
+            ),
+            (
+                format!("{confined}{}", CONFINED.replace("pids = 256", "pids = 0")),
+                "factory.confined.pids is 0",
+            ),
+            (
+                format!(
+                    "{confined}{}",
+                    CONFINED.replace("\"/var/cache/fiddle/cargo\"", "\"relative/cargo\"")
+                ),
+                "factory.confined.caches names a relative path",
+            ),
+            (
+                format!(
+                    "{confined}{}",
+                    CONFINED.replace("pids = 256\n", "pids = 256\nnetwork = \"host\"\n")
+                ),
+                "unknown field `network`",
+            ),
+        ];
+        for (document, refusal) in cases {
+            let refused = parsed(&document).unwrap_err();
+            assert!(
+                refused.contains(refusal),
+                "expected `{refusal}`, got {refused}"
+            );
+            assert!(
+                !refused.contains("cargo"),
+                "a refusal printed a cache path: {refused}"
+            );
+        }
+        let trusted = parsed(DOCUMENT).expect("trusted-host needs no [factory.confined] table");
+        assert_eq!(trusted.isolation_profile, IsolationProfile::TrustedHost);
+    }
+
     #[test]
     fn unfinished_forms_and_unknown_spellings_are_refused() {
         let cases = [
@@ -3315,7 +3419,10 @@ mod tests {
                 "unknown variant `legacy`",
             ),
             (
-                DOCUMENT.replace("\"trusted-host\"", "\"confined\""),
+                format!(
+                    "{}{CONFINED}",
+                    DOCUMENT.replace("\"trusted-host\"", "\"confined\"")
+                ),
                 "\"confined\" is unavailable",
             ),
             (

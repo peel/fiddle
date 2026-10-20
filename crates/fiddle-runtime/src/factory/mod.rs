@@ -19,3 +19,4 @@ pub mod reuse;
 pub mod runner;
 pub mod schema;
 pub mod validate;
+pub mod worker;

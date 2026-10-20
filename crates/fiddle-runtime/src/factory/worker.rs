@@ -1,0 +1,499 @@
+use std::ffi::OsStr;
+use std::num::NonZeroU64;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+use crate::process::{run_bounded, Bounded};
+
+const DOCKER: &str = "docker";
+const SHA256: &str = "sha256:";
+const SHA256_HEX: usize = 64;
+const SECCOMP: &str = "name=seccomp";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IsolationProfile {
+    TrustedHost,
+    Confined,
+}
+
+impl IsolationProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IsolationProfile::TrustedHost => "trusted-host",
+            IsolationProfile::Confined => "confined",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Bounds {
+    pub cpus: NonZeroU64,
+    pub memory_bytes: NonZeroU64,
+    pub pids: NonZeroU64,
+    pub tmp_bytes: NonZeroU64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct Cache {
+    pub name: String,
+    pub source: PathBuf,
+}
+
+impl std::fmt::Debug for Cache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cache").field("name", &self.name).finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfinedDeclaration {
+    pub image: String,
+    pub bounds: Bounds,
+    pub commands: Vec<ImageCommand>,
+    pub caches: Vec<Cache>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Declaration {
+    TrustedHost,
+    Confined(ConfinedDeclaration),
+}
+
+impl Declaration {
+    pub fn profile(&self) -> IsolationProfile {
+        match self {
+            Declaration::TrustedHost => IsolationProfile::TrustedHost,
+            Declaration::Confined(_) => IsolationProfile::Confined,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct PinnedImage {
+    reference: String,
+    digest: String,
+    id: String,
+}
+
+impl PinnedImage {
+    pub fn reference(&self) -> &str {
+        &self.reference
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl std::fmt::Debug for PinnedImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedImage")
+            .field("digest", &self.digest)
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfinedSpec {
+    image: PinnedImage,
+    bounds: Bounds,
+    commands: Vec<ImageCommand>,
+    caches: Vec<Cache>,
+}
+
+impl ConfinedSpec {
+    pub fn image(&self) -> &PinnedImage {
+        &self.image
+    }
+
+    pub fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+
+    pub fn commands(&self) -> &[ImageCommand] {
+        &self.commands
+    }
+
+    pub fn caches(&self) -> &[Cache] {
+        &self.caches
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerSpec {
+    TrustedHost,
+    Confined(ConfinedSpec),
+}
+
+impl WorkerSpec {
+    pub fn profile(&self) -> IsolationProfile {
+        match self {
+            WorkerSpec::TrustedHost => IsolationProfile::TrustedHost,
+            WorkerSpec::Confined(_) => IsolationProfile::Confined,
+        }
+    }
+
+    pub fn confinement(&self) -> Option<&ConfinedSpec> {
+        match self {
+            WorkerSpec::TrustedHost => None,
+            WorkerSpec::Confined(spec) => Some(spec),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Support {
+    pub memory_limit: bool,
+    pub pids_limit: bool,
+    pub cpu_quota: bool,
+    pub security_options: Vec<String>,
+}
+
+impl Support {
+    fn unsupported(&self) -> Option<&'static str> {
+        [
+            (self.memory_limit, "a memory limit"),
+            (self.pids_limit, "a process limit"),
+            (self.cpu_quota, "a CPU quota"),
+            (
+                self.security_options
+                    .iter()
+                    .any(|option| option.split(',').any(|field| field == SECCOMP)),
+                "a seccomp profile",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(supported, setting)| (!supported).then_some(setting))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalImage {
+    pub id: String,
+    pub repo_digests: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortFault {
+    Unstartable,
+    TimedOut,
+    Cancelled,
+    Failed(Option<i32>),
+    Unreadable,
+}
+
+impl std::fmt::Display for PortFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PortFault::Unstartable => f.write_str("the Docker CLI could not start"),
+            PortFault::TimedOut => f.write_str("the Docker CLI did not answer in time"),
+            PortFault::Cancelled => f.write_str("the run was cancelled"),
+            PortFault::Failed(Some(code)) => write!(f, "the Docker CLI exited with status {code}"),
+            PortFault::Failed(None) => f.write_str("the Docker CLI was ended by a signal"),
+            PortFault::Unreadable => {
+                f.write_str("the Docker CLI answered in a form fiddle cannot read")
+            }
+        }
+    }
+}
+
+#[async_trait]
+pub trait WorkerPort: Send + Sync {
+    async fn support(&self) -> Result<Support, PortFault>;
+
+    async fn image(&self, reference: &str) -> Result<LocalImage, PortFault>;
+}
+
+pub struct DockerCli {
+    program: PathBuf,
+    timeout: Duration,
+    cancel: CancellationToken,
+}
+
+impl DockerCli {
+    pub fn locate(path: &OsStr, timeout: Duration, cancel: CancellationToken) -> Option<DockerCli> {
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(DOCKER))
+            .find(|candidate| executable(candidate))
+            .map(|program| DockerCli {
+                program,
+                timeout,
+                cancel,
+            })
+    }
+
+    async fn answer(&self, args: &[&str]) -> Result<Vec<u8>, PortFault> {
+        let mut command = Command::new(&self.program);
+        command.args(args);
+        match run_bounded(&mut command, None, self.timeout, &self.cancel).await {
+            Err(_) => Err(PortFault::Unstartable),
+            Ok(Bounded::TimedOut) => Err(PortFault::TimedOut),
+            Ok(Bounded::CancelledAfterSpawn) => Err(PortFault::Cancelled),
+            Ok(Bounded::Finished(output)) => match output.status.success() {
+                true => Ok(output.stdout),
+                false => Err(PortFault::Failed(output.status.code())),
+            },
+        }
+    }
+}
+
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[derive(Deserialize)]
+struct DockerInfo {
+    #[serde(rename = "MemoryLimit", default)]
+    memory_limit: bool,
+    #[serde(rename = "PidsLimit", default)]
+    pids_limit: bool,
+    #[serde(rename = "CpuCfsQuota", default)]
+    cpu_quota: bool,
+    #[serde(rename = "SecurityOptions", default)]
+    security_options: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct DockerImage {
+    #[serde(rename = "Id")]
+    id: String,
+    #[serde(rename = "RepoDigests", default)]
+    repo_digests: Vec<String>,
+}
+
+#[async_trait]
+impl WorkerPort for DockerCli {
+    async fn support(&self) -> Result<Support, PortFault> {
+        let stdout = self.answer(&["info", "--format", "{{json .}}"]).await?;
+        let info: DockerInfo =
+            serde_json::from_slice(&stdout).map_err(|_| PortFault::Unreadable)?;
+        Ok(Support {
+            memory_limit: info.memory_limit,
+            pids_limit: info.pids_limit,
+            cpu_quota: info.cpu_quota,
+            security_options: info.security_options,
+        })
+    }
+
+    async fn image(&self, reference: &str) -> Result<LocalImage, PortFault> {
+        let stdout = self
+            .answer(&["image", "inspect", "--format", "{{json .}}", reference])
+            .await?;
+        let image: DockerImage =
+            serde_json::from_slice(&stdout).map_err(|_| PortFault::Unreadable)?;
+        Ok(LocalImage {
+            id: image.id,
+            repo_digests: image.repo_digests,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum Unavailable {
+    #[error(
+        "Confined preflight: the environment variable `{variable}` that names the worker image \
+         is not set"
+    )]
+    ImageUnset { variable: String },
+
+    #[error(
+        "Confined preflight: the environment variable `{variable}` does not name an image pinned \
+         by an immutable digest; write the reference as `name@sha256:<64 hex digits>`, because a \
+         tag can move between preflight and the attempt"
+    )]
+    UnpinnedImage { variable: String },
+
+    #[error(
+        "Confined preflight: command declaration {command} names a fixed host path; name a \
+         program the pinned image provides and arguments that resolve inside the worker"
+    )]
+    HostPath { command: usize },
+
+    #[error(
+        "Confined preflight: dependency cache {index} has no name fiddle can mount; name it with \
+         lowercase ASCII letters, digits, `_` and `-`"
+    )]
+    CacheName { index: usize },
+
+    #[error(
+        "Confined preflight: the dependency cache `{name}` is not an absolute path to a directory \
+         on this host; a Confined worker has no network and fiddle does not download it, so \
+         provision the cache before the run"
+    )]
+    MissingCache { name: String },
+
+    #[error(
+        "Confined preflight: no `docker` program is on the PATH; Confined runs repository \
+         commands only inside a Docker container and does not run them on the host instead"
+    )]
+    DockerMissing,
+
+    #[error("Confined preflight: `docker {step}` gave no answer: {fault}")]
+    Docker {
+        step: &'static str,
+        fault: PortFault,
+    },
+
+    #[error(
+        "Confined preflight: this Docker host does not support {setting}; Confined needs it to \
+         bound the worker, and does not run the worker without it"
+    )]
+    UnsupportedSecurity { setting: &'static str },
+
+    #[error(
+        "Confined preflight: the image that `{variable}` names is not present on this Docker \
+         host; fiddle does not pull it, so load the pinned image before the run"
+    )]
+    ImageAbsent { variable: String },
+
+    #[error(
+        "Confined preflight: the image that `{variable}` names is present, but Docker does not \
+         record its pinned digest for it"
+    )]
+    ImageMismatch { variable: String },
+}
+
+impl Unavailable {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Unavailable::ImageUnset { .. } => "image_unset",
+            Unavailable::UnpinnedImage { .. } => "unpinned_image",
+            Unavailable::HostPath { .. } => "host_path",
+            Unavailable::CacheName { .. } => "cache_name",
+            Unavailable::MissingCache { .. } => "missing_cache",
+            Unavailable::DockerMissing => "docker_missing",
+            Unavailable::Docker { .. } => "docker_unavailable",
+            Unavailable::UnsupportedSecurity { .. } => "unsupported_security",
+            Unavailable::ImageAbsent { .. } => "image_absent",
+            Unavailable::ImageMismatch { .. } => "image_mismatch",
+        }
+    }
+}
+
+pub async fn preflight(
+    declaration: &Declaration,
+    port: Option<&dyn WorkerPort>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<WorkerSpec, Unavailable> {
+    let declared = match declaration {
+        Declaration::TrustedHost => return Ok(WorkerSpec::TrustedHost),
+        Declaration::Confined(declared) => declared,
+    };
+    let variable = || declared.image.clone();
+    let reference = env(&declared.image).ok_or_else(|| Unavailable::ImageUnset {
+        variable: variable(),
+    })?;
+    let digest = pinned_digest(&reference)
+        .ok_or_else(|| Unavailable::UnpinnedImage {
+            variable: variable(),
+        })?
+        .to_string();
+    if let Some(command) = declared.commands.iter().position(names_host_path) {
+        return Err(Unavailable::HostPath { command });
+    }
+    for (index, cache) in declared.caches.iter().enumerate() {
+        if !mountable_name(&cache.name) {
+            return Err(Unavailable::CacheName { index });
+        }
+        if !(cache.source.is_absolute() && cache.source.is_dir()) {
+            return Err(Unavailable::MissingCache {
+                name: cache.name.clone(),
+            });
+        }
+    }
+    let port = port.ok_or(Unavailable::DockerMissing)?;
+    let support = port.support().await.map_err(|fault| Unavailable::Docker {
+        step: "info",
+        fault,
+    })?;
+    if let Some(setting) = support.unsupported() {
+        return Err(Unavailable::UnsupportedSecurity { setting });
+    }
+    let image = port.image(&reference).await.map_err(|fault| match fault {
+        PortFault::Failed(_) => Unavailable::ImageAbsent {
+            variable: variable(),
+        },
+        fault => Unavailable::Docker {
+            step: "image inspect",
+            fault,
+        },
+    })?;
+    let recorded = image
+        .repo_digests
+        .iter()
+        .any(|entry| entry.rsplit_once('@').map(|(_, pinned)| pinned) == Some(digest.as_str()));
+    if !recorded || !is_sha256(&image.id) {
+        return Err(Unavailable::ImageMismatch {
+            variable: variable(),
+        });
+    }
+    Ok(WorkerSpec::Confined(ConfinedSpec {
+        image: PinnedImage {
+            reference,
+            digest,
+            id: image.id,
+        },
+        bounds: declared.bounds,
+        commands: declared.commands.clone(),
+        caches: declared.caches.clone(),
+    }))
+}
+
+fn pinned_digest(reference: &str) -> Option<&str> {
+    let (name, digest) = reference.rsplit_once('@')?;
+    let legal_name = !name.is_empty()
+        && !name.contains("://")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-/:".contains(c));
+    (legal_name && is_sha256(digest)).then_some(digest)
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.strip_prefix(SHA256).is_some_and(|hex| {
+        hex.len() == SHA256_HEX
+            && hex
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    })
+}
+
+fn names_host_path(command: &ImageCommand) -> bool {
+    let program = Path::new(&command.program);
+    let fixed = |text: &str| text.starts_with('/') || text.starts_with('~');
+    fixed(&command.program)
+        || program
+            .components()
+            .any(|component| component == Component::ParentDir)
+        || command
+            .args
+            .iter()
+            .any(|arg| fixed(arg) || arg.split_once('=').is_some_and(|(_, value)| fixed(value)))
+}
+
+fn mountable_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
