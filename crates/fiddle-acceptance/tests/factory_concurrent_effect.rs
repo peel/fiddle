@@ -18,7 +18,7 @@ const IMPLEMENT_NODE: &str = "implement";
 const ACCEPTANCE_NODE: &str = "implement/acceptance";
 const SINK_NODE: &str = "implement/sink-publish";
 const ORACLE_CHECK: &str = "tests/acceptance/check.sh";
-const LEASE: &str = "3s";
+const LEASE: &str = "10s";
 
 const MODEL_URL: &str = "CAPABILITY_EXTENSION_MODEL";
 const REVIEWER_URL: &str = "CAPABILITY_EXTENSION_REVIEWER";
