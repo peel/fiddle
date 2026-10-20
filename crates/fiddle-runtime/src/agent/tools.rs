@@ -1,10 +1,11 @@
 use super::{ToolReceipt, ToolReceipts};
+use crate::factory::docker_worker::{DockerWorker, WorkerError};
 use crate::workspace::declared::{resolve, DeclaredCommand, Undeclared};
-use crate::workspace::{Workspace, WorkspaceCommand, WorkspaceError, WorkspacePath};
+use crate::workspace::{CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspacePath};
 use rig_agent::tool::{Tool, ToolContext, ToolExecutionError};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -18,14 +19,158 @@ pub struct ToolHost {
 }
 
 impl ToolHost {
+    pub fn receipts(&self) -> ToolReceipts {
+        receipts_of(&self.receipts)
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkerHost {
+    pub worker: Arc<tokio::sync::Mutex<DockerWorker<'static>>>,
+    pub cancel: CancellationToken,
+    pub check: WorkspaceCommand,
+    pub commands: Arc<Vec<DeclaredCommand>>,
+    pub command_timeout: Duration,
+    pub receipts: Arc<Mutex<ToolReceipts>>,
+}
+
+impl WorkerHost {
+    pub fn receipts(&self) -> ToolReceipts {
+        receipts_of(&self.receipts)
+    }
+}
+
+fn receipts_of(receipts: &Mutex<ToolReceipts>) -> ToolReceipts {
+    receipts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+const READING: &str = "reading the file";
+const WRITING: &str = "writing the file";
+const LISTING: &str = "listing the files";
+
+enum Host {
+    Trusted(ToolHost),
+    Confined(WorkerHost),
+}
+
+impl Host {
     fn from_context(ctx: &ToolContext) -> Result<Self, ToolError> {
-        ctx.require::<ToolHost>()
-            .cloned()
-            .map_err(|_| ToolError::NoHostContext)
+        match ctx.get::<WorkerHost>() {
+            Some(confined) => Ok(Host::Confined(confined.clone())),
+            None => ctx
+                .require::<ToolHost>()
+                .cloned()
+                .map(Host::Trusted)
+                .map_err(|_| ToolError::NoHostContext),
+        }
+    }
+
+    fn cancel(&self) -> &CancellationToken {
+        match self {
+            Host::Trusted(host) => &host.cancel,
+            Host::Confined(host) => &host.cancel,
+        }
+    }
+
+    fn ledger(&self) -> &Mutex<ToolReceipts> {
+        match self {
+            Host::Trusted(host) => &host.receipts,
+            Host::Confined(host) => &host.receipts,
+        }
+    }
+
+    fn check(&self) -> &WorkspaceCommand {
+        match self {
+            Host::Trusted(host) => &host.check,
+            Host::Confined(host) => &host.check,
+        }
+    }
+
+    fn commands(&self) -> &[DeclaredCommand] {
+        match self {
+            Host::Trusted(host) => &host.commands,
+            Host::Confined(host) => &host.commands,
+        }
+    }
+
+    fn command_timeout(&self) -> Duration {
+        match self {
+            Host::Trusted(host) => host.command_timeout,
+            Host::Confined(host) => host.command_timeout,
+        }
+    }
+
+    async fn read(&self, path: &WorkspacePath) -> Result<String, ToolError> {
+        match self {
+            Host::Trusted(host) => host
+                .workspace
+                .read(path)
+                .map_err(|source| ToolError::from_workspace(READING, source)),
+            Host::Confined(host) => host
+                .worker
+                .lock()
+                .await
+                .read(path)
+                .map_err(|source| ToolError::from_worker(READING, source)),
+        }
+    }
+
+    async fn write(&self, path: &WorkspacePath, contents: &str) -> Result<(), ToolError> {
+        match self {
+            Host::Trusted(host) => host
+                .workspace
+                .write(path, contents)
+                .map_err(|source| ToolError::from_workspace(WRITING, source)),
+            Host::Confined(host) => host
+                .worker
+                .lock()
+                .await
+                .write(path, contents)
+                .map_err(|source| ToolError::from_worker(WRITING, source)),
+        }
+    }
+
+    async fn list(&self) -> Result<Vec<WorkspacePath>, ToolError> {
+        match self {
+            Host::Trusted(host) => host
+                .workspace
+                .list()
+                .map_err(|source| ToolError::from_workspace(LISTING, source)),
+            Host::Confined(host) => host
+                .worker
+                .lock()
+                .await
+                .list()
+                .map_err(|source| ToolError::from_worker(LISTING, source)),
+        }
+    }
+
+    async fn run(
+        &self,
+        command: &WorkspaceCommand,
+        operation: &'static str,
+    ) -> Result<CommandResult, ToolError> {
+        match self {
+            Host::Trusted(host) => host
+                .workspace
+                .run(command)
+                .await
+                .map_err(|source| ToolError::from_workspace(operation, source)),
+            Host::Confined(host) => host
+                .worker
+                .lock()
+                .await
+                .run(command)
+                .await
+                .map_err(|source| ToolError::from_worker(operation, source)),
+        }
     }
 
     fn answered_nothing_before(&self, tool: &str, args: &str) -> bool {
-        self.receipts
+        self.ledger()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .calls
@@ -36,7 +181,7 @@ impl ToolHost {
     }
 
     fn guard(&self) -> Result<(), ToolError> {
-        if self.cancel.is_cancelled() {
+        if self.cancel().is_cancelled() {
             return Err(ToolError::Cancelled);
         }
         Ok(())
@@ -66,19 +211,12 @@ impl ToolHost {
             args,
             found_nothing,
         };
-        self.receipts
+        self.ledger()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .calls
             .push(receipt);
         result
-    }
-
-    pub fn receipts(&self) -> ToolReceipts {
-        self.receipts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 }
 
@@ -95,6 +233,11 @@ fn outcome_of<T>(result: &Result<T, ToolError>) -> &'static str {
         Err(ToolError::Timeout { .. })
         | Err(ToolError::Failed { .. })
         | Err(ToolError::Unstartable { .. }) => "failed",
+        Err(ToolError::Confined {
+            source: WorkerError::Undeclared,
+            ..
+        }) => "refused",
+        Err(ToolError::Confined { .. }) => "failed",
     }
 }
 
@@ -150,6 +293,13 @@ pub enum ToolError {
         #[source]
         source: WorkspaceError,
     },
+
+    #[error("{operation} did not complete in the confined worker: {source}")]
+    Confined {
+        operation: &'static str,
+        #[source]
+        source: WorkerError,
+    },
 }
 
 impl ToolError {
@@ -176,6 +326,14 @@ impl ToolError {
         }
     }
 
+    fn from_worker(operation: &'static str, source: WorkerError) -> Self {
+        match source {
+            WorkerError::PathRefused { source } => ToolError::from_workspace(operation, source),
+            WorkerError::Cancelled { .. } => ToolError::Cancelled,
+            source => ToolError::Confined { operation, source },
+        }
+    }
+
     fn into_execution_error(self) -> ToolExecutionError {
         let message = self.to_string();
         let classified = match &self {
@@ -189,6 +347,15 @@ impl ToolError {
             ToolError::Timeout { .. } => ToolExecutionError::timeout(message),
             ToolError::Unstartable { .. } => ToolExecutionError::other(message),
             ToolError::Failed { .. } => ToolExecutionError::other(message),
+            ToolError::Confined {
+                source: WorkerError::Undeclared,
+                ..
+            } => ToolExecutionError::invalid_args(message),
+            ToolError::Confined {
+                source: WorkerError::TimedOut { .. },
+                ..
+            } => ToolExecutionError::timeout(message),
+            ToolError::Confined { .. } => ToolExecutionError::other(message),
         };
         classified.with_source(self)
     }
@@ -268,15 +435,12 @@ impl Tool for ReadFile {
     }
 
     async fn call(&self, ctx: &mut ToolContext, args: Self::Args) -> Result<String, ToolError> {
-        let host = ToolHost::from_context(ctx)?;
+        let host = Host::from_context(ctx)?;
         let started = Instant::now();
         let result = async {
             host.guard()?;
             let path = parse(&args.path)?;
-            let held = host
-                .workspace
-                .read(&path)
-                .map_err(|source| ToolError::from_workspace("reading the file", source))?;
+            let held = host.read(&path).await?;
             page_of_lines(
                 &held,
                 args.offset.unwrap_or(1),
@@ -346,14 +510,12 @@ impl Tool for WriteFile {
         ctx: &mut ToolContext,
         args: Self::Args,
     ) -> Result<WriteReceipt, ToolError> {
-        let host = ToolHost::from_context(ctx)?;
+        let host = Host::from_context(ctx)?;
         let started = Instant::now();
         let result = async {
             host.guard()?;
             let path = parse(&args.path)?;
-            host.workspace
-                .write(&path, &args.contents)
-                .map_err(|source| ToolError::from_workspace("writing the file", source))?;
+            host.write(&path, &args.contents).await?;
             Ok(WriteReceipt {
                 path: path.as_str().to_string(),
                 bytes: args.contents.len(),
@@ -422,7 +584,7 @@ impl Tool for EditFile {
         ctx: &mut ToolContext,
         args: Self::Args,
     ) -> Result<WriteReceipt, ToolError> {
-        let host = ToolHost::from_context(ctx)?;
+        let host = Host::from_context(ctx)?;
         let started = Instant::now();
         let result = async {
             host.guard()?;
@@ -434,10 +596,7 @@ impl Tool for EditFile {
             if args.find.is_empty() {
                 return Err(refuse("the text to find is empty".to_string()));
             }
-            let held = host
-                .workspace
-                .read(&path)
-                .map_err(|source| ToolError::from_workspace("reading the file", source))?;
+            let held = host.read(&path).await?;
             match held.matches(args.find.as_str()).count() {
                 1 => {}
                 0 => {
@@ -452,9 +611,7 @@ impl Tool for EditFile {
                 }
             }
             let edited = held.replacen(args.find.as_str(), &args.replace, 1);
-            host.workspace
-                .write(&path, &edited)
-                .map_err(|source| ToolError::from_workspace("writing the file", source))?;
+            host.write(&path, &edited).await?;
             Ok(WriteReceipt {
                 path: path.as_str().to_string(),
                 bytes: edited.len(),
@@ -527,14 +684,11 @@ impl Tool for ListFiles {
     }
 
     async fn call(&self, ctx: &mut ToolContext, args: ListFilesArgs) -> Result<Listing, ToolError> {
-        let host = ToolHost::from_context(ctx)?;
+        let host = Host::from_context(ctx)?;
         let started = Instant::now();
         let result = async {
             host.guard()?;
-            let listed = host
-                .workspace
-                .list()
-                .map_err(|source| ToolError::from_workspace("listing the files", source))?;
+            let listed = host.list().await?;
             let paths: Vec<String> = listed
                 .into_iter()
                 .map(|path| path.as_str().to_string())
@@ -627,7 +781,7 @@ impl Tool for SearchFiles {
     }
 
     async fn call(&self, ctx: &mut ToolContext, args: SearchFilesArgs) -> Result<Found, ToolError> {
-        let host = ToolHost::from_context(ctx)?;
+        let host = Host::from_context(ctx)?;
         let started = Instant::now();
         let asked = searched_for(&args);
         if host.answered_nothing_before(Self::NAME, &asked) {
@@ -654,10 +808,7 @@ impl Tool for SearchFiles {
                 Some(path) => Some(parse(path)?),
                 None => None,
             };
-            let listed = host
-                .workspace
-                .list()
-                .map_err(|source| ToolError::from_workspace("listing the files", source))?;
+            let listed = host.list().await?;
 
             let mut matches: Vec<Match> = Vec::new();
             let mut bytes = 0usize;
@@ -670,7 +821,7 @@ impl Tool for SearchFiles {
                         continue;
                     }
                 }
-                let Ok(held) = host.workspace.read(&path) else {
+                let Ok(held) = host.read(&path).await else {
                     continue;
                 };
                 for (at, line) in held.lines().enumerate() {
@@ -772,15 +923,11 @@ impl Tool for RunCheck {
     }
 
     async fn call(&self, ctx: &mut ToolContext, _args: NoArgs) -> Result<CheckOutcome, ToolError> {
-        let host = ToolHost::from_context(ctx)?;
+        let host = Host::from_context(ctx)?;
         let started = Instant::now();
         let result = async {
             host.guard()?;
-            let result = host
-                .workspace
-                .run(&host.check)
-                .await
-                .map_err(|source| ToolError::from_workspace("running the check", source))?;
+            let result = host.run(host.check(), "running the check").await?;
             Ok(CheckOutcome {
                 exit_code: result.exit_code,
                 stdout: head_and_tail(&result.stdout, STREAM_CAP_BYTES),
@@ -848,22 +995,18 @@ impl Tool for RunCommand {
         ctx: &mut ToolContext,
         args: Self::Args,
     ) -> Result<CheckOutcome, ToolError> {
-        let host = ToolHost::from_context(ctx)?;
+        let host = Host::from_context(ctx)?;
         let started = Instant::now();
         let result = async {
             host.guard()?;
             let command = resolve(
-                &host.commands,
+                host.commands(),
                 &args.program,
                 &args.args,
-                host.command_timeout,
+                host.command_timeout(),
             )
             .map_err(|source| ToolError::Undeclared { source })?;
-            let result = host
-                .workspace
-                .run(&command)
-                .await
-                .map_err(|source| ToolError::from_workspace("running the command", source))?;
+            let result = host.run(&command, "running the command").await?;
             Ok(CheckOutcome {
                 exit_code: result.exit_code,
                 stdout: head_and_tail(&result.stdout, STREAM_CAP_BYTES),

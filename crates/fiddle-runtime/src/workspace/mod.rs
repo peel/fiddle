@@ -361,7 +361,7 @@ impl Drop for Workspace {
     }
 }
 
-fn removed_even_if_read_only(path: &Path) -> std::io::Result<()> {
+pub(crate) fn removed_even_if_read_only(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(path) {
         Err(refused) if refused.kind() == std::io::ErrorKind::PermissionDenied => {
             made_writable(path)?;

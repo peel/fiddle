@@ -168,7 +168,8 @@ fn the_constructed_create_argv_and_the_inspect_comparison_hold_every_declared_bo
     assert_eq!(
         create["mounts"],
         json!([
-            {"source": "workspace", "target": "/workspace", "read_only": false},
+            {"source": "tree", "target": "/workspace", "read_only": false},
+            {"source": "history", "target": "/workspace/.git", "read_only": true},
             {"source": "cache", "target": "/caches/cargo", "read_only": true},
         ]),
         "{measured:#}"
@@ -206,6 +207,7 @@ fn the_constructed_create_argv_and_the_inspect_comparison_hold_every_declared_bo
             "scratch": format!("rw,nosuid,nodev,size={TMP}"),
             "mounts": [
                 {"target": "/workspace", "writable": true},
+                {"target": "/workspace/.git", "writable": false},
                 {"target": "/caches/cargo", "writable": false},
             ],
         }),
@@ -249,7 +251,6 @@ fn each_unsafe_start_or_command_is_refused_beside_the_control_that_corrects_it()
             "diverged-cpus": "diverged:CPU bound",
             "diverged-swap": "diverged:swap bound",
             "diverged-mount-source": "diverged:mounts",
-            "socket-in-workspace": "unsafe_mount",
             "comma-in-workspace": "unmountable_path",
             "cache-removed": "unsafe_mount",
             "cache-socket": "unsafe_mount",
@@ -267,6 +268,7 @@ fn each_unsafe_start_or_command_is_refused_beside_the_control_that_corrects_it()
         json!({
             "valid": "started",
             "declared-prefix": "ran",
+            "socket-in-workspace": "started",
         }),
         "{measured:#}"
     );
@@ -274,13 +276,13 @@ fn each_unsafe_start_or_command_is_refused_beside_the_control_that_corrects_it()
         measured["verbs"],
         json!({
             "diverged-network": ["create", "start", "container", "kill", "rm"],
-            "socket-in-workspace": [],
+            "socket-in-workspace": ["create", "start", "container"],
             "comma-in-workspace": [],
             "cache-removed": [],
             "cache-socket": [],
             "home-unset": [],
             "undeclared": ["create", "start", "container"],
-            "timeout": ["create", "start", "container", "exec", "kill", "rm"],
+            "timeout": ["create", "start", "container", "exec", "kill", "rm", "create", "start", "container", "exec"],
             "create-unreadable": ["create"],
             "cancelled-before": ["create", "start", "container", "kill", "rm"],
         }),
@@ -296,7 +298,8 @@ fn each_unsafe_start_or_command_is_refused_beside_the_control_that_corrects_it()
         json!(false),
         "{measured:#}"
     );
-    assert_eq!(measured["after_timeout"], json!("ended"), "{measured:#}");
+    assert_eq!(measured["after_timeout"], json!("ran"), "{measured:#}");
+    assert_eq!(measured["socket_carried"], json!(false), "{measured:#}");
     assert_eq!(measured["cancelled_before_execs"], json!(0), "{measured:#}");
     assert_eq!(
         measured["cancelled_left_workspace"],
@@ -419,10 +422,7 @@ impl World {
         };
         script(
             "answer.sh",
-            format!(
-                "{}echo 'the answer' > answer.txt\ngit add answer.txt\ngit commit -q -m candidate\n",
-                log_line("answer")
-            ),
+            format!("{}echo 'the answer' > answer.txt\n", log_line("answer")),
         );
         script(
             "spawn.sh",
@@ -601,6 +601,14 @@ impl World {
         self.workspaces.join(ATTEMPT)
     }
 
+    fn tree_root(&self) -> PathBuf {
+        self.workspaces.join(format!("{ATTEMPT}.worker"))
+    }
+
+    fn left(&self) -> bool {
+        self.workspace_root().exists() || self.tree_root().exists()
+    }
+
     fn calls(&self) -> Vec<(u32, Vec<String>)> {
         std::fs::read_to_string(&self.log)
             .unwrap()
@@ -657,7 +665,8 @@ impl World {
             },
             "State": {"Running": true},
             "Mounts": [
-                {"Source": self.workspace_root().display().to_string(), "Destination": "/workspace", "RW": true},
+                {"Source": self.tree_root().display().to_string(), "Destination": "/workspace", "RW": true},
+                {"Source": self.tree_root().join(".git").display().to_string(), "Destination": "/workspace/.git", "RW": false},
                 {"Source": self.cache.display().to_string(), "Destination": "/caches/cargo", "RW": false},
             ],
         })
@@ -775,7 +784,7 @@ fn exercise(input: Value) -> Value {
         .skip(execs.len())
         .map(String::as_str)
         .collect();
-    let workspace_left = world.workspace_root().exists();
+    let workspace_left = world.left();
     let cancelled = outcomes.last().cloned();
     let on_remote = |object: &str| {
         Command::new("git")
@@ -888,6 +897,7 @@ fn exercise_refusals() -> Value {
     let mut verbs = serde_json::Map::new();
     let mut leaked = Vec::new();
     let mut refused_start_left_workspace = false;
+    let mut socket_carried = true;
 
     let diverged: [(&str, Answer); 14] = [
         ("diverged-network", |answer| {
@@ -981,7 +991,7 @@ fn exercise_refusals() -> Value {
             }
             Err(error) => {
                 record_refusal(&mut refusals, &mut leaked, &world, case, &error);
-                refused_start_left_workspace |= world.workspace_root().exists();
+                refused_start_left_workspace |= world.left();
                 if *case == "diverged-network"
                     || case.starts_with("cache-")
                     || case.starts_with("create-")
@@ -1012,13 +1022,18 @@ fn exercise_refusals() -> Value {
             &world.env(case != "home-unset"),
         ));
         verbs.insert(case.to_string(), json!(world.verbs()[started..].to_vec()));
-        refused_start_left_workspace |= world.workspace_root().exists();
         match outcome {
+            Ok(mut worker) if case == "socket-in-workspace" => {
+                controls.insert(case.to_string(), json!("started"));
+                socket_carried = holds_socket(&world.tree_root());
+                runtime.block_on(worker.end()).unwrap();
+            }
             Ok(_) => {
                 refusals.insert(case.to_string(), json!(null));
             }
             Err(error) => record_refusal(&mut refusals, &mut leaked, &world, case, &error),
         }
+        refused_start_left_workspace |= world.left();
     }
 
     let world = World::new("workspaces");
@@ -1090,10 +1105,12 @@ fn exercise_refusals() -> Value {
         }
         Err(error) => record_refusal(&mut refusals, &mut leaked, &world, "timeout", error),
     }
-    let after = runtime
-        .block_on(worker.run(&command("scripts/quiet.sh", &["--quietly"], PATIENT)))
-        .err()
-        .map(|error| error.kind());
+    let after =
+        match runtime.block_on(worker.run(&command("scripts/quiet.sh", &["--quietly"], PATIENT))) {
+            Ok(result) if result.exit_code == 0 => "ran".to_string(),
+            Ok(_) => "failed".to_string(),
+            Err(error) => error.kind().to_string(),
+        };
     verbs.insert(
         "timeout".to_string(),
         json!(world.verbs()[started..].to_vec()),
@@ -1157,7 +1174,7 @@ fn exercise_refusals() -> Value {
         "cancelled-before".to_string(),
         json!(world.verbs()[started..].to_vec()),
     );
-    let cancelled_left_workspace = world.workspace_root().exists();
+    let cancelled_left_workspace = world.left();
     drop(worker);
     let cancelled_before_execs = counting.execs.load(Ordering::SeqCst);
 
@@ -1170,6 +1187,7 @@ fn exercise_refusals() -> Value {
         "refused_start_left_workspace": refused_start_left_workspace,
         "timeout_child_alive": child.map(still_alive),
         "after_timeout": after,
+        "socket_carried": socket_carried,
         "flood": {"bytes": flood.stdout.len(), "truncated": flood.truncated},
         "quiet": {"stdout": quiet.stdout, "truncated": quiet.truncated},
         "dropped_worker_removed": dropped_worker_removed,
@@ -1422,6 +1440,24 @@ fn exercise_exec_statuses() -> Value {
     Value::Object(measured)
 }
 
+fn holds_socket(root: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(kind) if kind.is_socket() => return true,
+                Ok(kind) if kind.is_dir() => pending.push(entry.path()),
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn cancel_when(watched: PathBuf, verb: Option<&'static str>, token: CancellationToken) {
     std::thread::spawn(move || {
         let deadline = Instant::now() + PATIENT;
@@ -1576,7 +1612,8 @@ fn described_create(call: &[String], world: &World) -> Value {
     let mut unexpected = Vec::new();
     let mut positional = Vec::new();
     let mut exposed = Vec::new();
-    let workspace = Some(world.workspace_root());
+    let tree = Some(world.tree_root());
+    let history = Some(world.tree_root().join(".git"));
     let cache = world.cache.canonicalize().ok();
     let mut args = call[1..].iter();
     while let Some(arg) = args.next() {
@@ -1591,14 +1628,10 @@ fn described_create(call: &[String], world: &World) -> Value {
                     .map(|field| field.split_once('=').unwrap_or((field, "")))
                     .collect();
                 let source = PathBuf::from(fields["source"]);
-                let named = match (
-                    Some(&source) == workspace.as_ref(),
-                    Some(&source) == cache.as_ref(),
-                ) {
-                    (true, _) => "workspace",
-                    (_, true) => "cache",
-                    _ => "other",
-                };
+                let named = [(&tree, "tree"), (&history, "history"), (&cache, "cache")]
+                    .into_iter()
+                    .find(|(known, _)| known.as_ref() == Some(&source))
+                    .map_or("other", |(_, name)| name);
                 if world.home.starts_with(&source)
                     || source.starts_with("/var/run")
                     || source.starts_with("/run")
