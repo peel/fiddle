@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use fiddle_core::{
     BudgetLimits, DefinitionDigest, Digest, EffectName, FactBinding, GenerationId, IdentityError,
@@ -31,6 +30,7 @@ use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
+use super::renewal::{due, renewed_into, Halt, Keeper, Kept, Renewal};
 use super::reservation::{
     envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse,
     ReservationError, Settled,
@@ -60,9 +60,6 @@ const ADMISSION_ATTEMPTS: usize = 3;
 const RUN_ENVELOPE: &str = "run";
 const VERIFY_ENVELOPE: &str = "verify";
 const RELEASED_TERM_MS: u64 = 0;
-const RENEWAL_FRACTION: u64 = 2;
-const HEARTBEAT_FRACTION: u64 = 8;
-const HEARTBEAT_CEILING_MS: u64 = 1_000;
 const NEEDS_INPUT: &str = "needs_input";
 const ATTEMPT: &str = "attempt";
 const FAILURE: &str = "failure";
@@ -124,7 +121,7 @@ pub struct TailStep<'a> {
 }
 
 pub struct Admission<'a> {
-    pub clock: &'a dyn Clock,
+    pub clock: Arc<dyn Clock + Send + Sync>,
     pub owner: &'a str,
     pub term_ms: u64,
 }
@@ -408,6 +405,9 @@ pub enum RunError {
 
     #[error(transparent)]
     Identity(#[from] IdentityError),
+
+    #[error("the admission lease cannot be renewed while the run works: {0}")]
+    Renewal(String),
 }
 
 struct Reached {
@@ -483,7 +483,7 @@ impl Session<'_, '_> {
                 retain_settling(
                     self.authority,
                     self.scope,
-                    admission.clock,
+                    admission.clock.as_ref(),
                     &lease,
                     &head,
                     &superseded,
@@ -498,7 +498,7 @@ impl Session<'_, '_> {
                 supersede_under(
                     self.authority,
                     self.scope,
-                    admission.clock,
+                    admission.clock.as_ref(),
                     &lease,
                     &head,
                     &superseded,
@@ -518,7 +518,7 @@ impl Session<'_, '_> {
                 retain_under(
                     self.authority,
                     self.scope,
-                    admission.clock,
+                    admission.clock.as_ref(),
                     &lease,
                     &head,
                     bindings,
@@ -552,7 +552,7 @@ impl Session<'_, '_> {
             match acquire(
                 self.authority,
                 self.scope,
-                admission.clock,
+                admission.clock.as_ref(),
                 self.head.as_ref(),
                 self.generation,
                 admission.owner,
@@ -580,24 +580,11 @@ impl Session<'_, '_> {
         let (Some(lease), Some(head)) = (&self.lease, &self.head) else {
             return Ok(None);
         };
-        match lease.current(head.record(), admission.clock) {
+        match lease.current(head.record(), admission.clock.as_ref()) {
             Ok(()) => Ok(Some(lease.clone())),
             Err(LeaseError::Expired { .. }) => Ok(None),
             Err(superseded) => Err(superseded),
         }
-    }
-
-    fn renewal_wait(&self, admission: &Admission<'_>) -> Option<Duration> {
-        let (Some(lease), Some(head)) = (&self.lease, &self.head) else {
-            return None;
-        };
-        lease.current(head.record(), admission.clock).ok()?;
-        let due_at_ms = lease
-            .expires_at_ms()
-            .saturating_sub(admission.term_ms / RENEWAL_FRACTION);
-        let until_due_ms = due_at_ms.saturating_sub(admission.clock.now_ms());
-        let poll_ms = (admission.term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS);
-        Some(Duration::from_millis(until_due_ms.min(poll_ms)))
     }
 
     async fn renew_if_due(
@@ -605,17 +592,14 @@ impl Session<'_, '_> {
         admission: &Admission<'_>,
         lease: AdmissionLease,
     ) -> Result<AdmissionLease, RunError> {
-        let remaining_ms = lease
-            .expires_at_ms()
-            .saturating_sub(admission.clock.now_ms());
-        if remaining_ms > admission.term_ms / RENEWAL_FRACTION {
+        if !due(&lease, admission.clock.as_ref(), admission.term_ms) {
             return Ok(lease);
         }
         let head = self.head.clone().ok_or(RunError::Empty)?;
         match renew(
             self.authority,
             self.scope,
-            admission.clock,
+            admission.clock.as_ref(),
             &head,
             &lease,
             admission.term_ms,
@@ -625,9 +609,7 @@ impl Session<'_, '_> {
             Proceeded::Ran(Admitted { lease, head }) => {
                 self.head = Some(head);
                 self.lease = Some(lease.clone());
-                if let Some(account) = &self.account {
-                    account.renewed(&lease);
-                }
+                renewed_into(self.account.as_ref(), &lease);
                 Ok(lease)
             }
             Proceeded::Conflict { current } => {
@@ -640,27 +622,66 @@ impl Session<'_, '_> {
         }
     }
 
-    async fn working<F: std::future::Future>(&mut self, work: F) -> Result<F::Output, RunError> {
+    fn keeper(&self) -> Result<Option<Keeper>, RunError> {
         let Some(admission) = self.admission else {
-            return Ok(work.await);
+            return Ok(None);
         };
-        let mut work = std::pin::pin!(work);
-        while let Some(wait) = self.renewal_wait(admission) {
-            tokio::select! {
-                done = &mut work => return Ok(done),
-                _ = tokio::time::sleep(wait) => {}
-            }
-            let Some(lease) = self.held(admission).ok().flatten() else {
-                break;
-            };
-            if let Err(stopped) = self.renew_if_due(admission, lease).await {
-                if let Some(account) = &self.account {
-                    account.cancel();
-                }
-                return Err(stopped);
-            }
+        let Some(lease) = self.held(admission)? else {
+            return Ok(None);
+        };
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        let renewal = Renewal::of(
+            self.authority,
+            self.scope,
+            admission.clock.clone(),
+            admission.term_ms,
+            self.account.clone(),
+        );
+        Keeper::start(renewal, head, lease)
+            .map(Some)
+            .map_err(|halt| self.halted(halt))
+    }
+
+    fn kept(&mut self, keeper: Option<Keeper>) -> Result<(), RunError> {
+        let Some(keeper) = keeper else {
+            return Ok(());
+        };
+        let (Kept { head, lease }, halted) = keeper.stop();
+        self.head = Some(head);
+        self.lease = Some(lease);
+        match halted {
+            Some(halt) => Err(self.halted(halt)),
+            None => Ok(()),
         }
-        Ok(work.await)
+    }
+
+    fn halted(&self, halt: Halt) -> RunError {
+        match halt {
+            Halt::Lease(lease) => RunError::Lease(lease),
+            Halt::Store(store) => RunError::Store(store),
+            Halt::Moved { current } => self.moved(current),
+            Halt::Unstarted(reason) => RunError::Renewal(reason),
+        }
+    }
+
+    async fn working<F: std::future::Future>(&mut self, work: F) -> Result<F::Output, RunError> {
+        let keeper = self.keeper()?;
+        let done = match &keeper {
+            Some(keeper) => tokio::select! {
+                done = work => Some(done),
+                _ = keeper.halted() => None,
+            },
+            None => Some(work.await),
+        };
+        self.kept(keeper)?;
+        done.ok_or(RunError::Empty)
+    }
+
+    fn working_blocking<T>(&mut self, work: impl FnOnce() -> T) -> Result<T, RunError> {
+        let keeper = self.keeper()?;
+        let done = work();
+        self.kept(keeper)?;
+        Ok(done)
     }
 
     async fn release(&mut self) -> Result<(), RunError> {
@@ -671,13 +692,16 @@ impl Session<'_, '_> {
             let Some(head) = self.head.clone() else {
                 return Ok(());
             };
-            if lease.current(head.record(), admission.clock).is_err() {
+            if lease
+                .current(head.record(), admission.clock.as_ref())
+                .is_err()
+            {
                 return Ok(());
             }
             match renew(
                 self.authority,
                 self.scope,
-                admission.clock,
+                admission.clock.as_ref(),
                 &head,
                 &lease,
                 RELEASED_TERM_MS,
@@ -739,7 +763,7 @@ impl Session<'_, '_> {
             match settle(
                 self.authority,
                 self.scope,
-                admission.clock,
+                admission.clock.as_ref(),
                 &lease,
                 &head,
                 id,
@@ -804,7 +828,7 @@ impl Session<'_, '_> {
         let head = match reserve(
             self.authority,
             self.scope,
-            admission.clock,
+            admission.clock.as_ref(),
             &lease,
             &head,
             request,
@@ -856,7 +880,7 @@ impl Session<'_, '_> {
         match settle(
             self.authority,
             self.scope,
-            admission.clock,
+            admission.clock.as_ref(),
             &lease,
             &head,
             settling.envelope,
@@ -925,7 +949,7 @@ pub async fn run(
         .authorize(scope, held.as_deref(), &current)
         .await?;
     let budgeted = work.budget.as_ref().map(|budget| Admission {
-        clock: budget.clock.as_ref(),
+        clock: budget.clock.clone(),
         owner: budget.owner,
         term_ms: budget.term_ms,
     });
@@ -1036,9 +1060,12 @@ async fn proceed(
         let changes = |fresh: &[(NodeId, Value)]| {
             changes_the_record(nodes, generation, &boundary, &outputs, fresh)
         };
-        let advanced = work
-            .plan
-            .advance_within(&retained, &changes, session.account.as_ref())
+        let account = session.account.clone();
+        let advanced = session
+            .working_blocking(|| {
+                work.plan
+                    .advance_within(&retained, &changes, account.as_ref())
+            })?
             .map_err(RunError::Step)?;
         executed.extend(advanced.executed.iter().cloned());
         let keys = keyed(nodes, generation, &boundary, &outputs, &advanced.fresh)?;
@@ -2253,21 +2280,20 @@ async fn delivered(
     }
     let (receipt, claim) = match built {
         Built::Applied(effect) => {
+            let scope = session.scope;
             let executor = Executor::new(
-                session.scope.capability,
-                session.scope.project.to_string(),
-                session.scope.invocation_ref.to_string(),
-                session.scope.deployment,
+                scope.capability,
+                scope.project.to_string(),
+                scope.invocation_ref.to_string(),
+                scope.deployment,
                 tail.context,
                 tail.trace,
                 ReadRetry::none(),
             );
-            let receipt: ErasedReceipt = effect
-                .run(
-                    &executor,
-                    &StepParams::for_capability(session.scope.capability),
-                )
-                .await
+            let params = StepParams::for_capability(scope.capability);
+            let receipt: ErasedReceipt = session
+                .working(effect.run(&executor, &params))
+                .await?
                 .map_err(|source| RunError::Effect {
                     segment: segment.clone(),
                     source,
@@ -2376,7 +2402,7 @@ async fn claimed(
         &requirements,
         session.authority,
         session.scope,
-        admission.clock,
+        admission.clock.as_ref(),
     );
     let proposal = DeliveryProposal {
         effect: step.kind.clone(),

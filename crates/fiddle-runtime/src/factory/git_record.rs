@@ -169,6 +169,7 @@ pub struct Peeked {
     pub outputs: Vec<CheckedOutput>,
 }
 
+#[derive(Clone)]
 pub(crate) struct RecordStore {
     repository: PathBuf,
     remote: String,

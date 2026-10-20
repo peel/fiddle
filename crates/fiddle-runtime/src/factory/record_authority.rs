@@ -290,6 +290,7 @@ impl EffectTrace for Unjournaled {
     fn step(&self, _kind: &EffectName, _step: ExecutionStep) {}
 }
 
+#[derive(Clone)]
 pub struct RecordAuthority {
     namespace: String,
     work: WorkKey,

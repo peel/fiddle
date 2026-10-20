@@ -361,7 +361,8 @@ impl RecordSettings {
             | RunError::Development(_)
             | RunError::Unfinished(_)
             | RunError::Write(_)
-            | RunError::Identity(_) => FactoryError::Failed { reason },
+            | RunError::Identity(_)
+            | RunError::Renewal(_) => FactoryError::Failed { reason },
         }
     }
 
@@ -643,7 +644,7 @@ impl Gated {
             trace: &Untraced,
             steps: &self.steps,
             admission: Admission {
-                clock: &WallClock,
+                clock: Arc::new(WallClock),
                 owner: &self.owner,
                 term_ms: self.term_ms,
             },
