@@ -26,8 +26,8 @@ use fiddle_runtime::factory::budget::{
 use fiddle_runtime::factory::claim::{ClaimPhase, Delivery, Inspection};
 use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
 use fiddle_runtime::factory::evaluation::{
-    Conclusion, Judgment, Oracle, ReviewRequest, ReviewUnavailable, SemanticReview,
-    SemanticReviewer, TrustedHost, Validator,
+    Conclusion, Draft as Drafted, Drafter, Judgment, Oracle, ReviewRequest, ReviewUnavailable,
+    SemanticReview, SemanticReviewer, TrustedHost, Validator,
 };
 use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::lease::{acquire, renew, Admitted};
@@ -1716,6 +1716,14 @@ fn go(order: Order<'_>) -> Result<Ran, RunError> {
 type Chosen = fn(DefinitionDigest) -> AgentProfile;
 
 fn go_as(order: Order<'_>, chosen: Chosen) -> Result<Ran, RunError> {
+    go_with(order, chosen, None)
+}
+
+fn go_with(
+    order: Order<'_>,
+    chosen: Chosen,
+    developer: Option<&dyn Drafter>,
+) -> Result<Ran, RunError> {
     registered();
     let Order {
         world,
@@ -1838,7 +1846,7 @@ fn go_as(order: Order<'_>, chosen: Chosen) -> Result<Ran, RunError> {
                 worker: &host,
                 reviewer: &reviewer,
                 profile: &profile,
-                developer: None,
+                developer,
             }),
             tail: Some(Tail {
                 context: &context,
@@ -3583,5 +3591,86 @@ fn a_dead_run_of_one_generation_does_not_block_a_budgeted_run_of_another() {
         lost["settlement"],
         unknown_at(&lost["allowance"]),
         "a lease of the dead generation settles its envelope as unknown"
+    );
+}
+
+const DEVELOPED: &str = "answer the brief through a developer that spends its room";
+
+struct Spending {
+    gateway: Gateway,
+}
+
+#[async_trait]
+impl Drafter for Spending {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn draft(&self, draft: &Drafted<'_>) -> Result<Value, String> {
+        let account = draft
+            .account
+            .ok_or_else(|| "the developer received no account".to_string())?;
+        for turn in 0..8 {
+            let request = MockCompletionModel::new([])
+                .completion_request(format!("{IMPLEMENT} {} {turn}", draft.attempt))
+                .max_tokens(64)
+                .build();
+            if account
+                .model(self.gateway.clone())
+                .completion(request)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        serde_json::to_value(Draft {
+            answer: ANSWER.to_string(),
+        })
+        .map_err(|error| error.to_string())
+    }
+}
+
+fn demanding(acceptance: DefinitionDigest) -> AgentProfile {
+    AgentProfile {
+        id: fiddle_runtime::factory::agent_profile::AgentProfileId("on-demand".to_string()),
+        feedback: DevelopmentFeedback::OnDemand,
+        ..AgentProfile::current(acceptance)
+    }
+}
+
+#[test]
+fn a_developer_that_spends_its_room_still_gets_its_review() {
+    let world = World::new();
+    let attempt = world.attempt("developed");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: DEVELOPED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 3,
+        review: 1,
+        max_calls: 4,
+    };
+    let drafter = Spending {
+        gateway: gateway.clone(),
+    };
+    let ran = go_with(run.order(false, None), demanding, Some(&drafter));
+    assert_eq!(
+        (outcome(&ran), gateway.log()),
+        (
+            "ran".to_string(),
+            vec![
+                IMPLEMENT.to_string(),
+                IMPLEMENT.to_string(),
+                REVIEW.to_string()
+            ]
+        ),
+        "the developer spends the envelope less the review it withholds: {:?}",
+        ran.as_ref().err()
     );
 }

@@ -172,6 +172,20 @@ impl World {
             .collect()
     }
 
+    fn record_refs(&self) -> Vec<String> {
+        git_output(
+            &self.remote(),
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/heads/{RECORD_PREFIX}/"),
+            ],
+        )
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
     fn checks(&self) -> usize {
         std::fs::read_to_string(&self.checks)
             .unwrap_or_default()
@@ -794,6 +808,81 @@ fn exercise_feedback() -> Value {
         );
         launched.push(run);
     }
+    let mut stopped = Vec::new();
+    for profile in ["on-demand", "on-failure"] {
+        for kind in ["no_change", "needs_input", "rejected"] {
+            let gateways = Gateways::serving(vec![terminal(kind)], vec![said("satisfied")]);
+            let checks = world.checks();
+            let run = Checkout::of(
+                &world,
+                &Settings {
+                    profile,
+                    ..settings(&world, 8)
+                },
+            )
+            .run(&format!("beans:stopped-{profile}-{kind}"), &gateways);
+            let payload = run.payload();
+            stopped.push(json!({
+                "profile": profile,
+                "kind": kind,
+                "exit": run.code,
+                "outcome": payload["outcome"],
+                "terminal": payload["terminal"],
+                "reason": payload["suspension"]["reason"],
+                "evaluated": !payload["evaluation"].is_null(),
+                "effects": payload["effects"].as_array().map(Vec::len),
+                "paid": gateways.paid(),
+                "gate_runs": world.checks() - checks,
+            }));
+            launched.push(run);
+        }
+    }
+    measured.insert("stopped".to_string(), json!(stopped));
+
+    let refs_before = world.record_refs();
+    let abandoning = Gateways::serving(
+        vec![answer("41"), said("not a terminal value")],
+        vec![said("satisfied")],
+    );
+    let abandoned = Checkout::of(
+        &world,
+        &Settings {
+            profile: "on-failure",
+            ..settings(&world, 8)
+        },
+    )
+    .run("beans:feedback-abandoned", &abandoning);
+    let abandoned_paid = abandoning.paid();
+    let created: Vec<String> = world
+        .record_refs()
+        .into_iter()
+        .filter(|record| !refs_before.contains(record))
+        .collect();
+    let retried = Checkout::of(
+        &world,
+        &Settings {
+            profile: "on-failure",
+            ..settings(&world, 8)
+        },
+    )
+    .run("beans:feedback-abandoned", &abandoning);
+    let (retained, _) = match created.as_slice() {
+        [record_ref] => evaluated_candidates(&world.history(record_ref)),
+        _ => (vec![], vec![]),
+    };
+    measured.insert(
+        "abandoned".to_string(),
+        json!({
+            "exit": abandoned.code,
+            "paid": abandoned_paid,
+            "retained_evaluations": retained.len(),
+            "retry_exit": retried.code,
+            "retry_paid": abandoning.paid() - abandoned_paid,
+        }),
+    );
+    launched.push(abandoned);
+    launched.push(retried);
+
     let unknown_gateways = Gateways::serving(vec![answer("42")], vec![said("satisfied")]);
     let unknown = Checkout::of(
         &world,
@@ -869,6 +958,49 @@ fn every_approved_feedback_id_runs_through_the_cli_against_one_gate() {
         "{measured:#}"
     );
     assert_eq!(measured["distinct_revisions"], json!(4), "{measured:#}");
+    let stopped = |profile: &str, kind: &str, exit: i32, outcome: &str, reason: Value| {
+        json!({
+            "profile": profile,
+            "kind": kind,
+            "exit": exit,
+            "outcome": outcome,
+            "terminal": kind,
+            "reason": reason,
+            "evaluated": false,
+            "effects": 0,
+            "paid": 1,
+            "gate_runs": 0,
+        })
+    };
+    assert_eq!(
+        measured["stopped"],
+        json!(["on-demand", "on-failure"]
+            .iter()
+            .flat_map(|profile| [
+                stopped(profile, "no_change", 0, "retained", Value::Null),
+                stopped(
+                    profile,
+                    "needs_input",
+                    10,
+                    "suspended",
+                    json!("needs_input")
+                ),
+                stopped(profile, "rejected", 12, "rejected", Value::Null),
+            ])
+            .collect::<Vec<_>>()),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["abandoned"],
+        json!({
+            "exit": 20,
+            "paid": 2,
+            "retained_evaluations": 1,
+            "retry_exit": 12,
+            "retry_paid": 0,
+        }),
+        "{measured:#}"
+    );
     assert_eq!(measured["unknown"], json!([2, 0, true]), "{measured:#}");
     assert_eq!(measured["marks_printed"], json!(false), "{measured:#}");
 }

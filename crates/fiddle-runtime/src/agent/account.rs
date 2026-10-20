@@ -323,6 +323,29 @@ impl RequestAccount {
         self.ledger().exhausted.clone()
     }
 
+    pub fn withhold(&self, wanted: Spent) -> Result<Withheld, Refused> {
+        let envelope = self.shared.envelope;
+        let now_ms = self.now_ms();
+        let mut ledger = self.ledger();
+        if ledger.closed {
+            return Err(Refused::Closed { envelope });
+        }
+        let committed = saturating_add(&ledger.charged, &ledger.held);
+        if let Err(refusal) = self.shared.limits.admit(&committed, &wanted, now_ms) {
+            let refused = Refused::Bounded {
+                envelope,
+                refusal: refusal.into(),
+            };
+            ledger.exhausted = Some(refused.clone());
+            return Err(refused);
+        }
+        ledger.held = saturating_add(&ledger.held, &wanted);
+        Ok(Withheld {
+            account: self.clone(),
+            wanted,
+        })
+    }
+
     pub fn reserve_request(
         &self,
         estimated_input: u64,
@@ -389,6 +412,18 @@ impl RequestAccount {
 
     fn remaining(&self) -> Duration {
         Duration::from_millis(self.deadline_ms().saturating_sub(self.now_ms()))
+    }
+}
+
+pub struct Withheld {
+    account: RequestAccount,
+    wanted: Spent,
+}
+
+impl Drop for Withheld {
+    fn drop(&mut self) {
+        let mut ledger = self.account.ledger();
+        ledger.held = saturating_sub(&ledger.held, &self.wanted);
     }
 }
 

@@ -311,6 +311,11 @@ pub enum RunError {
     #[error("the development of the agent step was abandoned: {0}")]
     Development(String),
 
+    #[error(
+        "the agent step concluded {0}, and only a finished agent step reaches the effect tail"
+    )]
+    Unfinished(TerminalKind),
+
     #[error(transparent)]
     Reservation(#[from] ReservationError),
 
@@ -871,10 +876,12 @@ pub async fn run(
         (ran, _) => ran,
     };
     match ran {
-        Err(error) if error.exhausts_the_budget() => match session.release().await {
-            Ok(()) => Err(error),
-            Err(release) => Err(release),
-        },
+        Err(error) if error.exhausts_the_budget() || matches!(error, RunError::Development(_)) => {
+            match session.release().await {
+                Ok(()) => Err(error),
+                Err(release) => Err(release),
+            }
+        }
         ran => ran,
     }
 }
@@ -995,29 +1002,7 @@ async fn proceed(
 
     let concluded = TerminalKind::of(&output);
     if let Some(kind) = concluded.filter(|kind| *kind != TerminalKind::Finished) {
-        session.settle_envelope().await?;
-        session.release().await?;
-        let revision = session
-            .head
-            .as_ref()
-            .map(|head| head.revision().to_string())
-            .ok_or(RunError::Empty)?;
-        return Ok(Ran {
-            revision,
-            generation,
-            executed,
-            reused,
-            outputs,
-            evaluation: None,
-            effects: vec![],
-            suspended: (kind == TerminalKind::NeedsInput).then(|| Suspension {
-                node: terminal,
-                reason: NEEDS_INPUT,
-                detail: "the agent step asks for input before it can finish".to_string(),
-                inspection: vec![],
-            }),
-            terminal: Some(kind),
-        });
+        return unfinished(session, executed, reused, outputs, terminal, kind).await;
     }
     let reached = Reached {
         terminal,
@@ -1082,6 +1067,9 @@ async fn finish(
         accepted,
         terminal,
     } = finishing;
+    if let Some(kind) = terminal.filter(|kind| *kind != TerminalKind::Finished) {
+        return Err(RunError::Unfinished(kind));
+    }
     let generation = session.generation;
     let mut effects = Vec::new();
     let mut suspended = None;
@@ -1117,13 +1105,41 @@ async fn finish(
     })
 }
 
+type Drafted = (Value, ArtifactRef, ArtifactRef);
+
+enum Stop {
+    Concluded(TerminalKind, Drafted),
+    Failed(String),
+}
+
 struct Drafting<'a> {
     developer: &'a dyn Drafter,
     input: &'a Value,
     writer: ObjectWriter,
     generation: GenerationId,
     node: &'a NodeId,
-    drafts: std::sync::Mutex<Vec<(Value, ArtifactRef, ArtifactRef)>>,
+    review: Option<Spent>,
+    drafts: std::sync::Mutex<Vec<Drafted>>,
+    stop: std::sync::Mutex<Option<Stop>>,
+}
+
+impl Drafting<'_> {
+    fn stopped(&self, stop: Stop) -> NoCandidate {
+        *self
+            .stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stop);
+        NoCandidate
+    }
+
+    fn drafted(&self, candidate: &ArtifactRef) -> Option<Drafted> {
+        self.drafts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(_, _, drafted)| drafted == candidate)
+            .cloned()
+    }
 }
 
 struct Sensing<'a> {
@@ -1157,6 +1173,14 @@ impl Developer for Drafting<'_> {
     }
 
     async fn attempt(&self, turn: &Turn<'_>) -> Result<ArtifactRef, NoCandidate> {
+        let withheld = match (turn.account, self.review) {
+            (Some(account), Some(review)) => Some(
+                account
+                    .withhold(review)
+                    .map_err(|refused| self.stopped(Stop::Failed(refused.to_string())))?,
+            ),
+            _ => None,
+        };
         let sensing = Sensing {
             turn: turn.sensors,
             writer: &self.writer,
@@ -1173,13 +1197,20 @@ impl Developer for Drafting<'_> {
                 sensors: &sensing,
             })
             .await
-            .map_err(|_| NoCandidate)?;
-        let (json, candidate) =
-            written(&self.writer, self.generation, self.node, &value).map_err(|_| NoCandidate)?;
+            .map_err(|reason| self.stopped(Stop::Failed(reason)))?;
+        drop(withheld);
+        let (json, candidate) = written(&self.writer, self.generation, self.node, &value)
+            .map_err(|error| self.stopped(Stop::Failed(error.to_string())))?;
+        let drafted = (value, json, candidate.clone());
+        if let Some(kind) =
+            TerminalKind::of(&drafted.0).filter(|kind| *kind != TerminalKind::Finished)
+        {
+            return Err(self.stopped(Stop::Concluded(kind, drafted)));
+        }
         self.drafts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((value, json, candidate.clone()));
+            .push(drafted);
         Ok(candidate)
     }
 }
@@ -1229,6 +1260,18 @@ async fn developed(
                 })
             }
         };
+        if let Some(kind) = TerminalKind::of(&output).filter(|kind| *kind != TerminalKind::Finished)
+        {
+            return unfinished(
+                session,
+                vec![],
+                vec![node.path.clone()],
+                vec![binding],
+                node.path.clone(),
+                kind,
+            )
+            .await;
+        }
         let candidate = candidate_of(&binding, &node.path)?;
         let reached = Reached {
             terminal: node.path.clone(),
@@ -1262,13 +1305,19 @@ async fn developed(
         )
         .await;
     }
+    let review = match acceptance.validator.review {
+        SemanticReview::Required { .. } => work.budget.as_ref().map(|budget| budget.review.spent()),
+        SemanticReview::NotDeclared => None,
+    };
     let drafting = Drafting {
         developer,
         input: work.input,
         writer: ObjectWriter::new(repository)?,
         generation,
         node: &node.path,
+        review,
         drafts: std::sync::Mutex::new(Vec::new()),
+        stop: std::sync::Mutex::new(None),
     };
     let developed = develop(
         &Development {
@@ -1283,21 +1332,27 @@ async fn developed(
         acceptance.worker,
         acceptance.reviewer,
     )
-    .await
-    .map_err(|abandoned| RunError::Development(abandoned.to_string()))?;
-    let drafts = drafting
-        .drafts
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    .await;
     let stage_node = stage(&node.path, ACCEPTANCE)?;
+    let (attempts, abandoned) = match developed {
+        Ok(developed) => (developed.attempts, None),
+        Err(abandoned) => (abandoned.attempts.clone(), Some(abandoned.to_string())),
+    };
+    let stop = drafting
+        .stop
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    let settles_last = abandoned.is_none();
     let mut last = None;
-    let attempts = developed.attempts.len();
-    for (index, evaluated) in developed.attempts.iter().enumerate() {
-        let (value, json, candidate) = drafts
-            .iter()
-            .find(|(_, _, candidate)| *candidate == evaluated.binding.candidate)
-            .cloned()
-            .ok_or(RunError::Empty)?;
+    for (index, evaluated) in attempts.iter().enumerate() {
+        let (value, json, candidate) =
+            drafting
+                .drafted(&evaluated.binding.candidate)
+                .ok_or_else(|| RunError::Hydrate {
+                    node: node.path.as_str().to_string(),
+                    reason: "develop evaluated a candidate the developer did not draft".to_string(),
+                })?;
         let binding = drafted(
             session,
             work.descriptor,
@@ -1318,9 +1373,34 @@ async fn developed(
         };
         let id = evaluation.id();
         session
-            .publish(&[evaluation], index + 1 == attempts)
+            .publish(&[evaluation], settles_last && index + 1 == attempts.len())
             .await?;
         last = Some((value, candidate, binding, id, evaluated.verdict.clone()));
+    }
+    match stop {
+        Some(Stop::Concluded(kind, (_, json, candidate))) => {
+            let binding = drafted(session, work.descriptor, node, &key, json, candidate)?;
+            session.keep(std::slice::from_ref(&binding)).await?;
+            return unfinished(
+                session,
+                vec![node.path.clone()],
+                vec![],
+                vec![binding],
+                node.path.clone(),
+                kind,
+            )
+            .await;
+        }
+        Some(Stop::Failed(reason)) => {
+            return Err(RunError::Development(format!(
+                "{reason}; {} attempts were evaluated and retained before it",
+                attempts.len()
+            )));
+        }
+        _ => {}
+    }
+    if let Some(reason) = abandoned {
+        return Err(RunError::Development(reason));
     }
     let (output, candidate, binding, accepted, verdict) = last.ok_or(RunError::Empty)?;
     if verdict != Verdict::Accepted {
@@ -1353,6 +1433,39 @@ async fn developed(
         },
     )
     .await
+}
+
+async fn unfinished(
+    session: &mut Session<'_, '_>,
+    executed: Vec<NodeId>,
+    reused: Vec<NodeId>,
+    outputs: Vec<OutputBinding>,
+    terminal: NodeId,
+    kind: TerminalKind,
+) -> Result<Ran, RunError> {
+    session.settle_envelope().await?;
+    session.release().await?;
+    let revision = session
+        .head
+        .as_ref()
+        .map(|head| head.revision().to_string())
+        .ok_or(RunError::Empty)?;
+    Ok(Ran {
+        revision,
+        generation: session.generation,
+        executed,
+        reused,
+        outputs,
+        evaluation: None,
+        effects: vec![],
+        suspended: (kind == TerminalKind::NeedsInput).then(|| Suspension {
+            node: terminal,
+            reason: NEEDS_INPUT,
+            detail: "the agent step asks for input before it can finish".to_string(),
+            inspection: vec![],
+        }),
+        terminal: Some(kind),
+    })
 }
 
 fn candidate_of(binding: &OutputBinding, node: &NodeId) -> Result<ArtifactRef, RunError> {

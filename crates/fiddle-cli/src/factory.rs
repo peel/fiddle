@@ -359,6 +359,7 @@ impl RecordSettings {
             | RunError::Acceptance(_)
             | RunError::Profile(_)
             | RunError::Development(_)
+            | RunError::Unfinished(_)
             | RunError::Write(_)
             | RunError::Identity(_) => FactoryError::Failed { reason },
         }
