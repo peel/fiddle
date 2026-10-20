@@ -238,11 +238,23 @@ pub trait WorkerPort: Send + Sync {
 
     async fn image(&self, reference: &str) -> Result<LocalImage, PortFault>;
 
-    async fn create(&self, plan: &ContainerPlan) -> Result<ContainerId, PortFault>;
+    async fn create(
+        &self,
+        plan: &ContainerPlan,
+        cancel: &CancellationToken,
+    ) -> Result<ContainerId, PortFault>;
 
-    async fn start(&self, container: &ContainerId) -> Result<(), PortFault>;
+    async fn start(
+        &self,
+        container: &ContainerId,
+        cancel: &CancellationToken,
+    ) -> Result<(), PortFault>;
 
-    async fn inspect(&self, container: &ContainerId) -> Result<Inspected, PortFault>;
+    async fn inspect(
+        &self,
+        container: &ContainerId,
+        cancel: &CancellationToken,
+    ) -> Result<Inspected, PortFault>;
 
     async fn exec(
         &self,
@@ -373,29 +385,48 @@ impl WorkerPort for DockerCli {
         })
     }
 
-    async fn create(&self, plan: &ContainerPlan) -> Result<ContainerId, PortFault> {
+    async fn create(
+        &self,
+        plan: &ContainerPlan,
+        cancel: &CancellationToken,
+    ) -> Result<ContainerId, PortFault> {
         let args = plan.args();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let stdout = succeeded(self.answer(&args).await?)?;
+        let stdout = succeeded(self.answer_under(&args, cancel).await?)?;
         std::str::from_utf8(&stdout)
             .ok()
             .and_then(|text| ContainerId::parse(text.trim()))
             .ok_or(PortFault::Unreadable)
     }
 
-    async fn start(&self, container: &ContainerId) -> Result<(), PortFault> {
-        succeeded(self.answer(&["start", container.as_str()]).await?).map(|_| ())
+    async fn start(
+        &self,
+        container: &ContainerId,
+        cancel: &CancellationToken,
+    ) -> Result<(), PortFault> {
+        succeeded(
+            self.answer_under(&["start", container.as_str()], cancel)
+                .await?,
+        )
+        .map(|_| ())
     }
 
-    async fn inspect(&self, container: &ContainerId) -> Result<Inspected, PortFault> {
+    async fn inspect(
+        &self,
+        container: &ContainerId,
+        cancel: &CancellationToken,
+    ) -> Result<Inspected, PortFault> {
         let stdout = succeeded(
-            self.answer(&[
-                "container",
-                "inspect",
-                "--format",
-                "{{json .}}",
-                container.as_str(),
-            ])
+            self.answer_under(
+                &[
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{json .}}",
+                    container.as_str(),
+                ],
+                cancel,
+            )
             .await?,
         )?;
         serde_json::from_slice(&stdout).map_err(|_| PortFault::Unreadable)

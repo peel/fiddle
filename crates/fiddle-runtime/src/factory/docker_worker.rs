@@ -222,6 +222,8 @@ pub struct InspectedHost {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct InspectedMount {
+    #[serde(rename = "Source", default)]
+    pub source: PathBuf,
     #[serde(rename = "Destination")]
     pub destination: String,
     #[serde(rename = "RW")]
@@ -333,13 +335,17 @@ pub enum WorkerError {
     Undeclared,
 
     #[error(
-        "the command did not finish within {timeout:?}; fiddle ended the worker, because a \
-         command inside the container outlives its Docker client"
+        "the command did not finish within {timeout:?}, and a command inside the container \
+         outlives its Docker client, so {}",
+        ending(.cleanup)
     )]
-    TimedOut { timeout: Duration },
+    TimedOut {
+        timeout: Duration,
+        cleanup: Option<Box<WorkerError>>,
+    },
 
-    #[error("the attempt was cancelled, and fiddle ended its worker")]
-    Cancelled,
+    #[error("the attempt was cancelled, so {}", ending(.cleanup))]
+    Cancelled { cleanup: Option<Box<WorkerError>> },
 
     #[error("the worker has ended, and an ended worker runs no command")]
     Ended,
@@ -348,7 +354,23 @@ pub enum WorkerError {
     Workspace(&'static str),
 }
 
+fn ending(cleanup: &Option<Box<WorkerError>>) -> String {
+    match cleanup {
+        None => "fiddle ended the worker".to_string(),
+        Some(failed) => format!("fiddle tried to end the worker, and {failed}"),
+    }
+}
+
 impl WorkerError {
+    pub fn cleanup(&self) -> Option<&WorkerError> {
+        match self {
+            WorkerError::TimedOut { cleanup, .. } | WorkerError::Cancelled { cleanup } => {
+                cleanup.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             WorkerError::UnmountablePath { .. } => "unmountable_path",
@@ -358,7 +380,7 @@ impl WorkerError {
             WorkerError::Diverged { .. } => "diverged",
             WorkerError::Undeclared => "undeclared",
             WorkerError::TimedOut { .. } => "timed_out",
-            WorkerError::Cancelled => "cancelled",
+            WorkerError::Cancelled { .. } => "cancelled",
             WorkerError::Ended => "ended",
             WorkerError::Workspace(_) => "workspace",
         }
@@ -409,14 +431,12 @@ impl<'p> DockerWorker<'p> {
             bounds: spec.bounds(),
             mounts,
         };
+        let cancel = workspace.cancel().clone();
         let container = port
-            .create(&plan)
+            .create(&plan, &cancel)
             .await
-            .map_err(|fault| WorkerError::Docker {
-                step: "create",
-                fault,
-            })?;
-        match started(port, &container, &plan, spec).await {
+            .map_err(|fault| unstarted("create", fault))?;
+        match started(port, &container, &plan, spec, &cancel).await {
             Ok(seen) => Ok(DockerWorker {
                 port,
                 container: Some(container),
@@ -457,8 +477,8 @@ impl<'p> DockerWorker<'p> {
             return Err(WorkerError::Ended);
         };
         if self.cancel.is_cancelled() {
-            self.end().await?;
-            return Err(WorkerError::Cancelled);
+            let cleanup = self.ending().await;
+            return Err(WorkerError::Cancelled { cleanup });
         }
         if !self.declares(command) {
             return Err(WorkerError::Undeclared);
@@ -498,14 +518,15 @@ impl<'p> DockerWorker<'p> {
                 truncated: executed.truncated,
             }),
             Err(PortFault::TimedOut) => {
-                self.end().await?;
+                let cleanup = self.ending().await;
                 Err(WorkerError::TimedOut {
                     timeout: command.timeout,
+                    cleanup,
                 })
             }
             Err(PortFault::Cancelled) => {
-                self.end().await?;
-                Err(WorkerError::Cancelled)
+                let cleanup = self.ending().await;
+                Err(WorkerError::Cancelled { cleanup })
             }
             Err(fault) => Err(WorkerError::Docker {
                 step: "exec",
@@ -519,6 +540,7 @@ impl<'p> DockerWorker<'p> {
         if let Some(container) = self.container.take() {
             let _ = self.port.kill(&container).await;
             if let Err(fault) = self.port.remove(&container).await {
+                self.port.abandon(&container);
                 failed = Some(WorkerError::Docker { step: "rm", fault });
             }
         }
@@ -528,6 +550,10 @@ impl<'p> DockerWorker<'p> {
             }
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    async fn ending(&mut self) -> Option<Box<WorkerError>> {
+        self.end().await.err().map(Box::new)
     }
 
     fn declares(&self, command: &WorkspaceCommand) -> bool {
@@ -550,20 +576,15 @@ async fn started(
     container: &ContainerId,
     plan: &ContainerPlan,
     spec: &ConfinedSpec,
+    cancel: &CancellationToken,
 ) -> Result<Inspected, WorkerError> {
-    port.start(container)
+    port.start(container, cancel)
         .await
-        .map_err(|fault| WorkerError::Docker {
-            step: "start",
-            fault,
-        })?;
+        .map_err(|fault| unstarted("start", fault))?;
     let seen = port
-        .inspect(container)
+        .inspect(container, cancel)
         .await
-        .map_err(|fault| WorkerError::Docker {
-            step: "container inspect",
-            fault,
-        })?;
+        .map_err(|fault| unstarted("container inspect", fault))?;
     match diverged(plan, spec, &seen) {
         Some(field) => Err(WorkerError::Diverged { field }),
         None => Ok(seen),
@@ -574,15 +595,27 @@ fn diverged(plan: &ContainerPlan, spec: &ConfinedSpec, seen: &Inspected) -> Opti
     let bounds = spec.bounds();
     let host = &seen.host;
     let memory = bounds.memory_bytes.get();
-    let planned: BTreeSet<(&str, bool)> = plan
+    let planned: BTreeSet<(&Path, &str, bool)> = plan
         .mounts
         .iter()
-        .map(|mount| (mount.target.as_str(), !mount.read_only))
+        .map(|mount| {
+            (
+                mount.source.as_path(),
+                mount.target.as_str(),
+                !mount.read_only,
+            )
+        })
         .collect();
-    let mounted: BTreeSet<(&str, bool)> = seen
+    let mounted: BTreeSet<(&Path, &str, bool)> = seen
         .mounts
         .iter()
-        .map(|mount| (mount.destination.as_str(), mount.writable))
+        .map(|mount| {
+            (
+                mount.source.as_path(),
+                mount.destination.as_str(),
+                mount.writable,
+            )
+        })
         .collect();
     let size = format!("size={}", bounds.tmp_bytes);
     [
@@ -628,6 +661,13 @@ fn diverged(plan: &ContainerPlan, spec: &ConfinedSpec, seen: &Inspected) -> Opti
     ]
     .into_iter()
     .find_map(|(field, held)| (!held).then_some(field))
+}
+
+fn unstarted(step: &'static str, fault: PortFault) -> WorkerError {
+    match fault {
+        PortFault::Cancelled => WorkerError::Cancelled { cleanup: None },
+        fault => WorkerError::Docker { step, fault },
+    }
 }
 
 fn mounted(

@@ -71,8 +71,8 @@ const STUB_REVISION: &str = "stub_fact_revision";
 
 pub const EXECUTION_UNAVAILABLE: &str = "observed execution is unavailable in this application: \
      it links no factory capability, and an application that links one runs deterministic steps, \
-     and agent steps only through a gate it links, after record and policy preflight; budget and \
-     worker preflight do not exist yet";
+     and agent steps only through a gate it links, after record and policy preflight; a confined \
+     run stops after its worker preflight";
 
 pub const RECORD_REMOTE: &str = "factory.record.remote";
 
