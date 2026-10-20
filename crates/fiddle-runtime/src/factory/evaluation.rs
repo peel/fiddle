@@ -420,7 +420,46 @@ pub struct GateFailure {
 }
 
 impl GateFailure {
-    fn of(evaluated: &Evaluated, review: &SemanticReview) -> GateFailure {
+    pub fn read(value: &serde_json::Value) -> Option<GateFailure> {
+        let strings = |value: &serde_json::Value| -> Option<Vec<String>> {
+            value
+                .as_array()?
+                .iter()
+                .map(|entry| entry.as_str().map(str::to_string))
+                .collect()
+        };
+        let verdict = match &value["verdict"] {
+            serde_json::Value::String(name) if name == "accepted" => Verdict::Accepted,
+            serde_json::Value::String(name) if name == "unsatisfied" => Verdict::Unsatisfied,
+            rejected => Verdict::Rejected {
+                failed: strings(&rejected.get("rejected")?["failed"])?,
+            },
+        };
+        let failed = value["failed"]
+            .as_array()?
+            .iter()
+            .map(|check| {
+                Some(CheckFact {
+                    name: check["name"].as_str()?.to_string(),
+                    passed: check["passed"].as_bool()?,
+                    exit_code: match &check["exit_code"] {
+                        serde_json::Value::Null => None,
+                        code => Some(i32::try_from(code.as_i64()?).ok()?),
+                    },
+                    outcome: ["finished", "scanned", "no_artefact", "not_run"]
+                        .into_iter()
+                        .find(|outcome| check["outcome"] == *outcome)?,
+                })
+            })
+            .collect::<Option<Vec<CheckFact>>>()?;
+        Some(GateFailure {
+            verdict,
+            failed,
+            unproved: strings(&value["unproved"])?,
+        })
+    }
+
+    pub fn of(evaluated: &Evaluated, review: &SemanticReview) -> GateFailure {
         let unproved = match (&evaluated.verdict, review) {
             (Verdict::Unsatisfied, SemanticReview::Required { clauses }) => clauses.clone(),
             _ => Vec::new(),
@@ -596,14 +635,38 @@ pub struct Abandoned {
     pub error: DevelopmentError,
 }
 
+pub struct Resumed {
+    pub attempt: u32,
+    pub failure: GateFailure,
+}
+
 pub async fn develop(
     development: &Development<'_>,
     developer: &dyn Developer,
     worker: &dyn AcceptanceWorker,
     reviewer: &dyn SemanticReviewer,
 ) -> Result<Developed, Abandoned> {
+    develop_from(development, None, developer, worker, reviewer).await
+}
+
+pub async fn develop_from(
+    development: &Development<'_>,
+    resumed: Option<Resumed>,
+    developer: &dyn Developer,
+    worker: &dyn AcceptanceWorker,
+    reviewer: &dyn SemanticReviewer,
+) -> Result<Developed, Abandoned> {
     let mut attempts: Vec<Evaluated> = Vec::new();
-    match attempted(development, developer, worker, reviewer, &mut attempts).await {
+    match attempted(
+        development,
+        resumed,
+        developer,
+        worker,
+        reviewer,
+        &mut attempts,
+    )
+    .await
+    {
         Ok(()) => Ok(Developed { attempts }),
         Err(error) => Err(Abandoned { attempts, error }),
     }
@@ -611,6 +674,7 @@ pub async fn develop(
 
 async fn attempted(
     development: &Development<'_>,
+    resumed: Option<Resumed>,
     developer: &dyn Developer,
     worker: &dyn AcceptanceWorker,
     reviewer: &dyn SemanticReviewer,
@@ -627,8 +691,11 @@ async fn attempted(
         offered: profile.sensors(),
         worker,
     };
-    let mut failure: Option<GateFailure> = None;
-    for attempt in 0..=profile.repairs() {
+    let (first, mut failure) = match resumed {
+        Some(resumed) => (resumed.attempt, Some(resumed.failure)),
+        None => (0, None),
+    };
+    for attempt in first..=profile.repairs() {
         let candidate = developer
             .attempt(&Turn {
                 attempt,

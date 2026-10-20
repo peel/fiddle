@@ -841,9 +841,15 @@ fn exercise_feedback() -> Value {
 
     let refs_before = world.record_refs();
     let abandoning = Gateways::serving(
-        vec![answer("41"), said("not a terminal value")],
-        vec![said("satisfied")],
+        vec![
+            answer("41"),
+            said("not a terminal value"),
+            answer("42"),
+            answer("42"),
+        ],
+        vec![said("satisfied"), said("satisfied")],
     );
+    let gate_runs_before_abandon = world.checks();
     let abandoned = Checkout::of(
         &world,
         &Settings {
@@ -858,6 +864,10 @@ fn exercise_feedback() -> Value {
         .into_iter()
         .filter(|record| !refs_before.contains(record))
         .collect();
+    let (retained, _) = match created.as_slice() {
+        [record_ref] => evaluated_candidates(&world.history(record_ref)),
+        _ => (vec![], vec![]),
+    };
     let retried = Checkout::of(
         &world,
         &Settings {
@@ -866,10 +876,6 @@ fn exercise_feedback() -> Value {
         },
     )
     .run("beans:feedback-abandoned", &abandoning);
-    let (retained, _) = match created.as_slice() {
-        [record_ref] => evaluated_candidates(&world.history(record_ref)),
-        _ => (vec![], vec![]),
-    };
     measured.insert(
         "abandoned".to_string(),
         json!({
@@ -878,10 +884,71 @@ fn exercise_feedback() -> Value {
             "retained_evaluations": retained.len(),
             "retry_exit": retried.code,
             "retry_paid": abandoning.paid() - abandoned_paid,
+            "gate_runs": world.checks() - gate_runs_before_abandon,
         }),
     );
     launched.push(abandoned);
     launched.push(retried);
+
+    let on_failure = |calls: u64| Settings {
+        profile: "on-failure",
+        ..settings(&world, calls)
+    };
+    let bounded = Gateways::serving(
+        vec![answer("41"), answer("43"), answer("42")],
+        vec![said("satisfied")],
+    );
+    let checks = world.checks();
+    let spent = Checkout::of(&world, &on_failure(8)).run("beans:feedback-bounded", &bounded);
+    let spent_paid = bounded.paid();
+    let spent_checks = world.checks() - checks;
+    let again = Checkout::of(&world, &on_failure(8)).run("beans:feedback-bounded", &bounded);
+    measured.insert(
+        "bounded".to_string(),
+        json!({
+            "exit": spent.code,
+            "paid": spent_paid,
+            "gate_runs": spent_checks,
+            "retry_exit": again.code,
+            "retry_paid": bounded.paid() - spent_paid,
+            "retry_gate_runs": world.checks() - checks - spent_checks,
+        }),
+    );
+    launched.push(spent);
+    launched.push(again);
+
+    let raising = Gateways::serving(
+        vec![answer("41"), answer("42"), answer("42")],
+        vec![said("satisfied"), said("satisfied")],
+    );
+    let checks = world.checks();
+    let starved = Checkout::of(&world, &on_failure(3)).run("beans:feedback-raised", &raising);
+    let starved_paid = raising.paid();
+    let starved_checks = world.checks() - checks;
+    let raised = Checkout::of(&world, &on_failure(3)).raise("beans:feedback-raised", 5, &raising);
+    let repaired = Checkout::of(&world, &on_failure(3)).run("beans:feedback-raised", &raising);
+    let repaired_paid = raising.paid() - starved_paid;
+    let repaired_checks = world.checks() - checks - starved_checks;
+    let settled = Checkout::of(&world, &on_failure(3)).run("beans:feedback-raised", &raising);
+    let (raised_candidates, raised_gates) = evaluated_candidates(
+        &world.history(
+            settled.payload()["record"]["ref"]
+                .as_str()
+                .unwrap_or("absent"),
+        ),
+    );
+    measured.insert(
+        "raised".to_string(),
+        json!({
+            "starved": [starved.code, starved.reason(), starved_paid, starved_checks],
+            "raise": raised.code,
+            "repaired": [repaired.code, repaired_paid, repaired_checks],
+            "settled": [settled.code, raising.paid() - starved_paid - repaired_paid],
+            "evaluated_candidates": raised_candidates.len(),
+            "gates": raised_gates.len(),
+        }),
+    );
+    launched.extend([starved, raised, repaired, settled]);
 
     let unknown_gateways = Gateways::serving(vec![answer("42")], vec![said("satisfied")]);
     let unknown = Checkout::of(
@@ -996,8 +1063,33 @@ fn every_approved_feedback_id_runs_through_the_cli_against_one_gate() {
             "exit": 20,
             "paid": 2,
             "retained_evaluations": 1,
+            "retry_exit": 0,
+            "retry_paid": 2,
+            "gate_runs": 2,
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["bounded"],
+        json!({
+            "exit": 12,
+            "paid": 2,
+            "gate_runs": 2,
             "retry_exit": 12,
             "retry_paid": 0,
+            "retry_gate_runs": 0,
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["raised"],
+        json!({
+            "starved": [10, "budget_exhausted", 1, 1],
+            "raise": 0,
+            "repaired": [0, 2, 1],
+            "settled": [0, 0],
+            "evaluated_candidates": 2,
+            "gates": 1,
         }),
         "{measured:#}"
     );

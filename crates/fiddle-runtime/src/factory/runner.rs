@@ -20,9 +20,9 @@ use super::effect_delivery::{
     DeliveryExecutor, DeliveryProposal, DeliveryRequest, Grant, LinkError, StepAuthority,
 };
 use super::evaluation::{
-    self, accept, develop, AcceptanceError, AcceptanceWorker, Developer, Development, Draft,
-    DraftSensors, Drafter, EvaluationBinding, NoCandidate, Oracle, Reading, Request,
-    SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
+    self, accept, develop_from, AcceptanceError, AcceptanceWorker, Developer, Development, Draft,
+    DraftSensors, Drafter, EvaluationBinding, GateFailure, NoCandidate, Oracle, Reading, Request,
+    Resumed, SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
 };
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
@@ -60,6 +60,8 @@ const RUN_ENVELOPE: &str = "run";
 const VERIFY_ENVELOPE: &str = "verify";
 const RELEASED_TERM_MS: u64 = 0;
 const NEEDS_INPUT: &str = "needs_input";
+const ATTEMPT: &str = "attempt";
+const FAILURE: &str = "failure";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryClass {
@@ -876,7 +878,10 @@ pub async fn run(
         (ran, _) => ran,
     };
     match ran {
-        Err(error) if error.exhausts_the_budget() || matches!(error, RunError::Development(_)) => {
+        Err(error)
+            if error.exhausts_the_budget()
+                || matches!(error, RunError::Development(_) | RunError::Rejected(_)) =>
+        {
             match session.release().await {
                 Ok(()) => Err(error),
                 Err(release) => Err(release),
@@ -1244,6 +1249,7 @@ async fn developed(
     let node = nodes.first().ok_or(RunError::Empty)?;
     let keys = keyed(nodes, generation, &boundary, session.outputs(), &[])?;
     let key = keys[&node.path].clone();
+    let mut resumed = None;
     if let Some(binding) = session.intact(&key).cloned() {
         let json = json_under(session.outputs(), &key)
             .cloned()
@@ -1273,6 +1279,17 @@ async fn developed(
             .await;
         }
         let candidate = candidate_of(&binding, &node.path)?;
+        let reached = Reached {
+            terminal: node.path.clone(),
+            output,
+            candidate,
+            binding: binding.clone(),
+        };
+        resumed = repairable(session, repository, &reached, &work.request, acceptance)?;
+    }
+    if let (Some(binding), None) = (session.intact(&key).cloned(), &resumed) {
+        let candidate = candidate_of(&binding, &node.path)?;
+        let output = hydrated_json(session, &key, &node.path)?;
         let reached = Reached {
             terminal: node.path.clone(),
             output,
@@ -1319,7 +1336,8 @@ async fn developed(
         drafts: std::sync::Mutex::new(Vec::new()),
         stop: std::sync::Mutex::new(None),
     };
-    let developed = develop(
+    let first = resumed.as_ref().map_or(0, |resumed| resumed.attempt);
+    let developed = develop_from(
         &Development {
             repository,
             requirements: &work.request,
@@ -1328,6 +1346,7 @@ async fn developed(
             profile: acceptance.profile,
             account: session.account.as_ref(),
         },
+        resumed,
         &drafting,
         acceptance.worker,
         acceptance.reviewer,
@@ -1362,7 +1381,14 @@ async fn developed(
             candidate.clone(),
         )?;
         session.keep(std::slice::from_ref(&binding)).await?;
-        let bytes = evaluated.evidence()?;
+        let mut evidence = serde_json::from_slice::<Value>(&evaluated.evidence()?)
+            .map_err(|error| RunError::Unserializable("evidence", error.to_string()))?;
+        evidence[ATTEMPT] = serde_json::json!(first + index as u32);
+        evidence[FAILURE] =
+            serde_json::to_value(GateFailure::of(evaluated, &acceptance.validator.review))
+                .map_err(|error| RunError::Unserializable("failure", error.to_string()))?;
+        let bytes = serde_json::to_vec(&evidence)
+            .map_err(|error| RunError::Unserializable("evidence", error.to_string()))?;
         let evidence = session.writer.blob(ArtifactKind::Evidence, &bytes)?;
         let evaluation = OutputBinding {
             key: evaluation_key(generation, &stage_node, &evaluated.binding),
@@ -1466,6 +1492,86 @@ async fn unfinished(
         }),
         terminal: Some(kind),
     })
+}
+
+fn hydrated_json(
+    session: &Session<'_, '_>,
+    key: &NodeKey,
+    node: &NodeId,
+) -> Result<Value, RunError> {
+    let unread = |reason: &str| RunError::Hydrate {
+        node: node.as_str().to_string(),
+        reason: reason.to_string(),
+    };
+    let json = json_under(session.outputs(), key)
+        .cloned()
+        .ok_or_else(|| unread("the record holds no json output under its key"))?;
+    match session.reader.resolve(&json) {
+        Ok(ResolvedArtifact::Json(value)) => Ok(value),
+        _ => Err(unread("its json artifact cannot be read")),
+    }
+}
+
+fn repairable(
+    session: &Session<'_, '_>,
+    repository: &Path,
+    reached: &Reached,
+    request: &RequestKey,
+    acceptance: &Acceptance<'_>,
+) -> Result<Option<Resumed>, RunError> {
+    if acceptance.profile.feedback() != DevelopmentFeedback::OnFailure {
+        return Ok(None);
+    }
+    let expected = expected_evaluation(session, repository, reached, request, acceptance)?;
+    let Some(binding) = session.intact(&expected) else {
+        return Ok(None);
+    };
+    let evidence = binding
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.kind == ArtifactKind::Evidence)
+        .find_map(|artifact| match session.reader.resolve(artifact) {
+            Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice::<Value>(&bytes).ok(),
+            _ => None,
+        });
+    let Some(evidence) = evidence else {
+        return Ok(None);
+    };
+    let attempt = evidence[ATTEMPT]
+        .as_u64()
+        .and_then(|attempt| u32::try_from(attempt).ok());
+    let failure = GateFailure::read(&evidence[FAILURE]);
+    Ok(match (attempt, failure) {
+        (Some(attempt), Some(failure))
+            if failure.verdict != Verdict::Accepted && attempt < acceptance.profile.repairs() =>
+        {
+            Some(Resumed {
+                attempt: attempt + 1,
+                failure,
+            })
+        }
+        _ => None,
+    })
+}
+
+fn expected_evaluation(
+    session: &Session<'_, '_>,
+    repository: &Path,
+    reached: &Reached,
+    request: &RequestKey,
+    acceptance: &Acceptance<'_>,
+) -> Result<NodeKey, RunError> {
+    Ok(evaluation_key(
+        session.generation,
+        &stage(&reached.terminal, ACCEPTANCE)?,
+        &EvaluationBinding {
+            candidate: reached.candidate.clone(),
+            requirements: request.0,
+            rules: evaluation::rules(repository, acceptance.oracle)?,
+            validator: acceptance.validator.digest()?,
+            environment: acceptance.worker.environment(&acceptance.validator.checks),
+        },
+    ))
 }
 
 fn candidate_of(binding: &OutputBinding, node: &NodeId) -> Result<ArtifactRef, RunError> {
@@ -1883,17 +1989,7 @@ async fn evaluated(
 ) -> Result<(Stage, Digest), RunError> {
     let candidate = &reached.candidate;
     let node = stage(&reached.terminal, ACCEPTANCE)?;
-    let expected = evaluation_key(
-        session.generation,
-        &node,
-        &EvaluationBinding {
-            candidate: candidate.clone(),
-            requirements: request.0,
-            rules: evaluation::rules(repository, acceptance.oracle)?,
-            validator: acceptance.validator.digest()?,
-            environment: acceptance.worker.environment(&acceptance.validator.checks),
-        },
-    );
+    let expected = expected_evaluation(session, repository, reached, request, acceptance)?;
     if let Some(binding) = session.intact(&expected) {
         match verdict(&session.reader, binding) {
             Some(verdict) if verdict == ACCEPTED => {
