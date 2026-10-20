@@ -2639,3 +2639,7 @@ envelope before it, as `evaluated` does; an admitted epoch holds one open envelo
 
 Origin: implementation (bean `fiddle-4xoa`, evaluation 2, read off the source 2026-10-20)
 Tags: #debt #factory #budget
+
+Correction 2026-10-20: at `f1fe580` `developed` calls `develop_from`, not `evaluation::develop`
+(`crates/fiddle-runtime/src/factory/runner.rs` line 1340). The account is still the implementation
+envelope.
