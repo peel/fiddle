@@ -2598,3 +2598,19 @@ for a plan of more than one step or with no developer.
 `every_approved_feedback_id_runs_through_the_cli_against_one_gate` in
 `crates/fiddle-acceptance/tests/factory_budget_profiles.rs` runs `current`, `guided`,
 `on-demand` and `on-failure` against one acceptance base.
+
+Status: Corrected and extended 2026-10-20 by `fiddle-4xoa` at `61a2d63`. Two sentences above are
+loose. "The verification envelope is not opened on this path" holds only for the branch of
+`developed` that runs `develop`; when the agent output is already retained, `developed` calls
+`evaluated`, which opens the verification envelope for a required review. `RunError::Cadence`
+is also returned when a plan of one step has a node with no producer: `supported` requires one
+node, a producer on every node, and a developer. At `61a2d63` the develop branch reads the
+terminal of each draft before acceptance. A no_change, needs_input or rejected draft stops
+`develop` with no repair, its output is kept, and the run returns what the final_gate path
+returns: no evaluation and no effects. `finish` returns `RunError::Unfinished` rather than run the
+tail for a non-finished terminal. Before each draft, `RequestAccount::withhold` holds the review
+reservation inside the implementation envelope, and the hold ends before the gate runs; the
+verification reserve stays withheld and unused on this branch. An abandoned development writes the
+output and the evaluation of each evaluated attempt, then releases its lease.
+`a_developer_that_spends_its_room_still_gets_its_review` in
+`crates/fiddle-runtime/tests/factory_resume.rs` measures the hold.
