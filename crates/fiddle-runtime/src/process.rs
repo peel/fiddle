@@ -1,5 +1,6 @@
-use std::process::{Output, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -9,6 +10,23 @@ pub(crate) enum Bounded {
     TimedOut,
     CancelledAfterSpawn,
 }
+
+#[derive(Debug)]
+pub(crate) struct Captured {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum Capped {
+    Finished(Captured),
+    TimedOut,
+    CancelledAfterSpawn,
+}
+
+const CHUNK: usize = 8192;
 
 pub(crate) async fn run_bounded(
     command: &mut Command,
@@ -50,6 +68,70 @@ pub(crate) async fn run_bounded(
             Ok(Bounded::TimedOut)
         },
         out = finished => out.map(Bounded::Finished),
+    }
+}
+
+pub(crate) async fn run_capped(
+    command: &mut Command,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    cap: usize,
+) -> std::io::Result<Capped> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn()?;
+    let group = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let finished = async move {
+        let (stdout, stderr) = tokio::try_join!(kept(stdout, cap), kept(stderr, cap))?;
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>(Captured {
+            status,
+            truncated: stdout.1 || stderr.1,
+            stdout: stdout.0,
+            stderr: stderr.0,
+        })
+    };
+
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            reap(group);
+            Ok(Capped::CancelledAfterSpawn)
+        },
+        _ = tokio::time::sleep(timeout) => {
+            reap(group);
+            Ok(Capped::TimedOut)
+        },
+        out = finished => out.map(Capped::Finished),
+    }
+}
+
+async fn kept<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let Some(mut pipe) = pipe else {
+        return Ok((Vec::new(), false));
+    };
+    let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; CHUNK];
+    loop {
+        let read = pipe.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok((kept, truncated));
+        }
+        let room = cap.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..read.min(room)]);
+        truncated |= read > room;
     }
 }
 

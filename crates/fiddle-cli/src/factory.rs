@@ -45,8 +45,11 @@ use fiddle_runtime::factory::runner::{
     self, Admission, Blocking, RunError, Stage, Suspension, Tail, TailStep, Work,
 };
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
-use fiddle_runtime::factory::worker::mountable_cache_name;
 pub use fiddle_runtime::factory::worker::IsolationProfile;
+use fiddle_runtime::factory::worker::{
+    self as worker, mountable_cache_name, Bounds, Cache, ConfinedDeclaration, Declaration,
+    DockerCli, ImageCommand, WorkerPort,
+};
 use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
@@ -79,6 +82,12 @@ pub const RECORD_UNCONFIGURED: &str = "observed execution is unavailable without
 
 const RECORD_TIMEOUT: Duration = Duration::from_secs(120);
 
+const WORKER_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub const CONFINED_UNFINISHED: &str = "factory.isolation_profile = \"confined\" is unavailable in \
+     this build: the agent's file tools and the acceptance gate do not run inside the worker yet, \
+     so a confined run stops after the worker preflight";
+
 const ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const ACCEPTANCE_SCRATCH: &str = "acceptance";
@@ -96,6 +105,7 @@ pub struct Factory {
     pub record_prefix: String,
     pub lease: HumanDuration,
     pub isolation_profile: IsolationProfile,
+    pub confined: Option<ConfinedDeclaration>,
     pub agent_profile: AgentSelection,
     pub budget: Budget,
     pub resources: Resources,
@@ -758,29 +768,22 @@ impl TryFrom<FactoryDocument> for Factory {
             confined,
         } = document;
         ref_prefix(&record_prefix)?;
-        match (isolation_profile, confined) {
-            (IsolationProfile::TrustedHost, None) => {}
-            (IsolationProfile::TrustedHost, Some(_)) => {
-                return Err(Rule::from(
-                    "[factory.confined] declares a worker container, and \
+        let confined =
+            match (isolation_profile, confined) {
+                (IsolationProfile::TrustedHost, None) => None,
+                (IsolationProfile::TrustedHost, Some(_)) => {
+                    return Err(Rule::from(
+                        "[factory.confined] declares a worker container, and \
                      factory.isolation_profile = \"trusted-host\" runs commands on the host: \
                      remove the table, or name \"confined\"",
-                ))
-            }
-            (IsolationProfile::Confined, None) => {
-                return Err(Rule::from(
+                    ))
+                }
+                (IsolationProfile::Confined, None) => return Err(Rule::from(
                     "factory.isolation_profile = \"confined\" needs a [factory.confined] table \
                      naming image, cpus, memory_bytes, pids and tmp_bytes",
-                ))
-            }
-            (IsolationProfile::Confined, Some(confined)) => {
-                contained(&confined)?;
-                return Err(Rule::from(
-                    "factory.isolation_profile = \"confined\" is unavailable in this build: \
-                     confinement lands with its own feature, so name \"trusted-host\"",
-                ));
-            }
-        }
+                )),
+                (IsolationProfile::Confined, Some(confined)) => Some(contained(confined)?),
+            };
         let provider = provider.map(provided).transpose()?;
         let prices = prices.map(priced).transpose()?;
         let pricing = match (&prices, &provider) {
@@ -879,6 +882,7 @@ impl TryFrom<FactoryDocument> for Factory {
             record_prefix,
             lease,
             isolation_profile,
+            confined,
             agent_profile,
             budget: Budget {
                 max_calls: budget.max_calls,
@@ -912,19 +916,20 @@ impl std::fmt::Debug for ConfinedTable {
     }
 }
 
-fn contained(confined: &ConfinedTable) -> Result<(), Rule> {
-    for (key, limit) in [
-        ("factory.confined.cpus", confined.cpus),
-        ("factory.confined.memory_bytes", confined.memory_bytes),
-        ("factory.confined.pids", confined.pids),
-        ("factory.confined.tmp_bytes", confined.tmp_bytes),
-    ] {
-        if limit == 0 {
-            return Err(Rule::from(format!(
+fn contained(confined: ConfinedTable) -> Result<ConfinedDeclaration, Rule> {
+    let bound = |key: &str, limit: u64| {
+        std::num::NonZeroU64::new(limit).ok_or_else(|| {
+            Rule::from(format!(
                 "{key} is 0, a bound no work can satisfy: name a positive limit"
-            )));
-        }
-    }
+            ))
+        })
+    };
+    let bounds = Bounds {
+        cpus: bound("factory.confined.cpus", confined.cpus)?,
+        memory_bytes: bound("factory.confined.memory_bytes", confined.memory_bytes)?,
+        pids: bound("factory.confined.pids", confined.pids)?,
+        tmp_bytes: bound("factory.confined.tmp_bytes", confined.tmp_bytes)?,
+    };
     if !confined
         .caches
         .keys()
@@ -935,13 +940,22 @@ fn contained(confined: &ConfinedTable) -> Result<(), Rule> {
              lowercase ASCII letters, digits, `_` and `-`",
         ));
     }
-    match confined.caches.values().all(|source| source.is_absolute()) {
-        true => Ok(()),
-        false => Err(Rule::from(
+    if !confined.caches.values().all(|source| source.is_absolute()) {
+        return Err(Rule::from(
             "factory.confined.caches names a relative path: name each dependency cache by an \
              absolute path on this host",
-        )),
+        ));
     }
+    Ok(ConfinedDeclaration {
+        image: confined.image.env,
+        bounds,
+        commands: vec![],
+        caches: confined
+            .caches
+            .into_iter()
+            .map(|(name, source)| Cache { name, source })
+            .collect(),
+    })
 }
 
 fn provided(document: ProviderDocument) -> Result<Provider, Rule> {
@@ -1189,6 +1203,20 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::unserved))]
     Unserved,
 
+    #[error("the confined worker is unavailable: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::worker_unavailable),
+        help("a confined run checks Docker, the pinned image and each dependency cache before it opens the record; no request was sent")
+    )]
+    WorkerUnavailable { reason: String },
+
+    #[error("{CONFINED_UNFINISHED}")]
+    #[diagnostic(
+        code(fiddle::factory::confined_unfinished),
+        help("name factory.isolation_profile = \"trusted-host\" to run on this host; no request was sent and no record was opened")
+    )]
+    ConfinedUnfinished,
+
     #[error("{RECORD_UNCONFIGURED}")]
     #[diagnostic(
         code(fiddle::factory::record_unconfigured),
@@ -1337,6 +1365,8 @@ impl FactoryError {
             | FactoryError::Dispatch(..)
             | FactoryError::Identity(_)
             | FactoryError::ExecutionUnavailable
+            | FactoryError::WorkerUnavailable { .. }
+            | FactoryError::ConfinedUnfinished
             | FactoryError::Unserved
             | FactoryError::RecordUnconfigured
             | FactoryError::UnsupportedForm { .. }
@@ -1668,6 +1698,9 @@ fn unexecutable(
     if factory.record.is_none() {
         return Some(RECORD_UNCONFIGURED.to_string());
     }
+    if factory.confined.is_some() {
+        return Some(CONFINED_UNFINISHED.to_string());
+    }
     if let Err(refused) = approved_base(factory, capability, gate) {
         return Some(refused.to_string());
     }
@@ -1683,6 +1716,40 @@ fn unexecutable(
                 .to_string()
             }),
     }
+}
+
+async fn confined_preflight(
+    confined: &ConfinedDeclaration,
+    gate: Option<&LinkedGate>,
+) -> Result<(), FactoryError> {
+    let commands = gate
+        .map(|linked| (linked.gate.validator)().checks)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|check| ImageCommand {
+            program: check.program,
+            args: check.args,
+        })
+        .collect();
+    let declaration = Declaration::Confined(ConfinedDeclaration {
+        commands,
+        ..confined.clone()
+    });
+    let docker = DockerCli::locate(
+        &std::env::var_os("PATH").unwrap_or_default(),
+        WORKER_PREFLIGHT_TIMEOUT,
+        CancellationToken::new(),
+    );
+    worker::preflight(
+        &declaration,
+        docker.as_ref().map(|docker| docker as &dyn WorkerPort),
+        &|name| std::env::var(name).ok(),
+    )
+    .await
+    .map_err(|refused| FactoryError::WorkerUnavailable {
+        reason: refused.to_string(),
+    })?;
+    Err(FactoryError::ConfinedUnfinished)
 }
 
 fn approved_base(
@@ -1978,6 +2045,9 @@ pub async fn run(
     }
     let gate = assembled.gate(descriptor.id.0);
     let base = approved_base(factory, descriptor.id.0, gate)?;
+    if let Some(confined) = &factory.confined {
+        confined_preflight(confined, gate).await?;
+    }
     let Composed {
         entry: _,
         plan,
@@ -3380,14 +3450,33 @@ mod tests {
         cargo = \"/var/cache/fiddle/cargo\"\n";
 
     #[test]
-    fn the_confined_table_is_required_exactly_for_confined_and_checked_before_the_build_refuses_it()
-    {
+    fn the_confined_table_is_required_exactly_for_confined_and_becomes_a_worker_declaration() {
         let confined = DOCUMENT.replace("\"trusted-host\"", "\"confined\"");
+        let declared = parsed(&format!("{confined}{CONFINED}"))
+            .expect("a complete [factory.confined] table parses")
+            .confined
+            .expect("confined names a worker declaration");
+        assert_eq!(declared.image, "FIDDLE_WORKER_IMAGE");
+        assert_eq!(
+            [
+                declared.bounds.cpus.get(),
+                declared.bounds.memory_bytes.get(),
+                declared.bounds.pids.get(),
+                declared.bounds.tmp_bytes.get(),
+            ],
+            [2, 1073741824, 256, 67108864]
+        );
+        assert_eq!(declared.commands, vec![]);
+        assert_eq!(
+            declared
+                .caches
+                .iter()
+                .map(|cache| (cache.name.as_str(), cache.source.as_path()))
+                .collect::<Vec<_>>(),
+            vec![("cargo", Path::new("/var/cache/fiddle/cargo"))]
+        );
+        assert!(!format!("{declared:?}").contains("/var/cache"));
         let cases = [
-            (
-                format!("{confined}{CONFINED}"),
-                "\"confined\" is unavailable in this build",
-            ),
             (
                 confined.clone(),
                 "needs a [factory.confined] table naming image, cpus, memory_bytes, pids and \
@@ -3455,6 +3544,7 @@ mod tests {
         assert!(!shown.contains("/var/cache"), "{shown}");
         let trusted = parsed(DOCUMENT).expect("trusted-host needs no [factory.confined] table");
         assert_eq!(trusted.isolation_profile, IsolationProfile::TrustedHost);
+        assert!(trusted.confined.is_none());
     }
 
     #[test]
@@ -3463,13 +3553,6 @@ mod tests {
             (
                 DOCUMENT.replace("mode = \"observed\"", "mode = \"legacy\""),
                 "unknown variant `legacy`",
-            ),
-            (
-                format!(
-                    "{}{CONFINED}",
-                    DOCUMENT.replace("\"trusted-host\"", "\"confined\"")
-                ),
-                "\"confined\" is unavailable",
             ),
             (
                 DOCUMENT.replace(

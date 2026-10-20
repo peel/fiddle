@@ -9,7 +9,8 @@ use serde::Deserialize;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::process::{run_bounded, Bounded};
+use super::docker_worker::{ContainerId, ContainerPlan, Exec, Executed, Inspected};
+use crate::process::{run_bounded, run_capped, Bounded, Capped};
 
 const DOCKER: &str = "docker";
 const SHA256: &str = "sha256:";
@@ -236,6 +237,27 @@ pub trait WorkerPort: Send + Sync {
     async fn support(&self) -> Result<Support, PortFault>;
 
     async fn image(&self, reference: &str) -> Result<LocalImage, PortFault>;
+
+    async fn create(&self, plan: &ContainerPlan) -> Result<ContainerId, PortFault>;
+
+    async fn start(&self, container: &ContainerId) -> Result<(), PortFault>;
+
+    async fn inspect(&self, container: &ContainerId) -> Result<Inspected, PortFault>;
+
+    async fn exec(
+        &self,
+        container: &ContainerId,
+        exec: &Exec,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        output_bytes: usize,
+    ) -> Result<Executed, PortFault>;
+
+    async fn kill(&self, container: &ContainerId) -> Result<(), PortFault>;
+
+    async fn remove(&self, container: &ContainerId) -> Result<(), PortFault>;
+
+    fn abandon(&self, container: &ContainerId);
 }
 
 pub struct DockerCli {
@@ -258,9 +280,21 @@ impl DockerCli {
     }
 
     async fn answer(&self, args: &[&str]) -> Result<Output, PortFault> {
+        self.answer_under(args, &self.cancel).await
+    }
+
+    async fn answer_uncancelled(&self, args: &[&str]) -> Result<Output, PortFault> {
+        self.answer_under(args, &CancellationToken::new()).await
+    }
+
+    async fn answer_under(
+        &self,
+        args: &[&str],
+        cancel: &CancellationToken,
+    ) -> Result<Output, PortFault> {
         let mut command = Command::new(&self.program);
         command.args(args);
-        match run_bounded(&mut command, None, self.timeout, &self.cancel).await {
+        match run_bounded(&mut command, None, self.timeout, cancel).await {
             Err(_) => Err(PortFault::Unstartable),
             Ok(Bounded::TimedOut) => Err(PortFault::TimedOut),
             Ok(Bounded::CancelledAfterSpawn) => Err(PortFault::Cancelled),
@@ -338,6 +372,82 @@ impl WorkerPort for DockerCli {
             repo_digests: image.repo_digests,
         })
     }
+
+    async fn create(&self, plan: &ContainerPlan) -> Result<ContainerId, PortFault> {
+        let args = plan.args();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let stdout = succeeded(self.answer(&args).await?)?;
+        std::str::from_utf8(&stdout)
+            .ok()
+            .and_then(|text| ContainerId::parse(text.trim()))
+            .ok_or(PortFault::Unreadable)
+    }
+
+    async fn start(&self, container: &ContainerId) -> Result<(), PortFault> {
+        succeeded(self.answer(&["start", container.as_str()]).await?).map(|_| ())
+    }
+
+    async fn inspect(&self, container: &ContainerId) -> Result<Inspected, PortFault> {
+        let stdout = succeeded(
+            self.answer(&[
+                "container",
+                "inspect",
+                "--format",
+                "{{json .}}",
+                container.as_str(),
+            ])
+            .await?,
+        )?;
+        serde_json::from_slice(&stdout).map_err(|_| PortFault::Unreadable)
+    }
+
+    async fn exec(
+        &self,
+        container: &ContainerId,
+        exec: &Exec,
+        timeout: Duration,
+        cancel: &CancellationToken,
+        output_bytes: usize,
+    ) -> Result<Executed, PortFault> {
+        let mut command = Command::new(&self.program);
+        command.args(exec.args(container));
+        match run_capped(&mut command, timeout, cancel, output_bytes).await {
+            Err(_) => Err(PortFault::Unstartable),
+            Ok(Capped::TimedOut) => Err(PortFault::TimedOut),
+            Ok(Capped::CancelledAfterSpawn) => Err(PortFault::Cancelled),
+            Ok(Capped::Finished(captured)) => Ok(Executed {
+                status: captured.status.code(),
+                stdout: captured.stdout,
+                stderr: captured.stderr,
+                truncated: captured.truncated,
+            }),
+        }
+    }
+
+    async fn kill(&self, container: &ContainerId) -> Result<(), PortFault> {
+        succeeded(
+            self.answer_uncancelled(&["kill", container.as_str()])
+                .await?,
+        )
+        .map(|_| ())
+    }
+
+    async fn remove(&self, container: &ContainerId) -> Result<(), PortFault> {
+        succeeded(
+            self.answer_uncancelled(&["rm", "-f", container.as_str()])
+                .await?,
+        )
+        .map(|_| ())
+    }
+
+    fn abandon(&self, container: &ContainerId) {
+        let _ = std::process::Command::new(&self.program)
+            .args(["rm", "-f", container.as_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
@@ -377,8 +487,8 @@ pub enum Unavailable {
     #[error(
         "Confined preflight: the dependency cache `{name}` is the host root, the home directory \
          or an ancestor of it, an ancestor of or equal to /var/run, /run, /run/user/<uid>, \
-         /run/docker, /run/containerd or ~/.docker/run, or it holds a socket file or an entry \
-         fiddle cannot read; mount a directory that holds only the cache"
+         /run/docker, /run/containerd or ~/.docker/run, or it holds a socket file, or fiddle \
+         cannot list every entry under it; mount a directory that holds only the cache"
     )]
     UnsafeCache { name: String },
 
@@ -592,7 +702,7 @@ fn roots_a_path(token: &str) -> bool {
             .any(|(before, c)| rooted(c) && !in_relative_path(before))
 }
 
-fn exposes_host(source: &Path, home: &Path) -> bool {
+pub(crate) fn exposes_host(source: &Path, home: &Path) -> bool {
     let resolved = |path: PathBuf| path.canonicalize().unwrap_or(path);
     let home = resolved(home.to_path_buf());
     let mut guarded = SOCKET_DIRECTORIES
@@ -601,6 +711,7 @@ fn exposes_host(source: &Path, home: &Path) -> bool {
         .chain([
             Path::new(USER_SOCKETS).join(current_uid().to_string()),
             home.join(DESKTOP_SOCKETS),
+            home.clone(),
         ])
         .map(resolved);
     source.parent().is_none()
@@ -608,8 +719,12 @@ fn exposes_host(source: &Path, home: &Path) -> bool {
         || holds_socket(source)
 }
 
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     unsafe { libc::getuid() }
+}
+
+pub(crate) fn current_gid() -> u32 {
+    unsafe { libc::getgid() }
 }
 
 fn holds_socket(root: &Path) -> bool {

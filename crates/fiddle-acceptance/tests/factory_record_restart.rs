@@ -160,9 +160,16 @@ impl Checkout {
     }
 
     fn launch(&self, binary: &Path, args: &[&str]) -> Launched {
+        self.launch_with(binary, args, &[])
+    }
+
+    fn launch_with(&self, binary: &Path, args: &[&str], env: &[(&str, String)]) -> Launched {
         let mut command = std::process::Command::new(binary);
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
+        }
+        for (name, value) in env {
+            command.env(name, value);
         }
         let out = command
             .args(args)
@@ -592,6 +599,172 @@ fn prove_fresh_checkout_record_inspection_through_the_cli() {
     );
     assert_eq!(measured["remote_record_refs"], json!(1), "{measured:#}");
     assert_eq!(measured["credential_printed"], json!(false), "{measured:#}");
+}
+
+const WORKER_IMAGE: &str = "FIDDLE_WORKER_IMAGE";
+const IMAGE_MARK: &str = "image-mark-record-restart.test/tool";
+const IMAGE_DIGEST: &str =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const IMAGE_ID: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+fn confined(checkout: &Checkout) {
+    let text = checkout.s.config_text().replace(
+        "isolation_profile = \"trusted-host\"",
+        "isolation_profile = \"confined\"",
+    );
+    std::fs::write(
+        checkout.s.config_path(),
+        format!(
+            "{text}\n[factory.confined]\nimage = {{ env = \"{WORKER_IMAGE}\" }}\ncpus = 2\n\
+             memory_bytes = 1073741824\npids = 256\ntmp_bytes = 67108864\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn worker_path(dir: &Path, docker: bool) -> (String, PathBuf) {
+    let bin = dir.join("worker-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let git = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(git.trim(), bin.join("git")).unwrap();
+    let log = dir.join("docker.log");
+    std::fs::write(&log, "").unwrap();
+    if docker {
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$1\" >> '{log}'\n\
+             case \"$1\" in\n\
+             info) echo '{info}'; exit 0 ;;\n\
+             image) echo '{image}'; exit 0 ;;\n\
+             esac\n\
+             exit 99\n",
+            log = log.display(),
+            info = json!({"MemoryLimit": true, "PidsLimit": true, "CpuCfsQuota": true, "SecurityOptions": ["name=seccomp,profile=builtin"]}),
+            image =
+                json!({"Id": IMAGE_ID, "RepoDigests": [format!("{IMAGE_MARK}@{IMAGE_DIGEST}")]}),
+        );
+        let program = bin.join("docker");
+        std::fs::write(&program, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (bin.display().to_string(), log)
+}
+
+#[test]
+fn a_confined_run_checks_its_worker_before_the_record_opens_or_a_request_is_sent() {
+    let remote = Remote::seeded();
+    let missing = remote.dir.path().join("no-checkout-here");
+    let mut measured = serde_json::Map::new();
+    for (case, docker, profile, repository) in [
+        ("no-docker", false, "confined", None),
+        ("no-docker-no-repository", false, "confined", Some(&missing)),
+        ("preflight-passes", true, "confined", None),
+        (
+            "trusted-host-no-repository",
+            false,
+            "trusted-host",
+            Some(&missing),
+        ),
+    ] {
+        let checkout = Checkout::of(&remote.spelled(), &remote.path(), None);
+        if let Some(repository) = repository {
+            let text = checkout
+                .s
+                .config_text()
+                .replace(&toml_string(&checkout.clone), &toml_string(repository));
+            std::fs::write(checkout.s.config_path(), text).unwrap();
+        }
+        if profile == "confined" {
+            confined(&checkout);
+        }
+        let (path, log) = worker_path(checkout.s.dir(), docker);
+        let remote_before = remote.refs();
+        let local_before = checkout.local_refs();
+        let input = echo_input().to_string();
+        let ran = checkout.launch_with(
+            capability_extension_binary(),
+            &[
+                "run",
+                INVOCATION_REF,
+                "--capability",
+                EXTENSION,
+                "--input",
+                &input,
+                "--json",
+            ],
+            &[
+                ("PATH", path),
+                (WORKER_IMAGE, format!("{IMAGE_MARK}@{IMAGE_DIGEST}")),
+            ],
+        );
+        let inspected = checkout.launch_with(
+            capability_extension_binary(),
+            &[
+                "inspect",
+                INVOCATION_REF,
+                "--capability",
+                EXTENSION,
+                "--input",
+                &input,
+                "--json",
+            ],
+            &[(WORKER_IMAGE, format!("{IMAGE_MARK}@{IMAGE_DIGEST}"))],
+        );
+        let execution = &inspected.payload()["execution"];
+        let reason = match () {
+            _ if ran.stderr.contains("no `docker` program is on the PATH") => "docker_missing",
+            _ if ran.stderr.contains("is unavailable in this build") => "confined_unfinished",
+            _ if ran.stderr.contains("record store is unavailable") => "record_unavailable",
+            _ => "other",
+        };
+        measured.insert(
+            case.to_string(),
+            json!({
+                "exit": ran.code,
+                "reason": reason,
+                "remote_refs_changed": remote.refs() != remote_before,
+                "local_refs_changed": checkout.local_refs() != local_before,
+                "paid_calls": checkout.gateway.served(),
+                "docker_calls": std::fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect::<Vec<_>>(),
+                "leaked": ran.leaked() || ran.stderr.contains(IMAGE_MARK) || ran.stdout.contains(IMAGE_MARK),
+                "inspect_execution": match (execution["available"].as_bool(), execution["reason"].as_str()) {
+                    (Some(false), Some(reason)) if reason.contains("is unavailable in this build") => "confined_unfinished",
+                    (Some(false), Some(reason)) if reason.contains("record store") => "record",
+                    (Some(true), None) => "available",
+                    _ => "other",
+                },
+            }),
+        );
+    }
+    let quiet = |exit: i32, reason: &str, docker_calls: Value, inspect: &str| {
+        json!({
+            "inspect_execution": inspect,
+            "exit": exit,
+            "reason": reason,
+            "remote_refs_changed": false,
+            "local_refs_changed": false,
+            "paid_calls": 0,
+            "docker_calls": docker_calls,
+            "leaked": false,
+        })
+    };
+    assert_eq!(
+        Value::Object(measured),
+        json!({
+            "no-docker": quiet(2, "docker_missing", json!([]), "confined_unfinished"),
+            "no-docker-no-repository": quiet(2, "docker_missing", json!([]), "confined_unfinished"),
+            "preflight-passes": quiet(2, "confined_unfinished", json!(["info", "image"]), "confined_unfinished"),
+            "trusted-host-no-repository": quiet(11, "record_unavailable", json!([]), "available"),
+        })
+    );
 }
 
 #[test]

@@ -5,6 +5,7 @@ pub mod claim;
 pub mod comparison;
 pub mod completion;
 pub mod decision;
+pub mod docker_worker;
 pub mod effect_delivery;
 pub mod evaluation;
 pub mod git_record;

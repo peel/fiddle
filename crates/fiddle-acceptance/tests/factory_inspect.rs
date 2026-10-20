@@ -550,13 +550,13 @@ fn strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits() {
             "needs a [factory.confined] table",
         ),
         (
-            "confined-table",
+            "confined-zero-bound",
             format!(
-                "{}[factory.confined]\nimage = {{ env = \"FIDDLE_WORKER_IMAGE\" }}\ncpus = 2\n\
+                "{}[factory.confined]\nimage = {{ env = \"FIDDLE_WORKER_IMAGE\" }}\ncpus = 0\n\
                  memory_bytes = 1073741824\npids = 256\ntmp_bytes = 67108864\n",
                 base.replace("\"trusted-host\"", "\"confined\"")
             ),
-            "\"confined\" is unavailable in this build",
+            "factory.confined.cpus is 0",
         ),
         (
             "price",

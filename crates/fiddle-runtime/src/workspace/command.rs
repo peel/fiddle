@@ -1,5 +1,6 @@
 use super::{Workspace, WorkspaceError};
 use crate::process::{run_bounded, Bounded};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -16,6 +17,7 @@ pub struct CommandResult {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub truncated: bool,
 }
 
 static TOOL_PATH: LazyLock<String> = LazyLock::new(|| match std::env::var("PATH") {
@@ -98,11 +100,8 @@ impl Workspace {
             .args(&cmd.args)
             .current_dir(&self.root)
             .env_clear()
-            .env("HOME", self.home())
             .env("PATH", &*TOOL_PATH)
-            .env("LANG", "C")
-            .env(GIT_AUTHOR_DATE, dated.unwrap_or(self.stamp()))
-            .env(GIT_COMMITTER_DATE, dated.unwrap_or(self.stamp()));
+            .envs(self.command_env(self.home().as_os_str(), dated));
         if let Ok(rustup_home) = std::env::var(RUSTUP_HOME) {
             command.env(RUSTUP_HOME, rustup_home);
         }
@@ -124,12 +123,27 @@ impl Workspace {
                 exit_code: out.status.code().unwrap_or(-1),
                 stdout: relativised(&String::from_utf8_lossy(&out.stdout), &self.root),
                 stderr: relativised(&String::from_utf8_lossy(&out.stderr), &self.root),
+                truncated: false,
             }),
         }
     }
+
+    pub(crate) fn command_env<'a>(
+        &'a self,
+        home: &'a OsStr,
+        dated: Option<&'a str>,
+    ) -> [(&'static str, &'a OsStr); 4] {
+        let date = OsStr::new(dated.unwrap_or(self.stamp()));
+        [
+            ("HOME", home),
+            ("LANG", OsStr::new("C")),
+            (GIT_AUTHOR_DATE, date),
+            (GIT_COMMITTER_DATE, date),
+        ]
+    }
 }
 
-fn relativised(text: &str, root: &Path) -> String {
+pub(crate) fn relativised(text: &str, root: &Path) -> String {
     let mut spellings = Vec::new();
     if let Ok(canonical) = root.canonicalize() {
         spellings.push(canonical.display().to_string());

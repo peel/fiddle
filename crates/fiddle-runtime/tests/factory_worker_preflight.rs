@@ -152,7 +152,7 @@ fn a_cache_that_exposes_home_a_socket_or_a_duplicate_name_is_refused_beside_its_
         "invalid": [
             "home-unset", "home-cache", "home-ancestor", "docker-run-cache",
             "docker-config-cache", "socket-in-cache", "duplicate-cache", "root-cache",
-            "socket-cache"
+            "socket-cache", "home-cache-docker-elsewhere"
         ],
         "controls": ["home-child", "socket-name-file", "two-caches"],
     }));
@@ -168,6 +168,7 @@ fn a_cache_that_exposes_home_a_socket_or_a_duplicate_name_is_refused_beside_its_
             "duplicate-cache": "duplicate_cache",
             "root-cache": "unsafe_cache",
             "socket-cache": "unsafe_cache",
+            "home-cache-docker-elsewhere": "unsafe_cache",
         })
     );
     assert_eq!(
@@ -260,6 +261,11 @@ fn mutated(root: &Path, case: &str) -> Scenario {
         "docker-config-cache" => {
             std::fs::create_dir_all(root.join("home/.docker/run")).unwrap();
             scenario.cache = root.join("home/.docker");
+        }
+        "home-cache-docker-elsewhere" => {
+            std::fs::create_dir_all(root.join("elsewhere/run")).unwrap();
+            std::os::unix::fs::symlink(root.join("elsewhere"), root.join("home/.docker")).unwrap();
+            scenario.cache = root.join("home");
         }
         "socket-in-cache" => {
             std::fs::create_dir_all(scenario.cache.join("d")).unwrap();
@@ -441,6 +447,7 @@ fn exercise(input: Value) -> Value {
         ("docker-config-cache", "unsafe_cache"),
         ("socket-in-cache", "unsafe_cache"),
         ("duplicate-cache", "duplicate_cache"),
+        ("home-cache-docker-elsewhere", "unsafe_cache"),
     ]);
     let controls: Vec<String> = input["controls"]
         .as_array()
