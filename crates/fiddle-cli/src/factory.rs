@@ -1,41 +1,49 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
 use fiddle_core::{
-    DefinitionDigest, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
+    BudgetLimits, DefinitionDigest, DeploymentRule, Digest, EffectName, FactBinding, GenerationId,
     HumanDecisionRequirement, IdentityError, InvocationRef, InvocationRefError, NodeId, Published,
-    RequestKey, RunOutcome, WorkKey,
+    RequestKey, RunOutcome, Spent, TokenRates, WorkKey,
 };
+use fiddle_runtime::agent::account::Metering;
 use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
     ExecutionStep, Recurrence, RegistryError,
 };
 use fiddle_runtime::factory::agent_profile::{
-    AgentProfile, AgentProfileId, Approval, Profiles, Selected, CURRENT,
+    preflight, AgentProfile, AgentProfileId, Approval, OutputProtocol, Profiles, Selected,
+    TerminalAttempt, TerminalKind, ToolChoiceMode, TransportProfile, CURRENT,
 };
 use fiddle_runtime::factory::artifact::ObjectId;
+use fiddle_runtime::factory::budget::{
+    EstimatedCost, PriceProfile, Pricing, ProviderContract, Reservation,
+};
 use fiddle_runtime::factory::claim::ClaimError;
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::lease::{Clock, LeaseError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
-use fiddle_runtime::factory::record::OutputBinding;
+use fiddle_runtime::factory::record::{Amendment, Basis, OutputBinding, WorkRecord};
 use fiddle_runtime::factory::record_authority::{
-    RecordAuthority, RecordScope, RecordUpdateError, RECORD_UPDATED,
+    Proceeded, RecordAuthority, RecordScope, RecordUpdateError, RECORD_UPDATED,
 };
 use fiddle_runtime::factory::registry::{
     AssemblyError, CapabilityDescriptor, CapabilityRegistry, ContractRequirements, DispatchError,
     Registered, Registration,
 };
+use fiddle_runtime::factory::reservation::{amend, implementation_room, ReservationError};
 use fiddle_runtime::factory::retain::RetainError;
 use fiddle_runtime::factory::runner::{
     self, Admission, Blocking, RunError, Stage, Suspension, Tail, TailStep, Work,
 };
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
+use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
 use serde::Deserialize;
@@ -89,6 +97,9 @@ pub struct Factory {
     pub resources: Resources,
     pub context: Context,
     pub acceptance: Option<AcceptanceSettings>,
+    pub provider: Option<Provider>,
+    pub prices: Option<PriceProfile>,
+    pub pricing: Option<Pricing>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +117,35 @@ struct FactoryDocument {
     record: Option<RecordSettings>,
     #[serde(default)]
     acceptance: Option<AcceptanceSettings>,
+    #[serde(default)]
+    provider: Option<ProviderDocument>,
+    #[serde(default)]
+    prices: Option<PricesDocument>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderDocument {
+    protocol: Protocol,
+    reports_usage: bool,
+    caps_output: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Provider {
+    pub protocol: Protocol,
+    pub contract: ProviderContract,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PricesDocument {
+    revision: String,
+    currency: String,
+    fresh_input: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -293,6 +333,7 @@ impl RecordSettings {
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
+            RunError::Exhausted { .. } => FactoryError::BudgetExhausted { reason },
             RunError::AgentAfterConstruct(_)
             | RunError::Delivery { .. }
             | RunError::Segment(_)
@@ -498,6 +539,12 @@ impl Clock for WallClock {
     }
 }
 
+struct Opened {
+    limits: BudgetLimits,
+    verification: Spent,
+    room: Spent,
+}
+
 struct Gated {
     oracle: Oracle,
     validator: Validator,
@@ -508,6 +555,7 @@ struct Gated {
     context: EffectContext,
     owner: String,
     term_ms: u64,
+    metering: Option<Metering>,
 }
 
 impl Gated {
@@ -519,6 +567,68 @@ impl Gated {
             reviewer: self.reviewer,
             profile: &self.profile,
         }
+    }
+
+    fn budget(&self, factory: &Factory, opened: Option<Opened>) -> Option<runner::Budget<'_>> {
+        let metering = self.metering.clone()?;
+        let budget = &factory.budget;
+        let room = opened.as_ref().map(|opened| opened.room);
+        let (limits, verification) = opened.map_or_else(
+            || {
+                let deadline =
+                    u64::try_from(budget.deadline.as_duration().as_millis()).unwrap_or(u64::MAX);
+                (
+                    BudgetLimits {
+                        max_calls: budget.max_calls,
+                        max_processed_tokens: budget.max_processed_tokens,
+                        max_cost_micros: budget.max_cost_micros,
+                        expires_at_unix_ms: WallClock.now_ms().saturating_add(deadline),
+                    },
+                    Spent {
+                        calls: budget.verification_calls,
+                        processed_tokens: budget.verification_tokens.unwrap_or(0),
+                        cost_micros: budget.verification_cost_micros.unwrap_or(0),
+                    },
+                )
+            },
+            |opened| (opened.limits, opened.verification),
+        );
+        let room = room.unwrap_or(Spent {
+            calls: limits.max_calls.saturating_sub(verification.calls),
+            processed_tokens: limits
+                .max_processed_tokens
+                .saturating_sub(verification.processed_tokens),
+            cost_micros: limits
+                .max_cost_micros
+                .map_or(u64::MAX, |max| max.saturating_sub(verification.cost_micros)),
+        });
+        let cost = |micros: u64| {
+            limits.max_cost_micros?;
+            let profile = metering.pricing()?.profile();
+            Some(EstimatedCost {
+                micros,
+                revision: profile.revision().clone(),
+                rates: *profile.rates(),
+            })
+        };
+        Some(runner::Budget {
+            owner: &self.owner,
+            term_ms: self.term_ms,
+            clock: Arc::new(WallClock),
+            limits,
+            verification,
+            allowance: Reservation {
+                calls: room.calls,
+                processed_tokens: room.processed_tokens,
+                cost: cost(room.cost_micros),
+            },
+            review: Reservation {
+                calls: verification.calls,
+                processed_tokens: verification.processed_tokens,
+                cost: cost(verification.cost_micros),
+            },
+            metering,
+        })
     }
 
     fn tail(&self) -> Option<Tail<'_>> {
@@ -579,6 +689,8 @@ struct BudgetDocument {
     deadline: HumanDuration,
     verification_calls: u64,
     max_cost_micros: Option<u64>,
+    verification_tokens: Option<u64>,
+    verification_cost_micros: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -587,6 +699,9 @@ pub struct Budget {
     pub max_processed_tokens: u64,
     pub deadline: HumanDuration,
     pub verification_calls: u64,
+    pub max_cost_micros: Option<u64>,
+    pub verification_tokens: Option<u64>,
+    pub verification_cost_micros: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -620,6 +735,8 @@ impl TryFrom<FactoryDocument> for Factory {
             context,
             record,
             acceptance,
+            provider,
+            prices,
         } = document;
         ref_prefix(&record_prefix)?;
         if isolation_profile == IsolationProfile::Confined {
@@ -628,12 +745,20 @@ impl TryFrom<FactoryDocument> for Factory {
                  confinement lands with its own feature, so name \"trusted-host\"",
             ));
         }
-        if budget.max_cost_micros.is_some() {
-            return Err(Rule::from(
-                "factory.budget.max_cost_micros needs a price profile, and this build \
-                 offers none: remove the key",
-            ));
-        }
+        let provider = provider.map(provided).transpose()?;
+        let prices = prices.map(priced).transpose()?;
+        let pricing = match (&prices, &provider) {
+            (Some(prices), Some(provider)) => Some(
+                Pricing::conservative(prices.clone(), provider.contract).map_err(|refused| {
+                    Rule::from(format!(
+                        "factory.prices needs a conservative provider contract, and \
+                         [factory.provider] gives none: {refused}"
+                    ))
+                })?,
+            ),
+            _ => None,
+        };
+        money(&budget, prices.as_ref(), provider.as_ref())?;
         for (key, limit) in [
             ("factory.budget.max_calls", budget.max_calls),
             (
@@ -666,12 +791,52 @@ impl TryFrom<FactoryDocument> for Factory {
                 )));
             }
         }
+        for (key, limit) in [
+            (
+                "factory.budget.verification_tokens",
+                budget.verification_tokens,
+            ),
+            ("factory.budget.max_cost_micros", budget.max_cost_micros),
+            (
+                "factory.budget.verification_cost_micros",
+                budget.verification_cost_micros,
+            ),
+        ] {
+            if limit == Some(0) {
+                return Err(Rule::from(format!(
+                    "{key} is 0, a bound no work can satisfy: name a positive limit"
+                )));
+            }
+        }
         if budget.verification_calls > budget.max_calls {
             return Err(Rule::from(format!(
                 "factory.budget.verification_calls is {} and factory.budget.max_calls is {}: the \
                  verification allowance is withheld from the calls, so it cannot exceed them",
                 budget.verification_calls, budget.max_calls
             )));
+        }
+        for (reserve, key, limit, limited) in [
+            (
+                budget.verification_tokens,
+                "factory.budget.verification_tokens",
+                Some(budget.max_processed_tokens),
+                "factory.budget.max_processed_tokens",
+            ),
+            (
+                budget.verification_cost_micros,
+                "factory.budget.verification_cost_micros",
+                budget.max_cost_micros,
+                "factory.budget.max_cost_micros",
+            ),
+        ] {
+            if let (Some(reserve), Some(limit)) = (reserve, limit) {
+                if reserve > limit {
+                    return Err(Rule::from(format!(
+                        "{key} is {reserve} and {limited} is {limit}: the verification \
+                         allowance is withheld from the limit, so it cannot exceed it"
+                    )));
+                }
+            }
         }
         Ok(Factory {
             record,
@@ -684,12 +849,90 @@ impl TryFrom<FactoryDocument> for Factory {
                 max_processed_tokens: budget.max_processed_tokens,
                 deadline: budget.deadline,
                 verification_calls: budget.verification_calls,
+                max_cost_micros: budget.max_cost_micros,
+                verification_tokens: budget.verification_tokens,
+                verification_cost_micros: budget.verification_cost_micros,
             },
             resources,
             context,
             acceptance,
+            provider,
+            prices,
+            pricing,
         })
     }
+}
+
+fn provided(document: ProviderDocument) -> Result<Provider, Rule> {
+    let contract = ProviderContract {
+        shape: TransportProfile::supported(document.protocol).usage.shape,
+        reports_usage: document.reports_usage,
+        caps_output: document.caps_output,
+    };
+    contract.bounds_requests().map_err(|refused| {
+        Rule::from(format!(
+            "factory.provider cannot meter a paid request: {refused}; an attempt envelope \
+             reserves each request at its maximum output before it sends it"
+        ))
+    })?;
+    Ok(Provider {
+        protocol: document.protocol,
+        contract,
+    })
+}
+
+fn priced(document: PricesDocument) -> Result<PriceProfile, Rule> {
+    PriceProfile::new(
+        &document.revision,
+        &document.currency,
+        TokenRates {
+            fresh_input: document.fresh_input,
+            cache_read: document.cache_read,
+            cache_write: document.cache_write,
+            output: document.output,
+        },
+    )
+    .map_err(|refused| {
+        Rule::from(format!(
+            "factory.prices is not a price profile: {refused}; a recorded charge names the \
+             revision and the currency of the rates it used"
+        ))
+    })
+}
+
+fn money(
+    budget: &BudgetDocument,
+    prices: Option<&PriceProfile>,
+    provider: Option<&Provider>,
+) -> Result<(), Rule> {
+    let Some(_) = budget.max_cost_micros else {
+        return match budget.verification_cost_micros {
+            Some(_) => Err(Rule::from(
+                "factory.budget.verification_cost_micros withholds money for verification, and \
+                 factory.budget.max_cost_micros names no money limit to withhold it from",
+            )),
+            None => Ok(()),
+        };
+    };
+    if prices.is_none() {
+        return Err(Rule::from(
+            "factory.budget.max_cost_micros needs a price profile: add [factory.prices] with a \
+             revision, a currency and the four token rates in micros",
+        ));
+    }
+    if provider.is_none() {
+        return Err(Rule::from(
+            "factory.budget.max_cost_micros needs a conservative provider contract: add \
+             [factory.provider] with the protocol and the usage the provider reports",
+        ));
+    }
+    if budget.verification_cost_micros.is_none() {
+        return Err(Rule::from(
+            "factory.budget.max_cost_micros needs factory.budget.verification_cost_micros: the \
+             money for verification is withheld before implementation starts",
+        ));
+    }
+    Ok(())
 }
 
 fn ref_prefix(prefix: &str) -> Result<(), Rule> {
@@ -715,6 +958,7 @@ pub struct Gate {
     pub validator: fn() -> Validator,
     pub reviewer: &'static dyn SemanticReviewer,
     pub tail: fn() -> Vec<TailStep<'static>>,
+    pub transport: Option<Protocol>,
 }
 
 pub struct Application {
@@ -963,6 +1207,28 @@ pub enum FactoryError {
     #[error("the observed run failed: {reason}")]
     #[diagnostic(code(fiddle::factory::failed))]
     Failed { reason: String },
+
+    #[error("the gate linked for `{capability}` cannot meter its paid requests: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::metering_refused),
+        help("name [factory.provider] for the protocol the gate speaks and a verification reserve in [factory.budget]; no request was sent")
+    )]
+    MeteringRefused { capability: String, reason: String },
+
+    #[error("the budget amendment was refused: {reason}")]
+    #[diagnostic(code(fiddle::factory::amendment_refused))]
+    AmendmentRefused { reason: String },
+
+    #[error("the generation budget is exhausted: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::budget_exhausted),
+        help("an operator raises the limits with `budget raise`; no further request was sent")
+    )]
+    BudgetExhausted { reason: String },
+
+    #[error("`budget` amends the account of an observed factory generation, and this binary serves no factory capability")]
+    #[diagnostic(code(fiddle::factory::budget_unserved))]
+    BudgetUnserved,
 }
 
 impl FactoryError {
@@ -985,6 +1251,9 @@ impl FactoryError {
             | FactoryError::RecordUnconfigured
             | FactoryError::UnsupportedForm { .. }
             | FactoryError::Unready { .. }
+            | FactoryError::MeteringRefused { .. }
+            | FactoryError::AmendmentRefused { .. }
+            | FactoryError::BudgetUnserved
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
@@ -994,9 +1263,9 @@ impl FactoryError {
             | FactoryError::CandidateDisplaced { .. }
             | FactoryError::ScratchUnavailable { .. } => Exit::Retryable,
             FactoryError::Rejected { .. } => Exit::Rejected,
-            FactoryError::RecordAwaiting { .. } | FactoryError::TailAwaiting { .. } => {
-                Exit::Waiting
-            }
+            FactoryError::RecordAwaiting { .. }
+            | FactoryError::TailAwaiting { .. }
+            | FactoryError::BudgetExhausted { .. } => Exit::Waiting,
             FactoryError::RecordDenied { .. }
             | FactoryError::RecordCorrupt { .. }
             | FactoryError::Failed { .. } => Exit::Failed,
@@ -1035,6 +1304,7 @@ pub enum RecordView {
         record_ref: String,
         revision: String,
         outputs: Vec<OutputView>,
+        budget: Option<Box<BudgetView>>,
     },
     Unavailable {
         reason: String,
@@ -1061,6 +1331,7 @@ pub struct Inspection<'a> {
     pub factory: &'a Factory,
     pub record: RecordView,
     pub execution: Option<String>,
+    pub producer: Option<ProducerView>,
 }
 
 impl Inspection<'_> {
@@ -1083,10 +1354,29 @@ pub struct RunReport {
     pub evaluation: Option<Stage>,
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
+    pub terminal: Option<TerminalKind>,
+    pub exhausted: Option<String>,
+    pub budget: Option<BudgetView>,
+    pub producer: Option<ProducerView>,
+    pub isolation: IsolationProfile,
 }
+
+pub const BUDGET_EXHAUSTED: &str = "budget_exhausted";
+
+pub const AGENT_REJECTED: &str = "the agent step rejected the request";
 
 impl RunReport {
     pub fn outcome(&self) -> RunOutcome {
+        if self.exhausted.is_some() {
+            return RunOutcome::Suspended {
+                reason: Published::of(BUDGET_EXHAUSTED),
+            };
+        }
+        if self.terminal == Some(TerminalKind::Rejected) {
+            return RunOutcome::Rejected {
+                findings: vec![Published::of(AGENT_REJECTED)],
+            };
+        }
         match &self.suspended {
             None => RunOutcome::Completed,
             Some(suspension) => RunOutcome::Suspended {
@@ -1094,6 +1384,91 @@ impl RunReport {
             },
         }
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProducerView {
+    pub id: String,
+    pub revision: String,
+    pub feedback: &'static str,
+}
+
+impl ProducerView {
+    fn of(selected: &Selected) -> ProducerView {
+        ProducerView {
+            id: selected.id().to_string(),
+            revision: selected.revision().to_string(),
+            feedback: selected.feedback().as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BudgetView {
+    pub opened: BudgetLimits,
+    pub limits: BudgetLimits,
+    pub verification: Spent,
+    pub amendments: Vec<Amendment>,
+    pub actual: Spent,
+    pub reserved: Spent,
+    pub unknown: Spent,
+}
+
+pub fn budget_view(record: &WorkRecord, generation: GenerationId) -> Option<BudgetView> {
+    let account = record
+        .accounts
+        .iter()
+        .find(|account| account.generation == generation)?;
+    let mut actual = Spent::default();
+    let mut reserved = Spent::default();
+    let mut unknown = Spent::default();
+    for entry in record
+        .reservations
+        .iter()
+        .filter(|entry| entry.generation == generation)
+    {
+        let (total, spent) = match &entry.settlement {
+            None => (&mut reserved, entry.allowance.spent()),
+            Some(settled) if settled.basis == Basis::Measured => (&mut actual, settled.charged),
+            Some(settled) => (&mut unknown, settled.charged),
+        };
+        *total = Spent {
+            calls: total.calls.saturating_add(spent.calls),
+            processed_tokens: total
+                .processed_tokens
+                .saturating_add(spent.processed_tokens),
+            cost_micros: total.cost_micros.saturating_add(spent.cost_micros),
+        };
+    }
+    Some(BudgetView {
+        opened: account.limits,
+        limits: *account.effective(),
+        verification: account.verification,
+        amendments: account.amendments.clone(),
+        actual,
+        reserved,
+        unknown,
+    })
+}
+
+pub struct RaiseReport {
+    pub reference: String,
+    pub capability: &'static str,
+    pub work: WorkKey,
+    pub request: RequestKey,
+    pub generation: GenerationId,
+    pub record_ref: String,
+    pub revision: String,
+    pub budget: Option<BudgetView>,
+}
+
+pub struct Raise<'a> {
+    pub operator: &'a str,
+    pub reason: &'a str,
+    pub max_calls: Option<u64>,
+    pub max_processed_tokens: Option<u64>,
+    pub max_cost_micros: Option<u64>,
+    pub deadline: Option<HumanDuration>,
 }
 
 fn requirements_of<'a>(
@@ -1247,6 +1622,7 @@ fn gated(
     })?;
     let validator = (gate.validator)();
     let profile = selected_profile(factory.agent_profile, &validator)?;
+    let metering = metered(factory, gate, &profile)?;
     Ok(Gated {
         oracle: Oracle {
             base,
@@ -1266,7 +1642,53 @@ fn gated(
         },
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
+        metering,
     })
+}
+
+fn metered(
+    factory: &Factory,
+    gate: &Gate,
+    profile: &Selected,
+) -> Result<Option<Metering>, FactoryError> {
+    let Some(transport) = gate.transport else {
+        return Ok(None);
+    };
+    let refused = |reason: String| FactoryError::MeteringRefused {
+        capability: gate.capability.to_string(),
+        reason,
+    };
+    let provider = factory.provider.ok_or_else(|| {
+        refused(format!(
+            "the gate sends paid requests over the {} protocol, and the document names no \
+             [factory.provider]",
+            transport.name()
+        ))
+    })?;
+    if factory.budget.verification_tokens.is_none() {
+        return Err(refused(
+            "the document names no factory.budget.verification_tokens, so no verification \
+             reserve of tokens is withheld before implementation"
+                .to_string(),
+        ));
+    }
+    let metering = match &factory.pricing {
+        Some(pricing) => Metering::Priced(pricing.clone()),
+        None => Metering::Tokens(provider.contract),
+    };
+    preflight(
+        &TransportProfile::supported(provider.protocol),
+        transport,
+        TerminalAttempt {
+            output: OutputProtocol::Prompted,
+            tool_choice: ToolChoiceMode::Auto,
+            tools: profile.profile().tools.clone(),
+            cancellable: true,
+        },
+        Some(&metering),
+    )
+    .map_err(|refusal| refused(refusal.to_string()))?;
+    Ok(Some(metering))
 }
 
 fn selected_profile(
@@ -1315,7 +1737,30 @@ pub async fn inspect(
     let reasons = unready(&composed, &bound(&facts));
     let record = match &factory.record {
         None => RecordView::Unconfigured,
-        Some(store) => recorded(store, &factory.record_prefix, composed.work.clone()).await,
+        Some(store) => {
+            recorded(
+                store,
+                &factory.record_prefix,
+                composed.work.clone(),
+                composed.generation,
+            )
+            .await
+        }
+    };
+    let gate = assembled.gate(composed.entry.descriptor().id.0);
+    let selected = gate
+        .map(|linked| selected_profile(factory.agent_profile, &(linked.gate.validator)()))
+        .transpose();
+    let (producer, refused) = match selected {
+        Ok(selected) => (
+            selected.as_ref().map(ProducerView::of),
+            selected
+                .as_ref()
+                .zip(gate)
+                .and_then(|(selected, linked)| metered(factory, linked.gate, selected).err())
+                .map(|refusal| refusal.to_string()),
+        ),
+        Err(refusal) => (None, Some(refusal.to_string())),
     };
     let inspection = Inspection {
         reference,
@@ -1330,12 +1775,8 @@ pub async fn inspect(
         reasons,
         factory,
         record,
-        execution: unexecutable(
-            factory,
-            composed.entry.descriptor().id.0,
-            assembled.gate(composed.entry.descriptor().id.0),
-            nodes,
-        ),
+        execution: unexecutable(factory, composed.entry.descriptor().id.0, gate, nodes).or(refused),
+        producer,
     };
     Ok(match json {
         true => render::factory_inspect_json(&inspection),
@@ -1343,7 +1784,12 @@ pub async fn inspect(
     })
 }
 
-async fn recorded(store: &RecordSettings, namespace: &str, work: WorkKey) -> RecordView {
+async fn recorded(
+    store: &RecordSettings,
+    namespace: &str,
+    work: WorkKey,
+    generation: GenerationId,
+) -> RecordView {
     let cancel = CancellationToken::new();
     let failed = |error: StoreError| match fault(&error) {
         Fault::Unavailable => RecordView::Unavailable {
@@ -1365,6 +1811,7 @@ async fn recorded(store: &RecordSettings, namespace: &str, work: WorkKey) -> Rec
         Ok(None) => RecordView::Absent { record_ref },
         Ok(Some(peeked)) => RecordView::Present {
             record_ref,
+            budget: budget_view(peeked.head.record(), generation).map(Box::new),
             revision: peeked.head.revision().to_string(),
             outputs: peeked
                 .outputs
@@ -1448,6 +1895,26 @@ pub async fn run(
         deployment: &policy,
         cancel: &cancel,
     };
+    let metered = gated.as_ref().is_some_and(|gated| gated.metering.is_some());
+    let opened = match metered {
+        true => authority
+            .read(&cancel)
+            .await
+            .map_err(|error| store.store_refusal(error))?
+            .and_then(|head| {
+                let room = implementation_room(head.record(), generation).ok()??;
+                head.record()
+                    .accounts
+                    .iter()
+                    .find(|account| account.generation == generation)
+                    .map(|account| Opened {
+                        limits: account.limits,
+                        verification: account.verification,
+                        room,
+                    })
+            }),
+        false => None,
+    };
     let ran = runner::run(
         &authority,
         &scope,
@@ -1460,25 +1927,177 @@ pub async fn run(
             facts: &bindings,
             acceptance: gated.as_ref().map(Gated::acceptance),
             tail: gated.as_ref().and_then(Gated::tail),
-            budget: None,
+            budget: gated
+                .as_ref()
+                .and_then(|gated| gated.budget(factory, opened)),
         },
     )
-    .await
-    .map_err(|error| store.run_refusal(error))?;
-    Ok(RunReport {
+    .await;
+    let (ran, exhausted) = match ran {
+        Ok(ran) => (Some(ran), None),
+        Err(error) if error.exhausts_the_budget() => {
+            (None, Some(store.redacted(&error.to_string())))
+        }
+        Err(error) => return Err(store.run_refusal(error)),
+    };
+    let (revision, budget) = match metered {
+        true => {
+            let head = authority
+                .read(&cancel)
+                .await
+                .map_err(|error| store.store_refusal(error))?;
+            (
+                head.as_ref().map(|head| head.revision().to_string()),
+                head.as_ref()
+                    .and_then(|head| budget_view(head.record(), generation)),
+            )
+        }
+        false => (None, None),
+    };
+    let producer = gated.as_ref().map(|gated| ProducerView::of(&gated.profile));
+    let record_ref = authority.record_ref();
+    let reference = invocation.clone();
+    let capability = descriptor.id.0;
+    let isolation = factory.isolation_profile;
+    Ok(match ran {
+        Some(ran) => RunReport {
+            reference,
+            capability,
+            work,
+            request,
+            generation,
+            record_ref,
+            revision: ran.revision,
+            executed: ran.executed,
+            reused: ran.reused,
+            outputs: ran.outputs,
+            evaluation: ran.evaluation,
+            effects: ran.effects,
+            suspended: ran.suspended,
+            terminal: ran.terminal,
+            exhausted: None,
+            budget,
+            producer,
+            isolation,
+        },
+        None => RunReport {
+            reference,
+            capability,
+            work,
+            request,
+            generation,
+            record_ref,
+            revision: revision.ok_or_else(|| FactoryError::BudgetExhausted {
+                reason: exhausted.clone().unwrap_or_default(),
+            })?,
+            executed: vec![],
+            reused: vec![],
+            outputs: vec![],
+            evaluation: None,
+            effects: vec![],
+            suspended: None,
+            terminal: None,
+            exhausted,
+            budget,
+            producer,
+            isolation,
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn raise(
+    application: &Application,
+    config: &Config,
+    path: &Path,
+    reference: &InvocationRef,
+    capability: Option<&str>,
+    input: Option<&str>,
+    raise: &Raise<'_>,
+) -> Result<RaiseReport, FactoryError> {
+    let factory = selected(config, path)?;
+    let store = factory
+        .record
+        .as_ref()
+        .ok_or(FactoryError::RecordUnconfigured)?;
+    let assembled = application.assemble()?;
+    let composed = composed(&assembled.registry, config, reference, capability, input)?;
+    let descriptor = composed.entry.descriptor();
+    let refused = |reason: &str| FactoryError::AmendmentRefused {
+        reason: reason.to_string(),
+    };
+    let cancel = CancellationToken::new();
+    let authority = store
+        .authority(&factory.record_prefix, composed.work.clone(), &cancel)
+        .await
+        .map_err(|error| store.store_refusal(error))?;
+    let head = authority
+        .read(&cancel)
+        .await
+        .map_err(|error| store.store_refusal(error))?
+        .ok_or_else(|| refused("the remote holds no record of this work"))?;
+    let effective = *head
+        .record()
+        .accounts
+        .iter()
+        .find(|account| account.generation == composed.generation)
+        .ok_or_else(|| refused("the record holds no budget account for this generation"))?
+        .effective();
+    let limits = BudgetLimits {
+        max_calls: raise.max_calls.unwrap_or(effective.max_calls),
+        max_processed_tokens: raise
+            .max_processed_tokens
+            .unwrap_or(effective.max_processed_tokens),
+        max_cost_micros: raise.max_cost_micros.or(effective.max_cost_micros),
+        expires_at_unix_ms: raise
+            .deadline
+            .map_or(effective.expires_at_unix_ms, |deadline| {
+                WallClock.now_ms().saturating_add(
+                    u64::try_from(deadline.as_duration().as_millis()).unwrap_or(u64::MAX),
+                )
+            }),
+    };
+    let policy = RunPolicy {
+        record: strictest(
+            config,
+            Some(store.policy),
+            &EffectName::shipped(RECORD_UPDATED),
+        ),
+        tail: vec![],
+    };
+    let invocation = reference.as_str();
+    let scope = RecordScope {
+        capability: descriptor.id,
+        project: &config.project.name,
+        invocation_ref: &invocation,
+        deployment: &policy,
+        cancel: &cancel,
+    };
+    let amendment = Amendment {
+        operator: raise.operator.to_string(),
+        reason: raise.reason.to_string(),
+        limits,
+    };
+    let head = match amend(&authority, &scope, &head, composed.generation, amendment).await {
+        Ok(Proceeded::Ran(head)) => head,
+        Ok(Proceeded::Conflict { current }) => {
+            return Err(FactoryError::RecordMoved {
+                held: Some(head.revision().to_string()),
+                current,
+            })
+        }
+        Err(ReservationError::Update(update)) => return Err(store.update_refusal(update)),
+        Err(error) => return Err(refused(&store.redacted(&error.to_string()))),
+    };
+    Ok(RaiseReport {
         reference: invocation.clone(),
         capability: descriptor.id.0,
-        work,
-        request,
-        generation,
+        work: composed.work,
+        request: composed.request,
+        generation: composed.generation,
         record_ref: authority.record_ref(),
-        revision: ran.revision,
-        executed: ran.executed,
-        reused: ran.reused,
-        outputs: ran.outputs,
-        evaluation: ran.evaluation,
-        effects: ran.effects,
-        suspended: ran.suspended,
+        revision: head.revision().to_string(),
+        budget: budget_view(head.record(), composed.generation),
     })
 }
 
@@ -1656,6 +2275,51 @@ async fn serve(
                 false => render::factory_run_human(&report),
             };
             Ok((answer, report.outcome()))
+        }
+        cli::Command::Budget {
+            action:
+                cli::BudgetCommand::Raise {
+                    invocation_ref,
+                    capability,
+                    input,
+                    operator,
+                    reason,
+                    max_calls,
+                    max_processed_tokens,
+                    max_cost_micros,
+                    deadline,
+                    json,
+                },
+        } => {
+            let reference = reference(invocation_ref)?;
+            let config = config::load(&cli.config)?;
+            let deadline = deadline
+                .as_deref()
+                .map(str::parse::<HumanDuration>)
+                .transpose()
+                .map_err(|reason| FactoryError::AmendmentRefused { reason })?;
+            let report = raise(
+                application,
+                &config,
+                &cli.config,
+                &reference,
+                capability.as_deref(),
+                input.as_deref(),
+                &Raise {
+                    operator,
+                    reason,
+                    max_calls: *max_calls,
+                    max_processed_tokens: *max_processed_tokens,
+                    max_cost_micros: *max_cost_micros,
+                    deadline,
+                },
+            )
+            .await?;
+            let answer = match json {
+                true => render::factory_raise_json(&report),
+                false => render::factory_raise_human(&report),
+            };
+            Ok((answer, RunOutcome::Completed))
         }
         cli::Command::Config { .. } => Err(FactoryError::Unserved),
     }
@@ -1928,6 +2592,7 @@ mod tests {
             validator: unchecked,
             reviewer: &Unreviewed,
             tail: untailed,
+            transport: None,
         }
     }
 
@@ -2311,6 +2976,215 @@ mod tests {
         let redacted = store.redacted(&text);
         assert!(!redacted.contains("remote-sentinel-3e1a"), "{redacted}");
         assert_eq!(redacted.matches(RECORD_REMOTE).count(), 2, "{redacted}");
+    }
+
+    const METERED: &str = "[factory.provider]\n\
+        protocol = \"chat-completions\"\n\
+        reports_usage = true\n\
+        caps_output = true\n\
+        [factory.prices]\n\
+        revision = \"2026-10-20\"\n\
+        currency = \"USD\"\n\
+        fresh_input = 4\n\
+        cache_read = 1\n\
+        cache_write = 5\n\
+        output = 8\n";
+
+    fn metered_document(budget: &str) -> String {
+        format!(
+            "{}{METERED}",
+            DOCUMENT.replace("[factory.budget]\n", &format!("[factory.budget]\n{budget}"))
+        )
+    }
+
+    const MONEY: &str = "max_cost_micros = 1000\nverification_cost_micros = 100\n\
+        verification_tokens = 1000\n";
+
+    #[test]
+    fn each_budget_refusal_has_a_corrected_twin_that_loads() {
+        let cases: Vec<(&str, String, String)> =
+            vec![
+            (
+                "factory.budget.verification_tokens is 2000001 and \
+                 factory.budget.max_processed_tokens is 2000000",
+                metered_document("verification_tokens = 2000001\n"),
+                metered_document("verification_tokens = 2000000\n"),
+            ),
+            (
+                "factory.budget.verification_cost_micros is 1001 and \
+                 factory.budget.max_cost_micros is 1000",
+                metered_document(&MONEY.replace("= 100\n", "= 1001\n")),
+                metered_document(&MONEY.replace("= 100\n", "= 1000\n")),
+            ),
+            (
+                "missing field `revision`",
+                metered_document(MONEY).replace("revision = \"2026-10-20\"\n", ""),
+                metered_document(MONEY),
+            ),
+            (
+                "a price profile needs a non-empty revision",
+                metered_document(MONEY).replace("\"2026-10-20\"", "\"\""),
+                metered_document(MONEY),
+            ),
+            (
+                "factory.prices needs a conservative provider contract",
+                metered_document(MONEY).replace("reports_usage = true", "reports_usage = false"),
+                metered_document(MONEY),
+            ),
+            (
+                "max_cost_micros needs a price profile",
+                metered_document(MONEY).split("[factory.prices]").next().unwrap().to_string(),
+                metered_document(MONEY),
+            ),
+            (
+                "max_cost_micros needs a conservative provider contract",
+                metered_document(MONEY).replace(
+                    "[factory.provider]\nprotocol = \"chat-completions\"\nreports_usage = true\n\
+                     caps_output = true\n",
+                    "",
+                ),
+                metered_document(MONEY),
+            ),
+            (
+                "max_cost_micros needs factory.budget.verification_cost_micros",
+                metered_document(&MONEY.replace("verification_cost_micros = 100\n", "")),
+                metered_document(MONEY),
+            ),
+            (
+                "names no money limit to withhold it from",
+                metered_document(&MONEY.replace("max_cost_micros = 1000\n", "")),
+                metered_document(&MONEY.replace(
+                    "max_cost_micros = 1000\nverification_cost_micros = 100\n",
+                    "",
+                )),
+            ),
+            (
+                "factory.provider cannot meter a paid request",
+                metered_document(MONEY).replace("caps_output = true", "caps_output = false"),
+                metered_document(MONEY),
+            ),
+            (
+                "factory.budget.verification_tokens is 0",
+                metered_document("verification_tokens = 0\n"),
+                metered_document("verification_tokens = 1\n"),
+            ),
+        ];
+        for (refusal, refused, corrected) in cases {
+            assert_ne!(refused, corrected, "{refusal}: the twin changes nothing");
+            let error = parsed(&refused).map(|_| ()).unwrap_err();
+            assert!(error.contains(refusal), "expected `{refusal}`, got {error}");
+            assert!(
+                parsed(&corrected).is_ok(),
+                "{refusal}: the corrected twin must load: {:?}",
+                parsed(&corrected).err()
+            );
+        }
+    }
+
+    fn metered_gate(transport: Option<Protocol>) -> Gate {
+        Gate {
+            capability: "fixture.metered",
+            root: "tests/acceptance",
+            validator: unchecked,
+            reviewer: &Unreviewed,
+            tail: untailed,
+            transport,
+        }
+    }
+
+    fn metering_of(document: &str, transport: Option<Protocol>) -> Result<&'static str, String> {
+        let factory = parsed(document)?;
+        let checked = Validator {
+            checks: vec![fiddle_runtime::evaluate::Check {
+                program: "sh".to_string(),
+                args: vec!["tests/acceptance/check.sh".to_string()],
+                success: fiddle_runtime::evaluate::Success::ExitZero,
+            }],
+            review: fiddle_runtime::factory::evaluation::SemanticReview::NotDeclared,
+        };
+        let profile =
+            selected_profile(factory.agent_profile, &checked).map_err(|error| error.to_string())?;
+        metered(&factory, &metered_gate(transport), &profile)
+            .map(|metering| match metering {
+                None => "unmetered",
+                Some(Metering::Tokens(_)) => "tokens",
+                Some(Metering::Priced(_)) => "priced",
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_metered_gate_is_refused_before_any_request_until_its_twin_names_what_it_lacks() {
+        let tokens = metered_document("verification_tokens = 1000\n")
+            .split("[factory.prices]")
+            .next()
+            .unwrap()
+            .to_string();
+        let chat = Some(Protocol::ChatCompletions);
+        assert_eq!(metering_of(&tokens, chat), Ok("tokens"));
+        assert_eq!(metering_of(&metered_document(MONEY), chat), Ok("priced"));
+        assert_eq!(metering_of(DOCUMENT, None), Ok("unmetered"));
+        let refusals = [
+            (
+                metering_of(&tokens, Some(Protocol::Messages)),
+                "the profile describes the chat-completions protocol, and the model speaks \
+                 messages",
+            ),
+            (
+                metering_of(&tokens.replace("chat-completions", "messages"), chat),
+                "the profile describes the messages protocol, and the model speaks \
+                 chat-completions",
+            ),
+            (
+                metering_of(&tokens.replace("verification_tokens = 1000\n", ""), chat),
+                "names no factory.budget.verification_tokens",
+            ),
+            (
+                metering_of(DOCUMENT, chat),
+                "the document names no [factory.provider]",
+            ),
+        ];
+        for (refused, named) in refusals {
+            let refusal = refused.unwrap_err();
+            assert!(
+                refusal.starts_with(
+                    "the gate linked for `fixture.metered` cannot meter its paid requests"
+                ) && refusal.contains(named),
+                "expected `{named}`, got {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exhausted_budget_exits_10_and_an_amendment_refusal_exits_2() {
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let exhausted = store.run_refusal(RunError::Exhausted {
+            reason: "no calls left".to_string(),
+        });
+        assert!(matches!(exhausted, FactoryError::BudgetExhausted { .. }));
+        assert_eq!(
+            [
+                crate::exit::code(exhausted.exit()),
+                crate::exit::code(
+                    FactoryError::AmendmentRefused {
+                        reason: "an amendment must raise at least one limit".to_string()
+                    }
+                    .exit()
+                ),
+                crate::exit::code(
+                    FactoryError::MeteringRefused {
+                        capability: "fixture.metered".to_string(),
+                        reason: "no provider".to_string()
+                    }
+                    .exit()
+                ),
+            ],
+            [10, 2, 2]
+        );
     }
 
     #[test]

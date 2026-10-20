@@ -17,9 +17,11 @@ doc = false
 async-trait.workspace = true
 fiddle-cli = { path = "../../../fiddle-cli" }
 fiddle-runtime = { path = "../../../fiddle-runtime" }
+rig-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

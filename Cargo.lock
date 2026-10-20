@@ -311,6 +311,7 @@ dependencies = [
  "async-trait",
  "fiddle-cli",
  "fiddle-runtime",
+ "rig-core",
  "schemars",
  "serde",
  "serde_json",

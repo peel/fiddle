@@ -1,8 +1,8 @@
 use crate::config::{Config, WrittenOrNamed};
 use crate::exit::Exit;
 use crate::factory::{
-    minimum, Fact, Factory, Inspection, Observed, OutputView, RecordView, RunReport,
-    EXECUTION_UNAVAILABLE,
+    minimum, BudgetView, Fact, Factory, Inspection, Observed, OutputView, ProducerView,
+    RaiseReport, RecordView, RunReport, BUDGET_EXHAUSTED, EXECUTION_UNAVAILABLE,
 };
 use fiddle_core::{
     CapabilityAssessment, CapabilityExecution, InvocationRef, NextAction, Observation,
@@ -233,11 +233,79 @@ pub fn config_check_json(config: &Config, identity: Option<&FactoryIdentity>) ->
 }
 
 fn budget_json(factory: &Factory) -> serde_json::Value {
-    serde_json::json!({
+    let mut budget = serde_json::json!({
         "max_calls": factory.budget.max_calls,
         "max_processed_tokens": factory.budget.max_processed_tokens,
         "deadline": factory.budget.deadline.to_string(),
         "verification_calls": factory.budget.verification_calls,
+    });
+    for (key, value) in [
+        ("max_cost_micros", factory.budget.max_cost_micros),
+        ("verification_tokens", factory.budget.verification_tokens),
+        (
+            "verification_cost_micros",
+            factory.budget.verification_cost_micros,
+        ),
+    ] {
+        if let Some(value) = value {
+            budget[key] = serde_json::json!(value);
+        }
+    }
+    budget
+}
+
+fn spent_json(spent: &fiddle_core::Spent) -> serde_json::Value {
+    serde_json::json!({
+        "calls": spent.calls,
+        "processed_tokens": spent.processed_tokens,
+        "cost_micros": spent.cost_micros,
+    })
+}
+
+fn account_json(view: &BudgetView) -> serde_json::Value {
+    serde_json::json!({
+        "opened": view.opened,
+        "limits": view.limits,
+        "verification": spent_json(&view.verification),
+        "amendments": view.amendments.iter().map(|amendment| serde_json::json!({
+            "operator": amendment.operator,
+            "reason": amendment.reason,
+            "limits": amendment.limits,
+        })).collect::<Vec<_>>(),
+        "actual": spent_json(&view.actual),
+        "reserved": spent_json(&view.reserved),
+        "unknown": spent_json(&view.unknown),
+    })
+}
+
+fn account_line(view: &BudgetView) -> String {
+    format!(
+        "{} of {} calls and {} of {} processed tokens charged ({} calls measured, {} unknown, {} \
+         reserved), {} amendments",
+        view.actual
+            .calls
+            .saturating_add(view.unknown.calls)
+            .saturating_add(view.reserved.calls),
+        view.limits.max_calls,
+        view.actual
+            .processed_tokens
+            .saturating_add(view.unknown.processed_tokens)
+            .saturating_add(view.reserved.processed_tokens),
+        view.limits.max_processed_tokens,
+        view.actual.calls,
+        view.unknown.calls,
+        view.reserved.calls,
+        view.amendments.len(),
+    )
+}
+
+fn producer_json(producer: Option<&ProducerView>) -> serde_json::Value {
+    producer.map_or(serde_json::Value::Null, |producer| {
+        serde_json::json!({
+            "id": producer.id,
+            "revision": producer.revision,
+            "feedback": producer.feedback,
+        })
     })
 }
 
@@ -914,6 +982,7 @@ pub fn factory_inspect_json(inspection: &Inspection<'_>) -> String {
             "profiles": {
                 "isolation": factory.isolation_profile.as_str(),
                 "agent": factory.agent_profile.as_str(),
+                "producer": producer_json(inspection.producer.as_ref()),
             },
             "record_prefix": factory.record_prefix,
             "record": record_json(&inspection.record),
@@ -976,12 +1045,14 @@ fn record_json(record: &RecordView) -> serde_json::Value {
             record_ref,
             revision,
             outputs,
+            budget,
         } => serde_json::json!({
             "state": "present",
             "ref": record_ref,
             "revision": revision,
             "reason": null,
             "outputs": outputs.iter().map(output_view_json).collect::<Vec<_>>(),
+            "budget": budget.as_deref().map(account_json),
         }),
         RecordView::Unavailable { reason } => failed("unavailable", reason),
         RecordView::Refused { reason } => failed("refused", reason),
@@ -997,8 +1068,12 @@ fn record_human(record: &RecordView) -> String {
             record_ref,
             revision,
             outputs,
+            budget,
         } => {
             let mut text = format!("present at {record_ref} revision {revision}");
+            if let Some(budget) = budget {
+                text.push_str(&format!("\n  budget      = {}", account_line(budget)));
+            }
             for view in outputs {
                 let validity = match &view.invalid {
                     None => "valid".to_string(),
@@ -1040,20 +1115,37 @@ pub fn factory_run_json(report: &RunReport) -> String {
             "outputs": report.outputs.iter().map(output_json).collect::<Vec<_>>(),
             "evaluation": report.evaluation.as_ref().map(stage_json),
             "effects": report.effects.iter().map(stage_json).collect::<Vec<_>>(),
-            "suspension": report.suspended.as_ref().map(|suspension| serde_json::json!({
-                "node": suspension.node,
-                "reason": suspension.reason,
-                "detail": suspension.detail,
-                "inspection": suspension.inspection,
-            })),
+            "suspension": match &report.exhausted {
+                Some(reason) => Some(serde_json::json!({
+                    "node": null,
+                    "reason": BUDGET_EXHAUSTED,
+                    "detail": reason,
+                    "inspection": [],
+                })),
+                None => report.suspended.as_ref().map(|suspension| serde_json::json!({
+                    "node": suspension.node,
+                    "reason": suspension.reason,
+                    "detail": suspension.detail,
+                    "inspection": suspension.inspection,
+                })),
+            },
+            "terminal": report.terminal.map(|kind| kind.as_str()),
+            "budget": report.budget.as_ref().map(account_json),
+            "profiles": {
+                "producer": producer_json(report.producer.as_ref()),
+                "isolation": report.isolation.as_str(),
+            },
         }),
     )
 }
 
 fn run_outcome(report: &RunReport) -> &'static str {
-    match report.suspended {
-        None => "retained",
-        Some(_) => "suspended",
+    match report.outcome() {
+        fiddle_core::RunOutcome::Rejected { .. } => "rejected",
+        fiddle_core::RunOutcome::Suspended { .. } => "suspended",
+        fiddle_core::RunOutcome::Completed
+        | fiddle_core::RunOutcome::Retryable { .. }
+        | fiddle_core::RunOutcome::Failed { .. } => "retained",
     }
 }
 
@@ -1122,6 +1214,65 @@ pub fn factory_run_human(report: &RunReport) -> String {
         ));
         for reference in &suspension.inspection {
             out.push_str(&format!("\n  inspect     = {reference}"));
+        }
+    }
+    if let Some(reason) = &report.exhausted {
+        out.push_str(&format!("\n  suspended   = {BUDGET_EXHAUSTED}: {reason}"));
+    }
+    if let Some(kind) = report.terminal {
+        out.push_str(&format!("\n  terminal    = {kind}"));
+    }
+    if let Some(budget) = &report.budget {
+        out.push_str(&format!("\n  budget      = {}", account_line(budget)));
+    }
+    if let Some(producer) = &report.producer {
+        out.push_str(&format!(
+            "\n  producer    = {} revision {} feedback {}",
+            producer.id, producer.revision, producer.feedback
+        ));
+    }
+    out.push_str(&format!("\n  isolation   = {}", report.isolation.as_str()));
+    out
+}
+
+pub const FACTORY_BUDGET_SCHEMA: &str = "fiddle.budget.v1";
+
+pub fn factory_raise_json(report: &RaiseReport) -> String {
+    payload(
+        FACTORY_BUDGET_SCHEMA,
+        serde_json::json!({
+            "invocation_ref": report.reference,
+            "capability": report.capability,
+            "identities": {
+                "work": report.work,
+                "request": report.request,
+                "generation": report.generation,
+            },
+            "record": {
+                "ref": report.record_ref,
+                "revision": report.revision,
+            },
+            "budget": report.budget.as_ref().map(account_json),
+        }),
+    )
+}
+
+pub fn factory_raise_human(report: &RaiseReport) -> String {
+    let mut out = format!(
+        "invocation {}\n  capability  = {}\n  generation  = {}\n  record      = {} revision {}",
+        report.reference,
+        report.capability,
+        report.generation.0,
+        report.record_ref,
+        report.revision,
+    );
+    if let Some(budget) = &report.budget {
+        out.push_str(&format!("\n  budget      = {}", account_line(budget)));
+        if let Some(amendment) = budget.amendments.last() {
+            out.push_str(&format!(
+                "\n  amended by  = {}: {}",
+                amendment.operator, amendment.reason
+            ));
         }
     }
     out
@@ -1200,6 +1351,12 @@ pub fn factory_inspect_human(inspection: &Inspection<'_>) -> String {
         "\n  record      = {}",
         record_human(&inspection.record)
     ));
+    if let Some(producer) = &inspection.producer {
+        out.push_str(&format!(
+            "\n  producer    = {} revision {} feedback {}",
+            producer.id, producer.revision, producer.feedback
+        ));
+    }
     match &inspection.execution {
         None => out.push_str("\n  execution   = available"),
         Some(reason) => out.push_str(&format!("\n  execution   = {reason}")),
@@ -1544,6 +1701,7 @@ mod tests {
             record_ref: "refs/heads/fiddle/meta/work".to_string(),
             revision: "0".repeat(40),
             outputs,
+            budget: None,
         });
         let lines: Vec<&str> = text
             .lines()

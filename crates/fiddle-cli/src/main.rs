@@ -1983,6 +1983,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                 Ok(RunOutcome::Completed)
             }
         },
+        cli::Command::Budget { .. } => Err(factory::FactoryError::BudgetUnserved.into()),
         cli::Command::Inspect {
             invocation_ref,
             capability,

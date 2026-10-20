@@ -41,6 +41,12 @@ pub enum Command {
         action: ConfigCommand,
     },
 
+    #[command(about = "Amend the budget account of an observed factory generation.")]
+    Budget {
+        #[command(subcommand)]
+        action: BudgetCommand,
+    },
+
     #[command(
         about = "Report what fiddle observes about an invocation, without changing it.",
         long_about = "Report what fiddle observes about an invocation, without changing it.\n\n\
@@ -135,6 +141,66 @@ pub enum Command {
                     document refuses it."
         )]
         input: Option<String>,
+
+        #[arg(
+            long,
+            help = "Emit the machine-readable payload instead of the human summary."
+        )]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum BudgetCommand {
+    #[command(
+        about = "Raise the limits of an observed generation's budget account.",
+        long_about = "Raise the limits of an observed generation's budget account.\n\nWrites one \
+                      amendment that names its operator and its reason into the record. An \
+                      amendment raises at least one limit and lowers none; a run never raises \
+                      them itself."
+    )]
+    Raise {
+        #[arg(
+            value_name = "INVOCATION_REF",
+            help = "The work whose generation account to raise."
+        )]
+        invocation_ref: String,
+
+        #[arg(
+            long,
+            value_name = "CAPABILITY_ID",
+            help = "The factory capability the generation runs."
+        )]
+        capability: Option<String>,
+
+        #[arg(
+            long,
+            value_name = "JSON",
+            help = "The boundary input of the generation, as one JSON value."
+        )]
+        input: Option<String>,
+
+        #[arg(long, value_name = "NAME", help = "Who approves the increase.")]
+        operator: String,
+
+        #[arg(long, value_name = "TEXT", help = "Why the increase is approved.")]
+        reason: String,
+
+        #[arg(long, value_name = "CALLS", help = "The new call limit.")]
+        max_calls: Option<u64>,
+
+        #[arg(long, value_name = "TOKENS", help = "The new processed-token limit.")]
+        max_processed_tokens: Option<u64>,
+
+        #[arg(long, value_name = "MICROS", help = "The new money limit, in micros.")]
+        max_cost_micros: Option<u64>,
+
+        #[arg(
+            long,
+            value_name = "DURATION",
+            help = "A new deadline, counted from now, such as `2h`."
+        )]
+        deadline: Option<String>,
 
         #[arg(
             long,

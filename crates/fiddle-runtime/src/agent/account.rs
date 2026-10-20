@@ -202,6 +202,7 @@ struct Ledger {
     held: Spent,
     closed: bool,
     requests: Vec<RequestEntry>,
+    exhausted: Option<Refused>,
 }
 
 #[derive(Clone)]
@@ -318,6 +319,10 @@ impl RequestAccount {
         self.shared.clock.now_ms()
     }
 
+    pub fn exhausted(&self) -> Option<Refused> {
+        self.ledger().exhausted.clone()
+    }
+
     pub fn reserve_request(
         &self,
         estimated_input: u64,
@@ -349,10 +354,11 @@ impl RequestAccount {
             return Err(Refused::Closed { envelope });
         }
         let committed = saturating_add(&ledger.charged, &ledger.held);
-        self.shared
-            .limits
-            .admit(&committed, &wanted, now_ms)
-            .map_err(|refusal| bounded(refusal.into()))?;
+        if let Err(refusal) = self.shared.limits.admit(&committed, &wanted, now_ms) {
+            let refused = bounded(refusal.into());
+            ledger.exhausted = Some(refused.clone());
+            return Err(refused);
+        }
         ledger.held = saturating_add(&ledger.held, &wanted);
         ledger.requests.push(RequestEntry {
             reserved: wanted,

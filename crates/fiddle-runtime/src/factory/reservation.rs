@@ -350,6 +350,27 @@ pub async fn amend(
     )
 }
 
+pub fn implementation_room(
+    record: &WorkRecord,
+    generation: GenerationId,
+) -> Result<Option<Spent>, BudgetError> {
+    let Some(account) = account(record, generation) else {
+        return Ok(None);
+    };
+    let (implementation, verification) = totals(record, generation)?;
+    let withheld = implementation.checked_add(&ceiling(&account.verification, &verification))?;
+    let limits = account.effective();
+    Ok(Some(Spent {
+        calls: limits.max_calls.saturating_sub(withheld.calls),
+        processed_tokens: limits
+            .max_processed_tokens
+            .saturating_sub(withheld.processed_tokens),
+        cost_micros: limits
+            .max_cost_micros
+            .map_or(u64::MAX, |max| max.saturating_sub(withheld.cost_micros)),
+    }))
+}
+
 fn account(record: &WorkRecord, generation: GenerationId) -> Option<&AccountEntry> {
     record
         .accounts

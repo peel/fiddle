@@ -89,6 +89,7 @@ pub fn registrations() -> Vec<Registration> {
         Registration::new(|| Ok(Echo)),
         Registration::new(|| Ok(Answer)),
         Registration::new(|| Ok(Release)),
+        Registration::new(|| Ok(Metered)),
     ]
 }
 
@@ -604,6 +605,195 @@ fn unsunk(
         kind: EffectName::shipped(SINK_PUBLISH),
         reason: "the runner builds this effect from the retained candidate".to_string(),
     })
+}
+
+pub const METERED: &str = "fixture.metered";
+
+pub const WORKING: &str = "working";
+
+const METERED_TURNS: u32 = 8;
+
+const MAX_OUTPUT_TOKENS: u64 = 64;
+
+const METERED_MODEL: &str = "a-model";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Note {
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "terminal", content = "payload", rename_all = "snake_case")]
+pub enum Concluded {
+    Finished(Draft),
+    NoChange(Note),
+    NeedsInput(Note),
+    Rejected(Note),
+}
+
+struct Develop;
+
+impl PureStep for Develop {
+    type Input = Brief;
+    type Output = Concluded;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "the step returns one terminal value".to_string(),
+        }
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Some(ProducerProfile {
+            model: METERED_MODEL.to_string(),
+            reasoning: "none".to_string(),
+            prompt: "answer the brief or say why not".to_string(),
+            tools: vec![],
+            guides: vec![],
+            context_policy: "bounded".to_string(),
+            feedback: "final_gate".to_string(),
+        })
+    }
+
+    fn run(&self, _input: Brief) -> Result<Concluded, StepFailure> {
+        Err(StepFailure(
+            "the metered step runs only under an attempt envelope, so it sent no request"
+                .to_string(),
+        ))
+    }
+
+    fn run_accounted(
+        &self,
+        input: Brief,
+        account: &fiddle_runtime::agent::account::RequestAccount,
+    ) -> Result<Concluded, StepFailure> {
+        for _ in 0..METERED_TURNS {
+            let answer = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|_| "the step could not start a runtime".to_string())?
+                            .block_on(metered_answer(MODEL_URL, account, &input.text))
+                    })
+                    .join()
+                    .unwrap_or_else(|_| Err("the model request did not finish".to_string()))
+            })
+            .map_err(StepFailure)?;
+            if answer == WORKING {
+                continue;
+            }
+            return serde_json::from_str(&answer)
+                .map_err(|_| StepFailure("the model answered no terminal value".to_string()));
+        }
+        Err(StepFailure(format!(
+            "the model returned no terminal value in {METERED_TURNS} turns"
+        )))
+    }
+}
+
+async fn metered_answer(
+    variable: &str,
+    account: &fiddle_runtime::agent::account::RequestAccount,
+    text: &str,
+) -> Result<String, String> {
+    use fiddle_runtime::agent::account::Refused;
+    use rig_core::completion::message::AssistantContent;
+    use rig_core::completion::CompletionModel;
+    let base = std::env::var(variable).map_err(|_| format!("{variable} names no endpoint"))?;
+    let token = std::env::var(TOKEN).map_err(|_| format!("{TOKEN} holds no token"))?;
+    let gateway = fiddle_runtime::completion_model(
+        fiddle_runtime::Protocol::ChatCompletions,
+        fiddle_runtime::Thinking::Default,
+        &base,
+        token,
+        TOKEN,
+        METERED_MODEL,
+    )
+    .map_err(|_| format!("no model client could be built for {variable}"))?;
+    let request = gateway
+        .model
+        .completion_request(text)
+        .max_tokens(MAX_OUTPUT_TOKENS)
+        .build();
+    let answered = account
+        .model(gateway.model)
+        .completion(request)
+        .await
+        .map_err(|error| match Refused::of(&error) {
+            Some(refused) => refused.to_string(),
+            None => format!("the model request to {variable} failed"),
+        })?;
+    Ok(answered
+        .choice
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect())
+}
+
+#[derive(Capability)]
+#[capability(id = "fixture.metered", version = 1, input = Brief, output = Concluded)]
+pub struct Metered;
+
+impl Metered {
+    fn requirements() -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![EffectAuthority {
+                effect: EffectName::shipped(TRACKER_LINK),
+                minimum: HumanDecisionRequirement::Automatic,
+            }],
+            resources: vec![],
+            acceptance: "a finished draft passes the gate and the tracker links the candidate"
+                .to_string(),
+        }
+    }
+
+    fn compose(&self, input: Brief) -> Result<Plan<Concluded>, PlanError> {
+        Ok(Plan::new(input, step("develop", Develop)?))
+    }
+}
+
+pub struct MeteredReviewer;
+
+#[async_trait::async_trait]
+impl SemanticReviewer for MeteredReviewer {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+        let account = request.account.ok_or_else(|| {
+            ReviewUnavailable(
+                "the metered review runs only under an attempt envelope, so it sent no request"
+                    .to_string(),
+            )
+        })?;
+        let asked = format!(
+            "{} {}",
+            request.binding.candidate.object,
+            request.clauses.join("; ")
+        );
+        let answer = metered_answer(REVIEWER_URL, account, &asked)
+            .await
+            .map_err(ReviewUnavailable)?;
+        Ok(Judgment {
+            conclusion: match answer == SATISFIED {
+                true => Conclusion::Satisfied,
+                false => Conclusion::Unsatisfied,
+            },
+            rationale: answer,
+            uncertainty: "low".to_string(),
+            dispositions: vec![],
+        })
+    }
 }
 
 #[cfg(test)]

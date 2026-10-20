@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 use fiddle_cli::factory::{Application, FactSource, Gate};
 use fiddle_runtime::effect::EffectDescriptor;
+use fiddle_runtime::Protocol;
 
 static EFFECTS: &[EffectDescriptor] = &[
     capability_extension::PUBLISH_EFFECT,
@@ -21,6 +22,7 @@ static GATES: &[Gate] = &[
         validator: capability_extension::validator,
         reviewer: &capability_extension::Reviewer,
         tail: capability_extension::tail,
+        transport: None,
     },
     Gate {
         capability: capability_extension::RELEASE,
@@ -28,6 +30,15 @@ static GATES: &[Gate] = &[
         validator: capability_extension::validator,
         reviewer: &capability_extension::Reviewer,
         tail: capability_extension::release_tail,
+        transport: None,
+    },
+    Gate {
+        capability: capability_extension::METERED,
+        root: capability_extension::ORACLE_ROOT,
+        validator: capability_extension::validator,
+        reviewer: &capability_extension::MeteredReviewer,
+        tail: capability_extension::tail,
+        transport: Some(Protocol::ChatCompletions),
     },
 ];
 

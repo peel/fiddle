@@ -8,12 +8,12 @@ use fiddle_core::{
 };
 use serde_json::Value;
 
-use super::agent_profile::{DevelopmentFeedback, ProfileRefusal, Selected};
+use super::agent_profile::{DevelopmentFeedback, ProfileRefusal, Selected, TerminalKind};
 use super::artifact::{
     artifact_digest, ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable,
     ResolvedArtifact, WriteError,
 };
-use super::budget::Reservation;
+use super::budget::{AccountingError, Reservation};
 use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection};
 use super::effect_delivery::{
     Barrier, ByClaim, ClaimedAdapter, DeliveryDescriptor, DeliveryEffects, DeliveryError,
@@ -30,8 +30,8 @@ use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
 use super::reservation::{
-    envelope_id, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse, ReservationError,
-    Settled,
+    envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse,
+    ReservationError, Settled,
 };
 use super::retain::{
     retain, retain_settling, retain_under, supersede, supersede_under, RetainError, Retention,
@@ -58,6 +58,7 @@ const ADMISSION_ATTEMPTS: usize = 3;
 const RUN_ENVELOPE: &str = "run";
 const VERIFY_ENVELOPE: &str = "verify";
 const RELEASED_TERM_MS: u64 = 0;
+const NEEDS_INPUT: &str = "needs_input";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryClass {
@@ -197,6 +198,7 @@ pub struct Ran {
     pub evaluation: Option<Stage>,
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
+    pub terminal: Option<TerminalKind>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -287,6 +289,12 @@ pub enum RunError {
         error: Box<RunError>,
         settlement: Box<RunError>,
     },
+
+    #[error(
+        "the generation budget is exhausted: {reason}; only an operator amendment of its \
+         account raises its limits"
+    )]
+    Exhausted { reason: String },
 
     #[error(transparent)]
     Profile(#[from] ProfileRefusal),
@@ -406,6 +414,7 @@ struct Session<'a, 'b> {
     lease: Option<AdmissionLease>,
     account: Option<RequestAccount>,
     envelope: Option<(Digest, u64)>,
+    whole: bool,
 }
 
 impl Session<'_, '_> {
@@ -641,6 +650,31 @@ impl Session<'_, '_> {
                 Proceeded::Conflict { current } => return Err(self.moved(current)),
             }
         }
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        let room = implementation_room(head.record(), self.generation)
+            .map_err(|error| RunError::Reservation(AccountingError::from(error).into()))?
+            .ok_or(RunError::Reservation(ReservationError::NoAccount {
+                generation: self.generation.0,
+            }))?;
+        let money = budget.limits.max_cost_micros.is_some();
+        if room.calls == 0 || room.processed_tokens == 0 || (money && room.cost_micros == 0) {
+            return Err(RunError::Exhausted {
+                reason: format!(
+                    "after its verification reserve the generation has {} calls, {} processed \
+                     tokens and {} cost micros left for implementation",
+                    room.calls,
+                    room.processed_tokens,
+                    budget
+                        .limits
+                        .max_cost_micros
+                        .map_or("unlimited".to_string(), |_| room.cost_micros.to_string()),
+                ),
+            });
+        }
+        let allowance = budget.allowance.spent();
+        self.whole = allowance.calls >= room.calls
+            && allowance.processed_tokens >= room.processed_tokens
+            && (!money || allowance.cost_micros >= room.cost_micros);
         self.open_envelope(
             budget,
             RUN_ENVELOPE,
@@ -737,6 +771,20 @@ impl Session<'_, '_> {
         }
     }
 
+    fn exhausted(&self, error: RunError) -> RunError {
+        let refused = self
+            .account
+            .as_ref()
+            .filter(|_| self.whole)
+            .and_then(RequestAccount::exhausted);
+        match (error, refused) {
+            (RunError::Step(_) | RunError::Acceptance(_), Some(refused)) => RunError::Exhausted {
+                reason: refused.to_string(),
+            },
+            (error, _) => error,
+        }
+    }
+
     fn moved(&self, current: Option<String>) -> RunError {
         RunError::Moved {
             held: self.held.clone(),
@@ -792,6 +840,7 @@ pub async fn run(
         lease: None,
         account: None,
         envelope: None,
+        whole: false,
     };
     let ran = match &work.budget {
         Some(budget) => match session.budgeted(budget).await {
@@ -800,7 +849,8 @@ pub async fn run(
         },
         None => proceed(&mut session, repository, &work, &nodes).await,
     };
-    match (ran, session.envelope) {
+    let ran = ran.map_err(|error| session.exhausted(error));
+    let ran = match (ran, session.envelope) {
         (Err(error), Some((envelope, _))) => match session.settle_envelope().await {
             Ok(()) => Err(error),
             Err(settlement) => Err(RunError::SettlementFailed {
@@ -810,6 +860,30 @@ pub async fn run(
             }),
         },
         (ran, _) => ran,
+    };
+    match ran {
+        Err(error) if error.exhausts_the_budget() => match session.release().await {
+            Ok(()) => Err(error),
+            Err(release) => Err(release),
+        },
+        ran => ran,
+    }
+}
+
+impl RunError {
+    pub fn exhausts_the_budget(&self) -> bool {
+        matches!(
+            self,
+            RunError::Exhausted { .. }
+                | RunError::Reservation(
+                    ReservationError::VerificationWithheld { .. }
+                        | ReservationError::VerificationAllowance { .. }
+                        | ReservationError::Accounting(AccountingError::Budget(
+                            fiddle_core::BudgetError::Exhausted { .. }
+                                | fiddle_core::BudgetError::Expired { .. },
+                        )),
+                )
+        )
     }
 }
 
@@ -902,6 +976,32 @@ async fn proceed(
             reason: "the record holds no candidate for it".to_string(),
         })?;
 
+    let concluded = TerminalKind::of(&output);
+    if let Some(kind) = concluded.filter(|kind| *kind != TerminalKind::Finished) {
+        session.settle_envelope().await?;
+        session.release().await?;
+        let revision = session
+            .head
+            .as_ref()
+            .map(|head| head.revision().to_string())
+            .ok_or(RunError::Empty)?;
+        return Ok(Ran {
+            revision,
+            generation,
+            executed,
+            reused,
+            outputs,
+            evaluation: None,
+            effects: vec![],
+            suspended: (kind == TerminalKind::NeedsInput).then(|| Suspension {
+                node: terminal,
+                reason: NEEDS_INPUT,
+                detail: "the agent step asks for input before it can finish".to_string(),
+                inspection: vec![],
+            }),
+            terminal: Some(kind),
+        });
+    }
     let reached = Reached {
         terminal,
         output,
@@ -953,6 +1053,7 @@ async fn proceed(
         evaluation,
         effects,
         suspended,
+        terminal: concluded,
     })
 }
 

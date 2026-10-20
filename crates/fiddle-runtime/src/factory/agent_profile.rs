@@ -52,6 +52,14 @@ impl TerminalKind {
             .into_iter()
             .find(|kind| kind.as_str() == name)
     }
+
+    pub fn of(value: &Value) -> Option<TerminalKind> {
+        let fields = value.as_object()?;
+        if fields.len() != 2 || !fields.contains_key(PAYLOAD) {
+            return None;
+        }
+        TerminalKind::named(fields.get(TERMINAL)?.as_str()?)
+    }
 }
 
 impl std::fmt::Display for TerminalKind {
