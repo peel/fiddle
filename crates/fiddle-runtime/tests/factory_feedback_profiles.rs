@@ -23,9 +23,9 @@ use fiddle_runtime::factory::budget::{
     CacheReport, ProviderContract, ReasoningReport, Reservation, UsageShape,
 };
 use fiddle_runtime::factory::evaluation::{
-    develop, Developed, Developer, Development, DevelopmentError, Judgment, NoCandidate, Oracle,
-    ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer, SensorRefused, TrustedHost,
-    Turn, Validator, Verdict,
+    develop, Abandoned, AcceptanceError, Conclusion, Developed, Developer, Development,
+    DevelopmentError, Judgment, NoCandidate, Oracle, ReviewRequest, ReviewUnavailable,
+    SemanticReview, SemanticReviewer, SensorRefused, TrustedHost, Turn, Validator, Verdict,
 };
 use fiddle_runtime::factory::lease::{acquire, Admitted, Clock};
 use fiddle_runtime::factory::record::{Purpose, RecordHead};
@@ -55,6 +55,9 @@ const ANSWER_SENSOR: &str = "answer";
 const STYLE_SENSOR: &str = "style";
 const UNDECLARED_SENSOR: &str = "whole-suite";
 const MODEL_ASKED_FOR: &str = "promote-me";
+const MODEL_TEXT: &str = "the-reviewer-wrote-this-7c2e";
+const NO_CANDIDATE: &str = "no-candidate";
+const CLAUSE: &str = "the answer explains itself";
 const NAMESPACE: &str = "fiddle/meta";
 const PATIENT: Duration = Duration::from_secs(60);
 const DEADLINE: u64 = 5_000_000;
@@ -274,7 +277,7 @@ fn budgeted_attempts_and_repairs_debit_the_one_account_and_a_silent_producer_is_
             .await
             .unwrap_err();
         assert!(
-            matches!(refused, DevelopmentError::Undebited(_)),
+            matches!(refused.error, DevelopmentError::Undebited(_)) && refused.attempts.is_empty(),
             "{refused}"
         );
         assert_eq!(silent.gateway.requests(), 0);
@@ -317,6 +320,108 @@ fn a_rejected_repair_is_gated_and_repaired_again_until_the_bound() {
         trace["fed_back"],
         json!([null, [answer_gate_name()], [answer_gate_name()]]),
         "{trace}"
+    );
+}
+
+#[test]
+fn a_semantic_rejection_feeds_back_its_declared_clauses_and_no_model_text() {
+    let world = World::new();
+    let reviewed = Validator {
+        checks: world.validator().checks,
+        review: SemanticReview::Required {
+            clauses: vec![CLAUSE.to_string()],
+        },
+    };
+    let gate = reviewed.digest().unwrap();
+    let mut approval = world.approval(1);
+    approval.acceptance = gate;
+    let profiles = Profiles::register(
+        &approval,
+        AgentProfile::current(gate),
+        vec![AgentProfile {
+            acceptance: gate,
+            ..on_failure(&world, 1)
+        }],
+    )
+    .unwrap();
+    let on_failure = profiles
+        .select(&AgentProfileId("on-failure".to_string()))
+        .unwrap();
+    let developer = world.scripted(&[&world.good], &[]);
+    let judging = Judging::answering(&[Conclusion::Unsatisfied, Conclusion::Satisfied]);
+    let developed =
+        block(world.develop_reviewed(&on_failure, &developer, None, &reviewed, &judging)).unwrap();
+    let seen = developer.seen();
+    assert_eq!(verdicts(&developed), vec!["unsatisfied", "accepted"]);
+    assert_eq!(judging.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].fed_back, Some(vec![]));
+    assert_eq!(
+        seen[1].unproved,
+        Some(vec![CLAUSE.to_string()]),
+        "the repair learns which declared clause the review did not find satisfied"
+    );
+    let failure = seen[1].failure_text.clone().unwrap();
+    assert!(
+        !failure.contains(MODEL_TEXT),
+        "the repair received model text: {failure}"
+    );
+
+    let failing = world.scripted(&[&world.bad], &[]);
+    let unjudged = Judging::answering(&[]);
+    block(world.develop_reviewed(&on_failure, &failing, None, &reviewed, &unjudged)).unwrap();
+    assert_eq!(
+        failing.seen()[1].unproved,
+        Some(vec![]),
+        "a check rejection names its failed checks and no clause, since no review ran"
+    );
+    assert_eq!(unjudged.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_later_failed_attempt_keeps_every_evaluated_attempt() {
+    let world = World::new();
+    let profiles = world.profiles(2);
+    let on_failure = profiles
+        .select(&AgentProfileId("on-failure".to_string()))
+        .unwrap();
+    let no_candidate = NO_CANDIDATE.to_string();
+    let vanishing = world.scripted(&[&world.bad, &world.bad, &no_candidate], &[]);
+    let abandoned = world.develop(&on_failure, &vanishing, None).unwrap_err();
+    assert!(
+        matches!(abandoned.error, DevelopmentError::NoCandidate(2)),
+        "{abandoned}"
+    );
+    assert_eq!(abandoned.attempts.len(), 2, "{abandoned}");
+    assert!(abandoned
+        .attempts
+        .iter()
+        .all(|evaluated| matches!(evaluated.verdict, Verdict::Rejected { .. })));
+    assert_eq!(vanishing.gateway.requests(), 3);
+    assert_eq!(
+        abandoned.to_string(),
+        "development attempt 2 produced no candidate; 2 attempts were evaluated before it"
+    );
+
+    let mut mistyped = world.scripted(&[&world.bad], &[]);
+    mistyped.json_from = Some(1);
+    let abandoned = world.develop(&on_failure, &mistyped, None).unwrap_err();
+    assert!(
+        matches!(
+            abandoned.error,
+            DevelopmentError::Acceptance(AcceptanceError::NotACandidate(_))
+        ),
+        "{abandoned}"
+    );
+    assert_eq!(abandoned.attempts.len(), 1, "{abandoned}");
+    assert_eq!(mistyped.gateway.requests(), 2);
+
+    let first = world.scripted(&[&no_candidate], &[]);
+    let abandoned = world.develop(&on_failure, &first, None).unwrap_err();
+    assert!(matches!(abandoned.error, DevelopmentError::NoCandidate(0)));
+    assert!(
+        abandoned.attempts.is_empty(),
+        "the twin: a first attempt that fails leaves nothing evaluated"
     );
 }
 
@@ -556,6 +661,7 @@ impl World {
             asks: asks.to_vec(),
             gateway: Gateway::new(),
             debits: true,
+            json_from: None,
             seen: Mutex::new(Vec::new()),
         }
     }
@@ -572,7 +678,7 @@ impl World {
         selected: &Selected,
         developer: &Scripted,
         account: Option<&RequestAccount>,
-    ) -> Result<Developed, DevelopmentError> {
+    ) -> Result<Developed, Abandoned> {
         block(self.develop_async(selected, developer, account))
     }
 
@@ -581,7 +687,7 @@ impl World {
         selected: &Selected,
         developer: &Scripted,
         account: Option<&RequestAccount>,
-    ) -> Result<Developed, DevelopmentError> {
+    ) -> Result<Developed, Abandoned> {
         self.develop_against(selected, developer, account, &self.validator())
             .await
     }
@@ -592,7 +698,19 @@ impl World {
         developer: &Scripted,
         account: Option<&RequestAccount>,
         validator: &Validator,
-    ) -> Result<Developed, DevelopmentError> {
+    ) -> Result<Developed, Abandoned> {
+        self.develop_reviewed(selected, developer, account, validator, &NoReview)
+            .await
+    }
+
+    async fn develop_reviewed(
+        &self,
+        selected: &Selected,
+        developer: &Scripted,
+        account: Option<&RequestAccount>,
+        validator: &Validator,
+        reviewer: &dyn SemanticReviewer,
+    ) -> Result<Developed, Abandoned> {
         let worker = TrustedHost::new(&self.scratch, PATIENT, CancellationToken::new());
         develop(
             &Development {
@@ -605,7 +723,7 @@ impl World {
             },
             developer,
             &worker,
-            &NoReview,
+            reviewer,
         )
         .await
     }
@@ -722,7 +840,10 @@ impl World {
             "duplicate-sensor".to_string(),
             match Profiles::register(&doubled, current(self), vec![]) {
                 Ok(_) => "registered".to_string(),
-                Err(refusal) => refusal_name(&refusal).to_string(),
+                Err(refusal) => {
+                    assert_quiet(&refusal.to_string());
+                    refusal_name(&refusal).to_string()
+                }
             },
         ));
         outcomes.push((
@@ -736,7 +857,11 @@ impl World {
         let profiles = self.profiles(1);
         let selected = |id: &str| match profiles.select(&AgentProfileId(id.to_string())) {
             Ok(_) => "selected".to_string(),
-            Err(refusal) => refusal_name(&refusal).to_string(),
+            Err(refusal) => {
+                assert_quiet(&refusal.to_string());
+                assert!(!refusal.to_string().contains(UNDECLARED_SENSOR));
+                refusal_name(&refusal).to_string()
+            }
         };
         outcomes.push(("unknown".to_string(), selected(UNDECLARED_SENSOR)));
         outcomes.push(("unknown-twin".to_string(), selected("on-demand")));
@@ -757,7 +882,10 @@ impl World {
             "selected-weaker-gate".to_string(),
             match refused {
                 Ok(_) => "developed".to_string(),
-                Err(DevelopmentError::Profile(refusal)) => {
+                Err(Abandoned {
+                    error: DevelopmentError::Profile(refusal),
+                    attempts,
+                }) if attempts.is_empty() => {
                     assert_quiet(&refusal.to_string());
                     refusal_name(&refusal).to_string()
                 }
@@ -843,6 +971,8 @@ struct Seen {
     granted: Vec<String>,
     refused: Vec<String>,
     fed_back: Option<Vec<String>>,
+    failure_text: Option<String>,
+    unproved: Option<Vec<String>>,
 }
 
 struct Scripted {
@@ -851,6 +981,7 @@ struct Scripted {
     asks: Vec<&'static str>,
     gateway: Gateway,
     debits: bool,
+    json_from: Option<u32>,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -882,7 +1013,13 @@ impl Developer for Scripted {
         answered.map_err(|_| NoCandidate)?;
         let index = (turn.attempt as usize).min(self.candidates.len() - 1);
         let candidate = self.candidates[index].clone();
-        let reference = candidate_ref(&self.repository, &candidate);
+        if candidate == NO_CANDIDATE {
+            return Err(NoCandidate);
+        }
+        let mut reference = candidate_ref(&self.repository, &candidate);
+        if self.json_from.is_some_and(|from| turn.attempt >= from) {
+            reference.kind = ArtifactKind::Json;
+        }
         let mut granted = Vec::new();
         let mut refused = Vec::new();
         for ask in &self.asks {
@@ -902,6 +1039,10 @@ impl Developer for Scripted {
             .join("calls.log")
             .display()
             .to_string();
+        let failure_text = turn
+            .failure
+            .map(|failure| serde_json::to_string(failure).unwrap());
+        let unproved = turn.failure.map(|failure| failure.unproved.clone());
         let fed_back = turn.failure.map(|failure| {
             failure
                 .failed
@@ -920,8 +1061,43 @@ impl Developer for Scripted {
             granted,
             refused,
             fed_back,
+            failure_text,
+            unproved,
         });
         Ok(reference)
+    }
+}
+
+struct Judging {
+    conclusions: Mutex<Vec<Conclusion>>,
+    calls: AtomicU64,
+}
+
+impl Judging {
+    fn answering(conclusions: &[Conclusion]) -> Judging {
+        Judging {
+            conclusions: Mutex::new(conclusions.iter().rev().copied().collect()),
+            calls: AtomicU64::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl SemanticReviewer for Judging {
+    async fn review(&self, _request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let conclusion = self
+            .conclusions
+            .lock()
+            .unwrap()
+            .pop()
+            .ok_or_else(|| ReviewUnavailable("the script holds no judgment".to_string()))?;
+        Ok(Judgment {
+            conclusion,
+            rationale: MODEL_TEXT.to_string(),
+            uncertainty: MODEL_TEXT.to_string(),
+            dispositions: vec![MODEL_TEXT.to_string()],
+        })
     }
 }
 

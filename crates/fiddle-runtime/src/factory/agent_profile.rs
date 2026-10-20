@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use fiddle_core::{DefinitionDigest, Digest, ProducerDigest};
+use fiddle_core::{DefinitionDigest, Digest};
 
 use super::budget::{CacheReport, ProviderContract, ReasoningReport, UsageShape};
 use crate::agent::account::Metering;
@@ -546,6 +546,16 @@ impl std::fmt::Display for AgentProfileId {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ProfileRevision(pub Digest);
+
+impl std::fmt::Display for ProfileRevision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Sensor {
     pub name: String,
@@ -656,7 +666,7 @@ pub enum ProfileRefusal {
 pub struct Selected {
     profile: AgentProfile,
     sensors: Vec<Sensor>,
-    revision: ProducerDigest,
+    revision: ProfileRevision,
 }
 
 impl Selected {
@@ -668,7 +678,7 @@ impl Selected {
         &self.profile.id
     }
 
-    pub fn revision(&self) -> ProducerDigest {
+    pub fn revision(&self) -> ProfileRevision {
         self.revision
     }
 
@@ -734,7 +744,7 @@ impl Profiles {
             .ok_or(ProfileRefusal::Unknown)
     }
 
-    pub fn revisions(&self) -> Vec<(AgentProfileId, ProducerDigest)> {
+    pub fn revisions(&self) -> Vec<(AgentProfileId, ProfileRevision)> {
         self.registered
             .iter()
             .map(|held| (held.profile.id.clone(), held.revision))
@@ -799,7 +809,7 @@ fn approved(approval: &Approval, profile: AgentProfile) -> Result<Selected, Prof
     })
 }
 
-fn revision(profile: &AgentProfile, sensors: &[Sensor]) -> ProducerDigest {
+fn revision(profile: &AgentProfile, sensors: &[Sensor]) -> ProfileRevision {
     let AgentProfile {
         id,
         model,
@@ -844,7 +854,7 @@ fn revision(profile: &AgentProfile, sensors: &[Sensor]) -> ProducerDigest {
     fields.push(repairs.to_string().into_bytes());
     fields.push(acceptance.0 .0.to_vec());
     let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
-    ProducerDigest(Digest::of_fields(PROFILE, &fields))
+    ProfileRevision(Digest::of_fields(PROFILE, &fields))
 }
 
 #[cfg(test)]

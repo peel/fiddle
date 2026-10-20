@@ -416,12 +416,18 @@ pub async fn accept(
 pub struct GateFailure {
     pub verdict: Verdict,
     pub failed: Vec<CheckFact>,
+    pub unproved: Vec<String>,
 }
 
 impl GateFailure {
-    fn of(evaluated: &Evaluated) -> GateFailure {
+    fn of(evaluated: &Evaluated, review: &SemanticReview) -> GateFailure {
+        let unproved = match (&evaluated.verdict, review) {
+            (Verdict::Unsatisfied, SemanticReview::Required { clauses }) => clauses.clone(),
+            _ => Vec::new(),
+        };
         GateFailure {
             verdict: evaluated.verdict.clone(),
+            unproved,
             failed: evaluated
                 .facts
                 .checks
@@ -559,12 +565,33 @@ pub enum DevelopmentError {
     Acceptance(#[from] AcceptanceError),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{error}; {} attempts were evaluated before it", .attempts.len())]
+pub struct Abandoned {
+    pub attempts: Vec<Evaluated>,
+    pub error: DevelopmentError,
+}
+
 pub async fn develop(
     development: &Development<'_>,
     developer: &dyn Developer,
     worker: &dyn AcceptanceWorker,
     reviewer: &dyn SemanticReviewer,
-) -> Result<Developed, DevelopmentError> {
+) -> Result<Developed, Abandoned> {
+    let mut attempts: Vec<Evaluated> = Vec::new();
+    match attempted(development, developer, worker, reviewer, &mut attempts).await {
+        Ok(()) => Ok(Developed { attempts }),
+        Err(error) => Err(Abandoned { attempts, error }),
+    }
+}
+
+async fn attempted(
+    development: &Development<'_>,
+    developer: &dyn Developer,
+    worker: &dyn AcceptanceWorker,
+    reviewer: &dyn SemanticReviewer,
+    attempts: &mut Vec<Evaluated>,
+) -> Result<(), DevelopmentError> {
     let profile = development.profile;
     profile.admit(development.validator.digest()?)?;
     if let (Some(account), false) = (development.account, developer.debits_account()) {
@@ -576,7 +603,6 @@ pub async fn develop(
         offered: profile.sensors(),
         worker,
     };
-    let mut attempts: Vec<Evaluated> = Vec::new();
     let mut failure: Option<GateFailure> = None;
     for attempt in 0..=profile.repairs() {
         let candidate = developer
@@ -602,13 +628,13 @@ pub async fn develop(
         )
         .await?;
         let accepted = evaluated.verdict == Verdict::Accepted;
-        failure = (!accepted).then(|| GateFailure::of(&evaluated));
+        failure = (!accepted).then(|| GateFailure::of(&evaluated, &development.validator.review));
         attempts.push(evaluated);
         if accepted {
             break;
         }
     }
-    Ok(Developed { attempts })
+    Ok(())
 }
 
 pub fn rules(repository: &Path, oracle: &Oracle) -> Result<Digest, AcceptanceError> {

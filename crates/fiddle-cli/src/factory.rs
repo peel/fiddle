@@ -14,7 +14,7 @@ use fiddle_runtime::effect::{
     ExecutionStep, Recurrence, RegistryError,
 };
 use fiddle_runtime::factory::agent_profile::{
-    self, AgentProfileId, Approval, Profiles, Selected, CURRENT,
+    AgentProfile, AgentProfileId, Approval, Profiles, Selected, CURRENT,
 };
 use fiddle_runtime::factory::artifact::ObjectId;
 use fiddle_runtime::factory::claim::ClaimError;
@@ -84,7 +84,7 @@ pub struct Factory {
     pub record_prefix: String,
     pub lease: HumanDuration,
     pub isolation_profile: IsolationProfile,
-    pub agent_profile: AgentProfile,
+    pub agent_profile: AgentSelection,
     pub budget: Budget,
     pub resources: Resources,
     pub context: Context,
@@ -98,7 +98,7 @@ struct FactoryDocument {
     record_prefix: String,
     lease: HumanDuration,
     isolation_profile: IsolationProfile,
-    agent_profile: AgentProfile,
+    agent_profile: AgentSelection,
     budget: BudgetDocument,
     resources: Resources,
     context: Context,
@@ -559,14 +559,14 @@ impl IsolationProfile {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
-pub enum AgentProfile {
+pub enum AgentSelection {
     Current,
 }
 
-impl AgentProfile {
+impl AgentSelection {
     pub fn as_str(self) -> &'static str {
         match self {
-            AgentProfile::Current => "current",
+            AgentSelection::Current => "current",
         }
     }
 }
@@ -1270,7 +1270,7 @@ fn gated(
 }
 
 fn selected_profile(
-    selection: AgentProfile,
+    selection: AgentSelection,
     validator: &Validator,
 ) -> Result<Selected, FactoryError> {
     let failed = |reason: String| FactoryError::Failed { reason };
@@ -1283,14 +1283,10 @@ fn selected_profile(
         acceptance,
         repairs: 0,
     };
-    let profiles = Profiles::register(
-        &approval,
-        agent_profile::AgentProfile::current(acceptance),
-        vec![],
-    )
-    .map_err(|refusal| failed(refusal.to_string()))?;
+    let profiles = Profiles::register(&approval, AgentProfile::current(acceptance), vec![])
+        .map_err(|refusal| failed(refusal.to_string()))?;
     let id = match selection {
-        AgentProfile::Current => AgentProfileId(CURRENT.to_string()),
+        AgentSelection::Current => AgentProfileId(CURRENT.to_string()),
     };
     profiles
         .select(&id)
@@ -2053,7 +2049,7 @@ mod tests {
         assert_eq!(factory.record_prefix, "fiddle/meta");
         assert_eq!(factory.lease.to_string(), "5m");
         assert_eq!(factory.isolation_profile, IsolationProfile::TrustedHost);
-        assert_eq!(factory.agent_profile, AgentProfile::Current);
+        assert_eq!(factory.agent_profile, AgentSelection::Current);
         assert_eq!(factory.budget.max_calls, 64);
         assert_eq!(factory.budget.max_processed_tokens, 2_000_000);
         assert_eq!(factory.budget.deadline.to_string(), "2h");
