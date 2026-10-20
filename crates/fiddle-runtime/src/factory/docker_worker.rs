@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use fiddle_core::Digest;
@@ -434,13 +435,6 @@ impl Teardown {
             Err(failed) => Teardown::Failed(Box::new(failed)),
         }
     }
-
-    fn of_container(result: Result<(), WorkerError>) -> Teardown {
-        match result {
-            Ok(()) => Teardown::Replaced,
-            Err(failed) => Teardown::Failed(Box::new(failed)),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -539,26 +533,27 @@ impl WorkerError {
     }
 }
 
-pub struct DockerWorker<'p> {
-    port: &'p dyn WorkerPort,
+pub struct DockerWorker {
+    port: Arc<dyn WorkerPort>,
     container: Option<ContainerId>,
     tree: Option<Tree>,
     workspace: Option<Workspace>,
     spec: ConfinedSpec,
     plan: ContainerPlan,
     environment: WorkerEnvironment,
+    environments: Vec<WorkerEnvironment>,
     output_bytes: NonZeroUsize,
     cancel: CancellationToken,
 }
 
-impl<'p> DockerWorker<'p> {
+impl DockerWorker {
     pub async fn start(
-        port: &'p dyn WorkerPort,
+        port: Arc<dyn WorkerPort>,
         spec: &ConfinedSpec,
         workspace: Workspace,
         output_bytes: NonZeroUsize,
         env: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<DockerWorker<'p>, WorkerError> {
+    ) -> Result<DockerWorker, WorkerError> {
         let home = env(HOME)
             .map(PathBuf::from)
             .filter(|home| home.is_absolute())
@@ -602,7 +597,7 @@ impl<'p> DockerWorker<'p> {
             bounds: spec.bounds(),
             mounts,
         };
-        let (container, seen) = launch(port, &plan, spec, &cancel).await?;
+        let (container, seen) = launch(port.as_ref(), &plan, spec, &cancel).await?;
         Ok(DockerWorker {
             port,
             container: Some(container),
@@ -611,6 +606,7 @@ impl<'p> DockerWorker<'p> {
             spec: spec.clone(),
             plan,
             environment: WorkerEnvironment::observed(spec, &seen),
+            environments: vec![WorkerEnvironment::observed(spec, &seen)],
             output_bytes,
             cancel,
         })
@@ -618,6 +614,10 @@ impl<'p> DockerWorker<'p> {
 
     pub fn environment(&self) -> &WorkerEnvironment {
         &self.environment
+    }
+
+    pub fn environments(&self) -> &[WorkerEnvironment] {
+        &self.environments
     }
 
     pub fn container(&self) -> Option<&ContainerId> {
@@ -706,7 +706,13 @@ impl<'p> DockerWorker<'p> {
                 }),
             },
             Err(PortFault::TimedOut) => {
-                let teardown = Teardown::of_container(self.retire().await);
+                let teardown = match self.retire().await {
+                    Ok(()) => Teardown::Replaced,
+                    Err(unretired) => {
+                        let _ = self.end().await;
+                        Teardown::Failed(Box::new(unretired))
+                    }
+                };
                 Err(WorkerError::TimedOut {
                     timeout: command.timeout,
                     teardown,
@@ -792,7 +798,10 @@ impl<'p> DockerWorker<'p> {
             return Err(WorkerError::Ended);
         };
         self.plan.label = label(workspace);
-        let (container, _) = launch(self.port, &self.plan, &self.spec, &self.cancel).await?;
+        let (container, seen) =
+            launch(self.port.as_ref(), &self.plan, &self.spec, &self.cancel).await?;
+        self.environment = WorkerEnvironment::observed(&self.spec, &seen);
+        self.environments.push(self.environment.clone());
         self.container = Some(container.clone());
         Ok(container)
     }
@@ -845,7 +854,7 @@ impl<'p> DockerWorker<'p> {
     }
 }
 
-impl Drop for DockerWorker<'_> {
+impl Drop for DockerWorker {
     fn drop(&mut self) {
         if let Some(container) = self.container.take() {
             self.port.abandon(&container);

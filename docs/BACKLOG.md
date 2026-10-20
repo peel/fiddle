@@ -2663,3 +2663,21 @@ resolve it inside the worker namespace.
 
 Origin: implementation (bean `fiddle-8bp9`, evaluation 2, read off the source 2026-10-20)
 Tags: #debt #factory #isolation
+
+### 2026-10-20 — Host git lists a worker tree that a live container can change
+`Tree::list` in `crates/fiddle-runtime/src/factory/docker_worker.rs` runs
+`git ls-files -z --exclude-from <baseline> --cached --others` on the host, over the tree that
+the container mounts read-write at `/workspace`. `DockerWorker::list` calls it, `DockerWorker::read`
+calls `DockerWorker::list` on every read, and `list_files` and `search_files` call it through
+`Host::list` in `crates/fiddle-runtime/src/agent/tools.rs`. A process that a command starts in the background
+can live on in the container after `docker exec` returns, and it can change the tree while git
+walks it. Git reads a directory by its path, so a directory that the process replaces with a link
+between two steps of the walk can be read through that link. The listing can then hold the names
+of entries under a host directory. `WorkspacePath::open_in` does not follow such a link, so no
+file content passes. This is an argument, not a measurement: no test makes the race happen.
+
+Action: in 7.e, measure the race against a real container. Then list the tree from inside the
+worker or through a file descriptor walk, or stop every process in the container before a listing.
+
+Origin: implementation (bean `fiddle-lzug`, evaluation 1, read off the source at `82f3351`)
+Tags: #debt #factory #isolation

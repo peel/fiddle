@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fiddle_runtime::core::{
@@ -65,6 +66,11 @@ fn own_one_bounded_worker_lifecycle_per_attempt() {
     assert_eq!(
         measured["accepted_artifacts_removed"],
         json!(false),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["candidate_holds_worker_answer"],
+        json!(true),
         "{measured:#}"
     );
 }
@@ -684,7 +690,7 @@ fn command(program: &str, args: &[&str], timeout: Duration) -> WorkspaceCommand 
 fn exercise(input: Value) -> Value {
     let runtime = runtime();
     let world = World::new("workspaces");
-    let docker = world.docker();
+    let docker = Arc::new(world.docker());
     let spec = world.spec(&runtime, &docker);
     let cancel = CancellationToken::new();
     let commands: Vec<WorkspaceCommand> = [
@@ -701,7 +707,7 @@ fn exercise(input: Value) -> Value {
 
     let mut worker = runtime
         .block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             world.workspace(cancel.clone()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -731,13 +737,9 @@ fn exercise(input: Value) -> Value {
         let outcome = runtime.block_on(worker.run(step));
         if step.program == "git" {
             if let Ok(result) = &outcome {
-                candidate = Some(result.stdout.trim().to_string());
-                retained = Some(retain_candidate(
-                    &runtime,
-                    &world,
-                    result.stdout.trim(),
-                    &evidence,
-                ));
+                let made = committed_from_tree(&world, result.stdout.trim());
+                retained = Some(retain_candidate(&runtime, &world, &made, &evidence));
+                candidate = Some(made);
             }
         }
         outcomes.push(match &outcome {
@@ -867,6 +869,12 @@ fn exercise(input: Value) -> Value {
         "second_end_records": second_end_records,
         "run_after_end": run_after_end,
         "candidate_on_remote": candidate_on_remote,
+        "candidate_holds_worker_answer": candidate.as_deref().is_some_and(|commit| {
+            commit != git(&world.clone, &["rev-parse", "HEAD"]) && Command::new("git")
+                .args(["--git-dir", path(&world.remote), "cat-file", "blob", &format!("{commit}:answer.txt")])
+                .output()
+                .is_ok_and(|out| out.status.success() && out.stdout == b"the answer\n")
+        }),
         "unretained_on_remote": unretained_on_remote,
         "evidence_on_remote": evidence_on_remote,
         "create": create,
@@ -972,12 +980,12 @@ fn exercise_refusals() -> Value {
     ));
     for (case, prepare) in &cases {
         let world = World::new("workspaces");
-        let docker = world.docker();
+        let docker = Arc::new(world.docker());
         let spec = world.spec(&runtime, &docker);
         prepare(&world);
         let started = world.calls().len();
         let outcome = runtime.block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             world.workspace(CancellationToken::new()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1007,7 +1015,7 @@ fn exercise_refusals() -> Value {
             "comma-in-workspace" => "work,spaces",
             _ => "workspaces",
         });
-        let docker = world.docker();
+        let docker = Arc::new(world.docker());
         let spec = world.spec(&runtime, &docker);
         let workspace = world.workspace(CancellationToken::new());
         if case == "socket-in-workspace" {
@@ -1015,7 +1023,7 @@ fn exercise_refusals() -> Value {
         }
         let started = world.calls().len();
         let outcome = runtime.block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             workspace,
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1037,12 +1045,12 @@ fn exercise_refusals() -> Value {
     }
 
     let world = World::new("workspaces");
-    let docker = world.docker();
+    let docker = Arc::new(world.docker());
     let spec = world.spec(&runtime, &docker);
     let started = world.calls().len();
     let mut worker = runtime
         .block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             world.workspace(CancellationToken::new()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1083,12 +1091,12 @@ fn exercise_refusals() -> Value {
     runtime.block_on(worker.end()).unwrap();
 
     let world = World::new("workspaces");
-    let docker = world.docker();
+    let docker = Arc::new(world.docker());
     let spec = world.spec(&runtime, &docker);
     let started = world.calls().len();
     let mut worker = runtime
         .block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             world.workspace(CancellationToken::new()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1118,11 +1126,11 @@ fn exercise_refusals() -> Value {
     drop(worker);
 
     let world = World::new("workspaces");
-    let docker = world.docker();
+    let docker = Arc::new(world.docker());
     let spec = world.spec(&runtime, &docker);
     let worker = runtime
         .block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             world.workspace(CancellationToken::new()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1143,14 +1151,14 @@ fn exercise_refusals() -> Value {
     let dropped_worker_removed = removed(&world);
 
     let world = World::new("workspaces");
-    let docker = world.docker();
+    let docker = Arc::new(world.docker());
     let spec = world.spec(&runtime, &docker);
     let cancel = CancellationToken::new();
     let started = world.calls().len();
-    let counting = Counting::over(&docker);
+    let counting = Arc::new(Counting::over(Arc::clone(&docker)));
     let mut worker = runtime
         .block_on(DockerWorker::start(
-            &counting,
+            counting.clone(),
             &spec,
             world.workspace(cancel.clone()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1207,11 +1215,11 @@ fn exercise_teardown() -> Value {
     };
 
     let world = World::new("workspaces");
-    let docker = world.docker();
+    let docker = Arc::new(world.docker());
     let spec = world.spec(&runtime, &docker);
     let mut worker = runtime
         .block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             world.workspace(CancellationToken::new()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1246,12 +1254,12 @@ fn exercise_teardown() -> Value {
         ("timeout_with_failed_rm", QUICK),
     ] {
         let world = World::new("workspaces");
-        let docker = world.docker();
+        let docker = Arc::new(world.docker());
         let spec = world.spec(&runtime, &docker);
         let cancel = CancellationToken::new();
         let mut worker = runtime
             .block_on(DockerWorker::start(
-                &docker,
+                docker.clone(),
                 &spec,
                 world.workspace(cancel.clone()),
                 NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1280,14 +1288,14 @@ fn exercise_teardown() -> Value {
     }
 
     let world = World::new("workspaces");
-    let docker = world.docker();
+    let docker = Arc::new(world.docker());
     let spec = world.spec(&runtime, &docker);
-    let counting = Counting::over(&docker);
+    let counting = Arc::new(Counting::over(Arc::clone(&docker)));
     let cancel = CancellationToken::new();
     cancel.cancel();
     let started = world.calls().len();
     let outcome = runtime.block_on(DockerWorker::start(
-        &counting,
+        counting.clone(),
         &spec,
         world.workspace(cancel.clone()),
         NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1323,7 +1331,7 @@ fn exercise_teardown() -> Value {
         ("diverged_with_failed_rm", None, "container", true),
     ] {
         let world = World::new("workspaces");
-        let docker = world.docker();
+        let docker = Arc::new(world.docker());
         let spec = world.spec(&runtime, &docker);
         let cancel = CancellationToken::new();
         match slow {
@@ -1343,7 +1351,7 @@ fn exercise_teardown() -> Value {
         let started = world.calls().len();
         let clock = Instant::now();
         let outcome = runtime.block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             world.workspace(cancel.clone()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1395,11 +1403,11 @@ fn exercise_exec_statuses() -> Value {
         ("own-137", 137, "", true),
     ] {
         let world = World::new("workspaces");
-        let docker = world.docker();
+        let docker = Arc::new(world.docker());
         let spec = world.spec(&runtime, &docker);
         let mut worker = runtime
             .block_on(DockerWorker::start(
-                &docker,
+                docker.clone(),
                 &spec,
                 world.workspace(CancellationToken::new()),
                 NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1476,14 +1484,14 @@ fn cancel_when(watched: PathBuf, verb: Option<&'static str>, token: Cancellation
     });
 }
 
-struct Counting<'a> {
-    inner: &'a DockerCli,
+struct Counting {
+    inner: Arc<DockerCli>,
     execs: AtomicUsize,
     creates: AtomicUsize,
 }
 
-impl<'a> Counting<'a> {
-    fn over(inner: &'a DockerCli) -> Counting<'a> {
+impl Counting {
+    fn over(inner: Arc<DockerCli>) -> Counting {
         Counting {
             inner,
             execs: AtomicUsize::new(0),
@@ -1493,7 +1501,7 @@ impl<'a> Counting<'a> {
 }
 
 #[async_trait::async_trait]
-impl WorkerPort for Counting<'_> {
+impl WorkerPort for Counting {
     async fn support(&self) -> Result<Support, PortFault> {
         self.inner.support().await
     }
@@ -1669,6 +1677,47 @@ fn described_create(call: &[String], world: &World) -> Value {
 fn program_of(call: &[String]) -> String {
     let at = call.iter().position(|arg| arg == CONTAINER).unwrap();
     call[at + 1].clone()
+}
+
+fn committed_from_tree(world: &World, parent: &str) -> String {
+    let index = world.root().join("candidate.index");
+    let tree = world.tree_root();
+    let host_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "--git-dir",
+                path(&world.clone.join(".git")),
+                "--work-tree",
+                path(&tree),
+            ])
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "fiddle test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "fiddle test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    host_git(&["read-tree", parent]);
+    host_git(&["add", "-A"]);
+    let written = host_git(&["write-tree"]);
+    host_git(&[
+        "commit-tree",
+        &written,
+        "-p",
+        parent,
+        "-m",
+        "candidate from the worker tree",
+    ])
 }
 
 fn retain_candidate(

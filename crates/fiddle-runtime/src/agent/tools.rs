@@ -26,7 +26,7 @@ impl ToolHost {
 
 #[derive(Clone)]
 pub struct WorkerHost {
-    pub worker: Arc<tokio::sync::Mutex<DockerWorker<'static>>>,
+    pub worker: Arc<tokio::sync::Mutex<DockerWorker>>,
     pub cancel: CancellationToken,
     pub check: WorkspaceCommand,
     pub commands: Arc<Vec<DeclaredCommand>>,

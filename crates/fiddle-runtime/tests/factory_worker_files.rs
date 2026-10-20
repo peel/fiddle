@@ -185,6 +185,41 @@ fn a_tree_is_not_made_through_a_link_or_over_a_stale_tree() {
     );
 }
 
+#[test]
+fn a_timeout_whose_container_outlives_its_removal_ends_the_worker() {
+    let measured = exercise_unretired();
+    assert_eq!(
+        measured,
+        json!({
+            "timed_out": "timed_out",
+            "cleanup_reported": true,
+            "next": "ended",
+            "relaunched": false,
+            "tree_left": false,
+            "workspace_left": false,
+            "control": {"timed_out": "timed_out", "next": "ran", "relaunched": true},
+        }),
+        "{measured:#}"
+    );
+}
+
+#[test]
+fn a_relaunched_container_is_the_one_the_environment_describes() {
+    let measured = exercise_relaunch();
+    assert_eq!(
+        measured,
+        json!({
+            "first": ["no-new-privileges", "label=container-1"],
+            "after_relaunch": ["no-new-privileges", "label=container-2"],
+            "recorded": [
+                ["no-new-privileges", "label=container-1"],
+                ["no-new-privileges", "label=container-2"],
+            ],
+        }),
+        "{measured:#}"
+    );
+}
+
 struct World {
     dir: tempfile::TempDir,
     clone: PathBuf,
@@ -303,6 +338,7 @@ impl World {
              image) cat \"$state/image.json\"; exit 0 ;;\n\
              create)\n\
                prev=''; mounts=''\n\
+               made=$(( $(cat \"$state/creates\" 2>/dev/null || echo 0) + 1 )); echo \"$made\" > \"$state/creates\"\n\
                for a in \"$@\"; do\n\
                  case \"$prev\" in\n\
                  --user) user=\"$a\" ;;\n\
@@ -318,13 +354,13 @@ impl World {
                  esac\n\
                  prev=\"$a\"\n\
                done\n\
-               printf '{{\"Image\":\"{IMAGE_ID}\",\"Config\":{{\"User\":\"%s\"}},\"HostConfig\":{{\"NetworkMode\":\"none\",\"ReadonlyRootfs\":true,\"Privileged\":false,\"CapAdd\":null,\"CapDrop\":[\"ALL\"],\"SecurityOpt\":[\"no-new-privileges\"],\"NanoCpus\":%s000000000,\"Memory\":%s,\"MemorySwap\":%s,\"PidsLimit\":%s,\"Tmpfs\":{{\"/tmp\":\"%s\"}}}},\"State\":{{\"Running\":true}},\"Mounts\":[%s]}}' \"$user\" \"$cpus\" \"$memory\" \"$memory\" \"$pids\" \"$tmpfs\" \"${{mounts%,}}\" > \"$state/inspect.json\"\n\
+               printf '{{\"Image\":\"{IMAGE_ID}\",\"Config\":{{\"User\":\"%s\"}},\"HostConfig\":{{\"NetworkMode\":\"none\",\"ReadonlyRootfs\":true,\"Privileged\":false,\"CapAdd\":null,\"CapDrop\":[\"ALL\"],\"SecurityOpt\":[\"no-new-privileges\",\"label=container-%s\"],\"NanoCpus\":%s000000000,\"Memory\":%s,\"MemorySwap\":%s,\"PidsLimit\":%s,\"Tmpfs\":{{\"/tmp\":\"%s\"}}}},\"State\":{{\"Running\":true}},\"Mounts\":[%s]}}' \"$user\" \"$made\" \"$cpus\" \"$memory\" \"$memory\" \"$pids\" \"$tmpfs\" \"${{mounts%,}}\" > \"$state/inspect.json\"\n\
                echo {CONTAINER}; exit 0 ;;\n\
              start) exit 0 ;;\n\
              container) cat \"$state/inspect.json\"; exit 0 ;;\n\
              ps) exit 0 ;;\n\
              kill) exit 0 ;;\n\
-             rm) exit 0 ;;\n\
+             rm) [ -f \"$state/rm.fail\" ] && exit 1; exit 0 ;;\n\
              exec)\n\
                shift; workdir=/; vars=''\n\
                while :; do case \"$1\" in --workdir) workdir=\"$2\"; shift 2 ;; --env) vars=\"$vars $2\"; shift 2 ;; -*) exit 125 ;; *) break ;; esac; done\n\
@@ -579,8 +615,8 @@ fn exercise(input: Value) -> Value {
     let valid = input["valid_path"].as_str().unwrap().to_string();
     let runtime = runtime();
     let world = World::new();
-    let docker: &'static DockerCli = Box::leak(Box::new(world.docker()));
-    let spec = world.spec(&runtime, docker);
+    let docker = Arc::new(world.docker());
+    let spec = world.spec(&runtime, &docker);
     let cancel = CancellationToken::new();
     let workspace = world.workspace(cancel.clone());
     world.plant();
@@ -590,7 +626,7 @@ fn exercise(input: Value) -> Value {
         .is_ok_and(|meta| meta.file_type().is_socket());
     let worker = runtime
         .block_on(DockerWorker::start(
-            docker,
+            docker.clone(),
             &spec,
             workspace,
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1092,7 +1128,7 @@ fn exercise_starts() -> Value {
     let mut measured = serde_json::Map::new();
     for case in ["under-link", "stale-tree", "control"] {
         let world = World::new();
-        let docker = world.docker();
+        let docker = Arc::new(world.docker());
         let spec = world.spec(&runtime, &docker);
         let workspace = world.workspace(CancellationToken::new());
         let twin = world.outside.join("vendor-twin");
@@ -1111,7 +1147,7 @@ fn exercise_starts() -> Value {
             _ => {}
         }
         let started = runtime.block_on(DockerWorker::start(
-            &docker,
+            docker.clone(),
             &spec,
             workspace,
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
@@ -1152,6 +1188,92 @@ fn exercise_starts() -> Value {
     Value::Object(measured)
 }
 
+fn timed_out_worker(
+    runtime: &tokio::runtime::Runtime,
+    world: &World,
+    rm_fails: bool,
+) -> (Value, DockerWorker) {
+    let docker = Arc::new(world.docker());
+    let spec = world.spec(runtime, &docker);
+    let mut worker = runtime
+        .block_on(DockerWorker::start(
+            docker.clone(),
+            &spec,
+            world.workspace(CancellationToken::new()),
+            NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
+            &world.env(),
+        ))
+        .unwrap();
+    if rm_fails {
+        std::fs::write(world.state.join("rm.fail"), "").unwrap();
+    }
+    let before = world.calls().len();
+    let timed = runtime.block_on(worker.run(&command("scripts/slow.sh", QUICK)));
+    let mut next_command = command("cat", QUICK);
+    next_command.args = vec!["src/lib.rs".to_string()];
+    let next = runtime.block_on(worker.run(&next_command));
+    let relaunched = world.verbs()[before..].iter().any(|verb| verb == "create");
+    let measured = json!({
+        "timed_out": timed.as_ref().err().map(|error| error.kind()),
+        "cleanup_reported": timed
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains("`docker rm` failed")),
+        "next": match &next {
+            Ok(result) if result.stdout == LIBRARY => "ran",
+            Ok(_) => "wrong output",
+            Err(error) => error.kind(),
+        },
+        "relaunched": relaunched,
+    });
+    (measured, worker)
+}
+
+fn exercise_unretired() -> Value {
+    let runtime = runtime();
+    let world = World::new();
+    let (mut measured, worker) = timed_out_worker(&runtime, &world, true);
+    measured["tree_left"] = json!(world.tree_root().exists());
+    measured["workspace_left"] = json!(world.workspace_root().exists());
+    drop(worker);
+    let control_world = World::new();
+    let (mut control, mut worker) = timed_out_worker(&runtime, &control_world, false);
+    runtime.block_on(worker.end()).unwrap();
+    control.as_object_mut().unwrap().remove("cleanup_reported");
+    measured["control"] = control;
+    measured
+}
+
+fn exercise_relaunch() -> Value {
+    let runtime = runtime();
+    let world = World::new();
+    let docker = Arc::new(world.docker());
+    let spec = world.spec(&runtime, &docker);
+    let mut worker = runtime
+        .block_on(DockerWorker::start(
+            docker.clone(),
+            &spec,
+            world.workspace(CancellationToken::new()),
+            NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
+            &world.env(),
+        ))
+        .unwrap();
+    let first = worker.environment().security_options.clone();
+    let timed = runtime.block_on(worker.run(&command("scripts/slow.sh", QUICK)));
+    assert!(timed.is_err(), "the slow command did not time out");
+    let mut next_command = command("cat", PATIENT);
+    next_command.args = vec!["src/lib.rs".to_string()];
+    runtime.block_on(worker.run(&next_command)).unwrap();
+    let after = worker.environment().security_options.clone();
+    let recorded: Vec<Vec<String>> = worker
+        .environments()
+        .iter()
+        .map(|environment| environment.security_options.clone())
+        .collect();
+    runtime.block_on(worker.end()).unwrap();
+    json!({"first": first, "after_relaunch": after, "recorded": recorded})
+}
+
 fn exercise_timeouts() -> Value {
     let runtime = runtime();
     let mut measured = serde_json::Map::new();
@@ -1174,12 +1296,12 @@ fn exercise_timeouts() -> Value {
     );
 
     let world = World::new();
-    let docker: &'static DockerCli = Box::leak(Box::new(world.docker()));
-    let spec = world.spec(&runtime, docker);
+    let docker = Arc::new(world.docker());
+    let spec = world.spec(&runtime, &docker);
     let cancel = CancellationToken::new();
     let worker = runtime
         .block_on(DockerWorker::start(
-            docker,
+            docker.clone(),
             &spec,
             world.workspace(cancel.clone()),
             NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
