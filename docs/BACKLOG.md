@@ -2685,3 +2685,35 @@ worker or through a file descriptor walk, or stop every process in the container
 
 Origin: implementation (bean `fiddle-lzug`, evaluation 1, read off the source at `82f3351`)
 Tags: #debt #factory #isolation
+
+### 2026-10-20 — Confined evaluation residuals after 7.d
+`DockerWorker::refusal` in `crates/fiddle-runtime/src/factory/docker_worker.rs` reads exit 126 or
+127 with the Docker runtime text as a refusal only when `DockerWorker::presence` finds no program,
+or a program that is not executable. A program that is present and executable reads as the
+check's own exit status. A missing `#!` interpreter or a binary for another architecture is such a
+program, so a fault in the image rejects every candidate. The tar header that `WorkerPort::stat`
+reads holds the file, so fiddle could check the interpreter that its `#!` line names.
+
+`refusal` still decides exit 125 from the stderr text: `docker_said` is true when stderr starts
+with `Error response from daemon`. A check can print that text and exit 125. `unanswered` in
+`crates/fiddle-runtime/src/factory/evaluation.rs` maps the resulting `ExecRefusal::Daemon` to
+`AcceptanceError::Workspace`, so the evaluation ends with no verdict.
+
+`HarvestBounds` bounds the bytes of each file and of all files. It does not bound the number of
+files or the bytes of their paths.
+
+`archived_stat` in `crates/fiddle-runtime/src/factory/worker.rs` reads a link as `Stat::Link`, and
+`refusal` reads `Stat::Link` as present. A dangling link on the image PATH therefore reads as the
+check's own exit status.
+
+The `docker cp` wording in `ABSENT_PATH` and the tar parsing in `archived_stat` are tested only
+against the shell fakes in `crates/fiddle-runtime/tests/factory_worker_evaluation.rs` and
+`crates/fiddle-runtime/tests/factory_worker_lifecycle.rs`. No test runs a real Docker host.
+
+Action: in 7.e (bean `fiddle-rkx7`), measure the `docker cp` wording and tar parsing against a real
+Docker host. Decide whether to check the `#!` interpreter and the binary architecture, whether to
+confirm exit 125 without its text, whether to bound the file count and path bytes of a harvest, and
+whether to read a dangling link on the PATH as not found.
+
+Origin: implementation (bean `fiddle-pmr3`, evaluation 2, read off the source at `89b6cd5`)
+Tags: #debt #factory #isolation
