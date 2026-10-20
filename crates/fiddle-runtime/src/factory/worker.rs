@@ -269,6 +269,8 @@ pub trait WorkerPort: Send + Sync {
 
     async fn remove(&self, container: &ContainerId) -> Result<(), PortFault>;
 
+    async fn remove_labelled(&self, label: &str) -> Result<usize, PortFault>;
+
     fn abandon(&self, container: &ContainerId);
 }
 
@@ -469,6 +471,25 @@ impl WorkerPort for DockerCli {
                 .await?,
         )
         .map(|_| ())
+    }
+
+    async fn remove_labelled(&self, label: &str) -> Result<usize, PortFault> {
+        let filter = format!("label={label}");
+        let stdout = succeeded(
+            self.answer_uncancelled(&["ps", "-aq", "--no-trunc", "--filter", &filter])
+                .await?,
+        )?;
+        let listed = String::from_utf8(stdout).map_err(|_| PortFault::Unreadable)?;
+        let containers = listed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| ContainerId::parse(line).ok_or(PortFault::Unreadable))
+            .collect::<Result<Vec<_>, _>>()?;
+        for container in &containers {
+            self.remove(container).await?;
+        }
+        Ok(containers.len())
     }
 
     fn abandon(&self, container: &ContainerId) {

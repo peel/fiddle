@@ -29,6 +29,10 @@ const ENVIRONMENT: &str = "worker.environment";
 const CONFINED: &str = "confined";
 const HOME: &str = "HOME";
 const CONTAINER_ID_HEX: usize = 64;
+const LABEL_KEY: &str = "fiddle.worker";
+const LABEL_DOMAIN: &str = "worker.label";
+const DAEMON_REFUSED: &str = "Error response from daemon";
+const RUNTIME_REFUSED: &str = "OCI runtime exec failed";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerId(String);
@@ -75,6 +79,7 @@ impl std::fmt::Debug for Mount {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerPlan {
+    label: String,
     user: String,
     image: String,
     bounds: Bounds,
@@ -82,6 +87,10 @@ pub struct ContainerPlan {
 }
 
 impl ContainerPlan {
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
     pub fn user(&self) -> &str {
         &self.user
     }
@@ -96,6 +105,8 @@ impl ContainerPlan {
             "create",
             "--pull",
             "never",
+            "--label",
+            &self.label,
             "--user",
             &self.user,
             "--network",
@@ -186,6 +197,14 @@ pub struct Inspected {
     pub host: InspectedHost,
     #[serde(rename = "Mounts", default)]
     pub mounts: Vec<InspectedMount>,
+    #[serde(rename = "State", default)]
+    pub state: Option<InspectedState>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+pub struct InspectedState {
+    #[serde(rename = "Running", default)]
+    pub running: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -319,33 +338,44 @@ pub enum WorkerError {
     )]
     HomeUnset,
 
-    #[error("`docker {step}` failed for the confined worker: {fault}")]
+    #[error("`docker {step}` failed for the confined worker: {fault}{}", ending(.teardown))]
     Docker {
         step: &'static str,
         fault: PortFault,
+        teardown: Teardown,
     },
 
     #[error(
-        "the created worker container does not hold the declared {field}; fiddle removed it \
-         and runs nothing in it"
+        "the created worker container does not hold the declared {field}, so fiddle runs \
+         nothing in it{}",
+        ending(.teardown)
     )]
-    Diverged { field: &'static str },
+    Diverged {
+        field: &'static str,
+        teardown: Teardown,
+    },
+
+    #[error("`docker exec` did not run the command: {refusal}{}", ending(.teardown))]
+    Unrun {
+        refusal: ExecRefusal,
+        teardown: Teardown,
+    },
 
     #[error("the command is not one the confined worker declares, so it does not run")]
     Undeclared,
 
     #[error(
         "the command did not finish within {timeout:?}, and a command inside the container \
-         outlives its Docker client, so {}",
-        ending(.cleanup)
+         outlives its Docker client{}",
+        ending(.teardown)
     )]
     TimedOut {
         timeout: Duration,
-        cleanup: Option<Box<WorkerError>>,
+        teardown: Teardown,
     },
 
-    #[error("the attempt was cancelled, so {}", ending(.cleanup))]
-    Cancelled { cleanup: Option<Box<WorkerError>> },
+    #[error("the attempt was cancelled{}", ending(.teardown))]
+    Cancelled { teardown: Teardown },
 
     #[error("the worker has ended, and an ended worker runs no command")]
     Ended,
@@ -354,20 +384,89 @@ pub enum WorkerError {
     Workspace(&'static str),
 }
 
-fn ending(cleanup: &Option<Box<WorkerError>>) -> String {
-    match cleanup {
-        None => "fiddle ended the worker".to_string(),
-        Some(failed) => format!("fiddle tried to end the worker, and {failed}"),
+#[derive(Debug)]
+pub enum Teardown {
+    Untouched,
+    NoWorker,
+    Ended,
+    Failed(Box<WorkerError>),
+}
+
+impl Teardown {
+    fn of(result: Result<(), WorkerError>) -> Teardown {
+        match result {
+            Ok(()) => Teardown::Ended,
+            Err(failed) => Teardown::Failed(Box::new(failed)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecRefusal {
+    Daemon,
+    NotInvocable,
+    NotFound,
+    ContainerGone,
+}
+
+impl std::fmt::Display for ExecRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ExecRefusal::Daemon => "the Docker daemon refused the exec (status 125)",
+            ExecRefusal::NotInvocable => {
+                "the container runtime could not invoke the program (status 126)"
+            }
+            ExecRefusal::NotFound => {
+                "the container runtime found no such program in the worker (status 127)"
+            }
+            ExecRefusal::ContainerGone => {
+                "the worker container stopped while the command ran (status 137)"
+            }
+        })
+    }
+}
+
+fn ending(teardown: &Teardown) -> String {
+    match teardown {
+        Teardown::Untouched => String::new(),
+        Teardown::NoWorker => "; no worker container existed, so fiddle removed none".to_string(),
+        Teardown::Ended => "; fiddle ended the worker".to_string(),
+        Teardown::Failed(failed) => format!("; fiddle tried to end the worker, and {failed}"),
     }
 }
 
 impl WorkerError {
-    pub fn cleanup(&self) -> Option<&WorkerError> {
+    pub fn teardown(&self) -> Option<&Teardown> {
         match self {
-            WorkerError::TimedOut { cleanup, .. } | WorkerError::Cancelled { cleanup } => {
-                cleanup.as_deref()
-            }
+            WorkerError::Docker { teardown, .. }
+            | WorkerError::Diverged { teardown, .. }
+            | WorkerError::Unrun { teardown, .. }
+            | WorkerError::TimedOut { teardown, .. }
+            | WorkerError::Cancelled { teardown } => Some(teardown),
             _ => None,
+        }
+    }
+
+    pub fn cleanup(&self) -> Option<&WorkerError> {
+        match self.teardown() {
+            Some(Teardown::Failed(failed)) => Some(failed),
+            _ => None,
+        }
+    }
+
+    fn torn_down(self, done: Teardown) -> WorkerError {
+        match self {
+            WorkerError::Docker { step, fault, .. } => WorkerError::Docker {
+                step,
+                fault,
+                teardown: done,
+            },
+            WorkerError::Diverged { field, .. } => WorkerError::Diverged {
+                field,
+                teardown: done,
+            },
+            WorkerError::Cancelled { .. } => WorkerError::Cancelled { teardown: done },
+            other => other,
         }
     }
 
@@ -378,6 +477,12 @@ impl WorkerError {
             WorkerError::HomeUnset => "home_unset",
             WorkerError::Docker { .. } => "docker_unavailable",
             WorkerError::Diverged { .. } => "diverged",
+            WorkerError::Unrun { refusal, .. } => match refusal {
+                ExecRefusal::Daemon => "exec_refused",
+                ExecRefusal::NotInvocable => "not_invocable",
+                ExecRefusal::NotFound => "not_found",
+                ExecRefusal::ContainerGone => "container_gone",
+            },
             WorkerError::Undeclared => "undeclared",
             WorkerError::TimedOut { .. } => "timed_out",
             WorkerError::Cancelled { .. } => "cancelled",
@@ -426,16 +531,34 @@ impl<'p> DockerWorker<'p> {
             )?);
         }
         let plan = ContainerPlan {
+            label: label(&workspace),
             user: unprivileged(current_uid(), current_gid()),
             image: spec.image().id().to_string(),
             bounds: spec.bounds(),
             mounts,
         };
         let cancel = workspace.cancel().clone();
-        let container = port
-            .create(&plan, &cancel)
-            .await
-            .map_err(|fault| unstarted("create", fault))?;
+        if cancel.is_cancelled() {
+            return Err(WorkerError::Cancelled {
+                teardown: Teardown::NoWorker,
+            });
+        }
+        let container = match port.create(&plan, &cancel).await {
+            Ok(container) => container,
+            Err(PortFault::Cancelled) => {
+                let teardown = match port.remove_labelled(plan.label()).await {
+                    Ok(0) => Teardown::NoWorker,
+                    Ok(_) => Teardown::Ended,
+                    Err(fault) => Teardown::Failed(Box::new(WorkerError::Docker {
+                        step: "rm",
+                        fault,
+                        teardown: Teardown::Untouched,
+                    })),
+                };
+                return Err(WorkerError::Cancelled { teardown });
+            }
+            Err(fault) => return Err(unstarted("create", fault)),
+        };
         match started(port, &container, &plan, spec, &cancel).await {
             Ok(seen) => Ok(DockerWorker {
                 port,
@@ -448,10 +571,18 @@ impl<'p> DockerWorker<'p> {
             }),
             Err(error) => {
                 let _ = port.kill(&container).await;
-                if port.remove(&container).await.is_err() {
-                    port.abandon(&container);
-                }
-                Err(error)
+                let teardown = match port.remove(&container).await {
+                    Ok(()) => Teardown::Ended,
+                    Err(fault) => {
+                        port.abandon(&container);
+                        Teardown::Failed(Box::new(WorkerError::Docker {
+                            step: "rm",
+                            fault,
+                            teardown: Teardown::Untouched,
+                        }))
+                    }
+                };
+                Err(error.torn_down(teardown))
             }
         }
     }
@@ -477,8 +608,8 @@ impl<'p> DockerWorker<'p> {
             return Err(WorkerError::Ended);
         };
         if self.cancel.is_cancelled() {
-            let cleanup = self.ending().await;
-            return Err(WorkerError::Cancelled { cleanup });
+            let teardown = Teardown::of(self.end().await);
+            return Err(WorkerError::Cancelled { teardown });
         }
         if !self.declares(command) {
             return Err(WorkerError::Undeclared);
@@ -511,26 +642,40 @@ impl<'p> DockerWorker<'p> {
             )
             .await;
         match executed {
-            Ok(executed) => Ok(CommandResult {
-                exit_code: executed.status.unwrap_or(-1),
-                stdout: shown(&executed.stdout),
-                stderr: shown(&executed.stderr),
-                truncated: executed.truncated,
-            }),
+            Ok(executed) => match self.refusal(&container, &executed).await? {
+                Some(ExecRefusal::ContainerGone) => {
+                    let teardown = Teardown::of(self.end().await);
+                    Err(WorkerError::Unrun {
+                        refusal: ExecRefusal::ContainerGone,
+                        teardown,
+                    })
+                }
+                Some(refusal) => Err(WorkerError::Unrun {
+                    refusal,
+                    teardown: Teardown::Untouched,
+                }),
+                None => Ok(CommandResult {
+                    exit_code: executed.status.unwrap_or(-1),
+                    stdout: shown(&executed.stdout),
+                    stderr: shown(&executed.stderr),
+                    truncated: executed.truncated,
+                }),
+            },
             Err(PortFault::TimedOut) => {
-                let cleanup = self.ending().await;
+                let teardown = Teardown::of(self.end().await);
                 Err(WorkerError::TimedOut {
                     timeout: command.timeout,
-                    cleanup,
+                    teardown,
                 })
             }
             Err(PortFault::Cancelled) => {
-                let cleanup = self.ending().await;
-                Err(WorkerError::Cancelled { cleanup })
+                let teardown = Teardown::of(self.end().await);
+                Err(WorkerError::Cancelled { teardown })
             }
             Err(fault) => Err(WorkerError::Docker {
                 step: "exec",
                 fault,
+                teardown: Teardown::Untouched,
             }),
         }
     }
@@ -541,7 +686,11 @@ impl<'p> DockerWorker<'p> {
             let _ = self.port.kill(&container).await;
             if let Err(fault) = self.port.remove(&container).await {
                 self.port.abandon(&container);
-                failed = Some(WorkerError::Docker { step: "rm", fault });
+                failed = Some(WorkerError::Docker {
+                    step: "rm",
+                    fault,
+                    teardown: Teardown::Untouched,
+                });
             }
         }
         if let Some(mut workspace) = self.workspace.take() {
@@ -552,8 +701,37 @@ impl<'p> DockerWorker<'p> {
         failed.map_or(Ok(()), Err)
     }
 
-    async fn ending(&mut self) -> Option<Box<WorkerError>> {
-        self.end().await.err().map(Box::new)
+    async fn refusal(
+        &self,
+        container: &ContainerId,
+        executed: &Executed,
+    ) -> Result<Option<ExecRefusal>, WorkerError> {
+        let said = String::from_utf8_lossy(&executed.stderr);
+        let docker_said = said.starts_with(DAEMON_REFUSED) || said.contains(RUNTIME_REFUSED);
+        Ok(match executed.status {
+            Some(125) if docker_said => Some(ExecRefusal::Daemon),
+            Some(126) if docker_said => Some(ExecRefusal::NotInvocable),
+            Some(127) if docker_said => Some(ExecRefusal::NotFound),
+            Some(137) => {
+                let seen = self
+                    .port
+                    .inspect(container, &self.cancel)
+                    .await
+                    .map_err(|fault| unstarted("container inspect", fault))?;
+                match seen.state {
+                    Some(state) if state.running => None,
+                    Some(_) => Some(ExecRefusal::ContainerGone),
+                    None => {
+                        return Err(WorkerError::Docker {
+                            step: "container inspect",
+                            fault: PortFault::Unreadable,
+                            teardown: Teardown::Untouched,
+                        })
+                    }
+                }
+            }
+            _ => None,
+        })
     }
 
     fn declares(&self, command: &WorkspaceCommand) -> bool {
@@ -586,7 +764,10 @@ async fn started(
         .await
         .map_err(|fault| unstarted("container inspect", fault))?;
     match diverged(plan, spec, &seen) {
-        Some(field) => Err(WorkerError::Diverged { field }),
+        Some(field) => Err(WorkerError::Diverged {
+            field,
+            teardown: Teardown::Untouched,
+        }),
         None => Ok(seen),
     }
 }
@@ -665,8 +846,14 @@ fn diverged(plan: &ContainerPlan, spec: &ConfinedSpec, seen: &Inspected) -> Opti
 
 fn unstarted(step: &'static str, fault: PortFault) -> WorkerError {
     match fault {
-        PortFault::Cancelled => WorkerError::Cancelled { cleanup: None },
-        fault => WorkerError::Docker { step, fault },
+        PortFault::Cancelled => WorkerError::Cancelled {
+            teardown: Teardown::Untouched,
+        },
+        fault => WorkerError::Docker {
+            step,
+            fault,
+            teardown: Teardown::Untouched,
+        },
     }
 }
 
@@ -703,6 +890,21 @@ fn mounted(
         target,
         read_only,
     })
+}
+
+fn label(workspace: &Workspace) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let digest = Digest::of_fields(
+        LABEL_DOMAIN,
+        &[
+            &std::process::id().to_le_bytes(),
+            &nanos.to_le_bytes(),
+            workspace.root().as_os_str().as_encoded_bytes(),
+        ],
+    );
+    format!("{LABEL_KEY}={digest}")
 }
 
 pub fn unprivileged(uid: u32, gid: u32) -> String {

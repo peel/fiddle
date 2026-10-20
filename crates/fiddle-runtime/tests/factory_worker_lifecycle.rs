@@ -156,6 +156,14 @@ fn the_constructed_create_argv_and_the_inspect_comparison_hold_every_declared_bo
         "{measured:#}"
     );
     assert_eq!(create["--entrypoint"], json!("sleep"), "{measured:#}");
+    assert!(
+        create["--label"].as_str().is_some_and(|label| {
+            label.strip_prefix("fiddle.worker=").is_some_and(|value| {
+                value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
+            })
+        }),
+        "{measured:#}"
+    );
     assert_eq!(create["image"], json!(IMAGE_ID), "{measured:#}");
     assert_eq!(
         create["mounts"],
@@ -314,7 +322,8 @@ fn each_unsafe_start_or_command_is_refused_beside_the_control_that_corrects_it()
 }
 
 #[test]
-fn a_failed_teardown_keeps_the_primary_fault_and_cancellation_reaches_every_docker_step() {
+fn a_failed_teardown_keeps_the_primary_fault_and_cancellation_reaches_create_start_inspect_and_exec(
+) {
     let measured = exercise_teardown();
     assert_eq!(
         measured,
@@ -322,8 +331,32 @@ fn a_failed_teardown_keeps_the_primary_fault_and_cancellation_reaches_every_dock
             "failed_rm": {"end": "docker_unavailable", "rm_calls": 2, "second_end_ok": true, "second_end_records": 0},
             "cancel_with_failed_rm": {"kind": "cancelled", "cleanup_reported": true},
             "timeout_with_failed_rm": {"kind": "timed_out", "cleanup_reported": true},
-            "cancel_in_create": {"kind": "cancelled", "prompt": true, "verbs": ["create"]},
-            "cancel_in_start": {"kind": "cancelled", "prompt": true, "verbs": ["create", "start", "kill", "rm"]},
+            "cancel_before_create": {"kind": "cancelled", "creates": 0, "says_no_worker": true, "says_ended": false, "verbs": []},
+            "cancel_in_create": {"kind": "cancelled", "prompt": true, "verbs": ["create", "ps", "rm"], "says_ended": true, "cleanup_reported": false},
+            "cancel_in_start": {"kind": "cancelled", "prompt": true, "verbs": ["create", "start", "kill", "rm"], "says_ended": true, "cleanup_reported": false},
+            "cancel_in_inspect": {"kind": "cancelled", "prompt": true, "verbs": ["create", "start", "container", "kill", "rm"], "says_ended": true, "cleanup_reported": false},
+            "cancel_in_start_with_failed_rm": {"kind": "cancelled", "prompt": true, "verbs": ["create", "start", "kill", "rm", "rm"], "says_ended": false, "cleanup_reported": true},
+            "diverged_with_failed_rm": {"kind": "diverged", "prompt": true, "verbs": ["create", "start", "container", "kill", "rm", "rm"], "says_ended": false, "cleanup_reported": true},
+            "leaked": [],
+        }),
+        "{measured:#}"
+    );
+}
+
+#[test]
+fn docker_exec_failures_are_told_apart_from_the_command_exit_status() {
+    let measured = exercise_exec_statuses();
+    assert_eq!(
+        measured,
+        json!({
+            "daemon-125": {"outcome": "exec_refused", "after": ["exec"]},
+            "own-125": {"outcome": {"exit": 125}, "after": ["exec"]},
+            "runtime-126": {"outcome": "not_invocable", "after": ["exec"]},
+            "own-126": {"outcome": {"exit": 126}, "after": ["exec"]},
+            "runtime-127": {"outcome": "not_found", "after": ["exec"]},
+            "own-127": {"outcome": {"exit": 127}, "after": ["exec"]},
+            "gone-137": {"outcome": "container_gone", "after": ["exec", "container", "kill", "rm"]},
+            "own-137": {"outcome": {"exit": 137}, "after": ["exec", "container"]},
             "leaked": [],
         }),
         "{measured:#}"
@@ -469,15 +502,19 @@ impl World {
              info) cat \"$state/info.json\"; exit 0 ;;\n\
              image) cat \"$state/image.json\"; exit 0 ;;\n\
              create)\n\
+               prev=''; for a in \"$@\"; do [ \"$prev\" = --label ] && printf '%s' \"$a\" > \"$state/label\"; prev=\"$a\"; done\n\
+               : > \"$state/created\"\n\
                for a in \"$@\"; do case \"$a\" in type=bind,source=*,target=/workspace) s=\"${{a#type=bind,source=}}\"; printf '%s' \"${{s%,target=/workspace}}\" > \"$state/workspace\" ;; esac; done\n\
                [ -f \"$state/create.slow\" ] && sleep 300\n\
                [ -f \"$state/create.answer\" ] && {{ cat \"$state/create.answer\"; exit 0; }}\n\
                echo {CONTAINER}; exit 0 ;;\n\
              start) [ -f \"$state/start.slow\" ] && sleep 300; exit 0 ;;\n\
-             container) cat \"$state/inspect.json\"; exit 0 ;;\n\
+             container) [ -f \"$state/inspect.slow\" ] && sleep 300; cat \"$state/inspect.json\"; exit 0 ;;\n\
+             ps) [ -f \"$state/created\" ] && [ \"$5\" = \"label=$(cat \"$state/label\" 2>/dev/null)\" ] && echo {CONTAINER}; exit 0 ;;\n\
              kill) exit 0 ;;\n\
              rm) [ -f \"$state/rm.fail\" ] && exit 1; exit 0 ;;\n\
              exec)\n\
+               [ -f \"$state/exec.answer\" ] && {{ tail -n +2 \"$state/exec.answer\" >&2; exit \"$(head -n 1 \"$state/exec.answer\")\"; }}\n\
                shift; workdir=/; vars=''\n\
                while :; do case \"$1\" in --workdir) workdir=\"$2\"; shift 2 ;; --env) vars=\"$vars $2\"; shift 2 ;; -*) exit 125 ;; *) break ;; esac; done\n\
                [ \"$1\" = {CONTAINER} ] || exit 125\n\
@@ -618,6 +655,7 @@ impl World {
                 "PidsLimit": PIDS,
                 "Tmpfs": {"/tmp": format!("rw,nosuid,nodev,size={TMP}")},
             },
+            "State": {"Running": true},
             "Mounts": [
                 {"Source": self.workspace_root().display().to_string(), "Destination": "/workspace", "RW": true},
                 {"Source": self.cache.display().to_string(), "Destination": "/caches/cargo", "RW": false},
@@ -1092,10 +1130,7 @@ fn exercise_refusals() -> Value {
     let spec = world.spec(&runtime, &docker);
     let cancel = CancellationToken::new();
     let started = world.calls().len();
-    let counting = Counting {
-        inner: &docker,
-        execs: AtomicUsize::new(0),
-    };
+    let counting = Counting::over(&docker);
     let mut worker = runtime
         .block_on(DockerWorker::start(
             &counting,
@@ -1226,14 +1261,68 @@ fn exercise_teardown() -> Value {
         drop(worker);
     }
 
-    for (case, slow) in [("cancel_in_create", "create"), ("cancel_in_start", "start")] {
+    let world = World::new("workspaces");
+    let docker = world.docker();
+    let spec = world.spec(&runtime, &docker);
+    let counting = Counting::over(&docker);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let started = world.calls().len();
+    let outcome = runtime.block_on(DockerWorker::start(
+        &counting,
+        &spec,
+        world.workspace(cancel.clone()),
+        NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
+        &world.env(true),
+    ));
+    measured.insert(
+        "cancel_before_create".to_string(),
+        match &outcome {
+            Ok(_) => json!(null),
+            Err(error) => {
+                noted(&mut leaked, &world, "cancel_before_create", error);
+                json!({
+                    "kind": error.kind(),
+                    "creates": counting.creates.load(Ordering::SeqCst),
+                    "says_no_worker": error.to_string().contains("no worker container existed"),
+                    "says_ended": error.to_string().contains("fiddle ended the worker"),
+                    "verbs": world.verbs()[started..].to_vec(),
+                })
+            }
+        },
+    );
+
+    for (case, slow, verb, rm_fails) in [
+        ("cancel_in_create", Some("create"), "create", false),
+        ("cancel_in_start", Some("start"), "start", false),
+        ("cancel_in_inspect", Some("inspect"), "container", false),
+        (
+            "cancel_in_start_with_failed_rm",
+            Some("start"),
+            "start",
+            true,
+        ),
+        ("diverged_with_failed_rm", None, "container", true),
+    ] {
         let world = World::new("workspaces");
         let docker = world.docker();
         let spec = world.spec(&runtime, &docker);
         let cancel = CancellationToken::new();
-        std::fs::write(world.state.join(format!("{slow}.slow")), "").unwrap();
+        match slow {
+            Some(slow) => {
+                std::fs::write(world.state.join(format!("{slow}.slow")), "").unwrap();
+                cancel_when(world.log.clone(), Some(verb), cancel.clone());
+            }
+            None => {
+                let mut answer = world.inspected();
+                answer["HostConfig"]["NetworkMode"] = json!("bridge");
+                world.answer_inspect(&answer);
+            }
+        }
+        if rm_fails {
+            std::fs::write(world.state.join("rm.fail"), "").unwrap();
+        }
         let started = world.calls().len();
-        cancel_when(world.log.clone(), Some(slow), cancel.clone());
         let clock = Instant::now();
         let outcome = runtime.block_on(DockerWorker::start(
             &docker,
@@ -1243,6 +1332,14 @@ fn exercise_teardown() -> Value {
             &world.env(true),
         ));
         let elapsed = clock.elapsed();
+        let wanted = match rm_fails {
+            true => 2,
+            false => 1,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rm_count(&world, started) < wanted && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         measured.insert(
             case.to_string(),
             match &outcome {
@@ -1253,10 +1350,73 @@ fn exercise_teardown() -> Value {
                         "kind": error.kind(),
                         "prompt": elapsed < Duration::from_secs(30),
                         "verbs": world.verbs()[started..].to_vec(),
+                        "says_ended": error.to_string().contains("fiddle ended the worker"),
+                        "cleanup_reported": error.to_string().contains("`docker rm` failed"),
                     })
                 }
             },
         );
+    }
+    measured.insert("leaked".to_string(), json!(leaked));
+    Value::Object(measured)
+}
+
+fn exercise_exec_statuses() -> Value {
+    let runtime = runtime();
+    let mut measured = serde_json::Map::new();
+    let mut leaked = Vec::new();
+    let marker = "stderr-marker-must-not-be-echoed";
+    for (case, status, stderr, running) in [
+        ("daemon-125", 125, "Error response from daemon: refused", true),
+        ("own-125", 125, "the tool failed", true),
+        ("runtime-126", 126, "OCI runtime exec failed: exec failed: permission denied: unknown", true),
+        ("own-126", 126, "the tool denied it", true),
+        ("runtime-127", 127, "OCI runtime exec failed: exec failed: unable to start container process: exec: \"x\": executable file not found in $PATH: unknown", true),
+        ("own-127", 127, "sh: x: not found", true),
+        ("gone-137", 137, "", false),
+        ("own-137", 137, "", true),
+    ] {
+        let world = World::new("workspaces");
+        let docker = world.docker();
+        let spec = world.spec(&runtime, &docker);
+        let mut worker = runtime
+            .block_on(DockerWorker::start(
+                &docker,
+                &spec,
+                world.workspace(CancellationToken::new()),
+                NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
+                &world.env(true),
+            ))
+            .unwrap();
+        std::fs::write(
+            world.state.join("exec.answer"),
+            format!("{status}\n{stderr} {marker}\n"),
+        )
+        .unwrap();
+        let mut answer = world.inspected();
+        answer["State"]["Running"] = json!(running);
+        world.answer_inspect(&answer);
+        let before = world.calls().len();
+        let outcome = runtime.block_on(worker.run(&command("scripts/quiet.sh", &["--quietly"], PATIENT)));
+        let after = world.verbs()[before..].to_vec();
+        measured.insert(
+            case.to_string(),
+            json!({
+                "outcome": match &outcome {
+                    Ok(result) => json!({"exit": result.exit_code}),
+                    Err(error) => {
+                        noted(&mut leaked, &world, case, error);
+                        if error.to_string().contains(marker) {
+                            leaked.push(format!("{case}: stderr"));
+                        }
+                        json!(error.kind())
+                    }
+                },
+                "after": after,
+            }),
+        );
+        std::fs::remove_file(world.state.join("exec.answer")).unwrap();
+        let _ = runtime.block_on(worker.end());
     }
     measured.insert("leaked".to_string(), json!(leaked));
     Value::Object(measured)
@@ -1283,6 +1443,17 @@ fn cancel_when(watched: PathBuf, verb: Option<&'static str>, token: Cancellation
 struct Counting<'a> {
     inner: &'a DockerCli,
     execs: AtomicUsize,
+    creates: AtomicUsize,
+}
+
+impl<'a> Counting<'a> {
+    fn over(inner: &'a DockerCli) -> Counting<'a> {
+        Counting {
+            inner,
+            execs: AtomicUsize::new(0),
+            creates: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1300,6 +1471,7 @@ impl WorkerPort for Counting<'_> {
         plan: &ContainerPlan,
         cancel: &CancellationToken,
     ) -> Result<ContainerId, PortFault> {
+        self.creates.fetch_add(1, Ordering::SeqCst);
         self.inner.create(plan, cancel).await
     }
 
@@ -1341,6 +1513,10 @@ impl WorkerPort for Counting<'_> {
         self.inner.remove(container).await
     }
 
+    async fn remove_labelled(&self, label: &str) -> Result<usize, PortFault> {
+        self.inner.remove_labelled(label).await
+    }
+
     fn abandon(&self, container: &ContainerId) {
         self.inner.abandon(container)
     }
@@ -1365,7 +1541,7 @@ fn record_refusal(
     error: &WorkerError,
 ) {
     let named = match error {
-        WorkerError::Diverged { field } => format!("diverged:{field}"),
+        WorkerError::Diverged { field, .. } => format!("diverged:{field}"),
         other => other.kind().to_string(),
     };
     refusals.insert(case.to_string(), json!(named));
@@ -1382,6 +1558,7 @@ fn record_refusal(
 fn described_create(call: &[String], world: &World) -> Value {
     let valued = [
         "--pull",
+        "--label",
         "--user",
         "--network",
         "--cap-drop",
