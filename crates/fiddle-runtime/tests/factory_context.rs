@@ -4,7 +4,8 @@ use fiddle_core::{AttemptId, Digest};
 use fiddle_runtime::agent::ProjectRules;
 use fiddle_runtime::factory::context::{
     ByteRange, ContextBound, ContextInputs, ContextPack, ContextRefused, DeclaredCommands, Excerpt,
-    RequestShape, RetrievalRefused, Section, SourceText, TokenEstimator, ATTEMPT_LABEL,
+    ProviderBody, RequestShape, RetrievalRefused, Section, SourceText, TokenEstimator,
+    ATTEMPT_LABEL,
 };
 use fiddle_runtime::workspace::{DeclaredCommand, Extend, Workspace};
 use fiddle_runtime::{completion_model, Protocol, Thinking};
@@ -112,6 +113,16 @@ fn source(name: &str, revision: &str, text: String) -> SourceText {
     }
 }
 
+const MODEL: &str = "a-model-whose-name-the-deployment-chose-and-the-context-pack-counts";
+
+fn a_second_tool() -> ToolDefinition {
+    ToolDefinition {
+        name: "search_files".to_string(),
+        description: "search the project".to_string(),
+        parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+    }
+}
+
 fn a_tool() -> ToolDefinition {
     ToolDefinition {
         name: "read_file".to_string(),
@@ -149,7 +160,8 @@ fn assembled_with(
             diagnostics: vec![source("check output", revision, diagnostic)],
         },
         RequestShape {
-            tools: vec![a_tool()],
+            model: MODEL.to_string(),
+            tools: vec![a_tool(), a_second_tool()],
             max_output_tokens: 1024,
         },
         bound,
@@ -163,6 +175,7 @@ fn content_digest(text: &str) -> Digest {
 
 struct Wire {
     bytes: usize,
+    model: String,
     tools: Value,
     system: String,
     user: String,
@@ -214,29 +227,78 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
     }
 }
 
-async fn sent_through_the_gateway(requests: Vec<CompletionRequest>) -> Vec<Wire> {
+fn answer(protocol: Protocol) -> String {
+    match protocol {
+        Protocol::Messages => json!({
+            "id": "msg_stub",
+            "type": "message",
+            "role": "assistant",
+            "model": "a-model",
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 12, "output_tokens": 3,
+                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+        }),
+        Protocol::ChatCompletions => json!({
+            "id": "chatcmpl-stub",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "a-model",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "done"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+        }),
+    }
+    .to_string()
+}
+
+fn wire_of(body: &[u8]) -> Wire {
+    let parsed: Value = serde_json::from_slice(body).expect("the request body is JSON");
+    let messages: Vec<Value> = parsed["messages"].as_array().cloned().unwrap_or_default();
+    let (system, rest): (Vec<&Value>, Vec<&Value>) = messages
+        .iter()
+        .partition(|message| message["role"] == "system");
+    let system = match parsed.get("system") {
+        Some(blocks) => texts(blocks),
+        None => system
+            .iter()
+            .map(|message| texts(&message["content"]))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    Wire {
+        bytes: body.len(),
+        model: parsed["model"].as_str().unwrap_or_default().to_string(),
+        tools: parsed["tools"].clone(),
+        system,
+        user: rest
+            .iter()
+            .map(|message| texts(&message["content"]))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+async fn sent_through(
+    protocol: Protocol,
+    thinking: Thinking,
+    requests: Vec<CompletionRequest>,
+) -> Vec<Wire> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port is free");
     let address = listener.local_addr().expect("the port has an address");
     let count = requests.len();
+    let reply = answer(protocol);
     let served = tokio::spawn(async move {
         let mut bodies = Vec::new();
         for _ in 0..count {
             let (mut socket, _) = listener.accept().await.expect("the client connects");
             bodies.push(read_request(&mut socket).await);
-            let reply = json!({
-                "id": "msg_stub",
-                "type": "message",
-                "role": "assistant",
-                "model": "a-model",
-                "content": [{"type": "text", "text": "done"}],
-                "stop_reason": "end_turn",
-                "stop_sequence": null,
-                "usage": {"input_tokens": 12, "output_tokens": 3,
-                          "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-            })
-            .to_string();
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
                  connection: close\r\n\r\n{reply}",
@@ -250,8 +312,8 @@ async fn sent_through_the_gateway(requests: Vec<CompletionRequest>) -> Vec<Wire>
         bodies
     });
     let model = completion_model(
-        Protocol::Messages,
-        Thinking::Default,
+        protocol,
+        thinking,
         &format!("http://{address}"),
         "sk-loopback-only".to_string(),
         "LITELLM_API_KEY",
@@ -268,26 +330,25 @@ async fn sent_through_the_gateway(requests: Vec<CompletionRequest>) -> Vec<Wire>
     served
         .await
         .expect("the loopback served every request")
-        .into_iter()
-        .map(|body| {
-            let parsed: Value = serde_json::from_slice(&body).expect("the request body is JSON");
-            Wire {
-                bytes: body.len(),
-                tools: parsed["tools"].clone(),
-                system: texts(&parsed["system"]),
-                user: parsed["messages"]
-                    .as_array()
-                    .map(|messages| {
-                        messages
-                            .iter()
-                            .map(|message| texts(&message["content"]))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default(),
-            }
-        })
+        .iter()
+        .map(|body| wire_of(body))
         .collect()
+}
+
+async fn sent_through_the_gateway(requests: Vec<CompletionRequest>) -> Vec<Wire> {
+    sent_through(Protocol::Messages, Thinking::Default, requests).await
+}
+
+fn on_the_wire(
+    protocol: Protocol,
+    thinking: Thinking,
+    requests: Vec<CompletionRequest>,
+) -> Vec<Wire> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(sent_through(protocol, thinking, requests))
 }
 
 fn common_prefix(left: &str, right: &str) -> usize {
@@ -610,8 +671,8 @@ fn a_tight_bound_shrinks_the_evidence_and_keeps_the_required_brief_whole() {
         bound.max_prompt_tokens
     );
     assert_eq!(
-        TokenEstimator::ConservativeBytes.request_tokens(&request),
-        sent.len() as u64
+        TokenEstimator::ConservativeBytes.provider_body_tokens(&request),
+        sent.len() as u64 + ProviderBody::FRAMING_BYTES + 2 * ProviderBody::FRAMING_BYTES_PER_TOOL
     );
     assert!(kept < 2048, "the evidence kept {kept} bytes");
     assert!(
@@ -694,7 +755,8 @@ fn a_declared_token_ratio_bounds_the_request_in_its_own_tokens() {
             )],
         },
         RequestShape {
-            tools: vec![a_tool()],
+            model: MODEL.to_string(),
+            tools: vec![a_tool(), a_second_tool()],
             max_output_tokens: 1024,
         },
         bound,
@@ -791,4 +853,119 @@ fn an_attempt_identifier_over_its_cap_is_refused() {
         pack.request(&long),
         Err(ContextRefused::AttemptTooLong { .. })
     ));
+}
+
+fn binding(project: &Project, slack: u64, max_result_bytes: u64) -> ContextBound {
+    ContextBound {
+        max_prompt_tokens: required_tokens(project) + slack,
+        max_result_bytes,
+    }
+}
+
+#[test]
+fn the_stable_prefix_does_not_move_with_the_length_of_a_diagnostic() {
+    let project = project();
+    let bound = binding(&project, 8192 + 3000, 8192);
+    let long = assembled(&project, diagnostic(65536, FAULT), "check-rev-1", bound).unwrap();
+    let short = assembled(&project, diagnostic(9000, FAULT), "check-rev-2", bound).unwrap();
+    let unbound = ContextBound {
+        max_prompt_tokens: 1_000_000,
+        max_result_bytes: 16384,
+    };
+    let roomy = assembled(&project, diagnostic(65536, FAULT), "check-rev-1", unbound).unwrap();
+    let map = |pack: &ContextPack| of_section(pack, Section::RepositoryMap)[0].clone();
+    let kept = |pack: &ContextPack| -> u64 {
+        of_section(pack, Section::Diagnostic)[0]
+            .kept
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum()
+    };
+    assert!(
+        kept(&long) < kept(&roomy),
+        "the bound does not bind: {} kept under it, {} without it",
+        kept(&long),
+        kept(&roomy)
+    );
+    assert!(
+        !map(&long).kept.is_empty() && !map(&long).omitted.is_empty(),
+        "the map is not cut in part: {:?}",
+        map(&long)
+    );
+    assert_eq!(map(&long), map(&short));
+    let wires = on_the_wire(
+        Protocol::Messages,
+        Thinking::Default,
+        vec![
+            long.request("attempt-0001").unwrap(),
+            short.request("attempt-0001").unwrap(),
+        ],
+    );
+    assert_ne!(wires[0].user, wires[1].user);
+    assert_eq!(wires[0].tools, wires[1].tools);
+    assert!(
+        wires[0].system == wires[1].system,
+        "the system prompt moved with the diagnostic: common prefix {} of {} and {} bytes",
+        common_prefix(&wires[0].system, &wires[1].system),
+        wires[0].system.len(),
+        wires[1].system.len()
+    );
+}
+
+#[test]
+fn the_body_the_gateway_sends_stays_within_a_bound_that_binds() {
+    let project = project();
+    let bound = binding(&project, 3000, 16384);
+    let pack = assembled(&project, diagnostic(65536, FAULT), "check-rev-1", bound).unwrap();
+    let excerpt = of_section(&pack, Section::Diagnostic)[0];
+    assert!(!excerpt.omitted.is_empty(), "the bound does not bind");
+    assert!(
+        pack.estimated_tokens() + 512 > bound.max_prompt_tokens,
+        "the pack stopped {} tokens short of the bound, so the bound does not bind",
+        bound.max_prompt_tokens - pack.estimated_tokens()
+    );
+    for (protocol, thinking) in [
+        (Protocol::Messages, Thinking::Default),
+        (Protocol::Messages, Thinking::Disabled),
+        (Protocol::ChatCompletions, Thinking::Default),
+    ] {
+        let request = pack.request(&"z".repeat(64)).unwrap();
+        let serialized = ProviderBody::serialized_bytes(&request);
+        let bounded = ProviderBody::bound_bytes(&request);
+        let wire = on_the_wire(protocol, thinking, vec![request]);
+        assert_eq!(wire[0].model, MODEL);
+        println!(
+            "{} {}: wire {} serialized {} bound {} max {}",
+            protocol.name(),
+            thinking.name(),
+            wire[0].bytes,
+            serialized,
+            bounded,
+            bound.max_prompt_tokens
+        );
+        assert!(
+            (wire[0].bytes as u64) <= bounded,
+            "{} {}: the gateway sent {} bytes, over the {} the provider body bound states",
+            protocol.name(),
+            thinking.name(),
+            wire[0].bytes,
+            bounded
+        );
+        assert!(
+            (wire[0].bytes as u64) <= bound.max_prompt_tokens,
+            "{} {}: the gateway sent {} bytes against a bound of {}",
+            protocol.name(),
+            thinking.name(),
+            wire[0].bytes,
+            bound.max_prompt_tokens
+        );
+        assert!(
+            (wire[0].bytes as u64) <= bound.max_prompt_tokens,
+            "{} {}: the gateway sent {} bytes against a bound of {}",
+            protocol.name(),
+            thinking.name(),
+            wire[0].bytes,
+            bound.max_prompt_tokens
+        );
+    }
 }

@@ -55,8 +55,27 @@ impl TokenEstimator {
         }
     }
 
-    pub fn request_tokens(self, request: &CompletionRequest) -> u64 {
-        serde_json::to_vec(request).map_or(u64::MAX, |sent| self.tokens(sent.len() as u64))
+    pub fn provider_body_tokens(self, request: &CompletionRequest) -> u64 {
+        self.tokens(ProviderBody::bound_bytes(request))
+    }
+}
+
+pub struct ProviderBody;
+
+impl ProviderBody {
+    pub const FRAMING_BYTES: u64 = 512;
+
+    pub const FRAMING_BYTES_PER_TOOL: u64 = 64;
+
+    pub fn serialized_bytes(request: &CompletionRequest) -> u64 {
+        serde_json::to_vec(request).map_or(u64::MAX, |sent| sent.len() as u64)
+    }
+
+    pub fn bound_bytes(request: &CompletionRequest) -> u64 {
+        let framing = Self::FRAMING_BYTES.saturating_add(
+            Self::FRAMING_BYTES_PER_TOOL.saturating_mul(request.tools.len() as u64),
+        );
+        Self::serialized_bytes(request).saturating_add(framing)
     }
 }
 
@@ -83,6 +102,70 @@ impl Section {
 
     fn required(self) -> bool {
         matches!(self, Section::Rules | Section::Request | Section::Commands)
+    }
+
+    fn class(self) -> Class {
+        match self {
+            Section::Diagnostic => Class::Changing,
+            _ => Class::Stable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Class {
+    Stable,
+    Changing,
+}
+
+struct Fitted {
+    budget: u64,
+    pack: ContextPack,
+    tokens: u64,
+}
+
+fn kept_bytes(excerpt: &Excerpt) -> u64 {
+    excerpt.kept.iter().map(|kept| kept.len()).sum()
+}
+
+fn fitted(
+    sources: &[(Section, Held)],
+    class: Class,
+    limit: u64,
+    bound: ContextBound,
+    estimator: TokenEstimator,
+    mut draft: impl FnMut(u64) -> (ContextPack, u64),
+) -> Result<Fitted, u64> {
+    let cut = |section: Section| section.class() == class && !section.required();
+    let optional = sources
+        .iter()
+        .filter(|(section, _)| cut(*section))
+        .count()
+        .max(1) as u64;
+    let mut budget = bound.max_result_bytes;
+    loop {
+        let (pack, tokens) = draft(budget);
+        if tokens <= limit {
+            return Ok(Fitted {
+                budget,
+                pack,
+                tokens,
+            });
+        }
+        if budget == 0 {
+            return Err(tokens);
+        }
+        let largest = pack
+            .excerpts
+            .iter()
+            .filter(|excerpt| cut(excerpt.section))
+            .map(kept_bytes)
+            .max()
+            .unwrap_or(0);
+        let over = estimator.bytes(tokens - limit);
+        budget = budget
+            .min(largest)
+            .saturating_sub(over.div_ceil(optional).max(1));
     }
 }
 
@@ -156,6 +239,7 @@ pub struct ContextInputs<'a> {
 
 #[derive(Clone, Debug)]
 pub struct RequestShape {
+    pub model: String,
     pub tools: Vec<ToolDefinition>,
     pub max_output_tokens: u64,
 }
@@ -169,7 +253,7 @@ pub enum ContextRefused {
     ZeroBound { field: &'static str },
 
     #[error(
-        "the brief needs {required_tokens} tokens with every optional excerpt left out, and \
+        "the brief needs {required_tokens} tokens with its optional excerpts cut to nothing, and \
          the bound is {max_prompt_tokens}. The rules, the request and the declared commands \
          are never cut, so no request is sent. Raise max_prompt_tokens or shorten the brief"
     )]
@@ -456,18 +540,8 @@ impl ContextPack {
                 held(&diagnostic.name, &diagnostic.revision, diagnostic.text),
             ));
         }
-        let optional = sources
-            .iter()
-            .filter(|(section, _)| !section.required())
-            .count()
-            .max(1) as u64;
         let widest = "x".repeat(ATTEMPT_ID_MAX_BYTES);
-        let mut budget = bound.max_result_bytes;
-        loop {
-            let excerpts: Vec<Excerpt> = sources
-                .iter()
-                .map(|(section, held)| selected(*section, held, budget))
-                .collect();
+        let draft = |excerpts: Vec<Excerpt>, with_changing: bool| {
             let mut pack = ContextPack {
                 bound,
                 estimator,
@@ -478,32 +552,72 @@ impl ContextPack {
                 excerpts,
                 estimated_tokens: 0,
             };
-            pack.render(&sources);
-            let tokens = estimator.request_tokens(&pack.built(&widest));
-            if tokens <= bound.max_prompt_tokens {
-                pack.estimated_tokens = tokens;
-                pack.held = sources.into_iter().map(|(_, held)| held).collect();
-                return Ok(pack);
-            }
-            if budget == 0 {
-                return Err(ContextRefused::BriefOverBound {
-                    required_tokens: tokens,
-                    max_prompt_tokens: bound.max_prompt_tokens,
-                });
-            }
-            let over = estimator.bytes(tokens - bound.max_prompt_tokens);
-            budget = budget.saturating_sub(over.div_ceil(optional).max(1));
+            pack.render(&sources, with_changing);
+            let tokens = estimator.provider_body_tokens(&pack.built(&widest));
+            (pack, tokens)
+        };
+        let over_bound = |required_tokens| ContextRefused::BriefOverBound {
+            required_tokens,
+            max_prompt_tokens: bound.max_prompt_tokens,
+        };
+        let stable_at = |budget: u64| {
+            let excerpts = sources
+                .iter()
+                .map(|(section, held)| match section.class() {
+                    Class::Stable => selected(*section, held, budget),
+                    Class::Changing => selected(*section, held, 0),
+                })
+                .collect();
+            draft(excerpts, false)
+        };
+        let (_, least) = stable_at(0);
+        if least > bound.max_prompt_tokens {
+            return Err(over_bound(least));
         }
+        let reserved = estimator.tokens(bound.max_result_bytes);
+        let stable_limit = bound.max_prompt_tokens.saturating_sub(reserved).max(least);
+        let stable_budget = fitted(
+            &sources,
+            Class::Stable,
+            stable_limit,
+            bound,
+            estimator,
+            stable_at,
+        )
+        .map_err(over_bound)?;
+        let Fitted {
+            mut pack, tokens, ..
+        } = fitted(
+            &sources,
+            Class::Changing,
+            bound.max_prompt_tokens,
+            bound,
+            estimator,
+            |budget| {
+                let excerpts = sources
+                    .iter()
+                    .map(|(section, held)| match section.class() {
+                        Class::Stable => selected(*section, held, stable_budget.budget),
+                        Class::Changing => selected(*section, held, budget),
+                    })
+                    .collect();
+                draft(excerpts, true)
+            },
+        )
+        .map_err(over_bound)?;
+        pack.estimated_tokens = tokens;
+        pack.held = sources.into_iter().map(|(_, held)| held).collect();
+        Ok(pack)
     }
 
-    fn render(&mut self, sources: &[(Section, Held)]) {
+    fn render(&mut self, sources: &[(Section, Held)], with_changing: bool) {
         let mut stable = vec![format!("{CONTEXT_PACK_VERSION}. {OPENING}")];
         let mut changing = vec![CHANGING.to_string()];
         for (excerpt, (_, held)) in self.excerpts.iter().zip(sources) {
-            let section = rendered(excerpt, &held.text);
-            match excerpt.section {
-                Section::Diagnostic => changing.push(section),
-                _ => stable.push(section),
+            match excerpt.section.class() {
+                Class::Stable => stable.push(rendered(excerpt, &held.text)),
+                Class::Changing if with_changing => changing.push(rendered(excerpt, &held.text)),
+                Class::Changing => {}
             }
         }
         self.stable = stable.join("\n\n");
@@ -513,7 +627,7 @@ impl ContextPack {
     fn built(&self, attempt: &str) -> CompletionRequest {
         let changing = format!("{}\n\n{}", self.changing, attempt_line(attempt));
         CompletionRequest {
-            model: None,
+            model: Some(self.shape.model.clone()),
             preamble: None,
             chat_history: OneOrMany::many([
                 Message::system(self.stable.clone()),
@@ -534,7 +648,7 @@ impl ContextPack {
     pub fn request(&self, attempt: &str) -> Result<CompletionRequest, ContextRefused> {
         checked(attempt)?;
         let request = self.built(attempt);
-        let tokens = self.estimator.request_tokens(&request);
+        let tokens = self.estimator.provider_body_tokens(&request);
         match tokens <= self.bound.max_prompt_tokens {
             true => Ok(request),
             false => Err(ContextRefused::BriefOverBound {
