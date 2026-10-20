@@ -298,6 +298,10 @@ impl RequestAccount {
         self.shared.cancel.cancel();
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.cancel.is_cancelled()
+    }
+
     pub fn statement(&self) -> Statement {
         let ledger = self.ledger();
         Statement {

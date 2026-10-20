@@ -204,6 +204,14 @@ pub struct Ran {
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
+    pub lapses: Vec<Lapse>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Lapse {
+    pub epoch: u64,
+    pub expires_at_ms: u64,
+    pub observed_at_ms: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -432,6 +440,7 @@ struct Session<'a, 'b> {
     account: Option<RequestAccount>,
     envelope: Option<(Digest, u64)>,
     whole: bool,
+    lapses: Vec<Lapse>,
 }
 
 impl Session<'_, '_> {
@@ -642,16 +651,25 @@ impl Session<'_, '_> {
             .map_err(|halt| self.halted(halt))
     }
 
-    fn kept(&mut self, keeper: Option<Keeper>) -> Result<(), RunError> {
-        let Some(keeper) = keeper else {
-            return Ok(());
-        };
-        let (Kept { head, lease }, halted) = keeper.stop();
+    async fn kept(&mut self, keeper: Keeper) -> Result<(), RunError> {
+        let (Kept { head, lease }, halted) = keeper.stop().await;
         self.head = Some(head);
         self.lease = Some(lease);
         match halted {
-            Some(halt) => Err(self.halted(halt)),
             None => Ok(()),
+            Some(Halt::Lapsed {
+                epoch,
+                expires_at_ms,
+                now_ms,
+            }) => {
+                self.lapses.push(Lapse {
+                    epoch,
+                    expires_at_ms,
+                    observed_at_ms: now_ms,
+                });
+                Ok(())
+            }
+            Some(halt) => Err(self.halted(halt)),
         }
     }
 
@@ -660,27 +678,43 @@ impl Session<'_, '_> {
             Halt::Lease(lease) => RunError::Lease(lease),
             Halt::Store(store) => RunError::Store(store),
             Halt::Moved { current } => self.moved(current),
+            Halt::Lapsed {
+                epoch,
+                expires_at_ms,
+                now_ms,
+            } => RunError::Lease(LeaseError::Expired {
+                generation: self.generation.0,
+                epoch,
+                expires_at_ms,
+                now_ms,
+            }),
             Halt::Unstarted(reason) => RunError::Renewal(reason),
         }
     }
 
     async fn working<F: std::future::Future>(&mut self, work: F) -> Result<F::Output, RunError> {
-        let keeper = self.keeper()?;
-        let done = match &keeper {
-            Some(keeper) => tokio::select! {
-                done = work => Some(done),
-                _ = keeper.halted() => None,
-            },
-            None => Some(work.await),
+        let Some(keeper) = self.keeper()? else {
+            return Ok(work.await);
         };
-        self.kept(keeper)?;
-        done.ok_or(RunError::Empty)
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            done = &mut work => {
+                self.kept(keeper).await?;
+                Ok(done)
+            }
+            _ = keeper.halted() => {
+                self.kept(keeper).await?;
+                Ok(work.await)
+            }
+        }
     }
 
-    fn working_blocking<T>(&mut self, work: impl FnOnce() -> T) -> Result<T, RunError> {
+    async fn working_blocking<T>(&mut self, work: impl FnOnce() -> T) -> Result<T, RunError> {
         let keeper = self.keeper()?;
         let done = work();
-        self.kept(keeper)?;
+        if let Some(keeper) = keeper {
+            self.kept(keeper).await?;
+        }
         Ok(done)
     }
 
@@ -970,6 +1004,7 @@ pub async fn run(
         account: None,
         envelope: None,
         whole: false,
+        lapses: Vec::new(),
     };
     let ran = match &work.budget {
         Some(budget) => match session.budgeted(budget).await {
@@ -1065,7 +1100,8 @@ async fn proceed(
             .working_blocking(|| {
                 work.plan
                     .advance_within(&retained, &changes, account.as_ref())
-            })?
+            })
+            .await?
             .map_err(RunError::Step)?;
         executed.extend(advanced.executed.iter().cloned());
         let keys = keyed(nodes, generation, &boundary, &outputs, &advanced.fresh)?;
@@ -1223,6 +1259,7 @@ async fn finish(
         effects,
         suspended,
         terminal,
+        lapses: std::mem::take(&mut session.lapses),
     })
 }
 
@@ -1609,6 +1646,7 @@ async fn unfinished(
             inspection: vec![],
         }),
         terminal: Some(kind),
+        lapses: std::mem::take(&mut session.lapses),
     })
 }
 

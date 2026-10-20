@@ -41,7 +41,14 @@ pub(crate) fn renewed_into(account: Option<&RequestAccount>, lease: &AdmissionLe
 pub(crate) enum Halt {
     Lease(LeaseError),
     Store(StoreError),
-    Moved { current: Option<String> },
+    Moved {
+        current: Option<String>,
+    },
+    Lapsed {
+        epoch: u64,
+        expires_at_ms: u64,
+        now_ms: u64,
+    },
     Unstarted(String),
 }
 
@@ -131,6 +138,8 @@ impl Shared {
 
 pub(crate) struct Keeper {
     shared: Arc<Shared>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    finished: Option<tokio::sync::oneshot::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -149,13 +158,20 @@ impl Keeper {
             wake: Condvar::new(),
             halted: tokio::sync::Notify::new(),
         });
+        let clock = renewal.clock.clone();
         let renewing = Arc::clone(&shared);
+        let (done, finished) = tokio::sync::oneshot::channel();
         let thread = std::thread::Builder::new()
             .name("fiddle-lease-renewal".to_string())
-            .spawn(move || keep(&renewing, &renewal))
+            .spawn(move || {
+                keep(&renewing, &renewal);
+                let _ = done.send(());
+            })
             .map_err(|error| Halt::Unstarted(error.to_string()))?;
         Ok(Keeper {
             shared,
+            clock,
+            finished: Some(finished),
             thread: Some(thread),
         })
     }
@@ -164,28 +180,51 @@ impl Keeper {
         self.shared.halted.notified().await;
     }
 
-    pub(crate) fn stop(mut self) -> (Kept, Option<Halt>) {
-        self.join();
+    pub(crate) async fn stop(mut self) -> (Kept, Option<Halt>) {
+        self.signal();
+        if let Some(finished) = self.finished.take() {
+            let _ = finished.await;
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
         let mut state = self.shared.lock();
         let kept = Kept {
             head: state.kept.head.clone(),
             lease: state.kept.lease.clone(),
         };
-        (kept, state.halted.take())
+        let halted = state
+            .halted
+            .take()
+            .or_else(|| lapsed(&kept, self.clock.as_ref()));
+        (kept, halted)
     }
 
-    fn join(&mut self) {
+    fn signal(&self) {
         self.shared.lock().stopping = true;
         self.shared.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
 impl Drop for Keeper {
     fn drop(&mut self) {
-        self.join();
+        self.signal();
+    }
+}
+
+fn lapsed(kept: &Kept, clock: &dyn Clock) -> Option<Halt> {
+    match kept.lease.current(kept.head.record(), clock) {
+        Err(LeaseError::Expired {
+            epoch,
+            expires_at_ms,
+            now_ms,
+            ..
+        }) => Some(Halt::Lapsed {
+            epoch,
+            expires_at_ms,
+            now_ms,
+        }),
+        _ => None,
     }
 }
 
@@ -196,54 +235,55 @@ fn keep(shared: &Shared, renewal: &Renewal) {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            halt(
-                shared,
-                &mut shared.lock(),
-                renewal,
-                Halt::Unstarted(error.to_string()),
-            );
+            halt(shared, renewal, Halt::Unstarted(error.to_string()));
             return;
         }
     };
     let clock = renewal.clock.as_ref();
     let scope = renewal.scope();
-    let mut state = shared.lock();
     loop {
-        if state.stopping {
-            return;
-        }
-        let kept = &state.kept;
-        if kept.lease.current(kept.head.record(), clock).is_err() {
-            return;
-        }
-        if !due(&kept.lease, clock, renewal.term_ms) {
-            let wait = until_due(&kept.lease, clock, renewal.term_ms);
-            state = shared
-                .wake
-                .wait_timeout(state, wait)
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .0;
-            continue;
-        }
+        let (head, lease) = {
+            let mut state = shared.lock();
+            loop {
+                if state.stopping {
+                    return;
+                }
+                if let Some(lapse) = lapsed(&state.kept, clock) {
+                    drop(state);
+                    halt(shared, renewal, lapse);
+                    return;
+                }
+                if due(&state.kept.lease, clock, renewal.term_ms) {
+                    break;
+                }
+                let wait = until_due(&state.kept.lease, clock, renewal.term_ms);
+                state = shared
+                    .wake
+                    .wait_timeout(state, wait)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
+            }
+            (state.kept.head.clone(), state.kept.lease.clone())
+        };
         let renewed = runtime.block_on(renew(
             &renewal.authority,
             &scope,
             clock,
-            &kept.head,
-            &kept.lease,
+            &head,
+            &lease,
             renewal.term_ms,
         ));
         let stopped = match renewed {
             Ok(Proceeded::Ran(Admitted { lease, head })) => {
                 renewed_into(renewal.account.as_ref(), &lease);
-                state.kept = Kept { head, lease };
+                shared.lock().kept = Kept { head, lease };
                 continue;
             }
             Ok(Proceeded::Conflict { current }) => {
                 match runtime.block_on(renewal.authority.read(&renewal.cancel)) {
                     Ok(Some(fresh)) => {
-                        let superseded = state.kept.lease.current(fresh.record(), clock);
-                        state.kept.head = fresh;
+                        let superseded = lease.current(fresh.record(), clock);
+                        shared.lock().kept.head = fresh;
                         match superseded {
                             Err(lease @ LeaseError::Superseded { .. }) => Halt::Lease(lease),
                             _ => Halt::Moved { current },
@@ -255,15 +295,16 @@ fn keep(shared: &Shared, renewal: &Renewal) {
             }
             Err(lease) => Halt::Lease(lease),
         };
-        halt(shared, &mut state, renewal, stopped);
+        halt(shared, renewal, stopped);
         return;
     }
 }
 
-fn halt(shared: &Shared, state: &mut State, renewal: &Renewal, stopped: Halt) {
-    if let Some(account) = &renewal.account {
+fn halt(shared: &Shared, renewal: &Renewal, stopped: Halt) {
+    let lapse = matches!(stopped, Halt::Lapsed { .. });
+    if let Some(account) = renewal.account.as_ref().filter(|_| !lapse) {
         account.cancel();
     }
-    state.halted = Some(stopped);
+    shared.lock().halted = Some(stopped);
     shared.halted.notify_one();
 }

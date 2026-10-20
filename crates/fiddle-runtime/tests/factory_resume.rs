@@ -50,7 +50,7 @@ use fiddle_runtime::factory::reservation::{
 use fiddle_runtime::factory::retain::{retain, supersede, RetainError, Retention};
 use fiddle_runtime::factory::runner::{
     self, Acceptance, Admission, Blocking, Budget, BuildClaimed, BuildEffect, ClaimedDestination,
-    Delivered, DeliveryClass, Ran, RunError, Tail, TailEffect, TailStep, Work,
+    Delivered, DeliveryClass, Lapse, Ran, RunError, Tail, TailEffect, TailStep, Work,
 };
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
@@ -1449,6 +1449,7 @@ struct Destination {
     log: PathBuf,
     down: Option<PathBuf>,
     payload: String,
+    pacer: Option<Arc<Within>>,
 }
 
 #[async_trait]
@@ -1484,6 +1485,11 @@ impl IntegrationOperation for Destination {
         _ctx: &EffectContext,
         _authorized: &AuthorizedEffect<Self>,
     ) -> Result<(), TrackerDown> {
+        if let Some(pacer) = &self.pacer {
+            if pacer.outlast_async(None).await.is_err() {
+                return Err(TrackerDown);
+            }
+        }
         append(&self.log, &self.payload);
         if self.down.as_ref().is_some_and(|down| down.exists()) {
             return Err(TrackerDown);
@@ -1530,7 +1536,7 @@ impl Reviewer {
         };
         let started = std::time::Instant::now();
         while started.elapsed() < RENEWAL_PATIENCE {
-            if renewed_for(&self.remote, account, clock.now_ms()) {
+            if renewed_for(&self.remote, Some(account), clock.now_ms()) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1630,10 +1636,7 @@ impl SemanticReviewer for Reviewer {
                     self.renewed(account).await;
                     append(&self.log, "the review outlived the renewal conflict");
                 }
-                Pace::Steady
-                | Pace::LapseAfterReview
-                | Pace::Supersede
-                | Pace::TouchBeforeClaim => {}
+                _ => {}
             }
             let asked = MockCompletionModel::new([])
                 .completion_request(format!("{REVIEW} {}", request.binding.candidate.object))
@@ -1646,12 +1649,16 @@ impl SemanticReviewer for Reviewer {
                 .map_err(|error| ReviewUnavailable(error.to_string()))?;
             match self.pace {
                 Pace::LapseAfterReview => self.advance(2 * TERM_MS),
+                Pace::LapseAndLinger => {
+                    self.advance(2 * SHORT_TERM_MS);
+                    tokio::time::sleep(LINGER).await;
+                }
                 Pace::Supersede => {
                     self.advance(2 * TERM_MS);
                     self.admit_successor();
                     self.advance(2 * TERM_MS);
                 }
-                Pace::Steady | Pace::Outlast | Pace::Contend | Pace::TouchBeforeClaim => {}
+                _ => {}
             }
         }
         Ok(Judgment {
@@ -1929,9 +1936,22 @@ fn go_with(
         work: attempt.scratch.clone(),
         cancel: cancel.clone(),
     };
+    let effect_pacer: Option<Arc<Within>> = budget.as_ref().and_then(|budgeted| {
+        let midstep = match budgeted.pace {
+            Pace::OutlastEffect => Midstep::Outlast,
+            Pace::ContendEffect => Midstep::Contend,
+            _ => return None,
+        };
+        Some(Arc::new(Within {
+            midstep,
+            clock: budgeted.clock.clone(),
+            remote: world.remote.clone(),
+            other: world.attempt("effect-other"),
+        }))
+    });
     let builders: Vec<Box<BuildEffect>> = tail
         .iter()
-        .map(|(_, _, kind)| destination(world, kind))
+        .map(|(_, _, kind)| destination(world, kind, effect_pacer.clone()))
         .collect();
     let claimants: Vec<Box<BuildClaimed>> = tail
         .iter()
@@ -2115,7 +2135,7 @@ impl Clock for Unread {
     }
 }
 
-fn destination(world: &World, kind: &'static str) -> Box<BuildEffect> {
+fn destination(world: &World, kind: &'static str, pacer: Option<Arc<Within>>) -> Box<BuildEffect> {
     let (state, log, down) = match kind {
         PUBLISH => ("published", "publish.log", None),
         LINK => ("linked", "link.log", Some(world.tracker_down())),
@@ -2131,6 +2151,7 @@ fn destination(world: &World, kind: &'static str) -> Box<BuildEffect> {
                 log: log.clone(),
                 down: down.clone(),
                 payload: delivered.candidate.object.as_str().to_string(),
+                pacer: pacer.clone(),
             }))
         },
     )
@@ -2858,6 +2879,13 @@ const OUTLAST: &str = "answer the brief for longer than one lease term";
 const SUPERSEDED: &str = "answer the brief while a successor takes the lease";
 const CONTENDED: &str = "answer the brief while another writer moves the record";
 const ACCEPTANCE_NODE: &str = "linger/acceptance";
+const LINGER: Duration = Duration::from_millis(600);
+const LINGERED: &str = "answer the brief across a lapse the renewal sees";
+const DEVELOPED_LONG: &str = "answer the brief through a developer longer than the lease term";
+const DEVELOPED_CONTENDED: &str = "answer the brief through a developer while the record moves";
+const EFFECT_LONG: &str = "answer the brief with a tail effect longer than the lease term";
+const EFFECT_CONTENDED: &str = "answer the brief with a tail effect while the record moves";
+const FOREIGN_ACCOUNT: &str = "answer the brief with an account of a lapsed epoch";
 const CLAIM_CONTENDED: &str =
     "answer the brief while another writer moves the record before the claim";
 const MIDSTEP: &str = "answer the brief in one step longer than the lease term";
@@ -2943,6 +2971,9 @@ enum Pace {
     Supersede,
     Contend,
     TouchBeforeClaim,
+    LapseAndLinger,
+    OutlastEffect,
+    ContendEffect,
 }
 
 struct StepClock(std::sync::atomic::AtomicU64);
@@ -3026,7 +3057,42 @@ struct Within {
 }
 
 impl Within {
-    fn renewed(&self, account: &RequestAccount) -> bool {
+    async fn renewed_async(&self, account: Option<&RequestAccount>) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < RENEWAL_PATIENCE {
+            if renewed_for(&self.remote, account, self.clock.now_ms()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    async fn outlast_async(&self, account: Option<&RequestAccount>) -> Result<(), String> {
+        if self.midstep == Midstep::Contend {
+            self.touch();
+        }
+        self.clock.advance(SHORT_TERM_MS * 3 / 5);
+        let renewed = self.renewed_async(account).await;
+        if self.midstep == Midstep::Outlast && !renewed {
+            return Err("the run did not renew its lease while the phase ran".to_string());
+        }
+        if self.midstep == Midstep::Outlast {
+            self.clock.advance(SHORT_TERM_MS * 3 / 5);
+        }
+        Ok(())
+    }
+
+    fn touch(&self) {
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| interfere(&self.remote, &self.other, false))
+                .join()
+                .unwrap()
+        });
+    }
+
+    fn renewed(&self, account: Option<&RequestAccount>) -> bool {
         let started = std::time::Instant::now();
         while started.elapsed() < RENEWAL_PATIENCE {
             if renewed_for(&self.remote, account, self.clock.now_ms()) {
@@ -3039,15 +3105,10 @@ impl Within {
 
     fn outlast(&self, account: &RequestAccount) -> Result<(), StepFailure> {
         if self.midstep == Midstep::Contend {
-            std::thread::scope(|threads| {
-                threads
-                    .spawn(|| interfere(&self.remote, &self.other, false))
-                    .join()
-                    .unwrap()
-            });
+            self.touch();
         }
         self.clock.advance(SHORT_TERM_MS * 3 / 5);
-        let renewed = self.renewed(account);
+        let renewed = self.renewed(Some(account));
         if self.midstep == Midstep::Outlast && !renewed {
             return Err(StepFailure(
                 "the run did not renew its lease while the step ran".to_string(),
@@ -3471,8 +3532,18 @@ fn a_lease_that_lapses_between_the_review_and_the_publishing_write_settles_the_r
         review: 1,
         max_calls: 100,
     };
+    let started = clock.now_ms();
     let ran = go(run.order(true, None));
     assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        ran.as_ref().unwrap().lapses,
+        vec![Lapse {
+            epoch: 1,
+            expires_at_ms: started + TERM_MS,
+            observed_at_ms: started + 2 * TERM_MS,
+        }],
+        "the lapse during the review is recorded, not dropped"
+    );
     let last = world.record_history().into_iter().next().unwrap();
     let verification = envelope_of(&last, "verify", 1, LAPSED);
     assert_eq!(
@@ -3976,9 +4047,9 @@ fn lease_expiries(remote: &Path) -> Vec<u64> {
         .collect()
 }
 
-fn renewed_for(remote: &Path, account: &RequestAccount, now_ms: u64) -> bool {
+fn renewed_for(remote: &Path, account: Option<&RequestAccount>, now_ms: u64) -> bool {
     let wanted = now_ms + SHORT_TERM_MS / 2;
-    account.lease_expires_at_ms() > wanted
+    account.is_none_or(|account| account.lease_expires_at_ms() > wanted)
         && lease_expiries(remote).iter().any(|expiry| *expiry > wanted)
 }
 
@@ -4349,5 +4420,386 @@ fn a_renewal_that_conflicts_at_a_claim_stops_the_run_before_it_claims() {
             .map(|lease| lease["epoch"].clone())
             .collect::<Vec<_>>(),
         vec![json!(1)]
+    );
+}
+
+struct Pacing {
+    gateway: Gateway,
+    within: Within,
+}
+
+async fn paid(account: &RequestAccount, gateway: &Gateway, turn: u32) -> Result<(), String> {
+    let request = MockCompletionModel::new([])
+        .completion_request(format!("{IMPLEMENT} paced {turn}"))
+        .max_tokens(64)
+        .build();
+    account
+        .model(gateway.clone())
+        .completion(request)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[async_trait]
+impl Drafter for Pacing {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn draft(&self, draft: &Drafted<'_>) -> Result<Value, String> {
+        let account = draft
+            .account
+            .ok_or_else(|| "the developer received no account".to_string())?;
+        paid(account, &self.gateway, 0).await?;
+        self.within.outlast_async(Some(account)).await?;
+        paid(account, &self.gateway, 1).await?;
+        serde_json::to_value(Draft {
+            answer: ANSWER.to_string(),
+        })
+        .map_err(|error| error.to_string())
+    }
+}
+
+fn epochs_of(record: &Value) -> Vec<Value> {
+    record["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lease| lease["epoch"].clone())
+        .collect()
+}
+
+fn relative(history: &[Value], started: u64) -> Vec<(u64, String, u64)> {
+    lease_history(history)
+        .into_iter()
+        .map(|(epoch, owner, expires)| (epoch, owner, expires - started))
+        .collect()
+}
+
+fn renewed_once_and_released(step: u64) -> Vec<(u64, String, u64)> {
+    vec![
+        (1, "resume".to_string(), SHORT_TERM_MS),
+        (1, "resume".to_string(), step + SHORT_TERM_MS),
+        (1, "resume".to_string(), 2 * step + SHORT_TERM_MS),
+        (1, "resume".to_string(), 2 * step),
+    ]
+}
+
+fn short_run<'a>(
+    world: &'a World,
+    attempt: &'a Attempt,
+    requirement: &'a str,
+    gateway: &'a Gateway,
+    clock: &'a Arc<StepClock>,
+) -> Run<'a> {
+    Run {
+        world,
+        attempt,
+        requirement,
+        gateway,
+        clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    }
+}
+
+#[test]
+fn a_developer_longer_than_the_lease_term_keeps_the_admitted_epoch() {
+    let world = World::new();
+    let attempt = world.attempt("developed-long");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, DEVELOPED_LONG, &gateway, &clock);
+    let drafter = Pacing {
+        gateway: gateway.clone(),
+        within: Within {
+            midstep: Midstep::Outlast,
+            clock: clock.clone(),
+            remote: world.remote.clone(),
+            other: world.attempt("developed-long-other"),
+        },
+    };
+    let ran = go_with(
+        run.paced(Pace::Steady, SHORT_TERM_MS, metered(&gateway, 1, None)),
+        demanding,
+        Some(&drafter),
+    );
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let step = SHORT_TERM_MS * 3 / 5;
+    assert_eq!(clock.now_ms() - started, 2 * step);
+    assert!(2 * step > SHORT_TERM_MS, "the developer outlasts the term");
+    assert_eq!(gateway.log(), [IMPLEMENT, IMPLEMENT, REVIEW]);
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    assert_eq!(
+        relative(&history, started),
+        renewed_once_and_released(step),
+        "the developer keeps the one lease it was admitted at"
+    );
+    assert!(holds_output(history.last().unwrap(), IMPLEMENT_ACCEPTANCE));
+}
+
+#[test]
+fn a_renewal_conflict_while_the_developer_runs_stops_its_next_paid_request_and_write() {
+    let world = World::new();
+    let attempt = world.attempt("developed-contended");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = short_run(&world, &attempt, DEVELOPED_CONTENDED, &gateway, &clock);
+    let drafter = Pacing {
+        gateway: gateway.clone(),
+        within: Within {
+            midstep: Midstep::Contend,
+            clock: clock.clone(),
+            remote: world.remote.clone(),
+            other: world.attempt("developed-toucher"),
+        },
+    };
+    let ran = go_with(
+        run.paced(Pace::Steady, SHORT_TERM_MS, metered(&gateway, 1, None)),
+        demanding,
+        Some(&drafter),
+    );
+    assert!(
+        matches!(&ran, Err(RunError::Moved { .. })),
+        "the renewal conflict stops the developer: {:?}",
+        ran.as_ref().err()
+    );
+    assert_eq!(gateway.log(), [IMPLEMENT]);
+    let last = world.record_history().into_iter().next().unwrap();
+    assert!(!holds_output(&last, "implement"));
+    assert_eq!(epochs_of(&last), vec![json!(1)]);
+}
+
+#[test]
+fn a_convergent_tail_effect_longer_than_the_lease_term_keeps_the_admitted_epoch() {
+    let world = World::new();
+    let attempt = world.attempt("effect-long");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, EFFECT_LONG, &gateway, &clock);
+    let mut order = run.paced(
+        Pace::OutlastEffect,
+        SHORT_TERM_MS,
+        metered(&gateway, 1, None),
+    );
+    order.tail = vec![("publish", DeliveryClass::Convergent, PUBLISH)];
+    order.declared = vec![PUBLISH];
+    let ran = go(order);
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let step = SHORT_TERM_MS * 3 / 5;
+    assert_eq!(clock.now_ms() - started, 2 * step);
+    assert_eq!(world.calls().publish, 1, "the effect applied once");
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    assert_eq!(
+        relative(&history, started),
+        renewed_once_and_released(step),
+        "the tail effect keeps the one lease the run was admitted at"
+    );
+    assert!(holds_output(history.last().unwrap(), "implement/publish"));
+}
+
+#[test]
+fn a_renewal_conflict_while_a_convergent_tail_effect_runs_stops_it_before_it_applies() {
+    let world = World::new();
+    let attempt = world.attempt("effect-contended");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = short_run(&world, &attempt, EFFECT_CONTENDED, &gateway, &clock);
+    let mut order = run.paced(
+        Pace::ContendEffect,
+        SHORT_TERM_MS,
+        metered(&gateway, 1, None),
+    );
+    order.tail = vec![("publish", DeliveryClass::Convergent, PUBLISH)];
+    order.declared = vec![PUBLISH];
+    let ran = go(order);
+    assert!(
+        matches!(&ran, Err(RunError::Moved { .. })),
+        "the renewal conflict stops the tail effect: {:?}",
+        ran.as_ref().err()
+    );
+    assert_eq!(world.calls().publish, 0, "the effect never applied");
+    let last = world.record_history().into_iter().next().unwrap();
+    assert!(!holds_output(&last, "implement/publish"));
+    assert_eq!(epochs_of(&last), vec![json!(1)]);
+}
+
+#[test]
+fn a_lapse_the_renewal_sees_during_the_review_is_recorded_and_the_review_goes_on() {
+    let world = World::new();
+    let attempt = world.attempt("lingered");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, LINGERED, &gateway, &clock);
+    let ran = go(run.paced(
+        Pace::LapseAndLinger,
+        SHORT_TERM_MS,
+        metered(&gateway, 1, None),
+    ));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        ran.as_ref().unwrap().lapses,
+        vec![Lapse {
+            epoch: 1,
+            expires_at_ms: started + SHORT_TERM_MS,
+            observed_at_ms: started + 2 * SHORT_TERM_MS,
+        }]
+    );
+    assert_eq!(gateway.log(), [IMPLEMENT, REVIEW]);
+    let last = world.record_history().into_iter().next().unwrap();
+    assert!(holds_output(&last, IMPLEMENT_ACCEPTANCE));
+    assert_eq!(epochs_of(&last), vec![json!(2)]);
+}
+
+struct Lapsing {
+    gateway: Gateway,
+    clock: Arc<StepClock>,
+}
+
+impl PureStep for Lapsing {
+    type Input = Brief;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft answers the brief")
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Metered {
+            gateway: self.gateway.clone(),
+            turns: 0,
+            sabotage: None,
+            linger: None,
+            within: None,
+        }
+        .producer()
+    }
+
+    fn run(&self, _input: Brief) -> Result<Draft, StepFailure> {
+        Err(StepFailure(
+            "the step runs only with an account".to_string(),
+        ))
+    }
+
+    fn run_accounted(&self, input: Brief, account: &RequestAccount) -> Result<Draft, StepFailure> {
+        blocking_paid(account, &self.gateway, 0)?;
+        self.clock.advance(2 * SHORT_TERM_MS);
+        Ok(Draft { answer: input.text })
+    }
+}
+
+struct Following {
+    gateway: Gateway,
+    clock: Arc<StepClock>,
+}
+
+impl PureStep for Following {
+    type Input = Draft;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft is checked again")
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Metered {
+            gateway: self.gateway.clone(),
+            turns: 0,
+            sabotage: None,
+            linger: None,
+            within: None,
+        }
+        .producer()
+    }
+
+    fn run(&self, _input: Draft) -> Result<Draft, StepFailure> {
+        Err(StepFailure(
+            "the step runs only with an account".to_string(),
+        ))
+    }
+
+    fn run_accounted(&self, input: Draft, account: &RequestAccount) -> Result<Draft, StepFailure> {
+        self.clock.advance(SHORT_TERM_MS * 3 / 5);
+        let started = std::time::Instant::now();
+        while started.elapsed() < RENEWAL_PATIENCE && !account.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        blocking_paid(account, &self.gateway, 1)?;
+        Ok(input)
+    }
+}
+
+fn blocking_paid(
+    account: &RequestAccount,
+    gateway: &Gateway,
+    turn: u32,
+) -> Result<(), StepFailure> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(paid(account, gateway, turn))
+            })
+            .join()
+            .unwrap()
+    })
+    .map_err(StepFailure)
+}
+
+#[test]
+fn an_account_of_a_lapsed_epoch_is_cancelled_when_the_new_epoch_renews() {
+    let world = World::new();
+    let attempt = world.attempt("foreign-account");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = short_run(&world, &attempt, FOREIGN_ACCOUNT, &gateway, &clock);
+    let flow = step(
+        "implement",
+        Lapsing {
+            gateway: gateway.clone(),
+            clock: clock.clone(),
+        },
+    )
+    .and_then(|flow| {
+        flow.then(
+            "follow",
+            Following {
+                gateway: gateway.clone(),
+                clock: clock.clone(),
+            },
+        )
+    })
+    .map(|flow| Plan::new(brief(), flow).erase());
+    let ran = go(run.paced(Pace::Steady, SHORT_TERM_MS, flow));
+    let failure = match &ran {
+        Err(RunError::Step(PlanError::Step { failure, .. })) => failure.0.clone(),
+        other => panic!(
+            "the second step's request is refused: {:?}",
+            other.as_ref().err()
+        ),
+    };
+    assert!(
+        failure.contains("is cancelled, so the request was not sent"),
+        "the account of epoch 1 is cancelled when epoch 2 renews: {failure}"
+    );
+    assert_eq!(gateway.log(), [IMPLEMENT]);
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    let epoch_two: Vec<u64> = lease_history(&history)
+        .into_iter()
+        .filter(|(epoch, _, _)| *epoch == 2)
+        .map(|(_, _, expires)| expires)
+        .collect();
+    assert!(
+        epoch_two.len() >= 2,
+        "the run re-acquired at epoch 2 and then renewed it: {epoch_two:?}"
     );
 }
