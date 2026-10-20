@@ -2590,6 +2590,15 @@ runner does not renew a lease while a claimed tail effect delivers, because the 
 record itself; a hung dispatch lets the lease lapse, and the recovery worker needs that. A renewal
 that takes longer than half the term lets the lease lapse, and the next write then takes a new epoch.
 
+Correction 2026-10-21: the last sentence above is not precise. A renewal starts when half the term
+or less remains. If its record write takes longer than that remaining half, the lease is expired
+until the write lands. In that interval the request account refuses each paid request. If no other
+worker acquires the lease in that interval, the write still lands, and the run keeps its epoch. If
+another worker acquires it, the renewal conflicts, and the run stops. If the renewal thread wakes
+after the lease expired, or the lease is expired when the phase ends, the run records a `Lapse`.
+A finished run returns it in `Ran::lapses` (`crates/fiddle-runtime/src/factory/runner.rs`). Only
+after a lapse does the next write take a new epoch.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in
