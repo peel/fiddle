@@ -4,6 +4,7 @@ pub mod budget;
 pub mod claim;
 pub mod comparison;
 pub mod completion;
+pub mod context;
 pub mod decision;
 pub mod docker_worker;
 pub mod effect_delivery;

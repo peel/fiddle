@@ -196,6 +196,10 @@ impl ProjectRules {
         })
     }
 
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
     pub fn files(&self) -> &[RuleFile] {
         &self.files
     }
