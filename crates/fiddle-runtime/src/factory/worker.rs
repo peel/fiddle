@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::path::{Component, Path, PathBuf};
+use std::process::Output;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,6 +15,8 @@ const DOCKER: &str = "docker";
 const SHA256: &str = "sha256:";
 const SHA256_HEX: usize = 64;
 const SECCOMP: &str = "name=seccomp";
+const NO_SUCH_IMAGE: &str = "no such image";
+const SOCKET_DIRECTORIES: [&str; 2] = ["/var/run", "/run"];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -184,10 +187,19 @@ impl Support {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct LocalImage {
     pub id: String,
     pub repo_digests: Vec<String>,
+}
+
+impl std::fmt::Debug for LocalImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalImage")
+            .field("id", &self.id)
+            .field("repo_digests", &self.repo_digests.len())
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,6 +208,7 @@ pub enum PortFault {
     TimedOut,
     Cancelled,
     Failed(Option<i32>),
+    NoSuchImage,
     Unreadable,
 }
 
@@ -207,6 +220,7 @@ impl std::fmt::Display for PortFault {
             PortFault::Cancelled => f.write_str("the run was cancelled"),
             PortFault::Failed(Some(code)) => write!(f, "the Docker CLI exited with status {code}"),
             PortFault::Failed(None) => f.write_str("the Docker CLI was ended by a signal"),
+            PortFault::NoSuchImage => f.write_str("Docker has no image by that reference"),
             PortFault::Unreadable => {
                 f.write_str("the Docker CLI answered in a form fiddle cannot read")
             }
@@ -240,19 +254,30 @@ impl DockerCli {
             })
     }
 
-    async fn answer(&self, args: &[&str]) -> Result<Vec<u8>, PortFault> {
+    async fn answer(&self, args: &[&str]) -> Result<Output, PortFault> {
         let mut command = Command::new(&self.program);
         command.args(args);
         match run_bounded(&mut command, None, self.timeout, &self.cancel).await {
             Err(_) => Err(PortFault::Unstartable),
             Ok(Bounded::TimedOut) => Err(PortFault::TimedOut),
             Ok(Bounded::CancelledAfterSpawn) => Err(PortFault::Cancelled),
-            Ok(Bounded::Finished(output)) => match output.status.success() {
-                true => Ok(output.stdout),
-                false => Err(PortFault::Failed(output.status.code())),
-            },
+            Ok(Bounded::Finished(output)) => Ok(output),
         }
     }
+}
+
+fn succeeded(output: Output) -> Result<Vec<u8>, PortFault> {
+    match output.status.success() {
+        true => Ok(output.stdout),
+        false => Err(PortFault::Failed(output.status.code())),
+    }
+}
+
+fn names_no_such_image(output: &Output) -> bool {
+    !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .to_ascii_lowercase()
+            .contains(NO_SUCH_IMAGE)
 }
 
 fn executable(path: &Path) -> bool {
@@ -284,7 +309,7 @@ struct DockerImage {
 #[async_trait]
 impl WorkerPort for DockerCli {
     async fn support(&self) -> Result<Support, PortFault> {
-        let stdout = self.answer(&["info", "--format", "{{json .}}"]).await?;
+        let stdout = succeeded(self.answer(&["info", "--format", "{{json .}}"]).await?)?;
         let info: DockerInfo =
             serde_json::from_slice(&stdout).map_err(|_| PortFault::Unreadable)?;
         Ok(Support {
@@ -296,9 +321,13 @@ impl WorkerPort for DockerCli {
     }
 
     async fn image(&self, reference: &str) -> Result<LocalImage, PortFault> {
-        let stdout = self
+        let output = self
             .answer(&["image", "inspect", "--format", "{{json .}}", reference])
             .await?;
+        if names_no_such_image(&output) {
+            return Err(PortFault::NoSuchImage);
+        }
+        let stdout = succeeded(output)?;
         let image: DockerImage =
             serde_json::from_slice(&stdout).map_err(|_| PortFault::Unreadable)?;
         Ok(LocalImage {
@@ -343,6 +372,12 @@ pub enum Unavailable {
     MissingCache { name: String },
 
     #[error(
+        "Confined preflight: the dependency cache `{name}` is the host root or holds the \
+         directory of the Docker socket; mount a directory that holds only the cache"
+    )]
+    UnsafeCache { name: String },
+
+    #[error(
         "Confined preflight: no `docker` program is on the PATH; Confined runs repository \
          commands only inside a Docker container and does not run them on the host instead"
     )]
@@ -381,6 +416,7 @@ impl Unavailable {
             Unavailable::HostPath { .. } => "host_path",
             Unavailable::CacheName { .. } => "cache_name",
             Unavailable::MissingCache { .. } => "missing_cache",
+            Unavailable::UnsafeCache { .. } => "unsafe_cache",
             Unavailable::DockerMissing => "docker_missing",
             Unavailable::Docker { .. } => "docker_unavailable",
             Unavailable::UnsupportedSecurity { .. } => "unsupported_security",
@@ -412,11 +448,16 @@ pub async fn preflight(
         return Err(Unavailable::HostPath { command });
     }
     for (index, cache) in declared.caches.iter().enumerate() {
-        if !mountable_name(&cache.name) {
+        if !mountable_cache_name(&cache.name) {
             return Err(Unavailable::CacheName { index });
         }
         if !(cache.source.is_absolute() && cache.source.is_dir()) {
             return Err(Unavailable::MissingCache {
+                name: cache.name.clone(),
+            });
+        }
+        if exposes_host(&cache.source) {
+            return Err(Unavailable::UnsafeCache {
                 name: cache.name.clone(),
             });
         }
@@ -430,7 +471,7 @@ pub async fn preflight(
         return Err(Unavailable::UnsupportedSecurity { setting });
     }
     let image = port.image(&reference).await.map_err(|fault| match fault {
-        PortFault::Failed(_) => Unavailable::ImageAbsent {
+        PortFault::NoSuchImage => Unavailable::ImageAbsent {
             variable: variable(),
         },
         fault => Unavailable::Docker {
@@ -461,7 +502,10 @@ pub async fn preflight(
 
 fn pinned_digest(reference: &str) -> Option<&str> {
     let (name, digest) = reference.rsplit_once('@')?;
-    let legal_name = !name.is_empty()
+    let legal_name = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
         && !name.contains("://")
         && name
             .chars()
@@ -479,19 +523,45 @@ fn is_sha256(value: &str) -> bool {
 }
 
 fn names_host_path(command: &ImageCommand) -> bool {
-    let program = Path::new(&command.program);
-    let fixed = |text: &str| text.starts_with('/') || text.starts_with('~');
-    fixed(&command.program)
-        || program
-            .components()
-            .any(|component| component == Component::ParentDir)
-        || command
-            .args
-            .iter()
-            .any(|arg| fixed(arg) || arg.split_once('=').is_some_and(|(_, value)| fixed(value)))
+    Path::new(&command.program)
+        .components()
+        .any(|component| component == Component::ParentDir)
+        || std::iter::once(&command.program)
+            .chain(&command.args)
+            .any(|token| roots_a_path(token))
 }
 
-fn mountable_name(name: &str) -> bool {
+fn roots_a_path(token: &str) -> bool {
+    let rooted = |c: char| c == '/' || c == '~';
+    let in_relative_path =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/');
+    let short_flag_value = token.strip_prefix('-').and_then(|rest| {
+        let mut chars = rest.chars();
+        chars
+            .next()
+            .filter(char::is_ascii_alphabetic)
+            .map(|_| chars.as_str())
+    });
+    token.starts_with(rooted)
+        || short_flag_value.is_some_and(|value| value.starts_with(rooted))
+        || token
+            .chars()
+            .zip(token.chars().skip(1))
+            .any(|(before, c)| rooted(c) && !in_relative_path(before))
+}
+
+fn exposes_host(source: &Path) -> bool {
+    let Ok(source) = source.canonicalize() else {
+        return true;
+    };
+    source.parent().is_none()
+        || SOCKET_DIRECTORIES
+            .iter()
+            .filter_map(|directory| Path::new(directory).canonicalize().ok())
+            .any(|directory| directory.starts_with(&source))
+}
+
+pub fn mountable_cache_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()

@@ -507,7 +507,7 @@ fn strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits() {
         String::from_utf8_lossy(&accepted.stderr)
     );
 
-    let cases: [(&str, String, &str); 9] = [
+    let cases: [(&str, String, &str); 10] = [
         (
             "unknown",
             base.replace("[factory]\n", "[factory]\nrecords = 1\n"),
@@ -547,7 +547,16 @@ fn strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits() {
         (
             "confined",
             base.replace("\"trusted-host\"", "\"confined\""),
-            "\"confined\" is unavailable",
+            "needs a [factory.confined] table",
+        ),
+        (
+            "confined-table",
+            format!(
+                "{}[factory.confined]\nimage = {{ env = \"FIDDLE_WORKER_IMAGE\" }}\ncpus = 2\n\
+                 memory_bytes = 1073741824\npids = 256\ntmp_bytes = 67108864\n",
+                base.replace("\"trusted-host\"", "\"confined\"")
+            ),
+            "\"confined\" is unavailable in this build",
         ),
         (
             "price",

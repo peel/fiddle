@@ -45,6 +45,7 @@ use fiddle_runtime::factory::runner::{
     self, Admission, Blocking, RunError, Stage, Suspension, Tail, TailStep, Work,
 };
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
+use fiddle_runtime::factory::worker::mountable_cache_name;
 pub use fiddle_runtime::factory::worker::IsolationProfile;
 use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::git::GitCli;
@@ -128,7 +129,7 @@ struct FactoryDocument {
     confined: Option<ConfinedTable>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfinedTable {
     pub image: config::EnvRef,
@@ -898,6 +899,19 @@ impl TryFrom<FactoryDocument> for Factory {
     }
 }
 
+impl std::fmt::Debug for ConfinedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfinedTable")
+            .field("image", &self.image)
+            .field("cpus", &self.cpus)
+            .field("memory_bytes", &self.memory_bytes)
+            .field("pids", &self.pids)
+            .field("tmp_bytes", &self.tmp_bytes)
+            .field("caches", &self.caches.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 fn contained(confined: &ConfinedTable) -> Result<(), Rule> {
     for (key, limit) in [
         ("factory.confined.cpus", confined.cpus),
@@ -910,6 +924,16 @@ fn contained(confined: &ConfinedTable) -> Result<(), Rule> {
                 "{key} is 0, a bound no work can satisfy: name a positive limit"
             )));
         }
+    }
+    if !confined
+        .caches
+        .keys()
+        .all(|name| mountable_cache_name(name))
+    {
+        return Err(Rule::from(
+            "factory.confined.caches names a cache fiddle cannot mount: name each cache with \
+             lowercase ASCII letters, digits, `_` and `-`",
+        ));
     }
     match confined.caches.values().all(|source| source.is_absolute()) {
         true => Ok(()),
@@ -3395,6 +3419,13 @@ mod tests {
                 ),
                 "unknown field `network`",
             ),
+            (
+                format!(
+                    "{confined}{}",
+                    CONFINED.replace("cargo = ", "\"Cargo Home\" = ")
+                ),
+                "factory.confined.caches names a cache fiddle cannot mount",
+            ),
         ];
         for (document, refusal) in cases {
             let refused = parsed(&document).unwrap_err();
@@ -3407,6 +3438,16 @@ mod tests {
                 "a refusal printed a cache path: {refused}"
             );
         }
+        let table: ConfinedTable = toml::from_str(
+            CONFINED
+                .replace("[factory.confined]\n", "")
+                .replace("[factory.confined.caches]", "[caches]")
+                .as_str(),
+        )
+        .expect("the confined table parses on its own");
+        let shown = format!("{table:?}");
+        assert!(shown.contains("FIDDLE_WORKER_IMAGE"), "{shown}");
+        assert!(!shown.contains("/var/cache"), "{shown}");
         let trusted = parsed(DOCUMENT).expect("trusted-host needs no [factory.confined] table");
         assert_eq!(trusted.isolation_profile, IsolationProfile::TrustedHost);
     }

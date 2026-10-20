@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use fiddle_runtime::factory::worker::{
     preflight, Bounds, Cache, ConfinedDeclaration, Declaration, DockerCli, ImageCommand,
-    IsolationProfile, Unavailable, WorkerPort, WorkerSpec,
+    IsolationProfile, LocalImage, Unavailable, WorkerPort, WorkerSpec,
 };
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -80,11 +80,73 @@ fn each_refusal_names_its_own_fault_and_reaches_docker_only_when_its_inputs_are_
     assert_eq!(measured["leaked"], json!([]));
 }
 
+#[test]
+fn a_glued_host_path_a_dash_reference_and_a_failed_inspect_are_refused_beside_their_controls() {
+    let measured = exercise(json!({
+        "invalid": [
+            "short-flag-path", "short-flag-home", "colon-path", "comma-path", "file-url",
+            "dash-image", "daemon-dies", "root-cache", "socket-cache"
+        ],
+        "controls": ["short-flag-relative", "colon-relative", "comma-relative", "file-relative"],
+    }));
+    assert_eq!(
+        measured["refusals"],
+        json!({
+            "short-flag-path": "host_path",
+            "short-flag-home": "host_path",
+            "colon-path": "host_path",
+            "comma-path": "host_path",
+            "file-url": "host_path",
+            "dash-image": "unpinned_image",
+            "daemon-dies": "docker_unavailable",
+            "root-cache": "unsafe_cache",
+            "socket-cache": "unsafe_cache",
+        })
+    );
+    assert_eq!(
+        measured["admitted"],
+        json!({
+            "short-flag-relative": "confined",
+            "colon-relative": "confined",
+            "comma-relative": "confined",
+            "file-relative": "confined",
+        })
+    );
+    assert_eq!(
+        measured["docker_verbs"],
+        json!({
+            "valid": ["info", "image"],
+            "short-flag-path": [],
+            "short-flag-home": [],
+            "colon-path": [],
+            "comma-path": [],
+            "file-url": [],
+            "dash-image": [],
+            "daemon-dies": ["info", "image"],
+            "root-cache": [],
+            "socket-cache": [],
+            "short-flag-relative": ["info", "image"],
+            "colon-relative": ["info", "image"],
+            "comma-relative": ["info", "image"],
+            "file-relative": ["info", "image"],
+        })
+    );
+    assert_eq!(measured["leaked"], json!([]));
+    let answered = LocalImage {
+        id: IMAGE_ID.to_string(),
+        repo_digests: vec![format!("registry.test/tool@{DIGEST}")],
+    };
+    let shown = format!("{answered:?}");
+    assert!(shown.contains(IMAGE_ID), "{shown}");
+    assert!(!shown.contains("registry.test"), "{shown}");
+}
+
 struct Scenario {
     docker: bool,
     info: Value,
     info_status: i32,
     image: Option<Value>,
+    inspect_stderr: String,
     reference: Option<String>,
     commands: Vec<ImageCommand>,
     cache: PathBuf,
@@ -103,6 +165,9 @@ fn base(root: &Path) -> Scenario {
             "SecurityOptions": ["name=seccomp,profile=builtin", "name=cgroupns"],
         }),
         info_status: 0,
+        inspect_stderr: format!(
+            "Error response from daemon: No such image: registry.test/tool@{DIGEST}"
+        ),
         image: Some(json!({
             "Id": IMAGE_ID,
             "RepoDigests": [format!("registry.test/tool@{DIGEST}")],
@@ -131,6 +196,24 @@ fn mutated(root: &Path, case: &str) -> Scenario {
             .args
             .push("--manifest-path=/srv/host/Cargo.toml".to_string()),
         "missing-cache" => scenario.cache = root.join("absent"),
+        "short-flag-path" => scenario.commands[0].args.push("-I/srv/x".to_string()),
+        "short-flag-home" => scenario.commands[0].args.push("-C~/x".to_string()),
+        "short-flag-relative" => scenario.commands[0].args.push("-Isrc/x".to_string()),
+        "colon-path" => scenario.commands[0].args.push("--opt:/srv".to_string()),
+        "colon-relative" => scenario.commands[0].args.push("--opt:srv".to_string()),
+        "comma-path" => scenario.commands[0].args.push("a,/srv".to_string()),
+        "comma-relative" => scenario.commands[0].args.push("a,srv".to_string()),
+        "file-url" => scenario.commands[0].args.push("file:///srv".to_string()),
+        "file-relative" => scenario.commands[0].args.push("file:srv".to_string()),
+        "dash-image" => scenario.reference = Some(format!("--privileged@{DIGEST}")),
+        "daemon-dies" => {
+            scenario.image = None;
+            scenario.inspect_stderr = "Cannot connect to the Docker daemon at \
+                                       unix:///var/run/docker.sock. Is the docker daemon running?"
+                .to_string();
+        }
+        "root-cache" => scenario.cache = PathBuf::from("/"),
+        "socket-cache" => scenario.cache = PathBuf::from("/var"),
         "absent-image" => scenario.image = None,
         "unrecorded-digest" => {
             scenario.image = Some(json!({
@@ -168,6 +251,8 @@ fn fake_docker(dir: &Path, scenario: &Scenario) -> (OsString, PathBuf) {
     let log = dir.join("docker.log");
     let info = dir.join("info.json");
     let image = dir.join("image.json");
+    let refusal = dir.join("inspect.stderr");
+    std::fs::write(&refusal, &scenario.inspect_stderr).unwrap();
     std::fs::write(&log, "").unwrap();
     std::fs::write(&info, scenario.info.to_string()).unwrap();
     if let Some(answer) = &scenario.image {
@@ -179,12 +264,13 @@ fn fake_docker(dir: &Path, scenario: &Scenario) -> (OsString, PathBuf) {
          printf '\\n' >> '{log}'\n\
          case \"$1 $2\" in\n\
          \"info --format\") cat '{info}'; exit {status} ;;\n\
-         \"image inspect\") [ -f '{image}' ] || exit 1; cat '{image}'; exit 0 ;;\n\
+         \"image inspect\") [ -f '{image}' ] || {{ cat '{refusal}' >&2; exit 1; }}; cat '{image}'; exit 0 ;;\n\
          esac\n\
          exit 99\n",
         log = log.display(),
         info = info.display(),
         image = image.display(),
+        refusal = refusal.display(),
         status = scenario.info_status,
     );
     let program = bin.join("docker");
@@ -250,7 +336,26 @@ fn exercise(input: Value) -> Value {
         ("missing-cache", "missing_cache"),
         ("absent-image", "image_absent"),
         ("unrecorded-digest", "image_mismatch"),
+        ("short-flag-path", "host_path"),
+        ("short-flag-home", "host_path"),
+        ("colon-path", "host_path"),
+        ("comma-path", "host_path"),
+        ("file-url", "host_path"),
+        ("dash-image", "unpinned_image"),
+        ("daemon-dies", "docker_unavailable"),
+        ("root-cache", "unsafe_cache"),
+        ("socket-cache", "unsafe_cache"),
     ]);
+    let controls: Vec<String> = input["controls"]
+        .as_array()
+        .map(|controls| {
+            controls
+                .iter()
+                .map(|case| case.as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut admitted = serde_json::Map::new();
     let invalid: Vec<String> = input["invalid"]
         .as_array()
         .unwrap()
@@ -268,6 +373,7 @@ fn exercise(input: Value) -> Value {
 
     let mut cases = vec!["valid".to_string()];
     cases.extend(invalid.iter().cloned());
+    cases.extend(controls.iter().cloned());
     for case in &cases {
         let dir = root.path().join(case);
         let scenario = mutated(&dir, case);
@@ -315,6 +421,16 @@ fn exercise(input: Value) -> Value {
             }
             continue;
         }
+        if controls.contains(case) {
+            admitted.insert(
+                case.clone(),
+                match &result {
+                    Ok(spec) => json!(spec.profile().as_str()),
+                    Err(refusal) => json!(refusal.kind()),
+                },
+            );
+            continue;
+        }
         match &result {
             Ok(spec) => {
                 all_refused = false;
@@ -334,6 +450,7 @@ fn exercise(input: Value) -> Value {
         "image_resolved_before_admission": resolved,
         "valid_profile": valid_profile,
         "refusals": refusals,
+        "admitted": admitted,
         "docker_verbs": verbs,
         "leaked": leaked,
     });
