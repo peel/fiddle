@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::artifact::{ArtifactRef, FileMode, ObjectId, ObjectWriter, TreeFile};
 use super::evaluation::{install, unchanged, AcceptanceError, OracleFile};
 use super::worker::{
-    current_gid, current_uid, exposes_host, Bounds, ConfinedSpec, PortFault, WorkerGrant,
+    current_gid, current_uid, exposes_host, Bounds, ConfinedSpec, PortFault, Stat, WorkerGrant,
     WorkerPort,
 };
 use crate::workspace::command::{relativised, tool_path};
@@ -31,6 +31,8 @@ pub const CACHE_TARGETS: &str = "/caches";
 pub const SCRATCH_TARGET: &str = "/tmp";
 pub const BUILD_SCRATCH_TARGET: &str = "/scratch";
 pub const BUILD_SCRATCH_SUFFIX: &str = ".scratch";
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const PATH_PREFIX: &str = "PATH=";
 const IDLE_PROGRAM: &str = "sleep";
 const IDLE_ARGUMENT: &str = "infinity";
 const NOBODY: u32 = 65534;
@@ -115,6 +117,21 @@ impl std::fmt::Debug for Mount {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Writable {
+    EphemeralTmpfs,
+    BuildScratch,
+    Workspace,
+    Bind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HarvestBounds {
+    pub file_bytes: std::num::NonZeroU64,
+    pub total_bytes: std::num::NonZeroU64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerPlan {
     label: String,
@@ -135,6 +152,24 @@ impl ContainerPlan {
 
     pub fn mounts(&self) -> &[Mount] {
         &self.mounts
+    }
+
+    pub fn writable(&self) -> Vec<(String, Writable)> {
+        std::iter::once((SCRATCH_TARGET.to_string(), Writable::EphemeralTmpfs))
+            .chain(
+                self.mounts
+                    .iter()
+                    .filter(|mount| !mount.read_only)
+                    .map(|mount| {
+                        let kind = match mount.target.as_str() {
+                            BUILD_SCRATCH_TARGET => Writable::BuildScratch,
+                            WORKSPACE_TARGET => Writable::Workspace,
+                            _ => Writable::Bind,
+                        };
+                        (mount.target.clone(), kind)
+                    }),
+            )
+            .collect()
     }
 
     pub fn args(&self) -> Vec<String> {
@@ -249,6 +284,23 @@ pub struct InspectedState {
 pub struct InspectedConfig {
     #[serde(rename = "User", default)]
     pub user: String,
+    #[serde(rename = "Env", default)]
+    pub env: Option<Vec<String>>,
+}
+
+impl InspectedConfig {
+    fn path(&self) -> Vec<String> {
+        let path = self
+            .env
+            .iter()
+            .flatten()
+            .find_map(|entry| entry.strip_prefix(PATH_PREFIX))
+            .unwrap_or(DEFAULT_PATH);
+        path.split(':')
+            .filter(|dir| dir.starts_with('/'))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -441,6 +493,16 @@ pub enum WorkerError {
 
     #[error("{0}")]
     Fixed(AcceptanceError),
+
+    #[error(
+        "the worker tree did not become a candidate commit: `{path}` passes the declared {bound} \
+         bound of {limit} bytes"
+    )]
+    Oversize {
+        path: String,
+        bound: &'static str,
+        limit: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -556,6 +618,7 @@ impl WorkerError {
             WorkerError::ReadOnly { .. } => "read_only",
             WorkerError::Unharvested(_) => "unharvested",
             WorkerError::Fixed(_) => "fixed",
+            WorkerError::Oversize { .. } => "oversize",
         }
     }
 }
@@ -568,6 +631,7 @@ pub struct DockerWorker {
     spec: ConfinedSpec,
     grant: WorkerGrant,
     fixed: Vec<(PathBuf, OracleFile)>,
+    path: Vec<String>,
     plan: ContainerPlan,
     environment: WorkerEnvironment,
     environments: Vec<WorkerEnvironment>,
@@ -622,6 +686,10 @@ impl DockerWorker {
 
     pub fn grant(&self) -> WorkerGrant {
         self.grant
+    }
+
+    pub fn plan(&self) -> &ContainerPlan {
+        &self.plan
     }
 
     pub fn environment(&self) -> &WorkerEnvironment {
@@ -698,7 +766,10 @@ impl DockerWorker {
             )
             .await;
         match executed {
-            Ok(executed) => match self.refusal(&container, &executed).await? {
+            Ok(executed) => match self
+                .refusal(&container, &command.program, &executed)
+                .await?
+            {
                 Some(ExecRefusal::ContainerGone) => {
                     let teardown = Teardown::of(self.end().await);
                     Err(WorkerError::Unrun {
@@ -780,7 +851,11 @@ impl DockerWorker {
         tree.list(workspace.baseline_ignore())
     }
 
-    pub async fn harvest(&mut self, message: &str) -> Result<ArtifactRef, WorkerError> {
+    pub async fn harvest(
+        &mut self,
+        message: &str,
+        bounds: HarvestBounds,
+    ) -> Result<ArtifactRef, WorkerError> {
         if !self.grant.edits_workspace() {
             return Err(WorkerError::Unharvested(EVALUATED));
         }
@@ -791,9 +866,21 @@ impl DockerWorker {
         let (Some(tree), Some(workspace)) = (&self.tree, &self.workspace) else {
             return Err(WorkerError::Ended);
         };
-        let mut files = Vec::new();
+        let mut files: Vec<TreeFile> = Vec::new();
+        let mut total: u64 = 0;
         for path in tree.list(workspace.baseline_ignore())? {
-            files.extend(tree.harvested(&path)?);
+            let Some(file) = tree.harvested(&path, bounds.file_bytes.get())? else {
+                continue;
+            };
+            total = total.saturating_add(file.content.len() as u64);
+            if total > bounds.total_bytes.get() {
+                return Err(WorkerError::Oversize {
+                    path: path.as_str().to_string(),
+                    bound: "total",
+                    limit: bounds.total_bytes.get(),
+                });
+            }
+            files.push(file);
         }
         let parent =
             ObjectId::parse(workspace.cut_from()).map_err(|_| WorkerError::Unharvested(UNBASED))?;
@@ -848,6 +935,7 @@ impl DockerWorker {
             launch(self.port.as_ref(), &self.plan, &self.spec, &self.cancel).await?;
         self.environment = WorkerEnvironment::observed(&self.spec, &seen);
         self.environments.push(self.environment.clone());
+        self.path = seen.config.path();
         self.container = Some(container.clone());
         Ok(container)
     }
@@ -863,14 +951,18 @@ impl DockerWorker {
     async fn refusal(
         &self,
         container: &ContainerId,
+        program: &str,
         executed: &Executed,
     ) -> Result<Option<ExecRefusal>, WorkerError> {
         let said = String::from_utf8_lossy(&executed.stderr);
         let docker_said = said.starts_with(DAEMON_REFUSED) || said.contains(RUNTIME_REFUSED);
         Ok(match executed.status {
             Some(125) if docker_said => Some(ExecRefusal::Daemon),
-            Some(126) if docker_said => Some(ExecRefusal::NotInvocable),
-            Some(127) if docker_said => Some(ExecRefusal::NotFound),
+            Some(126 | 127) if docker_said => match self.presence(container, program).await? {
+                None => Some(ExecRefusal::NotFound),
+                Some(Stat::NotExecutable) => Some(ExecRefusal::NotInvocable),
+                Some(Stat::Executable | Stat::Link) => None,
+            },
             Some(137) => {
                 let seen = self
                     .port
@@ -891,6 +983,40 @@ impl DockerWorker {
             }
             _ => None,
         })
+    }
+
+    async fn presence(
+        &self,
+        container: &ContainerId,
+        program: &str,
+    ) -> Result<Option<Stat>, WorkerError> {
+        if program.contains('/') {
+            use std::os::unix::fs::PermissionsExt;
+            let tree = self.tree.as_ref().ok_or(WorkerError::Ended)?;
+            let opened = WorkspacePath::parse(program)
+                .and_then(|path| path.open_in(tree.mounted(), Opening::Read));
+            return Ok(opened
+                .ok()
+                .and_then(|file| file.metadata().ok())
+                .map(
+                    |meta| match meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                        true => Stat::Executable,
+                        false => Stat::NotExecutable,
+                    },
+                ));
+        }
+        for directory in &self.path {
+            let candidate = format!("{}/{program}", directory.trim_end_matches('/'));
+            let found = self
+                .port
+                .stat(container, &candidate, &self.cancel)
+                .await
+                .map_err(|fault| unstarted("cp", fault))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
     }
 
     fn declares(&self, command: &WorkspaceCommand) -> bool {
@@ -991,6 +1117,7 @@ impl Started<'_> {
             spec: spec.clone(),
             grant,
             fixed,
+            path: seen.config.path(),
             plan,
             environment: WorkerEnvironment::observed(spec, &seen),
             environments: vec![WorkerEnvironment::observed(spec, &seen)],
@@ -1150,7 +1277,12 @@ impl Tree {
         Ok(())
     }
 
-    fn harvested(&self, path: &WorkspacePath) -> Result<Option<TreeFile>, WorkerError> {
+    fn harvested(&self, path: &WorkspacePath, limit: u64) -> Result<Option<TreeFile>, WorkerError> {
+        let oversize = || WorkerError::Oversize {
+            path: path.as_str().to_string(),
+            bound: "file",
+            limit,
+        };
         use std::os::unix::ffi::OsStringExt;
         use std::os::unix::fs::PermissionsExt;
         let unread = |_| WorkerError::Unharvested(UNHARVESTED);
@@ -1177,8 +1309,14 @@ impl Tree {
             if !opened_kind.is_file() {
                 return Err(WorkerError::Unharvested(UNKNOWN_KIND));
             }
+            if opened_kind.len() > limit {
+                return Err(oversize());
+            }
             let mut content = Vec::new();
-            opened.read_to_end(&mut content).map_err(unread)?;
+            (&mut opened)
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut content)
+                .map_err(unread)?;
             let mode = match opened_kind.permissions().mode() & 0o100 {
                 0 => FileMode::Regular,
                 _ => FileMode::Executable,
@@ -1187,6 +1325,9 @@ impl Tree {
         } else {
             return Err(WorkerError::Unharvested(UNKNOWN_KIND));
         };
+        if content.len() as u64 > limit {
+            return Err(oversize());
+        }
         Ok(Some(TreeFile {
             path: path.as_str().to_string(),
             mode,

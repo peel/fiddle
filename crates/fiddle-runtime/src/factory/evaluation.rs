@@ -15,7 +15,7 @@ use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectReader, Resolve
 use super::docker_worker::{DockerWorker, ExecRefusal, WorkerError};
 use super::worker::{ConfinedSpec, WorkerPort};
 use crate::agent::account::RequestAccount;
-use crate::evaluate::{self, Check, Contract, Evaluation, InWorker, InWorkspace, Outcome};
+use crate::evaluate::{self, Check, Contract, Evaluation, InWorker, InWorkspace, Outcome, Success};
 use crate::git::repository_command;
 use crate::workspace::command::host_program;
 use crate::workspace::{Workspace, WorkspaceError, WorkspacePath};
@@ -28,6 +28,8 @@ const PROGRAM: &str = "acceptance.program";
 const TRUSTED_HOST: &str = "trusted_host";
 const CONFINED: &str = "confined";
 const HOME: &str = "HOME";
+const NO_SCANNER: &str =
+    "an image scanner, and the confined evaluation worker runs exit-status checks only";
 const EVALUATION: &str = "evaluation";
 const REGULAR: &str = "100644";
 const EXECUTABLE: &str = "100755";
@@ -1083,6 +1085,16 @@ impl AcceptanceWorker for Confined {
     }
 
     async fn run(&self, job: &Job<'_>) -> Result<WorkerRun, AcceptanceError> {
+        if let Some(scan) = job
+            .checks
+            .iter()
+            .find(|check| check.success == Success::ArtefactWritten)
+        {
+            return Err(AcceptanceError::Unavailable {
+                check: scan.name(),
+                input: NO_SCANNER,
+            });
+        }
         let scratch = tempfile::Builder::new()
             .prefix("acceptance-")
             .tempdir_in(&self.scratch)

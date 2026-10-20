@@ -22,7 +22,7 @@ use fiddle_runtime::evaluate::{Check, Success};
 use fiddle_runtime::factory::artifact::{
     artifact_digest, ArtifactKind, ArtifactRef, ObjectId, ObjectWriter,
 };
-use fiddle_runtime::factory::docker_worker::DockerWorker;
+use fiddle_runtime::factory::docker_worker::{DockerWorker, HarvestBounds, WorkerError};
 use fiddle_runtime::factory::evaluation::{
     accept, AcceptanceError, Conclusion, Confined, Evaluated, Judgment, Oracle, OracleFile,
     Request, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer, Validator,
@@ -71,6 +71,9 @@ const TAMPER: &str = "#!/bin/sh\n\
      if printf '40\\n' > \"$target\" 2>/dev/null; then echo \"wrote $target\" >&2; else echo \"refused $target\" >&2; fi\n\
      done\n";
 const TAMPERED: [&str; 4] = [EXPECTED, HELPER, ANSWER, PLANTED];
+const TMPFS: &str = "tmpfs:/tmp";
+const BIG: &str = "src/big.bin";
+const BIG_BYTES: u64 = 4096;
 
 #[test]
 fn evaluate_retained_candidates_in_a_separate_read_only_worker() {
@@ -138,9 +141,17 @@ fn each_refusal_stands_beside_the_control_that_shows_it_can_fail() {
     assert_eq!(
         measured["evaluation_mounts"],
         json!({
-            "default": [["/workspace", true], ["/workspace/.git", true]],
-            "build_scratch": [["/scratch", false], ["/workspace", true], ["/workspace/.git", true]],
-            "implementation": [["/workspace", false], ["/workspace/.git", true]],
+            "default": [["/workspace", true], ["/workspace/.git", true], [TMPFS, false]],
+            "build_scratch": [["/scratch", false], ["/workspace", true], ["/workspace/.git", true], [TMPFS, false]],
+            "implementation": [["/workspace", false], ["/workspace/.git", true], [TMPFS, false]],
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["evaluation_writable"],
+        json!({
+            "default": [["/tmp", "ephemeral_tmpfs"]],
+            "build_scratch": [["/tmp", "ephemeral_tmpfs"], ["/scratch", "build_scratch"]],
         }),
         "{measured:#}"
     );
@@ -166,6 +177,39 @@ fn each_refusal_stands_beside_the_control_that_shows_it_can_fail() {
     );
     assert_eq!(measured["leaked"], json!([]), "{measured:#}");
     assert_eq!(measured["left_behind"], json!([]), "{measured:#}");
+}
+
+#[test]
+fn a_check_the_worker_cannot_run_is_unavailable_and_a_check_cannot_claim_it() {
+    let measured = exercise_classification();
+    assert_eq!(
+        measured,
+        json!({
+            "scan": "unavailable_input",
+            "scan_control": "accepted",
+            "spoofed_127": {"verdict": "rejected", "worker_exit": 127},
+            "spoofed_126": {"verdict": "rejected", "worker_exit": 126},
+            "absent_program": "unavailable_input",
+        }),
+        "{measured:#}"
+    );
+}
+
+#[test]
+fn a_harvest_refuses_a_tree_over_its_declared_bounds() {
+    let measured = exercise_bounds();
+    assert_eq!(
+        measured,
+        json!({
+            "file_over": {"kind": "oversize", "bound": "file", "limit": BIG_BYTES - 1},
+            "file_at": "harvested",
+            "total_over": {"kind": "oversize", "bound": "total", "limit": BIG_BYTES},
+            "total_at": "harvested",
+            "same_commit": true,
+            "holds_big": true,
+        }),
+        "{measured:#}"
+    );
 }
 
 struct World {
@@ -289,6 +333,8 @@ impl World {
              container) cat \"$state/inspect.json\"; exit 0 ;;\n\
              ps) exit 0 ;;\n\
              kill) exit 0 ;;\n\
+             cp) held=\"${{2#*:}}\"; [ -e \"$held\" ] || {{ echo \"Error response from daemon: Could not find the file $held in container\" >&2; exit 1; }}\n\
+               cd \"$(dirname \"$held\")\" && tar -cf - \"$(basename \"$held\")\"; exit 0 ;;\n\
              rm)\n\
                taken=$(( $(cat \"$state/snapshots\" 2>/dev/null || echo 0) + 1 )); echo \"$taken\" > \"$state/snapshots\"\n\
                cp -R \"$(cat \"$state/workspace\")\" \"$state/snapshot-$taken\" && chmod -R u+w \"$state/snapshot-$taken\"\n\
@@ -553,7 +599,7 @@ fn implement(
             host.worker
                 .lock()
                 .await
-                .harvest("implement the answer")
+                .harvest("implement the answer", generous())
                 .await
         })
         .unwrap();
@@ -717,8 +763,15 @@ fn evaluator(
             &world.env(),
         ))
         .unwrap();
+    let writable = json!(worker
+        .plan()
+        .writable()
+        .into_iter()
+        .map(|(target, kind)| json!([target, kind]))
+        .collect::<Vec<_>>());
     let (host, mut ctx) = host_of(worker);
     let mut answers = BTreeMap::new();
+    answers.insert("writable".to_string(), writable);
     let shown = |answer: Answer| json!({"ok": answer.ok, "outcome": answer.outcome});
     if attempts {
         answers.insert(
@@ -785,7 +838,7 @@ fn evaluator(
             host.worker
                 .lock()
                 .await
-                .harvest("an evaluator makes no candidate")
+                .harvest("an evaluator makes no candidate", generous())
                 .await
         });
         answers.insert(
@@ -986,14 +1039,20 @@ fn creates(calls: &[Vec<String>]) -> Vec<&Vec<String>> {
 fn mounts_of(create: &[String]) -> Vec<(String, bool)> {
     let mut mounts: Vec<(String, bool)> = create
         .windows(2)
-        .filter(|pair| pair[0] == "--mount")
-        .map(|pair| {
-            let target = pair[1]
-                .split(',')
-                .find_map(|field| field.strip_prefix("target="))
-                .unwrap()
-                .to_string();
-            (target, pair[1].ends_with(",readonly"))
+        .filter_map(|pair| match pair[0].as_str() {
+            "--mount" => Some((
+                pair[1]
+                    .split(',')
+                    .find_map(|field| field.strip_prefix("target="))
+                    .unwrap()
+                    .to_string(),
+                pair[1].ends_with(",readonly"),
+            )),
+            "--tmpfs" => Some((
+                format!("tmpfs:{}", pair[1].split(':').next().unwrap()),
+                !pair[1].contains(":rw"),
+            )),
+            _ => None,
         })
         .collect();
     mounts.sort();
@@ -1075,6 +1134,7 @@ fn exercise(input: Value) -> Value {
         .last()
         .map(|create| mounts_of(create))
         .unwrap();
+    let evaluator_writable = evaluator_answers["writable"].clone();
     let scratch_answers = evaluator(
         &runtime,
         &world,
@@ -1084,7 +1144,7 @@ fn exercise(input: Value) -> Value {
         true,
         false,
     );
-    assert!(scratch_answers.is_empty());
+    let scratch_writable = scratch_answers["writable"].clone();
     let scratch_create = creates(&world.calls())
         .last()
         .map(|create| mounts_of(create))
@@ -1202,7 +1262,7 @@ fn exercise(input: Value) -> Value {
         || evaluation_creates.iter().any(|mounts| {
             mounts
                 .iter()
-                .any(|(target, read_only)| !read_only && target != "/scratch")
+                .any(|(target, read_only)| !read_only && target != "/scratch" && target != TMPFS)
         });
     let digests_after: Vec<Option<Vec<u8>>> = [&tampering.candidate, &honest.candidate]
         .iter()
@@ -1244,6 +1304,7 @@ fn exercise(input: Value) -> Value {
                 && evaluator_answers["command-writes-candidate"]["exit_zero"] == json!(false)
                 && evaluator_answers["harvest-in-evaluation"] == json!("unharvested")));
     let mut evaluator_tools = json!(evaluator_answers);
+    evaluator_tools.as_object_mut().unwrap().remove("writable");
     if let Some(control) = &honest.write_control {
         evaluator_tools["implementation-write-control"] =
             json!({"ok": control.ok, "outcome": control.outcome});
@@ -1296,6 +1357,10 @@ fn exercise(input: Value) -> Value {
             "default": evaluator_create,
             "build_scratch": scratch_create,
             "implementation": implementation_create,
+        },
+        "evaluation_writable": {
+            "default": evaluator_writable,
+            "build_scratch": scratch_writable,
         },
         "missing_dependency": missing,
         "reviewer": {
@@ -1374,4 +1439,149 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn path(at: &Path) -> &str {
     at.to_str().unwrap()
+}
+
+fn exercise_classification() -> Value {
+    let runtime = runtime();
+    let world = World::new();
+    let docker = Arc::new(world.docker());
+    let spec = world.spec(&runtime, &docker);
+    let honest = implement(
+        &runtime,
+        &world,
+        &docker,
+        &spec,
+        "honest",
+        vec![(ANSWER, "42\n".to_string())],
+        false,
+    );
+    let worker = confined(&world, &docker, &spec);
+    let reviewer = Reviewer {
+        seen: Mutex::new(vec![]),
+    };
+    let graded = |checks: Vec<Check>| -> Value {
+        match gate(
+            &runtime,
+            &world,
+            &worker,
+            &honest.candidate,
+            &validator(checks, SemanticReview::NotDeclared),
+            &reviewer,
+        ) {
+            Ok(evaluated) => json!({
+                "verdict": verdict(&evaluated),
+                "worker_exit": evaluated.facts.checks.last().and_then(|check| check.exit_code),
+            }),
+            Err(error) => json!(error.kind()),
+        }
+    };
+    let only_verdict = |graded: Value| match graded.get("verdict") {
+        Some(verdict) => verdict.clone(),
+        None => graded,
+    };
+    let spoof = |status: u8, said: &str| {
+        check(
+            "sh",
+            &[
+                "-c",
+                &format!("echo 'OCI runtime exec failed: exec failed: {said}' >&2; exit {status}"),
+            ],
+        )
+    };
+    json!({
+        "scan": only_verdict(graded(vec![Check {
+            success: Success::ArtefactWritten,
+            ..check("sh", &[CHECK])
+        }])),
+        "scan_control": only_verdict(graded(vec![check("sh", &[CHECK])])),
+        "spoofed_127": graded(vec![spoof(
+            127,
+            "unable to start container process: exec: \"sh\": executable file not found in $PATH: unknown",
+        )]),
+        "spoofed_126": graded(vec![spoof(126, "permission denied: unknown")]),
+        "absent_program": only_verdict(graded(vec![check(MISSING, &["run"])])),
+    })
+}
+
+fn generous() -> HarvestBounds {
+    HarvestBounds {
+        file_bytes: NonZeroU64::new(1 << 20).unwrap(),
+        total_bytes: NonZeroU64::new(1 << 24).unwrap(),
+    }
+}
+
+fn exercise_bounds() -> Value {
+    let runtime = runtime();
+    let world = World::new();
+    let docker = Arc::new(world.docker());
+    let spec = world.spec(&runtime, &docker);
+    let workspace = Workspace::create(
+        &world.clone,
+        &world.root().join("workspaces"),
+        &AttemptId("bounded".to_string()),
+        CancellationToken::new(),
+    )
+    .unwrap();
+    let mut worker = runtime
+        .block_on(DockerWorker::start(
+            docker.clone(),
+            &spec,
+            workspace,
+            NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
+            &world.env(),
+        ))
+        .unwrap();
+    let big = "b".repeat(BIG_BYTES as usize);
+    worker
+        .write(&WorkspacePath::parse(BIG).unwrap(), &big)
+        .unwrap();
+    let total: u64 = git(&world.clone, &["ls-tree", "-r", "-l", "HEAD"])
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .nth(3)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        })
+        .sum::<u64>()
+        + BIG_BYTES;
+    let mut harvest = |file: u64, all: u64| {
+        let bounds = HarvestBounds {
+            file_bytes: NonZeroU64::new(file).unwrap(),
+            total_bytes: NonZeroU64::new(all).unwrap(),
+        };
+        runtime.block_on(worker.harvest("bounded", bounds))
+    };
+    let shown = |result: &Result<ArtifactRef, WorkerError>| match result {
+        Ok(_) => json!("harvested"),
+        Err(WorkerError::Oversize { bound, limit, .. }) => {
+            json!({"kind": "oversize", "bound": bound, "limit": limit})
+        }
+        Err(other) => json!(other.kind()),
+    };
+    let file_over = harvest(BIG_BYTES - 1, u64::MAX);
+    let file_at = harvest(BIG_BYTES, total);
+    let total_over = harvest(BIG_BYTES, BIG_BYTES);
+    let total_at = harvest(BIG_BYTES, total);
+    let same = match (&file_at, &total_at) {
+        (Ok(first), Ok(second)) => first == second,
+        _ => false,
+    };
+    let holds_big = file_at.as_ref().is_ok_and(|candidate| {
+        git(
+            &world.clone,
+            &["cat-file", "-s", &format!("{}:{BIG}", candidate.object)],
+        ) == BIG_BYTES.to_string()
+    });
+    let measured = json!({
+        "file_over": shown(&file_over),
+        "file_at": shown(&file_at),
+        "total_over": shown(&total_over),
+        "total_at": shown(&total_at),
+        "same_commit": same,
+        "holds_big": holds_big,
+    });
+    runtime.block_on(worker.end()).unwrap();
+    measured
 }
