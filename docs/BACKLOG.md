@@ -2614,3 +2614,28 @@ verification reserve stays withheld and unused on this branch. An abandoned deve
 output and the evaluation of each evaluated attempt, then releases its lease.
 `a_developer_that_spends_its_room_still_gets_its_review` in
 `crates/fiddle-runtime/tests/factory_resume.rs` measures the hold.
+
+Status: Corrected and extended 2026-10-20 by `fiddle-4xoa` at `f1fe580`. Two sentences above are
+loose. `evaluated` opens the verification envelope only for a budgeted run with a required review
+and only when no retained evaluation of the candidate has a readable verdict; it returns the
+retained verdict otherwise. The lease release on an abandoned development does not run when the
+settlement of the envelope fails: `run` then returns `RunError::SettlementFailed`, and the lease
+stays held to its term. At `f1fe580` each develop-path evaluation stores its attempt number and its
+gate failure in its evidence. When an on_failure run finds its kept output and a kept rejected
+evaluation of it, with fewer attempts than 1 + repairs, it resumes `develop` at the next attempt
+with that failure. A budgeted run that ends rejected now releases its lease.
+
+### 2026-10-20 — develop-path reviews are paid from the implementation envelope
+`developed` in `crates/fiddle-runtime/src/factory/runner.rs` runs `evaluation::develop` with the
+run's implementation envelope as its account, so each review on that branch settles as
+`Purpose::Implementation`. The account still withholds the configured verification reserve before
+implementation, and that branch never spends it. The record therefore cannot tell implementation
+use from verification use for an on_demand or on_failure run, which R16 asks reports to
+distinguish. `RequestAccount::withhold` keeps room for each review inside the implementation
+envelope, so the review is not starved.
+
+Action: open a verification envelope for each develop-path review, and settle the implementation
+envelope before it, as `evaluated` does; an admitted epoch holds one open envelope at a time.
+
+Origin: implementation (bean `fiddle-4xoa`, evaluation 2, read off the source 2026-10-20)
+Tags: #debt #factory #budget
