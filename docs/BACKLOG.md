@@ -2581,3 +2581,20 @@ one of them, and let the runner retain each attempt that `develop` evaluates (F7
 
 Origin: implementation (bean `fiddle-4xoa`, read off the source 2026-10-20)
 Tags: #debt #factory #profiles
+
+Status: Resolved 2026-10-20 by `fiddle-4xoa` at `b5b9fe6`. `Gate` in
+`crates/fiddle-cli/src/factory.rs` has `profiles` and `developer` fields. `selected_profile`
+registers the profiles the gate approves beside `current`, and `[factory] agent_profile` names
+one of them by id. An unknown id, or an on_demand or on_failure profile on a gate with no
+developer, exits 2 with `fiddle::factory::profile_refused` before any request. For those two
+cadences, `developed` in `crates/fiddle-runtime/src/factory/runner.rs` runs a plan of one agent
+step through `evaluation::develop`, with the run's implementation envelope as its account. That
+envelope pays for the developer's requests and the reviews of every attempt; the verification
+envelope is not opened on this path. For each evaluated attempt the runner makes two record
+writes: the attempt's output, then its evaluation. A later attempt supersedes the earlier ones at
+the record head, and the first-parent history of the record holds each of them. The message of
+`b5b9fe6` says "one record write each"; it is two. The runner still returns `RunError::Cadence`
+for a plan of more than one step or with no developer.
+`every_approved_feedback_id_runs_through_the_cli_against_one_gate` in
+`crates/fiddle-acceptance/tests/factory_budget_profiles.rs` runs `current`, `guided`,
+`on-demand` and `on-failure` against one acceptance base.
