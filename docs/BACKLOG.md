@@ -2374,6 +2374,21 @@ the factory route a rule table that can name an extension effect.
 Origin: implementation (bean `fiddle-rq7e`, read off the source 2026-10-18)
 Tags: #debt #cli #factory #budget #policy
 
+Status: Partly resolved 2026-10-20 by `fiddle-4xoa` at `ea04a19`. `Gate` in
+`crates/fiddle-cli/src/factory.rs` now has a `transport` field. For a gate whose `transport` is
+`Some`, `run` passes a `runner::Budget` that `Gated::budget` builds from `[factory.budget]`,
+`[factory.provider]` and `[factory.prices]`. `metered` refuses that gate with exit 2 before any
+request when the document names no `[factory.provider]`, no `factory.budget.verification_tokens`,
+or a provider that `agent_profile::preflight` refuses. A gate whose `transport` is `None` still
+runs with no budget. The fixture gates `fixture.answer` and `fixture.release` in
+`crates/fiddle-acceptance/fixtures/capability-extension/src/main.rs` declare `None`. A budgeted
+run takes the admission lease when it starts, and the tests that run those gates kill a process
+inside the tail or race two processes to the tail without that lease. The extension rule table
+is not changed.
+`prove_budget_exhaustion_and_terminal_profiles_through_the_cli` in
+`crates/fiddle-acceptance/tests/factory_budget_profiles.rs` runs the metered gate
+`fixture.metered`.
+
 ### 2026-10-19 — A measured overrun can use the verification allowance
 `settle` in `crates/fiddle-runtime/src/factory/reservation.rs` (line 254) records a
 measured charge in full, also when the charge is larger than the envelope allowance.
@@ -2432,6 +2447,12 @@ publishes the accepted output (F5 6.g or F7).
 
 Origin: implementation (bean `fiddle-7yiu`, read off the source 2026-10-19)
 Tags: #debt #factory #budget
+
+Status: Further resolved 2026-10-20 by `fiddle-4xoa` at `ea04a19`. The CLI now passes a `Budget`
+for a gate that declares a `transport` (see the 2026-10-18 entry on the linked Gate). The runner
+gives the implementation envelope no more than the room the account has left after its
+verification reserve, and returns `RunError::Exhausted` when that room is 0. A run that ends
+exhausted releases its admission lease.
 
 Status: Partly resolved 2026-10-19 by `fiddle-7yiu` at `7d22a52`. `runner::Work` now has a
 `budget` field. With a `Budget`, `runner::run` opens the generation account, reserves one envelope
@@ -2546,3 +2567,17 @@ renew its lease while a check runs.
 
 Origin: implementation (bean `fiddle-7yiu`, iteration 4, measured 2026-10-19)
 Tags: #flaky #acceptance #factory
+
+### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
+`supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
+selected profile's feedback is not `final_gate`. `selected_profile` in
+`crates/fiddle-cli/src/factory.rs` registers only `AgentProfile::current`, and
+`AgentSelection` has the one value `current`. So no document selects an on_demand or on_failure
+profile, and no route calls `evaluation::develop`. The v1 run and inspect payloads name the
+selected producer id, revision and feedback, and they cannot name another profile.
+
+Action: give `Gate` a developer and the profiles it approves, let `[factory] agent_profile` name
+one of them, and let the runner retain each attempt that `develop` evaluates (F7 or F8).
+
+Origin: implementation (bean `fiddle-4xoa`, read off the source 2026-10-20)
+Tags: #debt #factory #profiles
