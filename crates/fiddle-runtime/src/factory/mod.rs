@@ -2,6 +2,7 @@ pub mod agent_profile;
 pub mod artifact;
 pub mod budget;
 pub mod claim;
+pub mod comparison;
 pub mod completion;
 pub mod decision;
 pub mod effect_delivery;

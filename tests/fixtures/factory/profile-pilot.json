@@ -1,0 +1,31 @@
+{
+  "schema": "fiddle.profile-pilot.v1",
+  "pilot": "feedback-cadence-pilot-1",
+  "trials_per_case": 2,
+  "arms": [
+    { "arm": "minimal_final_gate", "profile": "minimal" },
+    { "arm": "guided_final_gate", "profile": "guided" },
+    { "arm": "guided_on_demand", "profile": "guided-on-demand" },
+    { "arm": "guided_on_failure", "profile": "guided-on-failure" }
+  ],
+  "cases": [
+    { "name": "toil", "kind": "toil", "capability": "toil" },
+    { "name": "pr-repair", "kind": "pr_repair", "capability": "pull_request" },
+    { "name": "cve-repair", "kind": "cve_repair", "capability": "cve_mitigate" },
+    { "name": "no-change", "kind": "no_change", "capability": "toil" },
+    { "name": "missing-input", "kind": "missing_input", "capability": "pull_request" },
+    { "name": "rejection", "kind": "rejection", "capability": "cve_mitigate" }
+  ],
+  "models": [
+    { "capability": "toil", "model": "claude-sonnet-4-5", "reasoning": "medium", "protocol": "messages" },
+    { "capability": "pull_request", "model": "claude-sonnet-4-5", "reasoning": "medium", "protocol": "messages" },
+    { "capability": "cve_mitigate", "model": "claude-sonnet-4-5", "reasoning": "medium", "protocol": "messages" }
+  ],
+  "price_revision": "pilot-prices-2026-10",
+  "budget": {
+    "max_calls": 400,
+    "max_processed_tokens": 40000000,
+    "max_cost_micros": 60000000,
+    "expires_at_unix_ms": 1798761600000
+  }
+}
