@@ -2568,6 +2568,13 @@ renew its lease while a check runs.
 Origin: implementation (bean `fiddle-7yiu`, iteration 4, measured 2026-10-19)
 Tags: #flaky #acceptance #factory
 
+Status 2026-10-20: the F5 gate at `fdfefa0` failed this test once more: the `rechecked` worker's own
+lease at epoch 4 expired 81 ms before its run ended, and it exited 20. `LEASE` in
+`crates/fiddle-acceptance/tests/factory_concurrent_effect.rs` is now `10s`, up from `3s`. Under a
+load average of 268 to 386 the test then passed, 2 of 2 tests. The runner still does not renew a
+current lease while it works, so a run longer than its term fails the same way; that gap stays
+open.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in
