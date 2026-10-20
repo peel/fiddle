@@ -87,7 +87,10 @@ fn a_glued_host_path_a_dash_reference_and_a_failed_inspect_are_refused_beside_th
             "short-flag-path", "short-flag-home", "colon-path", "comma-path", "file-url",
             "dash-image", "daemon-dies", "root-cache", "socket-cache"
         ],
-        "controls": ["short-flag-relative", "colon-relative", "comma-relative", "file-relative"],
+        "controls": [
+            "short-flag-relative", "short-flag-home-relative", "colon-relative", "comma-relative",
+            "file-relative"
+        ],
     }));
     assert_eq!(
         measured["refusals"],
@@ -107,6 +110,7 @@ fn a_glued_host_path_a_dash_reference_and_a_failed_inspect_are_refused_beside_th
         measured["admitted"],
         json!({
             "short-flag-relative": "confined",
+            "short-flag-home-relative": "confined",
             "colon-relative": "confined",
             "comma-relative": "confined",
             "file-relative": "confined",
@@ -126,6 +130,7 @@ fn a_glued_host_path_a_dash_reference_and_a_failed_inspect_are_refused_beside_th
             "root-cache": [],
             "socket-cache": [],
             "short-flag-relative": ["info", "image"],
+            "short-flag-home-relative": ["info", "image"],
             "colon-relative": ["info", "image"],
             "comma-relative": ["info", "image"],
             "file-relative": ["info", "image"],
@@ -141,6 +146,42 @@ fn a_glued_host_path_a_dash_reference_and_a_failed_inspect_are_refused_beside_th
     assert!(!shown.contains("registry.test"), "{shown}");
 }
 
+#[test]
+fn a_cache_that_exposes_home_a_socket_or_a_duplicate_name_is_refused_beside_its_control() {
+    let measured = exercise(json!({
+        "invalid": [
+            "home-unset", "home-cache", "home-ancestor", "docker-run-cache",
+            "docker-config-cache", "socket-in-cache", "duplicate-cache", "root-cache",
+            "socket-cache"
+        ],
+        "controls": ["home-child", "socket-name-file", "two-caches"],
+    }));
+    assert_eq!(
+        measured["refusals"],
+        json!({
+            "home-unset": "home_unset",
+            "home-cache": "unsafe_cache",
+            "home-ancestor": "unsafe_cache",
+            "docker-run-cache": "unsafe_cache",
+            "docker-config-cache": "unsafe_cache",
+            "socket-in-cache": "unsafe_cache",
+            "duplicate-cache": "duplicate_cache",
+            "root-cache": "unsafe_cache",
+            "socket-cache": "unsafe_cache",
+        })
+    );
+    assert_eq!(
+        measured["admitted"],
+        json!({
+            "home-child": "confined",
+            "socket-name-file": "confined",
+            "two-caches": "confined",
+        })
+    );
+    assert_eq!(measured["valid_cache_source_canonical"], json!(true));
+    assert_eq!(measured["leaked"], json!([]));
+}
+
 struct Scenario {
     docker: bool,
     info: Value,
@@ -150,12 +191,18 @@ struct Scenario {
     reference: Option<String>,
     commands: Vec<ImageCommand>,
     cache: PathBuf,
+    home: Option<PathBuf>,
+    extra_cache: Option<Cache>,
 }
 
 fn base(root: &Path) -> Scenario {
     let cache = root.join("cache");
     std::fs::create_dir_all(&cache).unwrap();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     Scenario {
+        home: Some(home),
+        extra_cache: None,
         docker: true,
         info: json!({
             "ServerVersion": "27.0.0",
@@ -197,7 +244,43 @@ fn mutated(root: &Path, case: &str) -> Scenario {
             .push("--manifest-path=/srv/host/Cargo.toml".to_string()),
         "missing-cache" => scenario.cache = root.join("absent"),
         "short-flag-path" => scenario.commands[0].args.push("-I/srv/x".to_string()),
-        "short-flag-home" => scenario.commands[0].args.push("-C~/x".to_string()),
+        "short-flag-home" => scenario.commands[0].args.push("-C~x".to_string()),
+        "short-flag-home-relative" => scenario.commands[0].args.push("-Cx".to_string()),
+        "home-unset" => scenario.home = None,
+        "home-cache" => scenario.cache = root.join("home"),
+        "home-ancestor" => scenario.cache = root.to_path_buf(),
+        "home-child" => {
+            scenario.cache = root.join("home/.cargo");
+            std::fs::create_dir_all(&scenario.cache).unwrap();
+        }
+        "docker-run-cache" => {
+            scenario.cache = root.join("home/.docker/run");
+            std::fs::create_dir_all(&scenario.cache).unwrap();
+        }
+        "docker-config-cache" => {
+            std::fs::create_dir_all(root.join("home/.docker/run")).unwrap();
+            scenario.cache = root.join("home/.docker");
+        }
+        "socket-in-cache" => {
+            std::fs::create_dir_all(scenario.cache.join("d")).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(scenario.cache.join("d/s")).unwrap());
+        }
+        "socket-name-file" => {
+            std::fs::create_dir_all(scenario.cache.join("d")).unwrap();
+            std::fs::write(scenario.cache.join("d/s"), "").unwrap();
+        }
+        "duplicate-cache" | "two-caches" => {
+            let source = root.join("other");
+            std::fs::create_dir_all(&source).unwrap();
+            scenario.extra_cache = Some(Cache {
+                name: match case {
+                    "duplicate-cache" => "cargo",
+                    _ => "go",
+                }
+                .to_string(),
+                source,
+            });
+        }
         "short-flag-relative" => scenario.commands[0].args.push("-Isrc/x".to_string()),
         "colon-path" => scenario.commands[0].args.push("--opt:/srv".to_string()),
         "colon-relative" => scenario.commands[0].args.push("--opt:srv".to_string()),
@@ -236,10 +319,12 @@ fn declaration(scenario: &Scenario) -> Declaration {
             tmp_bytes: NonZeroU64::new(64 << 20).unwrap(),
         },
         commands: scenario.commands.clone(),
-        caches: vec![Cache {
+        caches: std::iter::once(Cache {
             name: "cargo".to_string(),
             source: scenario.cache.clone(),
-        }],
+        })
+        .chain(scenario.extra_cache.clone())
+        .collect(),
     })
 }
 
@@ -305,10 +390,14 @@ fn run(
     let (path, log) = fake_docker(dir, scenario);
     let docker = DockerCli::locate(&path, Duration::from_secs(60), CancellationToken::new());
     let reference = scenario.reference.clone();
-    let env = move |name: &str| {
-        (name == IMAGE_VARIABLE)
-            .then(|| reference.clone())
-            .flatten()
+    let home = scenario
+        .home
+        .as_ref()
+        .map(|home| home.display().to_string());
+    let env = move |name: &str| match name {
+        IMAGE_VARIABLE => reference.clone(),
+        "HOME" => home.clone(),
+        _ => None,
     };
     let result = runtime.block_on(preflight(
         declared,
@@ -345,6 +434,13 @@ fn exercise(input: Value) -> Value {
         ("daemon-dies", "docker_unavailable"),
         ("root-cache", "unsafe_cache"),
         ("socket-cache", "unsafe_cache"),
+        ("home-unset", "home_unset"),
+        ("home-cache", "unsafe_cache"),
+        ("home-ancestor", "unsafe_cache"),
+        ("docker-run-cache", "unsafe_cache"),
+        ("docker-config-cache", "unsafe_cache"),
+        ("socket-in-cache", "unsafe_cache"),
+        ("duplicate-cache", "duplicate_cache"),
     ]);
     let controls: Vec<String> = input["controls"]
         .as_array()
@@ -370,6 +466,7 @@ fn exercise(input: Value) -> Value {
     let mut fallback = false;
     let mut valid_profile = Value::Null;
     let mut resolved = false;
+    let mut canonical_cache = false;
 
     let mut cases = vec!["valid".to_string()];
     cases.extend(invalid.iter().cloned());
@@ -418,6 +515,9 @@ fn exercise(input: Value) -> Value {
                         && confined.caches().len() == 1
                         && confined.bounds().pids.get() == 256
                 }) && made == expected_calls;
+                canonical_cache = spec.confinement().is_some_and(|confined| {
+                    confined.caches()[0].source == scenario.cache.canonicalize().unwrap()
+                });
             }
             continue;
         }
@@ -451,6 +551,7 @@ fn exercise(input: Value) -> Value {
         "valid_profile": valid_profile,
         "refusals": refusals,
         "admitted": admitted,
+        "valid_cache_source_canonical": canonical_cache,
         "docker_verbs": verbs,
         "leaked": leaked,
     });

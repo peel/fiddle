@@ -2643,3 +2643,16 @@ Tags: #debt #factory #budget
 Correction 2026-10-20: at `f1fe580` `developed` calls `develop_from`, not `evaluation::develop`
 (`crates/fiddle-runtime/src/factory/runner.rs` line 1340). The account is still the implementation
 envelope.
+
+### 2026-10-20 — Confined preflight accepts an absolute path glued after letters
+`roots_a_path` in `crates/fiddle-runtime/src/factory/worker.rs` refuses a command token that
+starts with `/` or `~`, a one-letter short flag followed by `/` or `~`, and a `/` or `~` after a
+character that is not a letter, a digit, `.`, `_`, `-` or `/`. It accepts an absolute path glued
+directly after letters, digits, `.`, `_` or `-` beyond a one-letter flag, such as `--include/srv`
+or `-DX/srv`, because that spelling is also a relative path such as `include/srv`.
+
+Action: decide in 7.b or 7.c whether a Confined command may carry such a token, and refuse it or
+resolve it inside the worker namespace.
+
+Origin: implementation (bean `fiddle-8bp9`, evaluation 2, read off the source 2026-10-20)
+Tags: #debt #factory #isolation

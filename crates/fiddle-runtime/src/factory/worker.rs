@@ -16,7 +16,10 @@ const SHA256: &str = "sha256:";
 const SHA256_HEX: usize = 64;
 const SECCOMP: &str = "name=seccomp";
 const NO_SUCH_IMAGE: &str = "no such image";
-const SOCKET_DIRECTORIES: [&str; 2] = ["/var/run", "/run"];
+const HOME: &str = "HOME";
+const SOCKET_DIRECTORIES: [&str; 4] = ["/var/run", "/run", "/run/docker", "/run/containerd"];
+const USER_SOCKETS: &str = "/run/user";
+const DESKTOP_SOCKETS: &str = ".docker/run";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -372,10 +375,21 @@ pub enum Unavailable {
     MissingCache { name: String },
 
     #[error(
-        "Confined preflight: the dependency cache `{name}` is the host root or holds the \
-         directory of the Docker socket; mount a directory that holds only the cache"
+        "Confined preflight: the dependency cache `{name}` is the host root, the home directory \
+         or an ancestor of it, an ancestor of or equal to /var/run, /run, /run/user/<uid>, \
+         /run/docker, /run/containerd or ~/.docker/run, or it holds a socket file or an entry \
+         fiddle cannot read; mount a directory that holds only the cache"
     )]
     UnsafeCache { name: String },
+
+    #[error("Confined preflight: two dependency caches are named `{name}`; name each cache once")]
+    DuplicateCache { name: String },
+
+    #[error(
+        "Confined preflight: HOME is not set to an absolute path, so fiddle cannot tell whether a \
+         dependency cache exposes the home directory"
+    )]
+    HomeUnset,
 
     #[error(
         "Confined preflight: no `docker` program is on the PATH; Confined runs repository \
@@ -417,6 +431,8 @@ impl Unavailable {
             Unavailable::CacheName { .. } => "cache_name",
             Unavailable::MissingCache { .. } => "missing_cache",
             Unavailable::UnsafeCache { .. } => "unsafe_cache",
+            Unavailable::DuplicateCache { .. } => "duplicate_cache",
+            Unavailable::HomeUnset => "home_unset",
             Unavailable::DockerMissing => "docker_missing",
             Unavailable::Docker { .. } => "docker_unavailable",
             Unavailable::UnsupportedSecurity { .. } => "unsupported_security",
@@ -447,20 +463,46 @@ pub async fn preflight(
     if let Some(command) = declared.commands.iter().position(names_host_path) {
         return Err(Unavailable::HostPath { command });
     }
+    let home = match declared.caches.is_empty() {
+        true => None,
+        false => Some(
+            env(HOME)
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .ok_or(Unavailable::HomeUnset)?,
+        ),
+    };
+    let mut caches: Vec<Cache> = Vec::with_capacity(declared.caches.len());
     for (index, cache) in declared.caches.iter().enumerate() {
         if !mountable_cache_name(&cache.name) {
             return Err(Unavailable::CacheName { index });
         }
-        if !(cache.source.is_absolute() && cache.source.is_dir()) {
-            return Err(Unavailable::MissingCache {
+        if caches.iter().any(|kept| kept.name == cache.name) {
+            return Err(Unavailable::DuplicateCache {
                 name: cache.name.clone(),
             });
         }
-        if exposes_host(&cache.source) {
+        let source = cache
+            .source
+            .is_absolute()
+            .then(|| cache.source.canonicalize().ok())
+            .flatten()
+            .filter(|source| source.is_dir())
+            .ok_or_else(|| Unavailable::MissingCache {
+                name: cache.name.clone(),
+            })?;
+        if home
+            .as_deref()
+            .is_some_and(|home| exposes_host(&source, home))
+        {
             return Err(Unavailable::UnsafeCache {
                 name: cache.name.clone(),
             });
         }
+        caches.push(Cache {
+            name: cache.name.clone(),
+            source,
+        });
     }
     let port = port.ok_or(Unavailable::DockerMissing)?;
     let support = port.support().await.map_err(|fault| Unavailable::Docker {
@@ -496,7 +538,7 @@ pub async fn preflight(
         },
         bounds: declared.bounds,
         commands: declared.commands.clone(),
-        caches: declared.caches.clone(),
+        caches,
     }))
 }
 
@@ -550,15 +592,47 @@ fn roots_a_path(token: &str) -> bool {
             .any(|(before, c)| rooted(c) && !in_relative_path(before))
 }
 
-fn exposes_host(source: &Path) -> bool {
-    let Ok(source) = source.canonicalize() else {
-        return true;
-    };
+fn exposes_host(source: &Path, home: &Path) -> bool {
+    let resolved = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    let home = resolved(home.to_path_buf());
+    let mut guarded = SOCKET_DIRECTORIES
+        .iter()
+        .map(PathBuf::from)
+        .chain([
+            Path::new(USER_SOCKETS).join(current_uid().to_string()),
+            home.join(DESKTOP_SOCKETS),
+        ])
+        .map(resolved);
     source.parent().is_none()
-        || SOCKET_DIRECTORIES
-            .iter()
-            .filter_map(|directory| Path::new(directory).canonicalize().ok())
-            .any(|directory| directory.starts_with(&source))
+        || guarded.any(|guarded| guarded.starts_with(source))
+        || holds_socket(source)
+}
+
+fn current_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+fn holds_socket(root: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok(kind) =
+                entry.and_then(|entry| entry.file_type().map(|kind| (kind, entry.path())))
+            else {
+                return true;
+            };
+            match kind {
+                (kind, _) if kind.is_socket() => return true,
+                (kind, path) if kind.is_dir() => pending.push(path),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 pub fn mountable_cache_name(name: &str) -> bool {

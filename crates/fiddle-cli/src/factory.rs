@@ -3438,6 +3438,11 @@ mod tests {
                 "a refusal printed a cache path: {refused}"
             );
         }
+        let duplicated = parsed(&format!(
+            "{confined}{CONFINED}dep = \"/srv/a\"\ndep = \"/srv/b\"\n"
+        ))
+        .unwrap_err();
+        assert!(duplicated.contains("duplicate key"), "{duplicated}");
         let table: ConfinedTable = toml::from_str(
             CONFINED
                 .replace("[factory.confined]\n", "")
