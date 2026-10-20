@@ -30,7 +30,7 @@ use fiddle_runtime::factory::evaluation::{
     SemanticReview, SemanticReviewer, TrustedHost, Validator,
 };
 use fiddle_runtime::factory::lease::Clock;
-use fiddle_runtime::factory::lease::{acquire, renew, Admitted};
+use fiddle_runtime::factory::lease::{acquire, renew, Admitted, LeaseError};
 use fiddle_runtime::factory::plan::{
     branch, fan_out, step, Plan, PlanError, PureStep, StepFailure,
 };
@@ -1510,7 +1510,99 @@ impl DeploymentPolicy for Allowed {
 struct Reviewer {
     log: PathBuf,
     gateway: Option<Gateway>,
-    lapse: Option<Arc<StepClock>>,
+    pace: Pace,
+    clock: Option<Arc<StepClock>>,
+    remote: PathBuf,
+    requirement: String,
+    other: Option<Attempt>,
+}
+
+impl Reviewer {
+    fn advance(&self, by_ms: u64) {
+        if let Some(clock) = &self.clock {
+            clock.advance(by_ms);
+        }
+    }
+
+    async fn renewed(&self) -> bool {
+        let Some(clock) = &self.clock else {
+            return false;
+        };
+        let started = std::time::Instant::now();
+        while started.elapsed() < RENEWAL_PATIENCE {
+            let renewed = lease_expiries(&self.remote)
+                .iter()
+                .any(|expiry| *expiry > clock.now_ms() + SHORT_TERM_MS / 2);
+            if renewed {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    fn other(&self) -> &Attempt {
+        self.other
+            .as_ref()
+            .expect("this pace names a second writer")
+    }
+
+    fn admit_successor(&self) {
+        let clock = self
+            .clock
+            .clone()
+            .expect("a successor reads the run's clock");
+        let attempt = self.other();
+        let generation = generation(&self.requirement);
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    let cancel = CancellationToken::new();
+                    let authority = block(RecordAuthority::open(
+                        &attempt.clone,
+                        path(&self.remote),
+                        NAMESPACE,
+                        work_key(),
+                        record_git(),
+                        &cancel,
+                    ))
+                    .unwrap();
+                    let scope = RecordScope {
+                        capability: CapabilityId(CAPABILITY),
+                        project: "fiddle",
+                        invocation_ref: INVOCATION,
+                        deployment: &Allowed,
+                        cancel: &cancel,
+                    };
+                    let head = block(authority.read(&cancel)).unwrap();
+                    let admitted = block(acquire(
+                        &authority,
+                        &scope,
+                        clock.as_ref(),
+                        head.as_ref(),
+                        generation,
+                        "successor",
+                        TERM_MS,
+                    ));
+                    assert!(
+                        matches!(admitted, Ok(Proceeded::Ran(_))),
+                        "the successor is admitted after the run's lease lapsed: {admitted:?}"
+                    );
+                })
+                .join()
+                .unwrap()
+        });
+    }
+
+    fn touch(&self) {
+        let attempt = self.other();
+        std::thread::scope(|threads| {
+            threads
+                .spawn(|| interfere(&self.remote, attempt, false))
+                .join()
+                .unwrap()
+        });
+    }
 }
 
 #[async_trait]
@@ -1525,6 +1617,23 @@ impl SemanticReviewer for Reviewer {
             let account = request.account.ok_or_else(|| {
                 ReviewUnavailable("the budgeted review received no account".to_string())
             })?;
+            match self.pace {
+                Pace::Outlast => {
+                    self.advance(SHORT_TERM_MS * 3 / 5);
+                    if !self.renewed().await {
+                        return Err(ReviewUnavailable(
+                            "the run did not renew its lease while the review ran".to_string(),
+                        ));
+                    }
+                    self.advance(SHORT_TERM_MS * 3 / 5);
+                }
+                Pace::Contend => {
+                    self.touch();
+                    self.advance(SHORT_TERM_MS * 3 / 5);
+                    self.renewed().await;
+                }
+                Pace::Steady | Pace::LapseAfterReview | Pace::Supersede => {}
+            }
             let asked = MockCompletionModel::new([])
                 .completion_request(format!("{REVIEW} {}", request.binding.candidate.object))
                 .max_tokens(64)
@@ -1534,8 +1643,14 @@ impl SemanticReviewer for Reviewer {
                 .completion(asked)
                 .await
                 .map_err(|error| ReviewUnavailable(error.to_string()))?;
-            if let Some(clock) = &self.lapse {
-                clock.advance(2 * TERM_MS);
+            match self.pace {
+                Pace::LapseAfterReview => self.advance(2 * TERM_MS),
+                Pace::Supersede => {
+                    self.advance(2 * TERM_MS);
+                    self.admit_successor();
+                    self.advance(2 * TERM_MS);
+                }
+                Pace::Steady | Pace::Outlast | Pace::Contend => {}
             }
         }
         Ok(Judgment {
@@ -1790,13 +1905,17 @@ fn go_with(
     .select(&chosen.id)
     .unwrap();
     let host = TrustedHost::new(&attempt.scratch, PATIENT, cancel.clone());
+    let pace = budget
+        .as_ref()
+        .map_or(Pace::Steady, |budgeted| budgeted.pace);
     let reviewer = Reviewer {
         log: world.logs.join("reviews.log"),
         gateway: budget.as_ref().map(|budgeted| budgeted.gateway.clone()),
-        lapse: budget
-            .as_ref()
-            .filter(|budgeted| budgeted.lapse_after_review)
-            .map(|budgeted| budgeted.clock.clone()),
+        pace,
+        clock: budget.as_ref().map(|budgeted| budgeted.clock.clone()),
+        remote: world.remote.clone(),
+        requirement: requirement.to_string(),
+        other: matches!(pace, Pace::Supersede | Pace::Contend).then(|| world.attempt("other")),
     };
     let context = EffectContext {
         gh: None,
@@ -1860,7 +1979,7 @@ fn go_with(
             }),
             budget: budget.map(|budgeted| Budget {
                 owner: "resume",
-                term_ms: TERM_MS,
+                term_ms: budgeted.term_ms,
                 clock: budgeted.clock.clone(),
                 limits: BudgetLimits {
                     max_calls: budgeted.max_calls,
@@ -2714,6 +2833,13 @@ fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
 }
 
 const TERM_MS: u64 = 60_000;
+const SHORT_TERM_MS: u64 = 800;
+const RENEWAL_PATIENCE: Duration = Duration::from_secs(10);
+const OUTLAST: &str = "answer the brief for longer than one lease term";
+const SUPERSEDED: &str = "answer the brief while a successor takes the lease";
+const CONTENDED: &str = "answer the brief while another writer moves the record";
+const ACCEPTANCE_NODE: &str = "linger/acceptance";
+const IMPLEMENT_ACCEPTANCE: &str = "implement/acceptance";
 const WHOLE: &str = "answer the brief with the whole envelope";
 const LAPSED: &str = "answer the brief across a lapse";
 const SABOTAGED: &str = "answer the brief while the store fails";
@@ -2781,7 +2907,17 @@ struct Budgeted {
     review: u64,
     max_calls: u64,
     clock: Arc<StepClock>,
-    lapse_after_review: bool,
+    pace: Pace,
+    term_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pace {
+    Steady,
+    LapseAfterReview,
+    Outlast,
+    Supersede,
+    Contend,
 }
 
 struct StepClock(std::sync::atomic::AtomicU64);
@@ -2847,6 +2983,27 @@ struct Metered {
     gateway: Gateway,
     turns: u64,
     sabotage: Option<PathBuf>,
+    linger: Option<Linger>,
+}
+
+#[derive(Clone)]
+struct Linger {
+    clock: Arc<StepClock>,
+    by_ms: u64,
+}
+
+impl PureStep for Linger {
+    type Input = Draft;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the draft is kept")
+    }
+
+    fn run(&self, input: Draft) -> Result<Draft, StepFailure> {
+        self.clock.advance(self.by_ms);
+        Ok(input)
+    }
 }
 
 impl PureStep for Metered {
@@ -2896,6 +3053,9 @@ impl PureStep for Metered {
             })
             .map_err(|error| StepFailure(error.to_string()))?;
         }
+        if let Some(linger) = &self.linger {
+            linger.clock.advance(linger.by_ms);
+        }
         if let Some(remote) = &self.sabotage {
             std::fs::rename(remote, remote.with_extension("gone")).unwrap();
             return Err(StepFailure("the step failed after it spent".to_string()));
@@ -2917,10 +3077,25 @@ fn metered(
                 gateway: gateway.clone(),
                 turns,
                 sabotage,
+                linger: None,
             },
         )?,
     )
     .erase())
+}
+
+fn lingering(gateway: &Gateway, linger: &Linger) -> Result<Plan<Value>, PlanError> {
+    let flow = step(
+        "implement",
+        Metered {
+            gateway: gateway.clone(),
+            turns: 1,
+            sabotage: None,
+            linger: Some(linger.clone()),
+        },
+    )?
+    .then("linger", linger.clone())?;
+    Ok(Plan::new(brief(), flow).erase())
 }
 
 struct Run<'a> {
@@ -2953,9 +3128,23 @@ impl Run<'_> {
                 review: self.review,
                 max_calls: self.max_calls,
                 clock: self.clock.clone(),
-                lapse_after_review,
+                pace: match lapse_after_review {
+                    true => Pace::LapseAfterReview,
+                    false => Pace::Steady,
+                },
+                term_ms: TERM_MS,
             }),
         }
+    }
+
+    fn paced(&self, pace: Pace, term_ms: u64, plan: Result<Plan<Value>, PlanError>) -> Order<'_> {
+        let mut order = self.order(false, None);
+        order.plan = plan;
+        if let Some(budgeted) = order.budget.as_mut() {
+            budgeted.pace = pace;
+            budgeted.term_ms = term_ms;
+        }
+        order
     }
 }
 
@@ -3672,5 +3861,228 @@ fn a_developer_that_spends_its_room_still_gets_its_review() {
         ),
         "the developer spends the envelope less the review it withholds: {:?}",
         ran.as_ref().err()
+    );
+}
+
+fn lease_expiries(remote: &Path) -> Vec<u64> {
+    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let shown = Command::new("git")
+        .current_dir(remote)
+        .args(["show", &format!("{record_ref}:record.json")])
+        .output()
+        .unwrap();
+    serde_json::from_slice::<Value>(&shown.stdout)
+        .ok()
+        .and_then(|record| record["leases"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|lease| lease["expires_at_ms"].as_u64())
+        .collect()
+}
+
+fn lease_history(history: &[Value]) -> Vec<(u64, String, u64)> {
+    let mut seen: Vec<(u64, String, u64)> = Vec::new();
+    for record in history {
+        for lease in record["leases"].as_array().into_iter().flatten() {
+            let entry = (
+                lease["epoch"].as_u64().unwrap(),
+                lease["owner"].as_str().unwrap().to_string(),
+                lease["expires_at_ms"].as_u64().unwrap(),
+            );
+            if seen.last() != Some(&entry) {
+                seen.push(entry);
+            }
+        }
+    }
+    seen
+}
+
+fn holds_output(record: &Value, node: &str) -> bool {
+    record["outputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|output| output["key"]["node"] == json!(node))
+}
+
+#[test]
+fn a_run_longer_than_its_lease_term_renews_the_lease_and_ends_at_its_admitted_epoch() {
+    let world = World::new();
+    let attempt = world.attempt("outlast");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: OUTLAST,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let linger = Linger {
+        clock: clock.clone(),
+        by_ms: SHORT_TERM_MS * 3 / 5,
+    };
+    let ran = go(run.paced(Pace::Outlast, SHORT_TERM_MS, lingering(&gateway, &linger)));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let elapsed = clock.now_ms() - started;
+    assert_eq!(
+        elapsed,
+        4 * (SHORT_TERM_MS * 3 / 5),
+        "two steps and the review each outlast part of the term"
+    );
+    assert!(
+        elapsed > 2 * SHORT_TERM_MS,
+        "the run outlasts two lease terms"
+    );
+    assert_eq!(gateway.log(), [IMPLEMENT, REVIEW]);
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    let leases: Vec<(u64, String, u64)> = lease_history(&history)
+        .into_iter()
+        .map(|(epoch, owner, expires)| (epoch, owner, expires - started))
+        .collect();
+    let step = SHORT_TERM_MS * 3 / 5;
+    assert_eq!(
+        leases,
+        vec![
+            (1, "resume".to_string(), SHORT_TERM_MS),
+            (1, "resume".to_string(), step + SHORT_TERM_MS),
+            (1, "resume".to_string(), 2 * step + SHORT_TERM_MS),
+            (1, "resume".to_string(), 3 * step + SHORT_TERM_MS),
+            (1, "resume".to_string(), 4 * step + SHORT_TERM_MS),
+            (1, "resume".to_string(), 4 * step),
+        ],
+        "each write and the review renew the one lease before it lapses, and the run releases it"
+    );
+    let last = history.last().unwrap();
+    assert_eq!(
+        envelope_of(last, "run", 1, OUTLAST)["settlement"],
+        charged(1)
+    );
+    assert_eq!(
+        envelope_of(last, "verify", 1, OUTLAST)["settlement"],
+        charged(1),
+        "the review was paid from an envelope its own epoch settles at the measured use"
+    );
+    assert!(holds_output(last, ACCEPTANCE_NODE));
+}
+
+#[test]
+fn a_superseded_owner_is_refused_its_next_write_after_its_successor_lapses() {
+    let world = World::new();
+    let attempt = world.attempt("superseded");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: SUPERSEDED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let ran = go(run.paced(Pace::Supersede, TERM_MS, metered(&gateway, 1, None)));
+    match &ran {
+        Err(RunError::SettlementFailed {
+            error, settlement, ..
+        }) => {
+            assert!(
+                matches!(
+                    error.as_ref(),
+                    RunError::Lease(LeaseError::Superseded {
+                        held: 1,
+                        current: Some(2),
+                        ..
+                    })
+                ),
+                "{error}"
+            );
+            assert!(
+                matches!(
+                    settlement.as_ref(),
+                    RunError::Lease(LeaseError::Superseded {
+                        held: 1,
+                        current: Some(2),
+                        ..
+                    })
+                ),
+                "{settlement}"
+            );
+        }
+        other => panic!(
+            "the superseded owner is refused: {:?}",
+            other.as_ref().err()
+        ),
+    }
+    assert_eq!(gateway.log(), [IMPLEMENT, REVIEW]);
+    let last = world.record_history().into_iter().next().unwrap();
+    assert_eq!(
+        lease_history(std::slice::from_ref(&last)),
+        vec![(
+            2,
+            "successor".to_string(),
+            last["leases"][0]["expires_at_ms"].as_u64().unwrap()
+        )],
+        "the record holds the successor's lease and no later epoch"
+    );
+    assert!(
+        !holds_output(&last, IMPLEMENT_ACCEPTANCE),
+        "the superseded owner writes no evaluation"
+    );
+    assert_eq!(
+        envelope_of(&last, "verify", 1, SUPERSEDED)["settlement"],
+        Value::Null,
+        "the superseded owner does not settle its envelope; a successor settles it as unknown"
+    );
+}
+
+#[test]
+fn a_renewal_that_conflicts_stops_the_run_before_its_next_paid_request_or_output() {
+    let world = World::new();
+    let attempt = world.attempt("contended");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: CONTENDED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let ran = go(run.paced(Pace::Contend, SHORT_TERM_MS, metered(&gateway, 1, None)));
+    assert!(
+        matches!(&ran, Err(RunError::Moved { .. })),
+        "the renewal conflict stops the run: {:?}",
+        ran.as_ref().err()
+    );
+    assert_eq!(
+        gateway.log(),
+        [IMPLEMENT],
+        "the review is not paid for after the renewal conflict"
+    );
+    let last = world.record_history().into_iter().next().unwrap();
+    assert!(
+        !holds_output(&last, IMPLEMENT_ACCEPTANCE),
+        "the run writes no evaluation after the renewal conflict"
+    );
+    assert_eq!(
+        last["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|lease| lease["epoch"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!(1)]
     );
 }

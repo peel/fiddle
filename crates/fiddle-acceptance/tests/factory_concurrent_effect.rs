@@ -954,6 +954,13 @@ fn the_race_and_crash_hold_in_every_one_of_twenty_repetitions() {
                 "recovery_exit": measured["exit_code"],
                 "recovery_reason": measured["recovery_reason"],
                 "control_exit": measured["control"]["exit"],
+                "rechecked_exit": measured["rechecked"]["exit"],
+                "epochs": [
+                    measured["race"]["epochs_at_kill"],
+                    measured["recovery"]["epochs"],
+                    measured["control"]["epochs"],
+                    measured["rechecked"]["epochs"],
+                ],
                 "detail": if held { Value::Null } else { measured },
             })
         })
@@ -968,13 +975,27 @@ fn the_race_and_crash_hold_in_every_one_of_twenty_repetitions() {
                 result["recovery_exit"],
                 result["recovery_reason"],
                 result["control_exit"],
+                result["rechecked_exit"],
+                result["epochs"],
             ])
         })
         .collect();
     eprintln!("twenty repetitions: {}", json!(summary));
     assert_eq!(
         summary,
-        vec![json!([true, 1, 11, 10, "unresolved_effect", 0]); REPETITIONS],
+        vec![
+            json!([
+                true,
+                1,
+                11,
+                10,
+                "unresolved_effect",
+                0,
+                0,
+                [[1], [2], [3], [4]]
+            ]);
+            REPETITIONS
+        ],
         "{:#}",
         json!(results)
     );

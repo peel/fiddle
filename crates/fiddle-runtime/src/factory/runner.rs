@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fiddle_core::{
     BudgetLimits, DefinitionDigest, Digest, EffectName, FactBinding, GenerationId, IdentityError,
@@ -59,6 +60,9 @@ const ADMISSION_ATTEMPTS: usize = 3;
 const RUN_ENVELOPE: &str = "run";
 const VERIFY_ENVELOPE: &str = "verify";
 const RELEASED_TERM_MS: u64 = 0;
+const RENEWAL_FRACTION: u64 = 2;
+const HEARTBEAT_FRACTION: u64 = 8;
+const HEARTBEAT_CEILING_MS: u64 = 1_000;
 const NEEDS_INPUT: &str = "needs_input";
 const ATTEMPT: &str = "attempt";
 const FAILURE: &str = "failure";
@@ -541,12 +545,10 @@ impl Session<'_, '_> {
     }
 
     async fn admit(&mut self, admission: &Admission<'_>) -> Result<AdmissionLease, RunError> {
-        if let (Some(lease), Some(head)) = (&self.lease, &self.head) {
-            if lease.current(head.record(), admission.clock).is_ok() {
-                return Ok(lease.clone());
-            }
-        }
         for _ in 0..ADMISSION_ATTEMPTS {
+            if let Some(lease) = self.held(admission)? {
+                return self.renew_if_due(admission, lease).await;
+            }
             match acquire(
                 self.authority,
                 self.scope,
@@ -572,6 +574,93 @@ impl Session<'_, '_> {
             held: self.held.clone(),
             current: self.head.as_ref().map(|head| head.revision().to_string()),
         })
+    }
+
+    fn held(&self, admission: &Admission<'_>) -> Result<Option<AdmissionLease>, LeaseError> {
+        let (Some(lease), Some(head)) = (&self.lease, &self.head) else {
+            return Ok(None);
+        };
+        match lease.current(head.record(), admission.clock) {
+            Ok(()) => Ok(Some(lease.clone())),
+            Err(LeaseError::Expired { .. }) => Ok(None),
+            Err(superseded) => Err(superseded),
+        }
+    }
+
+    fn renewal_wait(&self, admission: &Admission<'_>) -> Option<Duration> {
+        let (Some(lease), Some(head)) = (&self.lease, &self.head) else {
+            return None;
+        };
+        lease.current(head.record(), admission.clock).ok()?;
+        let due_at_ms = lease
+            .expires_at_ms()
+            .saturating_sub(admission.term_ms / RENEWAL_FRACTION);
+        let until_due_ms = due_at_ms.saturating_sub(admission.clock.now_ms());
+        let poll_ms = (admission.term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS);
+        Some(Duration::from_millis(until_due_ms.min(poll_ms)))
+    }
+
+    async fn renew_if_due(
+        &mut self,
+        admission: &Admission<'_>,
+        lease: AdmissionLease,
+    ) -> Result<AdmissionLease, RunError> {
+        let remaining_ms = lease
+            .expires_at_ms()
+            .saturating_sub(admission.clock.now_ms());
+        if remaining_ms > admission.term_ms / RENEWAL_FRACTION {
+            return Ok(lease);
+        }
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        match renew(
+            self.authority,
+            self.scope,
+            admission.clock,
+            &head,
+            &lease,
+            admission.term_ms,
+        )
+        .await?
+        {
+            Proceeded::Ran(Admitted { lease, head }) => {
+                self.head = Some(head);
+                self.lease = Some(lease.clone());
+                if let Some(account) = &self.account {
+                    account.renewed(&lease);
+                }
+                Ok(lease)
+            }
+            Proceeded::Conflict { current } => {
+                self.head = self.authority.read(self.scope.cancel).await?;
+                match self.held(admission) {
+                    Err(superseded) => Err(superseded.into()),
+                    Ok(_) => Err(self.moved(current)),
+                }
+            }
+        }
+    }
+
+    async fn working<F: std::future::Future>(&mut self, work: F) -> Result<F::Output, RunError> {
+        let Some(admission) = self.admission else {
+            return Ok(work.await);
+        };
+        let mut work = std::pin::pin!(work);
+        while let Some(wait) = self.renewal_wait(admission) {
+            tokio::select! {
+                done = &mut work => return Ok(done),
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let Some(lease) = self.held(admission).ok().flatten() else {
+                break;
+            };
+            if let Err(stopped) = self.renew_if_due(admission, lease).await {
+                if let Some(account) = &self.account {
+                    account.cancel();
+                }
+                return Err(stopped);
+            }
+        }
+        Ok(work.await)
     }
 
     async fn release(&mut self) -> Result<(), RunError> {
@@ -1337,21 +1426,23 @@ async fn developed(
         stop: std::sync::Mutex::new(None),
     };
     let first = resumed.as_ref().map_or(0, |resumed| resumed.attempt);
-    let developed = develop_from(
-        &Development {
-            repository,
-            requirements: &work.request,
-            oracle: acceptance.oracle,
-            validator: acceptance.validator,
-            profile: acceptance.profile,
-            account: session.account.as_ref(),
-        },
-        resumed,
-        &drafting,
-        acceptance.worker,
-        acceptance.reviewer,
-    )
-    .await;
+    let account = session.account.clone();
+    let developed = session
+        .working(develop_from(
+            &Development {
+                repository,
+                requirements: &work.request,
+                oracle: acceptance.oracle,
+                validator: acceptance.validator,
+                profile: acceptance.profile,
+                account: account.as_ref(),
+            },
+            resumed,
+            &drafting,
+            acceptance.worker,
+            acceptance.reviewer,
+        ))
+        .await?;
     let stage_node = stage(&node.path, ACCEPTANCE)?;
     let (attempts, abandoned) = match developed {
         Ok(developed) => (developed.attempts, None),
@@ -2018,19 +2109,21 @@ async fn evaluated(
             )
             .await?;
     }
-    let evaluated = accept(
-        &Request {
-            repository,
-            candidate,
-            requirements: request,
-            oracle: acceptance.oracle,
-            validator: acceptance.validator,
-            account: session.account.as_ref(),
-        },
-        acceptance.worker,
-        acceptance.reviewer,
-    )
-    .await?;
+    let account = session.account.clone();
+    let evaluated = session
+        .working(accept(
+            &Request {
+                repository,
+                candidate,
+                requirements: request,
+                oracle: acceptance.oracle,
+                validator: acceptance.validator,
+                account: account.as_ref(),
+            },
+            acceptance.worker,
+            acceptance.reviewer,
+        ))
+        .await??;
     let bytes = evaluated.evidence()?;
     let evidence = session.writer.blob(ArtifactKind::Evidence, &bytes)?;
     let binding = OutputBinding {
