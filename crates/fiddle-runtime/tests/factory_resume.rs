@@ -1838,6 +1838,7 @@ fn go_as(order: Order<'_>, chosen: Chosen) -> Result<Ran, RunError> {
                 worker: &host,
                 reviewer: &reviewer,
                 profile: &profile,
+                developer: None,
             }),
             tail: Some(Tail {
                 context: &context,

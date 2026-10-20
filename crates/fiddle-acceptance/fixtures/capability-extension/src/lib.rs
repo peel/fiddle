@@ -1,14 +1,18 @@
+use fiddle_cli::factory::Approved;
 use fiddle_runtime::core::{EffectName, HumanDecisionRequirement, ProducerProfile};
 use fiddle_runtime::effect::{
     AdapterError, AuthorizedEffect, DynEffect, EffectContext, EffectDescriptor, EffectError,
     EffectOutcome, EffectPhase, Executor, IntegrationOperation, ObservedState, StepParams,
 };
 use fiddle_runtime::evaluate::{Check, Success};
+use fiddle_runtime::factory::agent_profile::{
+    AgentProfile, AgentProfileId, Approval, DevelopmentFeedback, Sensor,
+};
 use fiddle_runtime::factory::claim::{Delivery, Inspection};
 use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
 use fiddle_runtime::factory::evaluation::{
-    Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
-    Validator,
+    Conclusion, Draft as Drafting, Drafter, Judgment, ReviewRequest, ReviewUnavailable,
+    SemanticReview, SemanticReviewer, SensorRefused, Validator,
 };
 use fiddle_runtime::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
 use fiddle_runtime::factory::registry::{
@@ -758,6 +762,86 @@ impl Metered {
 
     fn compose(&self, input: Brief) -> Result<Plan<Concluded>, PlanError> {
         Ok(Plan::new(input, step("develop", Develop)?))
+    }
+}
+
+pub const DRAFT_CHECK: &str = "draft-check";
+
+pub const STYLE_CHECK: &str = "style-check";
+
+pub fn metered_profiles(acceptance: fiddle_runtime::core::DefinitionDigest) -> Approved {
+    let sensor = |name: &str| Sensor {
+        name: name.to_string(),
+        clauses: vec![format!("the {name} reads the draft")],
+        check: Check {
+            program: "sh".to_string(),
+            args: vec![format!("{ORACLE_ROOT}/sense-{name}.sh")],
+            success: Success::ExitZero,
+        },
+    };
+    let profile = |id: &str, feedback, sensors: Vec<String>, repairs| AgentProfile {
+        id: AgentProfileId(id.to_string()),
+        model: METERED_MODEL.to_string(),
+        reasoning: "none".to_string(),
+        guides: vec!["answer with the number alone".to_string()],
+        context_policy: "bounded".to_string(),
+        feedback,
+        tools: vec![],
+        sensors,
+        repairs,
+        acceptance,
+    };
+    Approved {
+        approval: Approval {
+            tools: vec![],
+            sensors: vec![sensor(DRAFT_CHECK), sensor(STYLE_CHECK)],
+            acceptance,
+            repairs: 1,
+        },
+        profiles: vec![
+            profile("guided", DevelopmentFeedback::FinalGate, vec![], 0),
+            profile(
+                "on-demand",
+                DevelopmentFeedback::OnDemand,
+                vec![DRAFT_CHECK.to_string()],
+                0,
+            ),
+            profile("on-failure", DevelopmentFeedback::OnFailure, vec![], 1),
+        ],
+    }
+}
+
+pub struct MeteredDrafter;
+
+#[async_trait::async_trait]
+impl Drafter for MeteredDrafter {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn draft(&self, draft: &Drafting<'_>) -> Result<serde_json::Value, String> {
+        let account = draft.account.ok_or_else(|| {
+            "the metered developer runs only under an attempt envelope, so it sent no request"
+                .to_string()
+        })?;
+        let failed = draft.failure.map_or(String::new(), |failure| {
+            format!(" after {} failed checks", failure.failed.len())
+        });
+        let asked = format!(
+            "{} attempt {}{failed}",
+            draft.input["text"].as_str().unwrap_or_default(),
+            draft.attempt
+        );
+        let answer = metered_answer(MODEL_URL, account, &asked).await?;
+        let value: serde_json::Value = serde_json::from_str(&answer)
+            .map_err(|_| "the model answered no terminal value".to_string())?;
+        for name in [DRAFT_CHECK, STYLE_CHECK] {
+            match draft.sensors.sense(name, &value).await {
+                Ok(_) | Err(SensorRefused::NotOffered) => {}
+                Err(other) => return Err(other.to_string()),
+            }
+        }
+        Ok(value)
     }
 }
 

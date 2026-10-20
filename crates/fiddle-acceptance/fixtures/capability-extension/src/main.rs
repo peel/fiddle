@@ -23,6 +23,8 @@ static GATES: &[Gate] = &[
         reviewer: &capability_extension::Reviewer,
         tail: capability_extension::tail,
         transport: None,
+        profiles: None,
+        developer: None,
     },
     Gate {
         capability: capability_extension::RELEASE,
@@ -31,6 +33,8 @@ static GATES: &[Gate] = &[
         reviewer: &capability_extension::Reviewer,
         tail: capability_extension::release_tail,
         transport: None,
+        profiles: None,
+        developer: None,
     },
     Gate {
         capability: capability_extension::METERED,
@@ -39,6 +43,8 @@ static GATES: &[Gate] = &[
         reviewer: &capability_extension::MeteredReviewer,
         tail: capability_extension::tail,
         transport: Some(Protocol::ChatCompletions),
+        profiles: Some(capability_extension::metered_profiles),
+        developer: Some(&capability_extension::MeteredDrafter),
     },
 ];
 

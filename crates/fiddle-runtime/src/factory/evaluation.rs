@@ -525,6 +525,30 @@ pub trait Developer: Sync {
     }
 }
 
+#[async_trait]
+pub trait DraftSensors: Sync {
+    fn offered(&self) -> Vec<&str>;
+
+    async fn sense(&self, name: &str, draft: &serde_json::Value) -> Result<Reading, SensorRefused>;
+}
+
+pub struct Draft<'a> {
+    pub input: &'a serde_json::Value,
+    pub attempt: u32,
+    pub failure: Option<&'a GateFailure>,
+    pub account: Option<&'a RequestAccount>,
+    pub sensors: &'a dyn DraftSensors,
+}
+
+#[async_trait]
+pub trait Drafter: Sync {
+    async fn draft(&self, draft: &Draft<'_>) -> Result<serde_json::Value, String>;
+
+    fn debits_account(&self) -> bool {
+        false
+    }
+}
+
 pub struct Development<'a> {
     pub repository: &'a Path,
     pub requirements: &'a RequestKey,

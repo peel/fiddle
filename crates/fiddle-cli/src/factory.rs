@@ -16,8 +16,9 @@ use fiddle_runtime::effect::{
     ExecutionStep, Recurrence, RegistryError,
 };
 use fiddle_runtime::factory::agent_profile::{
-    preflight, AgentProfile, AgentProfileId, Approval, OutputProtocol, Profiles, Selected,
-    TerminalAttempt, TerminalKind, ToolChoiceMode, TransportProfile, CURRENT,
+    preflight, AgentProfile, AgentProfileId, Approval, DevelopmentFeedback, OutputProtocol,
+    ProfileRefusal, Profiles, Selected, TerminalAttempt, TerminalKind, ToolChoiceMode,
+    TransportProfile,
 };
 use fiddle_runtime::factory::artifact::ObjectId;
 use fiddle_runtime::factory::budget::{
@@ -25,6 +26,7 @@ use fiddle_runtime::factory::budget::{
 };
 use fiddle_runtime::factory::claim::ClaimError;
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
+use fiddle_runtime::factory::evaluation::Drafter;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::lease::{Clock, LeaseError};
@@ -334,6 +336,7 @@ impl RecordSettings {
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
             RunError::Exhausted { .. } => FactoryError::BudgetExhausted { reason },
+            RunError::Cadence(_) => FactoryError::ProfileRefused { reason },
             RunError::AgentAfterConstruct(_)
             | RunError::Delivery { .. }
             | RunError::Segment(_)
@@ -355,7 +358,7 @@ impl RecordSettings {
             | RunError::Unserializable(..)
             | RunError::Acceptance(_)
             | RunError::Profile(_)
-            | RunError::Cadence(_)
+            | RunError::Development(_)
             | RunError::Write(_)
             | RunError::Identity(_) => FactoryError::Failed { reason },
         }
@@ -556,6 +559,7 @@ struct Gated {
     owner: String,
     term_ms: u64,
     metering: Option<Metering>,
+    developer: Option<&'static dyn Drafter>,
 }
 
 impl Gated {
@@ -566,6 +570,7 @@ impl Gated {
             worker: &self.host,
             reviewer: self.reviewer,
             profile: &self.profile,
+            developer: self.developer,
         }
     }
 
@@ -667,16 +672,28 @@ impl IsolationProfile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "kebab-case")]
-pub enum AgentSelection {
-    Current,
-}
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "String")]
+pub struct AgentSelection(String);
 
 impl AgentSelection {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AgentSelection::Current => "current",
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for AgentSelection {
+    type Error = Rule;
+
+    fn try_from(id: String) -> Result<AgentSelection, Rule> {
+        let legal =
+            |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-');
+        match !id.is_empty() && id.chars().all(legal) {
+            true => Ok(AgentSelection(id)),
+            false => Err(Rule::from(
+                "factory.agent_profile is not a profile id: write lowercase ASCII letters, \
+                 digits, `_` and `-`, such as \"current\"",
+            )),
         }
     }
 }
@@ -959,6 +976,8 @@ pub struct Gate {
     pub reviewer: &'static dyn SemanticReviewer,
     pub tail: fn() -> Vec<TailStep<'static>>,
     pub transport: Option<Protocol>,
+    pub profiles: Option<fn(DefinitionDigest) -> Approved>,
+    pub developer: Option<&'static dyn Drafter>,
 }
 
 pub struct Application {
@@ -1215,6 +1234,13 @@ pub enum FactoryError {
     )]
     MeteringRefused { capability: String, reason: String },
 
+    #[error("the selected agent profile cannot run here: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::profile_refused),
+        help("name a profile the linked gate approves in [factory] agent_profile; no request was sent")
+    )]
+    ProfileRefused { reason: String },
+
     #[error("the budget amendment was refused: {reason}")]
     #[diagnostic(code(fiddle::factory::amendment_refused))]
     AmendmentRefused { reason: String },
@@ -1252,6 +1278,7 @@ impl FactoryError {
             | FactoryError::UnsupportedForm { .. }
             | FactoryError::Unready { .. }
             | FactoryError::MeteringRefused { .. }
+            | FactoryError::ProfileRefused { .. }
             | FactoryError::AmendmentRefused { .. }
             | FactoryError::BudgetUnserved
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
@@ -1621,7 +1648,7 @@ fn gated(
         reason: error.kind().to_string(),
     })?;
     let validator = (gate.validator)();
-    let profile = selected_profile(factory.agent_profile, &validator)?;
+    let profile = selected_profile(&factory.agent_profile, &validator, Some(gate))?;
     let metering = metered(factory, gate, &profile)?;
     Ok(Gated {
         oracle: Oracle {
@@ -1643,6 +1670,7 @@ fn gated(
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
         metering,
+        developer: gate.developer,
     })
 }
 
@@ -1691,28 +1719,50 @@ fn metered(
     Ok(Some(metering))
 }
 
+pub struct Approved {
+    pub approval: Approval,
+    pub profiles: Vec<AgentProfile>,
+}
+
 fn selected_profile(
-    selection: AgentSelection,
+    selection: &AgentSelection,
     validator: &Validator,
+    gate: Option<&Gate>,
 ) -> Result<Selected, FactoryError> {
     let failed = |reason: String| FactoryError::Failed { reason };
     let acceptance = validator
         .digest()
         .map_err(|error| failed(error.to_string()))?;
-    let approval = Approval {
-        tools: vec![],
-        sensors: vec![],
-        acceptance,
-        repairs: 0,
+    let Approved { approval, profiles } = gate.and_then(|gate| gate.profiles).map_or_else(
+        || Approved {
+            approval: Approval {
+                tools: vec![],
+                sensors: vec![],
+                acceptance,
+                repairs: 0,
+            },
+            profiles: vec![],
+        },
+        |approved| approved(acceptance),
+    );
+    let refused = |refusal: ProfileRefusal| FactoryError::ProfileRefused {
+        reason: refusal.to_string(),
     };
-    let profiles = Profiles::register(&approval, AgentProfile::current(acceptance), vec![])
-        .map_err(|refusal| failed(refusal.to_string()))?;
-    let id = match selection {
-        AgentSelection::Current => AgentProfileId(CURRENT.to_string()),
-    };
-    profiles
-        .select(&id)
-        .map_err(|refusal| failed(refusal.to_string()))
+    let registered = Profiles::register(&approval, AgentProfile::current(acceptance), profiles)
+        .map_err(refused)?;
+    let selected = registered
+        .select(&AgentProfileId(selection.as_str().to_string()))
+        .map_err(refused)?;
+    let developed = gate.is_some_and(|gate| gate.developer.is_some());
+    if selected.feedback() != DevelopmentFeedback::FinalGate && !developed {
+        return Err(FactoryError::ProfileRefused {
+            reason: format!(
+                "it selects {} feedback, and the gate links no developer to run it",
+                selected.feedback()
+            ),
+        });
+    }
+    Ok(selected)
 }
 
 pub async fn inspect(
@@ -1749,7 +1799,13 @@ pub async fn inspect(
     };
     let gate = assembled.gate(composed.entry.descriptor().id.0);
     let selected = gate
-        .map(|linked| selected_profile(factory.agent_profile, &(linked.gate.validator)()))
+        .map(|linked| {
+            selected_profile(
+                &factory.agent_profile,
+                &(linked.gate.validator)(),
+                Some(linked.gate),
+            )
+        })
         .transpose();
     let (producer, refused) = match selected {
         Ok(selected) => (
@@ -2593,6 +2649,8 @@ mod tests {
             reviewer: &Unreviewed,
             tail: untailed,
             transport: None,
+            profiles: None,
+            developer: None,
         }
     }
 
@@ -2714,7 +2772,7 @@ mod tests {
         assert_eq!(factory.record_prefix, "fiddle/meta");
         assert_eq!(factory.lease.to_string(), "5m");
         assert_eq!(factory.isolation_profile, IsolationProfile::TrustedHost);
-        assert_eq!(factory.agent_profile, AgentSelection::Current);
+        assert_eq!(factory.agent_profile.as_str(), "current");
         assert_eq!(factory.budget.max_calls, 64);
         assert_eq!(factory.budget.max_processed_tokens, 2_000_000);
         assert_eq!(factory.budget.deadline.to_string(), "2h");
@@ -3089,6 +3147,8 @@ mod tests {
             reviewer: &Unreviewed,
             tail: untailed,
             transport,
+            profiles: None,
+            developer: None,
         }
     }
 
@@ -3102,8 +3162,8 @@ mod tests {
             }],
             review: fiddle_runtime::factory::evaluation::SemanticReview::NotDeclared,
         };
-        let profile =
-            selected_profile(factory.agent_profile, &checked).map_err(|error| error.to_string())?;
+        let profile = selected_profile(&factory.agent_profile, &checked, None)
+            .map_err(|error| error.to_string())?;
         metered(&factory, &metered_gate(transport), &profile)
             .map(|metering| match metering {
                 None => "unmetered",
@@ -3155,6 +3215,65 @@ mod tests {
         }
     }
 
+    fn demanding(acceptance: DefinitionDigest) -> Approved {
+        let mut profile = AgentProfile::current(acceptance);
+        profile.id = AgentProfileId("on-demand".to_string());
+        profile.feedback = DevelopmentFeedback::OnDemand;
+        Approved {
+            approval: Approval {
+                tools: vec![],
+                sensors: vec![],
+                acceptance,
+                repairs: 0,
+            },
+            profiles: vec![profile],
+        }
+    }
+
+    #[test]
+    fn a_profile_the_gate_cannot_run_is_refused_with_exit_2_and_its_twin_is_selected() {
+        let checked = Validator {
+            checks: vec![fiddle_runtime::evaluate::Check {
+                program: "sh".to_string(),
+                args: vec!["tests/acceptance/check.sh".to_string()],
+                success: fiddle_runtime::evaluate::Success::ExitZero,
+            }],
+            review: fiddle_runtime::factory::evaluation::SemanticReview::NotDeclared,
+        };
+        let gate = Gate {
+            profiles: Some(demanding),
+            ..metered_gate(None)
+        };
+        let select = |id: &str| {
+            selected_profile(
+                &AgentSelection::try_from(id.to_string()).unwrap(),
+                &checked,
+                Some(&gate),
+            )
+        };
+        let unknown = select("unapproved").unwrap_err();
+        let undeveloped = select("on-demand").unwrap_err();
+        assert_eq!(
+            [
+                unknown.to_string(),
+                undeveloped.to_string(),
+                crate::exit::code(unknown.exit()).to_string(),
+                crate::exit::code(undeveloped.exit()).to_string(),
+            ],
+            [
+                "the selected agent profile cannot run here: no registered agent profile has \
+                 the selected name"
+                    .to_string(),
+                "the selected agent profile cannot run here: it selects on_demand feedback, and \
+                 the gate links no developer to run it"
+                    .to_string(),
+                "2".to_string(),
+                "2".to_string(),
+            ]
+        );
+        assert_eq!(select("current").unwrap().id().to_string(), "current");
+    }
+
     #[test]
     fn an_exhausted_budget_exits_10_and_an_amendment_refusal_exits_2() {
         let store = RecordSettings {
@@ -3201,9 +3320,9 @@ mod tests {
             (
                 DOCUMENT.replace(
                     "agent_profile = \"current\"",
-                    "agent_profile = \"final-gate\"",
+                    "agent_profile = \"Final Gate\"",
                 ),
-                "unknown variant `final-gate`",
+                "factory.agent_profile is not a profile id",
             ),
             (
                 DOCUMENT.replace(

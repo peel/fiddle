@@ -20,8 +20,9 @@ use super::effect_delivery::{
     DeliveryExecutor, DeliveryProposal, DeliveryRequest, Grant, LinkError, StepAuthority,
 };
 use super::evaluation::{
-    self, accept, AcceptanceError, AcceptanceWorker, EvaluationBinding, Oracle, Request,
-    SemanticReview, SemanticReviewer, Validator, Verdict,
+    self, accept, develop, AcceptanceError, AcceptanceWorker, Developer, Development, Draft,
+    DraftSensors, Drafter, EvaluationBinding, NoCandidate, Oracle, Reading, Request,
+    SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
 };
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
@@ -146,6 +147,7 @@ pub struct Acceptance<'a> {
     pub worker: &'a dyn AcceptanceWorker,
     pub reviewer: &'a dyn SemanticReviewer,
     pub profile: &'a Selected,
+    pub developer: Option<&'a dyn Drafter>,
 }
 
 pub struct Work<'a> {
@@ -300,10 +302,14 @@ pub enum RunError {
     Profile(#[from] ProfileRefusal),
 
     #[error(
-        "the agent profile selects {0} feedback, and this runner offers its steps no development \
-         sensor and no repair path: select a final_gate profile"
+        "the agent profile selects {0} feedback, and this run offers no development sensor and \
+         no repair path: it develops only a plan of one agent step through a linked developer, \
+         so select a final_gate profile or link a developer"
     )]
     Cadence(DevelopmentFeedback),
+
+    #[error("the development of the agent step was abandoned: {0}")]
+    Development(String),
 
     #[error(transparent)]
     Reservation(#[from] ReservationError),
@@ -778,7 +784,10 @@ impl Session<'_, '_> {
             .filter(|_| self.whole)
             .and_then(RequestAccount::exhausted);
         match (error, refused) {
-            (RunError::Step(_) | RunError::Acceptance(_), Some(refused)) => RunError::Exhausted {
+            (
+                RunError::Step(_) | RunError::Acceptance(_) | RunError::Development(_),
+                Some(refused),
+            ) => RunError::Exhausted {
                 reason: refused.to_string(),
             },
             (error, _) => error,
@@ -893,6 +902,14 @@ async fn proceed(
     work: &Work<'_>,
     nodes: &[NodeDescriptor],
 ) -> Result<Ran, RunError> {
+    if let Some((acceptance, developer)) = work.acceptance.as_ref().and_then(|acceptance| {
+        (acceptance.profile.feedback() != DevelopmentFeedback::FinalGate)
+            .then_some(acceptance.developer)
+            .flatten()
+            .map(|developer| (acceptance, developer))
+    }) {
+        return developed(session, repository, work, nodes, acceptance, developer).await;
+    }
     let generation = session.generation;
     let boundary = work.input.to_string();
     let mut executed: Vec<NodeId> = Vec::new();
@@ -1023,6 +1040,49 @@ async fn proceed(
             (Some(stage), Some(binding))
         }
     };
+    finish(
+        session,
+        work,
+        nodes,
+        Finishing {
+            executed,
+            reused,
+            outputs,
+            reached,
+            evaluation,
+            accepted,
+            terminal: concluded,
+        },
+    )
+    .await
+}
+
+struct Finishing {
+    executed: Vec<NodeId>,
+    reused: Vec<NodeId>,
+    outputs: Vec<OutputBinding>,
+    reached: Reached,
+    evaluation: Option<Stage>,
+    accepted: Option<Digest>,
+    terminal: Option<TerminalKind>,
+}
+
+async fn finish(
+    session: &mut Session<'_, '_>,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+    finishing: Finishing,
+) -> Result<Ran, RunError> {
+    let Finishing {
+        executed,
+        reused,
+        outputs,
+        reached,
+        evaluation,
+        accepted,
+        terminal,
+    } = finishing;
+    let generation = session.generation;
     let mut effects = Vec::new();
     let mut suspended = None;
     if let Some(tail) = &work.tail {
@@ -1053,14 +1113,267 @@ async fn proceed(
         evaluation,
         effects,
         suspended,
-        terminal: concluded,
+        terminal,
     })
+}
+
+struct Drafting<'a> {
+    developer: &'a dyn Drafter,
+    input: &'a Value,
+    writer: ObjectWriter,
+    generation: GenerationId,
+    node: &'a NodeId,
+    drafts: std::sync::Mutex<Vec<(Value, ArtifactRef, ArtifactRef)>>,
+}
+
+struct Sensing<'a> {
+    turn: &'a evaluation::Sensors<'a>,
+    writer: &'a ObjectWriter,
+    generation: GenerationId,
+    node: &'a NodeId,
+}
+
+#[async_trait::async_trait]
+impl DraftSensors for Sensing<'_> {
+    fn offered(&self) -> Vec<&str> {
+        self.turn.offered()
+    }
+
+    async fn sense(&self, name: &str, draft: &Value) -> Result<Reading, SensorRefused> {
+        let (_, candidate) =
+            written(self.writer, self.generation, self.node, draft).map_err(|_| {
+                SensorRefused::Acceptance(AcceptanceError::Workspace(
+                    "the draft could not be written as a candidate".to_string(),
+                ))
+            })?;
+        self.turn.sense(name, &candidate).await
+    }
+}
+
+#[async_trait::async_trait]
+impl Developer for Drafting<'_> {
+    fn debits_account(&self) -> bool {
+        self.developer.debits_account()
+    }
+
+    async fn attempt(&self, turn: &Turn<'_>) -> Result<ArtifactRef, NoCandidate> {
+        let sensing = Sensing {
+            turn: turn.sensors,
+            writer: &self.writer,
+            generation: self.generation,
+            node: self.node,
+        };
+        let value = self
+            .developer
+            .draft(&Draft {
+                input: self.input,
+                attempt: turn.attempt,
+                failure: turn.failure,
+                account: turn.account,
+                sensors: &sensing,
+            })
+            .await
+            .map_err(|_| NoCandidate)?;
+        let (json, candidate) =
+            written(&self.writer, self.generation, self.node, &value).map_err(|_| NoCandidate)?;
+        self.drafts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((value, json, candidate.clone()));
+        Ok(candidate)
+    }
+}
+
+fn written(
+    writer: &ObjectWriter,
+    generation: GenerationId,
+    node: &NodeId,
+    value: &Value,
+) -> Result<(ArtifactRef, ArtifactRef), RunError> {
+    let output = serde_json::to_vec(value)
+        .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
+    let json = writer.blob(ArtifactKind::Json, &output)?;
+    let candidate = writer.candidate(
+        &[(OUTPUT_FILE, &json)],
+        &format!("fiddle candidate {} {}", generation.0, node.as_str()),
+    )?;
+    Ok((json, candidate))
+}
+
+async fn developed(
+    session: &mut Session<'_, '_>,
+    repository: &Path,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+    acceptance: &Acceptance<'_>,
+    developer: &dyn Drafter,
+) -> Result<Ran, RunError> {
+    let generation = session.generation;
+    let boundary = work.input.to_string();
+    let node = nodes.first().ok_or(RunError::Empty)?;
+    let keys = keyed(nodes, generation, &boundary, session.outputs(), &[])?;
+    let key = keys[&node.path].clone();
+    if let Some(binding) = session.intact(&key).cloned() {
+        let json = json_under(session.outputs(), &key)
+            .cloned()
+            .ok_or_else(|| RunError::Hydrate {
+                node: node.path.as_str().to_string(),
+                reason: "the record holds no json output under its key".to_string(),
+            })?;
+        let output = match session.reader.resolve(&json) {
+            Ok(ResolvedArtifact::Json(value)) => value,
+            _ => {
+                return Err(RunError::Hydrate {
+                    node: node.path.as_str().to_string(),
+                    reason: "its json artifact cannot be read".to_string(),
+                })
+            }
+        };
+        let candidate = candidate_of(&binding, &node.path)?;
+        let reached = Reached {
+            terminal: node.path.clone(),
+            output,
+            candidate,
+            binding: binding.clone(),
+        };
+        let (stage, accepted) = evaluated(
+            session,
+            repository,
+            &reached,
+            &work.request,
+            acceptance,
+            work.budget.as_ref(),
+        )
+        .await?;
+        let terminal = TerminalKind::of(&reached.output);
+        return finish(
+            session,
+            work,
+            nodes,
+            Finishing {
+                executed: vec![],
+                reused: vec![node.path.clone()],
+                outputs: vec![binding],
+                reached,
+                evaluation: Some(stage),
+                accepted: Some(accepted),
+                terminal,
+            },
+        )
+        .await;
+    }
+    let drafting = Drafting {
+        developer,
+        input: work.input,
+        writer: ObjectWriter::new(repository)?,
+        generation,
+        node: &node.path,
+        drafts: std::sync::Mutex::new(Vec::new()),
+    };
+    let developed = develop(
+        &Development {
+            repository,
+            requirements: &work.request,
+            oracle: acceptance.oracle,
+            validator: acceptance.validator,
+            profile: acceptance.profile,
+            account: session.account.as_ref(),
+        },
+        &drafting,
+        acceptance.worker,
+        acceptance.reviewer,
+    )
+    .await
+    .map_err(|abandoned| RunError::Development(abandoned.to_string()))?;
+    let drafts = drafting
+        .drafts
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stage_node = stage(&node.path, ACCEPTANCE)?;
+    let mut last = None;
+    let attempts = developed.attempts.len();
+    for (index, evaluated) in developed.attempts.iter().enumerate() {
+        let (value, json, candidate) = drafts
+            .iter()
+            .find(|(_, _, candidate)| *candidate == evaluated.binding.candidate)
+            .cloned()
+            .ok_or(RunError::Empty)?;
+        let binding = drafted(
+            session,
+            work.descriptor,
+            node,
+            &key,
+            json,
+            candidate.clone(),
+        )?;
+        session.keep(std::slice::from_ref(&binding)).await?;
+        let bytes = evaluated.evidence()?;
+        let evidence = session.writer.blob(ArtifactKind::Evidence, &bytes)?;
+        let evaluation = OutputBinding {
+            key: evaluation_key(generation, &stage_node, &evaluated.binding),
+            producer: session.producer,
+            facts: vec![],
+            artifacts: vec![candidate.clone(), evidence],
+            evidence: vec![],
+        };
+        let id = evaluation.id();
+        session
+            .publish(&[evaluation], index + 1 == attempts)
+            .await?;
+        last = Some((value, candidate, binding, id, evaluated.verdict.clone()));
+    }
+    let (output, candidate, binding, accepted, verdict) = last.ok_or(RunError::Empty)?;
+    if verdict != Verdict::Accepted {
+        let verdict = serde_json::to_value(&verdict)
+            .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
+        return Err(RunError::Rejected(verdict.to_string()));
+    }
+    let terminal = TerminalKind::of(&output);
+    finish(
+        session,
+        work,
+        nodes,
+        Finishing {
+            executed: vec![node.path.clone()],
+            reused: vec![],
+            outputs: vec![binding.clone()],
+            reached: Reached {
+                terminal: node.path.clone(),
+                output,
+                candidate,
+                binding,
+            },
+            evaluation: Some(Stage {
+                node: stage_node,
+                reused: false,
+                claim: None,
+            }),
+            accepted: Some(accepted),
+            terminal,
+        },
+    )
+    .await
+}
+
+fn candidate_of(binding: &OutputBinding, node: &NodeId) -> Result<ArtifactRef, RunError> {
+    binding
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.kind == ArtifactKind::Candidate)
+        .cloned()
+        .ok_or_else(|| RunError::Hydrate {
+            node: node.as_str().to_string(),
+            reason: "the record holds no candidate for it".to_string(),
+        })
 }
 
 fn supported(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> {
     if let Some(acceptance) = &work.acceptance {
         acceptance.profile.admit(acceptance.validator.digest()?)?;
-        if acceptance.profile.feedback() != DevelopmentFeedback::FinalGate {
+        let developed = acceptance.developer.is_some()
+            && nodes.len() == 1
+            && nodes.iter().all(|node| node.producer.is_some());
+        if acceptance.profile.feedback() != DevelopmentFeedback::FinalGate && !developed {
             return Err(RunError::Cadence(acceptance.profile.feedback()));
         }
     }
@@ -1383,15 +1696,24 @@ fn bound(
     key: &NodeKey,
     value: &Value,
 ) -> Result<OutputBinding, RunError> {
-    let output = serde_json::to_vec(value)
-        .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
+    let (json, candidate) = written(&session.writer, session.generation, &node.path, value)?;
+    drafted(session, capability, node, key, json, candidate)
+}
+
+fn drafted(
+    session: &Session<'_, '_>,
+    capability: &CapabilityDescriptor,
+    node: &NodeDescriptor,
+    key: &NodeKey,
+    json: ArtifactRef,
+    candidate: ArtifactRef,
+) -> Result<OutputBinding, RunError> {
     let facts: Vec<FactBinding> = session
         .facts
         .iter()
         .filter(|fact| node.requirements.facts.contains(&fact.source))
         .cloned()
         .collect();
-    let json = session.writer.blob(ArtifactKind::Json, &output)?;
     let evidence = session.evidence(&serde_json::json!({
         "capability": capability.id.0,
         "node": node.path,
@@ -1399,14 +1721,6 @@ fn bound(
         "output": json.digest,
         "facts": facts,
     }))?;
-    let candidate = session.writer.candidate(
-        &[(OUTPUT_FILE, &json)],
-        &format!(
-            "fiddle candidate {} {}",
-            session.generation.0,
-            node.path.as_str()
-        ),
-    )?;
     Ok(OutputBinding {
         key: key.clone(),
         producer: node.producer.unwrap_or(session.producer),

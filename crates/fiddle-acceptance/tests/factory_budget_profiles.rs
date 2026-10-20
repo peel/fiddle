@@ -26,6 +26,8 @@ const DENIED_REF: &str = "beans:metered-denied";
 const MISMATCHED_REF: &str = "beans:metered-mismatched";
 
 const BRIEF: &str = "answer the brief";
+const SENSORS: [&str; 2] = ["draft-check", "style-check"];
+const DEVELOP_ACCEPTANCE: &str = "develop/acceptance";
 const OPERATOR: &str = "ops-on-call";
 const RAISE_REASON: &str = "approved one more call for the brief";
 const RAISED_CALLS: u64 = 3;
@@ -67,6 +69,7 @@ struct World {
     dir: tempfile::TempDir,
     stub: PathBuf,
     checks: PathBuf,
+    sensed: PathBuf,
     base: String,
 }
 
@@ -76,11 +79,13 @@ impl World {
         let stub = dir.path().join(STUB_MARK);
         std::fs::create_dir_all(stub.join(TRACKER)).unwrap();
         let checks = dir.path().join("logs").join("checks.log");
+        let sensed = dir.path().join("logs").join("sensed.log");
         std::fs::create_dir_all(checks.parent().unwrap()).unwrap();
         let mut world = World {
             dir,
             stub,
             checks,
+            sensed,
             base: String::new(),
         };
         let remote = world.remote();
@@ -108,11 +113,21 @@ impl World {
         std::fs::write(
             &check,
             format!(
-                "echo checked >> '{}'\ngrep -q '\"terminal\":\"finished\"' output.json\n{extra}",
+                "echo checked >> '{}'\ngrep -q '\"answer\":\"42\"' output.json\n{extra}",
                 self.checks.display()
             ),
         )
         .unwrap();
+        for sensor in SENSORS {
+            std::fs::write(
+                check.with_file_name(format!("sense-{sensor}.sh")),
+                format!(
+                    "echo {sensor} >> '{}'\ngrep -q '\"answer\"' output.json\n",
+                    self.sensed.display()
+                ),
+            )
+            .unwrap();
+        }
         git(&at, &["add", "-A"]);
         git(
             &at,
@@ -137,6 +152,26 @@ impl World {
             .count()
     }
 
+    fn sensed(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.sensed)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn history(&self, record_ref: &str) -> Vec<Value> {
+        let listed = std::process::Command::new("git")
+            .args(["rev-list", "--first-parent", record_ref, "--"])
+            .current_dir(self.remote())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .map(|revision| self.record(revision))
+            .collect()
+    }
+
     fn checks(&self) -> usize {
         std::fs::read_to_string(&self.checks)
             .unwrap_or_default()
@@ -156,6 +191,7 @@ impl World {
 
 struct Settings<'a> {
     base: &'a str,
+    profile: &'a str,
     calls: u64,
     protocol: &'a str,
     remote: Option<PathBuf>,
@@ -190,7 +226,7 @@ impl Checkout {
         let document = format!(
             "[project]\nname = \"icecube\"\n\n[stub]\nroot = {stub}\n\n[report]\ndir = {report}\n\n\
              [factory]\nmode = \"observed\"\nrecord_prefix = \"{RECORD_PREFIX}\"\nlease = \"5m\"\n\
-             isolation_profile = \"trusted-host\"\nagent_profile = \"current\"\n\n\
+             isolation_profile = \"trusted-host\"\nagent_profile = \"{profile}\"\n\n\
              [factory.budget]\nmax_calls = {calls}\nmax_processed_tokens = 1000000\n\
              deadline = \"2h\"\nverification_calls = 1\nverification_tokens = 10000\n\n\
              [factory.provider]\nprotocol = \"{protocol}\"\nreports_usage = true\ncaps_output = true\n\n\
@@ -202,6 +238,7 @@ impl Checkout {
             stub = toml_string(&world.stub),
             report = toml_string(&dir.path().join(REPORT_MARK)),
             calls = settings.calls,
+            profile = settings.profile,
             protocol = settings.protocol,
             clone = toml_string(&clone),
             remote = remote.display().to_string(),
@@ -363,6 +400,7 @@ fn git_output(dir: &Path, args: &[&str]) -> String {
 fn settings<'a>(world: &'a World, calls: u64) -> Settings<'a> {
     Settings {
         base: &world.base,
+        profile: "current",
         calls,
         protocol: "chat-completions",
         remote: None,
@@ -671,5 +709,166 @@ fn prove_budget_exhaustion_and_terminal_profiles_through_the_cli() {
         "{measured:#}"
     );
     assert_eq!(measured["mismatched"], json!([2, 0, true]), "{measured:#}");
+    assert_eq!(measured["marks_printed"], json!(false), "{measured:#}");
+}
+
+fn answer(number: &str) -> Reply {
+    said(&json!({"terminal": "finished", "payload": {"answer": number}}).to_string())
+}
+
+fn evaluated_candidates(history: &[Value]) -> (Vec<String>, Vec<String>) {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut gates: Vec<String> = Vec::new();
+    for record in history.iter().rev() {
+        for output in record["outputs"].as_array().into_iter().flatten() {
+            if output["key"]["node"] != DEVELOP_ACCEPTANCE {
+                continue;
+            }
+            let candidate = output["artifacts"][0]["object"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+            let gate = output["key"]["definition"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if !gates.contains(&gate) {
+                gates.push(gate);
+            }
+        }
+    }
+    (candidates, gates)
+}
+
+fn exercise_feedback() -> Value {
+    let world = World::new();
+    let arms: [(&str, &str, Vec<Reply>); 4] = [
+        ("current", "beans:feedback-current", vec![answer("42")]),
+        ("guided", "beans:feedback-guided", vec![answer("42")]),
+        ("on-demand", "beans:feedback-on-demand", vec![answer("42")]),
+        (
+            "on-failure",
+            "beans:feedback-on-failure",
+            vec![answer("41"), answer("42")],
+        ),
+    ];
+    let mut measured = serde_json::Map::new();
+    let mut launched = Vec::new();
+    let mut revisions = Vec::new();
+    for (profile, reference, model) in arms {
+        let gateways = Gateways::serving(model, vec![said("satisfied")]);
+        let checks = world.checks();
+        let sensed = world.sensed().len();
+        let checkout = Checkout::of(
+            &world,
+            &Settings {
+                profile,
+                ..settings(&world, 8)
+            },
+        );
+        let run = checkout.run(reference, &gateways);
+        let payload = run.payload();
+        let history = world.history(payload["record"]["ref"].as_str().unwrap_or("absent"));
+        let (candidates, gates) = evaluated_candidates(&history);
+        revisions.push(payload["profiles"]["producer"]["revision"].clone());
+        measured.insert(
+            profile.to_string(),
+            json!({
+                "exit": run.code,
+                "producer": {
+                    "id": payload["profiles"]["producer"]["id"],
+                    "feedback": payload["profiles"]["producer"]["feedback"],
+                },
+                "isolation": payload["profiles"]["isolation"],
+                "developer_requests": gateways.model.served(),
+                "reviews": gateways.reviewer.served(),
+                "gate_runs": world.checks() - checks,
+                "sensed": world.sensed()[sensed..].to_vec(),
+                "evaluated_candidates": candidates.len(),
+                "gates": gates.len(),
+                "actual_calls": payload["budget"]["actual"]["calls"],
+            }),
+        );
+        launched.push(run);
+    }
+    let unknown_gateways = Gateways::serving(vec![answer("42")], vec![said("satisfied")]);
+    let unknown = Checkout::of(
+        &world,
+        &Settings {
+            profile: "unapproved",
+            ..settings(&world, 8)
+        },
+    )
+    .run("beans:feedback-unknown", &unknown_gateways);
+    measured.insert(
+        "unknown".to_string(),
+        json!([
+            unknown.code,
+            unknown_gateways.paid(),
+            unknown.stderr.contains("fiddle::factory::profile_refused"),
+        ]),
+    );
+    let distinct: std::collections::BTreeSet<String> = revisions
+        .iter()
+        .filter_map(|revision| revision.as_str().map(str::to_string))
+        .filter(|revision| revision.len() == 64)
+        .collect();
+    measured.insert("distinct_revisions".to_string(), json!(distinct.len()));
+    launched.push(unknown);
+    measured.insert(
+        "marks_printed".to_string(),
+        json!(launched.iter().any(Launched::leaked)),
+    );
+    measured.insert(
+        "launched".to_string(),
+        json!(launched.iter().map(Launched::summary).collect::<Vec<_>>()),
+    );
+    Value::Object(measured)
+}
+
+#[test]
+fn every_approved_feedback_id_runs_through_the_cli_against_one_gate() {
+    let measured = exercise_feedback();
+    let arm = |id: &str,
+               feedback: &str,
+               requests: usize,
+               reviews: usize,
+               gate_runs: usize,
+               sensed: &[&str],
+               candidates: usize,
+               calls: u64| {
+        json!({
+            "exit": 0,
+            "producer": {"id": id, "feedback": feedback},
+            "isolation": "trusted-host",
+            "developer_requests": requests,
+            "reviews": reviews,
+            "gate_runs": gate_runs,
+            "sensed": sensed,
+            "evaluated_candidates": candidates,
+            "gates": 1,
+            "actual_calls": calls,
+        })
+    };
+    assert_eq!(
+        [
+            &measured["current"],
+            &measured["guided"],
+            &measured["on-demand"],
+            &measured["on-failure"],
+        ],
+        [
+            &arm("current", "final_gate", 1, 1, 1, &[], 1, 2),
+            &arm("guided", "final_gate", 1, 1, 1, &[], 1, 2),
+            &arm("on-demand", "on_demand", 1, 1, 1, &["draft-check"], 1, 2),
+            &arm("on-failure", "on_failure", 2, 1, 2, &[], 2, 3),
+        ],
+        "{measured:#}"
+    );
+    assert_eq!(measured["distinct_revisions"], json!(4), "{measured:#}");
+    assert_eq!(measured["unknown"], json!([2, 0, true]), "{measured:#}");
     assert_eq!(measured["marks_printed"], json!(false), "{measured:#}");
 }
