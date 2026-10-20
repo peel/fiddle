@@ -8,7 +8,7 @@ use fiddle_runtime::factory::context::{
     ATTEMPT_LABEL,
 };
 use fiddle_runtime::workspace::{DeclaredCommand, Extend, Workspace};
-use fiddle_runtime::{completion_model, Protocol, Thinking};
+use fiddle_runtime::{completion_model, GatewayModel, Protocol, Thinking};
 use rig_core::completion::{CompletionModel, CompletionRequest, ToolDefinition};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -159,11 +159,7 @@ fn assembled_with(
             repository_map: source("repository map", &project.base, repository_map()),
             diagnostics: vec![source("check output", revision, diagnostic)],
         },
-        RequestShape {
-            model: MODEL.to_string(),
-            tools: vec![a_tool(), a_second_tool()],
-            max_output_tokens: 1024,
-        },
+        shape(),
         bound,
         TokenEstimator::ConservativeBytes,
     )
@@ -317,7 +313,7 @@ async fn sent_through(
         &format!("http://{address}"),
         "sk-loopback-only".to_string(),
         "LITELLM_API_KEY",
-        "a-model",
+        MODEL,
     )
     .expect("a well-formed endpoint and credential build a model")
     .model;
@@ -455,12 +451,9 @@ fn exercise(input: Value) -> Value {
         false => "attempt-0001",
     };
     let requests = vec![
-        pack.request("attempt-0001")
-            .expect("the first attempt fits"),
-        pack.request(attempt_two).expect("the second attempt fits"),
-        changed
-            .request("attempt-0001")
-            .expect("the changed attempt fits"),
+        attempted(&pack, "attempt-0001").expect("the first attempt fits"),
+        attempted(&pack, attempt_two).expect("the second attempt fits"),
+        attempted(&changed, "attempt-0001").expect("the changed attempt fits"),
     ];
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -655,7 +648,7 @@ fn a_tight_bound_shrinks_the_evidence_and_keeps_the_required_brief_whole() {
     };
     let full = diagnostic(65536, FAULT);
     let pack = assembled(&project, full.clone(), "check-rev-1", bound).expect("the pack fits");
-    let request = pack.request("attempt-0001").expect("the attempt fits");
+    let request = attempted(&pack, "attempt-0001").expect("the attempt fits");
     let sent = serde_json::to_vec(&request).unwrap();
     let text = String::from_utf8_lossy(&sent).to_string();
     let excerpt = of_section(&pack, Section::Diagnostic)[0];
@@ -671,8 +664,12 @@ fn a_tight_bound_shrinks_the_evidence_and_keeps_the_required_brief_whole() {
         bound.max_prompt_tokens
     );
     assert_eq!(
-        TokenEstimator::ConservativeBytes.provider_body_tokens(&request),
-        sent.len() as u64 + ProviderBody::FRAMING_BYTES + 2 * ProviderBody::FRAMING_BYTES_PER_TOOL
+        TokenEstimator::ConservativeBytes.provider_body_tokens(&request, MODEL),
+        sent.len() as u64
+            + ProviderBody::FRAMING_BYTES
+            + 2 * ProviderBody::FRAMING_BYTES_PER_TOOL
+            + MODEL.len() as u64
+            + 2
     );
     assert!(kept < 2048, "the evidence kept {kept} bytes");
     assert!(
@@ -709,7 +706,7 @@ fn a_request_longer_than_the_result_bound_is_kept_whole_or_refused_never_cut() {
         request.omitted.is_empty(),
         "the request was cut: {request:?}"
     );
-    let sent = serde_json::to_string(&pack.request("attempt-0001").unwrap()).unwrap();
+    let sent = serde_json::to_string(&attempted(&pack, "attempt-0001").unwrap()).unwrap();
     assert!(sent.contains(ACCEPTANCE) && sent.contains(AUTHORITY));
     let tight = ContextBound {
         max_prompt_tokens: long.len() as u64,
@@ -754,16 +751,12 @@ fn a_declared_token_ratio_bounds_the_request_in_its_own_tokens() {
                 diagnostic(65536, FAULT),
             )],
         },
-        RequestShape {
-            model: MODEL.to_string(),
-            tools: vec![a_tool(), a_second_tool()],
-            max_output_tokens: 1024,
-        },
+        shape(),
         bound,
         estimator,
     )
     .expect("the pack fits in its declared ratio");
-    let sent = serde_json::to_vec(&pack.request("attempt-0001").unwrap()).unwrap();
+    let sent = serde_json::to_vec(&attempted(&pack, "attempt-0001").unwrap()).unwrap();
     assert!((sent.len() as u64).div_ceil(4) <= 6000, "{}", sent.len());
     assert!(
         sent.len() as u64 > 6000,
@@ -850,8 +843,52 @@ fn an_attempt_identifier_over_its_cap_is_refused() {
     let pack = assembled(&project, diagnostic(4096, FAULT), "check-rev-1", bound).unwrap();
     let long = "a".repeat(65);
     assert!(matches!(
-        pack.request(&long),
+        attempted(&pack, &long),
         Err(ContextRefused::AttemptTooLong { .. })
+    ));
+}
+
+fn gateway_named(model: &str) -> GatewayModel {
+    completion_model(
+        Protocol::Messages,
+        Thinking::Default,
+        "http://127.0.0.1:9",
+        "sk-never-sent".to_string(),
+        "LITELLM_API_KEY",
+        model,
+    )
+    .expect("a well-formed endpoint and credential build a model")
+    .model
+}
+
+fn shape() -> RequestShape {
+    RequestShape::for_gateway(&gateway_named(MODEL), vec![a_tool(), a_second_tool()], 1024)
+}
+
+fn attempted(pack: &ContextPack, attempt: &str) -> Result<CompletionRequest, ContextRefused> {
+    pack.request(&gateway_named(MODEL), attempt)
+}
+
+#[test]
+fn the_gateway_sends_its_configured_model_and_the_pack_never_overrides_it() {
+    let project = project();
+    let pack = assembled(
+        &project,
+        diagnostic(4096, FAULT),
+        "check-rev-1",
+        binding(&project, 3000, 16384),
+    )
+    .unwrap();
+    let request = attempted(&pack, "attempt-0001").unwrap();
+    assert_eq!(
+        request.model, None,
+        "the pack named a model for the request"
+    );
+    let wire = on_the_wire(Protocol::Messages, Thinking::Default, vec![request]);
+    assert_eq!(wire[0].model, MODEL);
+    assert!(matches!(
+        pack.request(&gateway_named("another-configured-model"), "attempt-0001"),
+        Err(ContextRefused::ModelMismatch)
     ));
 }
 
@@ -897,8 +934,8 @@ fn the_stable_prefix_does_not_move_with_the_length_of_a_diagnostic() {
         Protocol::Messages,
         Thinking::Default,
         vec![
-            long.request("attempt-0001").unwrap(),
-            short.request("attempt-0001").unwrap(),
+            attempted(&long, "attempt-0001").unwrap(),
+            attempted(&short, "attempt-0001").unwrap(),
         ],
     );
     assert_ne!(wires[0].user, wires[1].user);
@@ -929,9 +966,9 @@ fn the_body_the_gateway_sends_stays_within_a_bound_that_binds() {
         (Protocol::Messages, Thinking::Disabled),
         (Protocol::ChatCompletions, Thinking::Default),
     ] {
-        let request = pack.request(&"z".repeat(64)).unwrap();
+        let request = attempted(&pack, &"z".repeat(64)).unwrap();
         let serialized = ProviderBody::serialized_bytes(&request);
-        let bounded = ProviderBody::bound_bytes(&request);
+        let bounded = ProviderBody::bound_bytes(&request, MODEL);
         let wire = on_the_wire(protocol, thinking, vec![request]);
         assert_eq!(wire[0].model, MODEL);
         println!(
@@ -959,13 +996,163 @@ fn the_body_the_gateway_sends_stays_within_a_bound_that_binds() {
             wire[0].bytes,
             bound.max_prompt_tokens
         );
+    }
+}
+
+fn assembled_with_diagnostics(
+    project: &Project,
+    diagnostics: Vec<SourceText>,
+    bound: ContextBound,
+) -> Result<ContextPack, ContextRefused> {
+    let commands = declared();
+    ContextPack::assemble(
+        ContextInputs {
+            rules: &project.rules,
+            request: source("ticket", "ticket-rev-7", request_text()),
+            commands: DeclaredCommands {
+                revision: &project.base,
+                declared: &commands,
+            },
+            repository_map: source("repository map", &project.base, repository_map()),
+            diagnostics,
+        },
+        shape(),
+        bound,
+        TokenEstimator::ConservativeBytes,
+    )
+}
+
+fn many_diagnostics(count: usize) -> Vec<SourceText> {
+    (0..count)
+        .map(|n| {
+            source(
+                &format!(
+                    "check output of the lane named {}",
+                    "l".repeat(120) + &n.to_string()
+                ),
+                &format!("check-rev-{n}"),
+                diagnostic(2048, FAULT),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_refusal_over_the_diagnostics_reserve_reports_a_true_requirement() {
+    let project = project();
+    let stable = assembled_with_diagnostics(
+        &project,
+        Vec::new(),
+        ContextBound {
+            max_prompt_tokens: 1_000_000,
+            max_result_bytes: 1,
+        },
+    )
+    .unwrap()
+    .estimated_tokens();
+    let bound = ContextBound {
+        max_prompt_tokens: stable + 4096 + 1000,
+        max_result_bytes: 4096,
+    };
+    let (diagnostics, refused) = (1..60)
+        .find_map(|count| {
+            let diagnostics = many_diagnostics(count);
+            assembled_with_diagnostics(&project, diagnostics.clone(), bound)
+                .err()
+                .map(|refused| (diagnostics, refused))
+        })
+        .expect("some count of diagnostics is refused");
+    let told = refused.to_string();
+    let at = |max_prompt_tokens, max_result_bytes| {
+        assembled_with_diagnostics(
+            &project,
+            diagnostics.clone(),
+            ContextBound {
+                max_prompt_tokens,
+                max_result_bytes,
+            },
+        )
+    };
+    assert!(
+        !told.contains("check output of the lane"),
+        "the refusal quoted a source name: {told}"
+    );
+    let ContextRefused::DiagnosticsOverReserve {
+        needed_tokens,
+        max_prompt_tokens,
+        reserve_bytes,
+    } = refused
+    else {
+        panic!("the first refused count is not refused over the reserve: {refused:?}: {told}");
+    };
+    assert_eq!(max_prompt_tokens, bound.max_prompt_tokens);
+    assert_eq!(reserve_bytes, 4096);
+    assert!(needed_tokens > max_prompt_tokens, "{told}");
+    assert!(!told.contains("cut to nothing"), "{told}");
+    assert!(
+        at(bound.max_prompt_tokens, bound.max_prompt_tokens).is_ok(),
+        "a reserve as large as the bound still refuses {} diagnostics: {told}",
+        diagnostics.len()
+    );
+    let (more, required_tokens) = (diagnostics.len()..200)
+        .find_map(|count| {
+            let diagnostics = many_diagnostics(count);
+            match assembled_with_diagnostics(&project, diagnostics.clone(), bound) {
+                Err(ContextRefused::BriefOverBound {
+                    required_tokens, ..
+                }) => Some((diagnostics, required_tokens)),
+                _ => None,
+            }
+        })
+        .expect("some count of diagnostics cannot fit even with every excerpt cut");
+    let over = |max_prompt_tokens| {
+        assembled_with_diagnostics(
+            &project,
+            more.clone(),
+            ContextBound {
+                max_prompt_tokens,
+                max_result_bytes: 4096,
+            },
+        )
+    };
+    assert!(
+        !matches!(
+            over(required_tokens),
+            Err(ContextRefused::BriefOverBound { .. })
+        ),
+        "a bound of the {required_tokens} tokens the refusal requires is refused as over it"
+    );
+    assert!(
+        matches!(
+            over(required_tokens - 1),
+            Err(ContextRefused::BriefOverBound { .. })
+        ),
+        "a bound one under the {required_tokens} tokens the refusal requires is not refused"
+    );
+}
+
+#[test]
+fn every_legal_attempt_identifier_fits_a_pack_that_was_admitted() {
+    let project = project();
+    let required = required_tokens(&project);
+    let worst = "\"".repeat(64);
+    let mut admitted = 0;
+    for slack in 2000..2300 {
+        let bound = ContextBound {
+            max_prompt_tokens: required + slack,
+            max_result_bytes: 16384,
+        };
+        let flat = format!("{}{FAULT}", ".".repeat(65536 - FAULT.len()));
+        let Ok(pack) = assembled(&project, flat, "check-rev-1", bound) else {
+            continue;
+        };
+        admitted += 1;
+        let request = attempted(&pack, &worst);
         assert!(
-            (wire[0].bytes as u64) <= bound.max_prompt_tokens,
-            "{} {}: the gateway sent {} bytes against a bound of {}",
-            protocol.name(),
-            thinking.name(),
-            wire[0].bytes,
+            request.is_ok(),
+            "a pack admitted at {} tokens refused the attempt {worst}: {request:?}",
             bound.max_prompt_tokens
         );
     }
+    assert!(admitted > 0, "no bound admitted a pack");
 }

@@ -5,6 +5,7 @@ use rig_core::completion::{CompletionRequest, Message, ToolDefinition};
 use rig_core::OneOrMany;
 
 use crate::agent::{fence_for, ProjectRules};
+use crate::gateway::GatewayModel;
 use crate::workspace::{declared, DeclaredCommand};
 
 pub const CONTEXT_PACK_VERSION: &str = "fiddle.context.v1";
@@ -14,6 +15,15 @@ pub const SOURCE_DOMAIN: &str = "context_source";
 pub const ATTEMPT_ID_MAX_BYTES: usize = 64;
 
 pub const ATTEMPT_LABEL: &str = "THIS ATTEMPT:";
+
+pub const WIDEST_ATTEMPT_CHARACTER: char = '"';
+
+pub fn configured_model(gateway: &GatewayModel) -> &str {
+    match gateway {
+        GatewayModel::ChatCompletions(model) => &model.model,
+        GatewayModel::Messages(model, _) => &model.model,
+    }
+}
 
 const OPENING: &str = "\
 CONTEXT FOR THIS WORK. Each section below starts with one line that names its \
@@ -31,6 +41,12 @@ the same for each attempt on this work.";
 pub struct ContextBound {
     pub max_prompt_tokens: u64,
     pub max_result_bytes: u64,
+}
+
+impl ContextBound {
+    pub fn diagnostics_reserve_bytes(&self) -> u64 {
+        self.max_result_bytes
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -55,8 +71,8 @@ impl TokenEstimator {
         }
     }
 
-    pub fn provider_body_tokens(self, request: &CompletionRequest) -> u64 {
-        self.tokens(ProviderBody::bound_bytes(request))
+    pub fn provider_body_tokens(self, request: &CompletionRequest, configured_model: &str) -> u64 {
+        self.tokens(ProviderBody::bound_bytes(request, configured_model))
     }
 }
 
@@ -71,10 +87,11 @@ impl ProviderBody {
         serde_json::to_vec(request).map_or(u64::MAX, |sent| sent.len() as u64)
     }
 
-    pub fn bound_bytes(request: &CompletionRequest) -> u64 {
-        let framing = Self::FRAMING_BYTES.saturating_add(
-            Self::FRAMING_BYTES_PER_TOOL.saturating_mul(request.tools.len() as u64),
-        );
+    pub fn bound_bytes(request: &CompletionRequest, configured_model: &str) -> u64 {
+        let named = serde_json::to_vec(configured_model).map_or(u64::MAX, |name| name.len() as u64);
+        let framing = Self::FRAMING_BYTES
+            .saturating_add(Self::FRAMING_BYTES_PER_TOOL.saturating_mul(request.tools.len() as u64))
+            .saturating_add(named);
         Self::serialized_bytes(request).saturating_add(framing)
     }
 }
@@ -239,9 +256,23 @@ pub struct ContextInputs<'a> {
 
 #[derive(Clone, Debug)]
 pub struct RequestShape {
-    pub model: String,
+    pub configured_model: String,
     pub tools: Vec<ToolDefinition>,
     pub max_output_tokens: u64,
+}
+
+impl RequestShape {
+    pub fn for_gateway(
+        gateway: &GatewayModel,
+        tools: Vec<ToolDefinition>,
+        max_output_tokens: u64,
+    ) -> RequestShape {
+        RequestShape {
+            configured_model: configured_model(gateway).to_string(),
+            tools,
+            max_output_tokens,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -267,6 +298,25 @@ pub enum ContextRefused {
          {ATTEMPT_ID_MAX_BYTES} printable ASCII bytes"
     )]
     AttemptTooLong { bytes: usize },
+
+    #[error(
+        "the context was sized for the model name its request shape gives, and the gateway \
+         sends another configured model, so no request is built. Build the shape from the \
+         gateway that sends the request"
+    )]
+    ModelMismatch,
+
+    #[error(
+        "with the stable sections fitted first, the diagnostics need {needed_tokens} tokens \
+         with every diagnostic excerpt left out, and the bound is {max_prompt_tokens}. The \
+         stable sections leave the diagnostics the reserve of max_result_bytes, \
+         {reserve_bytes} bytes. Raise max_result_bytes or send fewer diagnostics"
+    )]
+    DiagnosticsOverReserve {
+        needed_tokens: u64,
+        max_prompt_tokens: u64,
+        reserve_bytes: u64,
+    },
 
     #[error("an attempt identifier holds a byte that is not printable ASCII")]
     AttemptUnprintable,
@@ -540,7 +590,9 @@ impl ContextPack {
                 held(&diagnostic.name, &diagnostic.revision, diagnostic.text),
             ));
         }
-        let widest = "x".repeat(ATTEMPT_ID_MAX_BYTES);
+        let widest = WIDEST_ATTEMPT_CHARACTER
+            .to_string()
+            .repeat(ATTEMPT_ID_MAX_BYTES);
         let draft = |excerpts: Vec<Excerpt>, with_changing: bool| {
             let mut pack = ContextPack {
                 bound,
@@ -553,7 +605,8 @@ impl ContextPack {
                 estimated_tokens: 0,
             };
             pack.render(&sources, with_changing);
-            let tokens = estimator.provider_body_tokens(&pack.built(&widest));
+            let tokens =
+                estimator.provider_body_tokens(&pack.built(&widest), &shape.configured_model);
             (pack, tokens)
         };
         let over_bound = |required_tokens| ContextRefused::BriefOverBound {
@@ -570,11 +623,18 @@ impl ContextPack {
                 .collect();
             draft(excerpts, false)
         };
-        let (_, least) = stable_at(0);
-        if least > bound.max_prompt_tokens {
-            return Err(over_bound(least));
+        let (_, minimal) = draft(
+            sources
+                .iter()
+                .map(|(section, held)| selected(*section, held, 0))
+                .collect(),
+            true,
+        );
+        if minimal > bound.max_prompt_tokens {
+            return Err(over_bound(minimal));
         }
-        let reserved = estimator.tokens(bound.max_result_bytes);
+        let (_, least) = stable_at(0);
+        let reserved = estimator.tokens(bound.diagnostics_reserve_bytes());
         let stable_limit = bound.max_prompt_tokens.saturating_sub(reserved).max(least);
         let stable_budget = fitted(
             &sources,
@@ -604,7 +664,11 @@ impl ContextPack {
                 draft(excerpts, true)
             },
         )
-        .map_err(over_bound)?;
+        .map_err(|needed_tokens| ContextRefused::DiagnosticsOverReserve {
+            needed_tokens,
+            max_prompt_tokens: bound.max_prompt_tokens,
+            reserve_bytes: bound.diagnostics_reserve_bytes(),
+        })?;
         pack.estimated_tokens = tokens;
         pack.held = sources.into_iter().map(|(_, held)| held).collect();
         Ok(pack)
@@ -627,7 +691,7 @@ impl ContextPack {
     fn built(&self, attempt: &str) -> CompletionRequest {
         let changing = format!("{}\n\n{}", self.changing, attempt_line(attempt));
         CompletionRequest {
-            model: Some(self.shape.model.clone()),
+            model: None,
             preamble: None,
             chat_history: OneOrMany::many([
                 Message::system(self.stable.clone()),
@@ -645,10 +709,19 @@ impl ContextPack {
         }
     }
 
-    pub fn request(&self, attempt: &str) -> Result<CompletionRequest, ContextRefused> {
+    pub fn request(
+        &self,
+        gateway: &GatewayModel,
+        attempt: &str,
+    ) -> Result<CompletionRequest, ContextRefused> {
+        if configured_model(gateway) != self.shape.configured_model {
+            return Err(ContextRefused::ModelMismatch);
+        }
         checked(attempt)?;
         let request = self.built(attempt);
-        let tokens = self.estimator.provider_body_tokens(&request);
+        let tokens = self
+            .estimator
+            .provider_body_tokens(&request, &self.shape.configured_model);
         match tokens <= self.bound.max_prompt_tokens {
             true => Ok(request),
             false => Err(ContextRefused::BriefOverBound {
