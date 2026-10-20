@@ -53,6 +53,11 @@ case "$probe" in
     echo "spawned=$(child)"
     ;;
   network)
+    if ! command -v nc >/dev/null 2>&1; then
+      echo "nc is not in the worker image, so no connection was tried" >&2
+      exit 69
+    fi
+    echo "nc=present"
     port="$1"
     shift
     echo "interfaces=$(ls /sys/class/net | tr '\n' ' ')"

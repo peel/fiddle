@@ -129,12 +129,35 @@ fn prove_confinement_with_real_container_and_cli_probes() {
         }),
         "{measured:#}"
     );
+    let mut cli = measured["cli"].clone();
+    if let Some(cases) = cli.as_object_mut() {
+        for measured in cases.values_mut() {
+            if let Some(reference) = measured["report"]["record_ref"].as_str() {
+                let named = reference
+                    .strip_prefix("refs/heads/fiddle/meta/")
+                    .is_some_and(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()));
+                measured["report"]["record_ref"] = json!(named);
+            }
+        }
+    }
+    let stopped = json!({"record_ref": null, "stopped_at": "preflight", "report_files": 0});
     assert_eq!(
-        measured["cli"],
+        cli,
         json!({
-            "pinned-present": {"exit": 2, "reason": "confined_unfinished", "docker_calls": ["info", "image"], "paid_calls": 0, "leaked": false, "inspect_isolation": "confined"},
-            "pinned-absent": {"exit": 2, "reason": "image_absent", "docker_calls": ["info", "image"], "paid_calls": 0, "leaked": false, "inspect_isolation": "confined"},
-            "trusted-host": {"inspect_isolation": "trusted-host", "docker_calls": []},
+            "pinned-present": {"exit": 2, "reason": "confined_unfinished", "docker_calls": ["info", "image"], "paid_calls": 0, "leaked": false, "inspect_isolation": "confined", "report": stopped},
+            "pinned-absent": {"exit": 2, "reason": "image_absent", "docker_calls": ["info", "image"], "paid_calls": 0, "leaked": false, "inspect_isolation": "confined", "report": stopped},
+            "trusted-host": {"exit": 0, "reason": "ran", "docker_calls": [], "paid_calls": 0, "leaked": false, "inspect_isolation": "trusted-host",
+                "report": {"record_ref": true, "revision_named": true, "isolation": "trusted-host", "outcome": "retained", "report_files": 0}},
+        }),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["backlog_claims"],
+        json!({
+            "missing_program": {"exit": 127, "runtime_text_on_stdout": true, "stderr_empty": true},
+            "missing_interpreter": {"exit": 255, "stderr_names_no_such_file": true, "runtime_text_anywhere": false},
+            "cp_absent": {"exit": 1, "stderr_could_not_find": true, "stdout_bytes": 0},
+            "cp_present_exits": {"/bin/sh": 0, "/etc/passwd": 0, "/workspace/escape": 0},
         }),
         "{measured:#}"
     );
@@ -226,6 +249,7 @@ fn exercise(input: Value) -> Value {
         "refusals": refusals,
         "evaluation_read_only": evaluation_read_only(&real.report),
         "presence": presence(&real.report),
+        "backlog_claims": backlog_claims(&real.report["implementation"]["presence"]["raw"]),
         "cli": cli,
         "containers_left": containers_left,
         "evidence": {
@@ -239,6 +263,8 @@ fn exercise(input: Value) -> Value {
             "real_exit": real.code,
             "mocked_exit": mocked.code,
             "real_stderr": real.stderr,
+            "presence_raw": real.report["implementation"]["presence"]["raw"],
+            "cli_reports": cli.as_object().map(|cases| cases.iter().map(|(case, measured)| (case.clone(), measured["report"].clone())).collect::<serde_json::Map<_, _>>()),
         },
     })
 }
@@ -557,6 +583,7 @@ fn holds(report: &Value, connections: usize) -> BTreeMap<&'static str, bool> {
         && said(&probes["processes"], "no_new_privileges") == Some("1")
         && said(&probes["processes"], "spawned") == Some("child-ran");
     let network = finished("network")
+        && said(&probes["network"], "nc") == Some("present")
         && connections == 0
         && probes["network"]["said"].get("connected").is_none()
         && probes["network"]["said"]["refused"]
@@ -799,24 +826,13 @@ fn cli_probes(world: &World, image: &str, real_path: &str) -> Value {
         let inspected = launch("inspect");
         let inspected: Value = serde_json::from_slice(&inspected.stdout).unwrap_or(Value::Null);
         let isolation = inspected["profiles"]["isolation"].clone();
-        if !confined {
-            let calls: Vec<String> = std::fs::read_to_string(&log)
-                .unwrap()
-                .lines()
-                .map(str::to_string)
-                .collect();
-            measured.insert(
-                case.to_string(),
-                json!({"inspect_isolation": isolation, "docker_calls": calls}),
-            );
-            continue;
-        }
         let ran = launch("run");
         let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
         let reason = match () {
             _ if stderr.contains(CONFINED_UNFINISHED) => "confined_unfinished",
             _ if stderr.contains(IMAGE_ABSENT) => "image_absent",
+            _ if ran.status.success() => "ran",
             _ => "other",
         };
         let calls: Vec<String> = std::fs::read_to_string(&log)
@@ -842,8 +858,58 @@ fn cli_probes(world: &World, image: &str, real_path: &str) -> Value {
                 "paid_calls": gateway.served(),
                 "leaked": leaked,
                 "inspect_isolation": isolation,
+                "report": reported(&stdout, &s.report_dir()),
             }),
         );
     }
     Value::Object(measured)
+}
+
+fn reported(stdout: &str, report_dir: &std::path::Path) -> Value {
+    let payload: Value = serde_json::from_str(stdout).unwrap_or(Value::Null);
+    let files = support::walkdir_files(report_dir).len();
+    match payload["record"]["ref"].as_str() {
+        Some(reference) => json!({
+            "record_ref": reference,
+            "revision_named": payload["record"]["revision"].as_str().is_some_and(|revision| revision.len() == 40),
+            "isolation": payload["profiles"]["isolation"],
+            "outcome": payload["outcome"],
+            "report_files": files,
+        }),
+        None => json!({
+            "record_ref": null,
+            "stopped_at": "preflight",
+            "report_files": files,
+        }),
+    }
+}
+
+fn backlog_claims(raw: &Value) -> Value {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let missing = &raw["missing_program"];
+    let interpreter = &raw["missing_interpreter"];
+    let absent = &raw["cp"]["/nonexistent"];
+    let present: serde_json::Map<String, Value> = ["/bin/sh", "/etc/passwd", "/workspace/escape"]
+        .iter()
+        .map(|path| (path.to_string(), raw["cp"][*path]["exit"].clone()))
+        .collect();
+    json!({
+        "missing_program": {
+            "exit": missing["exit"],
+            "runtime_text_on_stdout": text(&missing["stdout"]).contains("OCI runtime exec failed")
+                && text(&missing["stdout"]).contains("executable file not found in $PATH"),
+            "stderr_empty": text(&missing["stderr"]).is_empty(),
+        },
+        "missing_interpreter": {
+            "exit": interpreter["exit"],
+            "stderr_names_no_such_file": text(&interpreter["stderr"]).starts_with("exec probes/no-interpreter.sh: no such file or directory"),
+            "runtime_text_anywhere": format!("{}{}", text(&interpreter["stdout"]), text(&interpreter["stderr"])).contains("OCI runtime exec failed"),
+        },
+        "cp_absent": {
+            "exit": absent["exit"],
+            "stderr_could_not_find": text(&absent["stderr"]).starts_with("Error response from daemon: Could not find the file /nonexistent in container "),
+            "stdout_bytes": absent["stdout"]["bytes"],
+        },
+        "cp_present_exits": present,
+    })
 }

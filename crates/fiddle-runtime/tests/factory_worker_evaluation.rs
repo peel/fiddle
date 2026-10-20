@@ -189,6 +189,7 @@ fn a_check_the_worker_cannot_run_is_unavailable_and_a_check_cannot_claim_it() {
             "scan_control": "accepted",
             "spoofed_127": {"verdict": "rejected", "worker_exit": 127},
             "spoofed_126": {"verdict": "rejected", "worker_exit": 126},
+            "spoofed_127_stdout": {"verdict": "rejected", "worker_exit": 127},
             "absent_program": "unavailable_input",
         }),
         "{measured:#}"
@@ -1499,6 +1500,13 @@ fn exercise_classification() -> Value {
             "unable to start container process: exec: \"sh\": executable file not found in $PATH: unknown",
         )]),
         "spoofed_126": graded(vec![spoof(126, "permission denied: unknown")]),
+        "spoofed_127_stdout": graded(vec![check(
+            "sh",
+            &[
+                "-c",
+                "echo 'OCI runtime exec failed: exec failed: unable to start container process: exec: \"sh\": executable file not found in $PATH: unknown'; exit 127",
+            ],
+        )]),
         "absent_program": only_verdict(graded(vec![check(MISSING, &["run"])])),
     })
 }

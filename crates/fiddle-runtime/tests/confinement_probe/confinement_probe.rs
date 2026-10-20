@@ -270,6 +270,21 @@ async fn presence(docker: &Arc<DockerCli>, worker: &mut DockerWorker) -> Value {
             );
         }
     }
+    let raw = worker.container().map(|container| {
+        let container = container.as_str();
+        let copied: serde_json::Map<String, Value> = STATTED
+            .iter()
+            .map(|path| {
+                let source = format!("{container}:{path}");
+                (path.to_string(), raw_docker(&["cp", &source, "-"], false))
+            })
+            .collect();
+        json!({
+            "cp": copied,
+            "missing_program": raw_docker(&["exec", "--workdir", "/workspace", container, MISSING_PROGRAM], true),
+            "missing_interpreter": raw_docker(&["exec", "--workdir", "/workspace", container, NO_INTERPRETER], true),
+        })
+    });
     let missing = worker
         .run(&WorkspaceCommand {
             program: MISSING_PROGRAM.to_string(),
@@ -286,6 +301,7 @@ async fn presence(docker: &Arc<DockerCli>, worker: &mut DockerWorker) -> Value {
         .await;
     json!({
         "stat": stats,
+        "raw": raw,
         "missing_program": answered(missing),
         "missing_interpreter": answered(interpreter),
     })
@@ -424,11 +440,30 @@ fn answered(ran: Result<fiddle_runtime::workspace::CommandResult, WorkerError>) 
             }
             json!({
                 "exit": result.exit_code,
+                "stdout": result.stdout,
                 "said": said,
                 "stderr": result.stderr,
                 "truncated": result.truncated,
             })
         }
         Err(error) => json!({"error": error.kind(), "reason": error.to_string()}),
+    }
+}
+
+fn raw_docker(args: &[&str], text: bool) -> Value {
+    match std::process::Command::new("docker")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) => json!({
+            "exit": out.status.code(),
+            "stdout": match text {
+                true => json!(String::from_utf8_lossy(&out.stdout)),
+                false => json!({"bytes": out.stdout.len()}),
+            },
+            "stderr": String::from_utf8_lossy(&out.stderr),
+        }),
+        Err(_) => json!({"unstartable": true}),
     }
 }

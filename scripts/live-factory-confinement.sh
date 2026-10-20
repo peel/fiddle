@@ -64,6 +64,12 @@ if [ -n "$EVIDENCE" ]; then
     | sed 's/^/live-factory-confinement: evidence /'
   printf '%s\n' "$EVIDENCE" | jq -c '.evidence | {image_digest, limits, probe_exits, scratch: .environment.scratch, network: .environment.network, user: .environment.user}' 2>/dev/null \
     | sed 's/^/live-factory-confinement: measured /'
+  printf '%s\n' "$EVIDENCE" | jq -c '.evidence.presence_raw' 2>/dev/null \
+    | sed 's/^/live-factory-confinement: raw docker answers /'
+  printf '%s\n' "$EVIDENCE" | jq -c '.evidence.cli_reports' 2>/dev/null \
+    | sed 's/^/live-factory-confinement: cli run reports /'
+  printf '%s\n' "$EVIDENCE" | jq -r '.evidence.cli_reports | to_entries[] | select(.value.record_ref == null) | "\(.key) wrote no run report: it stopped at the confined preflight"' 2>/dev/null \
+    | sed 's/^/live-factory-confinement: /'
 fi
 
 RUNNING=$(grep -c '^running 1 test$' "$LOG")

@@ -2683,6 +2683,9 @@ file content passes. This is an argument, not a measurement: no test makes the r
 Action: in 7.e, measure the race against a real container. Then list the tree from inside the
 worker or through a file descriptor walk, or stop every process in the container before a listing.
 
+Re-recorded on 2026-10-21: 7.e (bean `fiddle-rkx7`) did not measure this race, and no test in its
+lane makes it happen. The action is open, and no bean owns it.
+
 Origin: implementation (bean `fiddle-lzug`, evaluation 1, read off the source at `82f3351`)
 Tags: #debt #factory #isolation
 
