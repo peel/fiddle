@@ -2302,6 +2302,10 @@ after `evaluate::evaluate` returns.
 
 Action: run the checks of a Confined evaluation over a read-only oracle (F6).
 
+Status: addressed 2026-10-20 for Confined. `Confined::run` in `crates/fiddle-runtime/src/factory/evaluation.rs`
+runs the checks in a `DockerWorker::evaluating` worker. That worker installs the oracle, makes the whole
+tree read-only on the host, and mounts it read-only at `/workspace`. `TrustedHost::run` is unchanged.
+
 Origin: implementation (bean `fiddle-kabn`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #acceptance
 

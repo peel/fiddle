@@ -157,6 +157,10 @@ impl Workspace {
         &self.cut_from
     }
 
+    pub(crate) fn fixture(&self) -> &Path {
+        &self.fixture
+    }
+
     pub fn committed_file(
         &self,
         revision: &str,

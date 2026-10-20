@@ -330,6 +330,10 @@ impl ToolError {
         match source {
             WorkerError::PathRefused { source } => ToolError::from_workspace(operation, source),
             WorkerError::Cancelled { .. } => ToolError::Cancelled,
+            WorkerError::ReadOnly { ref path } => ToolError::EditRefused {
+                path: path.clone(),
+                reason: source.to_string(),
+            },
             source => ToolError::Confined { operation, source },
         }
     }

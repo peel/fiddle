@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,8 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::agent_profile::{ProfileRefusal, Selected, Sensor};
 use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ResolvedArtifact};
+use super::docker_worker::{DockerWorker, ExecRefusal, WorkerError};
+use super::worker::{ConfinedSpec, WorkerPort};
 use crate::agent::account::RequestAccount;
-use crate::evaluate::{self, Check, Contract, InWorkspace, Outcome};
+use crate::evaluate::{self, Check, Contract, Evaluation, InWorker, InWorkspace, Outcome};
 use crate::git::repository_command;
 use crate::workspace::command::host_program;
 use crate::workspace::{Workspace, WorkspaceError, WorkspacePath};
@@ -22,6 +26,8 @@ const VALIDATOR: &str = "acceptance.validator";
 const ENVIRONMENT: &str = "acceptance.environment";
 const PROGRAM: &str = "acceptance.program";
 const TRUSTED_HOST: &str = "trusted_host";
+const CONFINED: &str = "confined";
+const HOME: &str = "HOME";
 const EVALUATION: &str = "evaluation";
 const REGULAR: &str = "100644";
 const EXECUTABLE: &str = "100755";
@@ -324,6 +330,35 @@ pub enum AcceptanceError {
 
     #[error("the evaluation evidence does not serialize: {0}")]
     Evidence(String),
+
+    #[error(
+        "the check `{check}` needs {input}, so the candidate was neither accepted nor rejected; \
+         the evaluation worker keeps its mounts and its network as declared, so provision the \
+         dependency in the pinned image before the run"
+    )]
+    Unavailable { check: String, input: &'static str },
+}
+
+impl AcceptanceError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AcceptanceError::NotACandidate(_) => "not_a_candidate",
+            AcceptanceError::Candidate { .. } => "candidate",
+            AcceptanceError::Base(_) => "base",
+            AcceptanceError::EmptyOracle(_) => "empty_oracle",
+            AcceptanceError::OracleEntry { .. } => "oracle_entry",
+            AcceptanceError::Shadowed(_) => "shadowed",
+            AcceptanceError::NoChecks => "no_checks",
+            AcceptanceError::CandidateProgram(_) => "candidate_program",
+            AcceptanceError::OracleChanged(_) => "oracle_changed",
+            AcceptanceError::Git { .. } => "git",
+            AcceptanceError::Workspace(_) => "workspace",
+            AcceptanceError::Cancelled => "cancelled",
+            AcceptanceError::Review(_) => "review",
+            AcceptanceError::Evidence(_) => "evidence",
+            AcceptanceError::Unavailable { .. } => "unavailable_input",
+        }
+    }
 }
 
 pub struct Request<'a> {
@@ -975,29 +1010,151 @@ impl AcceptanceWorker for TrustedHost {
             .await
             .map_err(|_| AcceptanceError::Cancelled)?;
         unchanged(&installed, job.oracle)?;
-        let checks = evaluation
-            .checks()
-            .iter()
-            .map(|check| {
-                let (outcome, exit_code) = match &check.outcome {
-                    Outcome::Finished(answered) => ("finished", Some(answered.exit_code)),
-                    Outcome::Scanned(_) => ("scanned", None),
-                    Outcome::NoArtefact(_) => ("no_artefact", None),
-                    Outcome::NotRun(_) => ("not_run", None),
-                };
-                CheckFact {
-                    name: check.name.clone(),
-                    passed: check.passed,
-                    exit_code,
-                    outcome,
-                }
-            })
-            .collect();
         Ok(WorkerRun {
             environment,
-            checks,
+            checks: facts(&evaluation),
         })
     }
+}
+
+fn facts(evaluation: &Evaluation) -> Vec<CheckFact> {
+    evaluation
+        .checks()
+        .iter()
+        .map(|check| {
+            let (outcome, exit_code) = match &check.outcome {
+                Outcome::Finished(answered) => ("finished", Some(answered.exit_code)),
+                Outcome::Scanned(_) => ("scanned", None),
+                Outcome::NoArtefact(_) => ("no_artefact", None),
+                Outcome::NotRun(_) => ("not_run", None),
+            };
+            CheckFact {
+                name: check.name.clone(),
+                passed: check.passed,
+                exit_code,
+                outcome,
+            }
+        })
+        .collect()
+}
+
+pub struct Confined {
+    pub port: Arc<dyn WorkerPort>,
+    pub spec: ConfinedSpec,
+    pub scratch: PathBuf,
+    pub home: PathBuf,
+    pub timeout: Duration,
+    pub output_bytes: NonZeroUsize,
+    pub build_scratch: bool,
+    pub cancel: CancellationToken,
+}
+
+impl Confined {
+    fn digest(&self, checks: &[Check]) -> Digest {
+        let spec = &self.spec;
+        let bounds = spec.bounds();
+        let numbers = [
+            bounds.cpus.get(),
+            bounds.memory_bytes.get(),
+            bounds.pids.get(),
+            bounds.tmp_bytes.get(),
+            u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX),
+            u64::from(self.build_scratch),
+        ]
+        .map(|number| number.to_string());
+        let programs: std::collections::BTreeSet<&str> =
+            checks.iter().map(|check| check.program.as_str()).collect();
+        let mut fields: Vec<&[u8]> = vec![
+            CONFINED.as_bytes(),
+            spec.image().digest().as_bytes(),
+            spec.image().id().as_bytes(),
+        ];
+        fields.extend(numbers.iter().map(|number| number.as_bytes()));
+        fields.extend(spec.caches().iter().map(|cache| cache.name.as_bytes()));
+        fields.extend(programs.iter().map(|program| program.as_bytes()));
+        Digest::of_fields(ENVIRONMENT, &fields)
+    }
+}
+
+#[async_trait]
+impl AcceptanceWorker for Confined {
+    fn environment(&self, checks: &[Check]) -> Digest {
+        self.digest(checks)
+    }
+
+    async fn run(&self, job: &Job<'_>) -> Result<WorkerRun, AcceptanceError> {
+        let scratch = tempfile::Builder::new()
+            .prefix("acceptance-")
+            .tempdir_in(&self.scratch)
+            .map_err(|error| AcceptanceError::Workspace(format!("scratch: {}", error.kind())))?;
+        let workspace = Workspace::create_at(
+            job.repository,
+            scratch.path(),
+            &AttemptId(EVALUATION.to_string()),
+            job.candidate.as_str(),
+            self.cancel.clone(),
+        )
+        .map_err(unprepared)?;
+        let home = self.home.display().to_string();
+        let env = move |name: &str| (name == HOME).then(|| home.clone());
+        let worker = DockerWorker::evaluating(
+            self.port.clone(),
+            &self.spec,
+            workspace,
+            job.root,
+            job.oracle,
+            self.build_scratch,
+            self.output_bytes,
+            &env,
+        )
+        .await
+        .map_err(unlaunched)?;
+        let tree = InWorker::new(worker, self.timeout);
+        let evaluated = evaluate::evaluate(&Contract::of(job.checks.to_vec()), &tree).await;
+        let (mut worker, refused) = tree.into_parts();
+        let held = worker.fixed_held();
+        let ended = worker.end().await;
+        let evaluation = match (refused, evaluated) {
+            (Some((check, refused)), _) => return Err(unanswered(check, refused)),
+            (None, Err(_)) => return Err(AcceptanceError::Cancelled),
+            (None, Ok(evaluation)) => evaluation,
+        };
+        held?;
+        ended.map_err(unlaunched)?;
+        Ok(WorkerRun {
+            environment: self.digest(job.checks),
+            checks: facts(&evaluation),
+        })
+    }
+}
+
+fn unanswered(check: String, refused: WorkerError) -> AcceptanceError {
+    let input = match &refused {
+        WorkerError::Unrun {
+            refusal: ExecRefusal::NotFound,
+            ..
+        } => "a program the pinned worker image does not hold",
+        WorkerError::Unrun {
+            refusal: ExecRefusal::NotInvocable,
+            ..
+        } => "a program the pinned worker image cannot invoke",
+        WorkerError::Undeclared => "a program the confined worker does not declare",
+        WorkerError::Cancelled { .. } => return AcceptanceError::Cancelled,
+        other => return unlaunched_kind(other.kind()),
+    };
+    AcceptanceError::Unavailable { check, input }
+}
+
+fn unlaunched(error: WorkerError) -> AcceptanceError {
+    match error {
+        WorkerError::Fixed(refused) => refused,
+        WorkerError::Cancelled { .. } => AcceptanceError::Cancelled,
+        other => unlaunched_kind(other.kind()),
+    }
+}
+
+fn unlaunched_kind(kind: &'static str) -> AcceptanceError {
+    AcceptanceError::Workspace(format!("the confined evaluation worker failed: {kind}"))
 }
 
 fn unprepared(error: WorkspaceError) -> AcceptanceError {
@@ -1015,7 +1172,7 @@ fn unprepared(error: WorkspaceError) -> AcceptanceError {
     )
 }
 
-fn install(
+pub(crate) fn install(
     workspace: &Path,
     root: &WorkspacePath,
     oracle: &[OracleFile],
@@ -1076,7 +1233,10 @@ fn install(
     Ok(installed)
 }
 
-fn unchanged(installed: &[PathBuf], oracle: &[OracleFile]) -> Result<(), AcceptanceError> {
+pub(crate) fn unchanged(
+    installed: &[PathBuf],
+    oracle: &[OracleFile],
+) -> Result<(), AcceptanceError> {
     for (path, file) in installed.iter().zip(oracle) {
         let regular = path
             .symlink_metadata()

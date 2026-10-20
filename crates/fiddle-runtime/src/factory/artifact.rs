@@ -411,6 +411,57 @@ impl ObjectWriter {
         })
     }
 
+    pub fn commit(
+        &self,
+        parent: &ObjectId,
+        files: &[TreeFile],
+        message: &str,
+    ) -> Result<ArtifactRef, WriteError> {
+        let mut root = Directory::default();
+        for file in files {
+            let blob = self.object(
+                "hash-object",
+                &["hash-object", "-w", "--no-filters", "--stdin"],
+                &file.content,
+            )?;
+            root.insert(&file.path, file.mode, blob)?;
+        }
+        let tree = self.tree(&root)?;
+        let commit = self.object(
+            "commit-tree",
+            &[
+                "commit-tree",
+                "--no-gpg-sign",
+                tree.as_str(),
+                "-p",
+                parent.as_str(),
+                "-m",
+                message,
+            ],
+            &[],
+        )?;
+        let raw = self.output("cat-file", &["cat-file", "commit", commit.as_str()], &[])?;
+        bounded(ArtifactKind::Candidate, raw.len())?;
+        Ok(ArtifactRef {
+            object: commit,
+            digest: artifact_digest(ArtifactKind::Candidate, &raw),
+            kind: ArtifactKind::Candidate,
+        })
+    }
+
+    fn tree(&self, directory: &Directory) -> Result<ObjectId, WriteError> {
+        let mut listing = Vec::new();
+        for (name, entry) in &directory.entries {
+            let (mode, kind, object) = match entry {
+                Entry::File(mode, object) => (mode.as_str(), "blob", object.clone()),
+                Entry::Directory(inner) => (TREE_MODE, "tree", self.tree(inner)?),
+            };
+            listing.extend_from_slice(format!("{mode} {kind} {object}\t{name}").as_bytes());
+            listing.push(0);
+        }
+        self.object("mktree", &["mktree", "-z"], &listing)
+    }
+
     fn object(
         &self,
         operation: &'static str,
@@ -458,6 +509,75 @@ impl ObjectWriter {
             repository: self.repository.clone(),
             reason: reason.trim().to_string(),
         }
+    }
+}
+
+const TREE_MODE: &str = "040000";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileMode {
+    Regular,
+    Executable,
+    Link,
+}
+
+impl FileMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileMode::Regular => "100644",
+            FileMode::Executable => "100755",
+            FileMode::Link => "120000",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreeFile {
+    pub path: String,
+    pub mode: FileMode,
+    pub content: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Directory {
+    entries: std::collections::BTreeMap<String, Entry>,
+}
+
+enum Entry {
+    File(FileMode, ObjectId),
+    Directory(Directory),
+}
+
+impl Directory {
+    fn insert(&mut self, path: &str, mode: FileMode, object: ObjectId) -> Result<(), WriteError> {
+        let unnamed = || WriteError::FileName(path.to_string());
+        let mut segments = path.split('/').peekable();
+        let mut directory = self;
+        while let Some(segment) = segments.next() {
+            if segment.is_empty() || matches!(segment, "." | "..") {
+                return Err(unnamed());
+            }
+            if segments.peek().is_none() {
+                return match directory.entries.contains_key(segment) {
+                    true => Err(unnamed()),
+                    false => {
+                        directory
+                            .entries
+                            .insert(segment.to_string(), Entry::File(mode, object));
+                        Ok(())
+                    }
+                };
+            }
+            let entry = directory
+                .entries
+                .entry(segment.to_string())
+                .or_insert_with(|| Entry::Directory(Directory::default()));
+            directory = match entry {
+                Entry::Directory(inner) => inner,
+                Entry::File(..) => return Err(unnamed()),
+            };
+        }
+        Err(unnamed())
     }
 }
 

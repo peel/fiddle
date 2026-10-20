@@ -1,6 +1,6 @@
 mod in_workspace;
 
-pub use in_workspace::{InWorkspace, Rescan};
+pub use in_workspace::{InWorker, InWorkspace, Rescan};
 
 use crate::cve::project::{project, Arm};
 use crate::scanner::{ScanError, ScanReport};

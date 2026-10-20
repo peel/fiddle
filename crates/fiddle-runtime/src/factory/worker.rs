@@ -39,6 +39,28 @@ impl IsolationProfile {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerGrant {
+    Implementation,
+    Evaluation { build_scratch: bool },
+}
+
+impl WorkerGrant {
+    pub fn edits_workspace(self) -> bool {
+        match self {
+            WorkerGrant::Implementation => true,
+            WorkerGrant::Evaluation { .. } => false,
+        }
+    }
+
+    pub fn build_scratch(self) -> bool {
+        match self {
+            WorkerGrant::Implementation => false,
+            WorkerGrant::Evaluation { build_scratch } => build_scratch,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Bounds {
     pub cpus: NonZeroU64,
     pub memory_bytes: NonZeroU64,
