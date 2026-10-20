@@ -97,6 +97,11 @@ pub fn check_stub_binary() -> &'static Path {
     BINARY.get_or_init(|| runtime_fixture("check_stub", "check-stub"))
 }
 
+pub fn confinement_probe_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| runtime_fixture("confinement_probe", "confinement-probe"))
+}
+
 pub fn capability_extension_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {

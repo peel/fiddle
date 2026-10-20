@@ -2717,3 +2717,35 @@ whether to read a dangling link on the PATH as not found.
 
 Origin: implementation (bean `fiddle-pmr3`, evaluation 2, read off the source at `89b6cd5`)
 Tags: #debt #factory #isolation
+
+### 2026-10-20 — Confined worker measurements against a real Docker host in 7.e
+`scripts/live-factory-confinement.sh --require-docker` ran the 7.d residual probes against Docker
+29.8.2 (linux/arm64, OrbStack) with the image
+`busybox@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e`.
+
+- `docker exec` of a program that is not on the image PATH exits 127 and prints
+  `OCI runtime exec failed: … executable file not found in $PATH` on stdout. Stderr is empty.
+  `DockerWorker::refusal` read only stderr, so the missing program read as the command's own exit
+  127. `refusal` now also reads stdout for the runtime text, and `DockerWorker::presence` still
+  decides the refusal.
+- `docker cp <container>:/nonexistent -` exits 1 and prints `Error response from daemon: Could not
+  find the file /nonexistent in container <id>` on stderr. `ABSENT_PATH` matches it.
+  `archived_stat` reads the real tar header: `/bin/sh` is executable, `/etc/passwd` is not
+  executable, and a link in the mounted workspace is a link.
+- A program whose `#!` interpreter is missing makes `docker exec` exit 255 and print
+  `exec <program>: no such file or directory` on stderr, without the runtime text. `refusal`
+  therefore does not ask `presence`, and the check reads exit 255 as its own status. A check like
+  that rejects the candidate, and it is not `unavailable_input`. This is not changed.
+- In the evaluation worker, `chmod u+w` on `/workspace/README` and on `/workspace/.git/HEAD` fails
+  with `Read-only file system`. The write after it fails with `Permission denied`, not
+  `Read-only file system`. The chmod could not change the mode. The probable cause, which no probe
+  measured, is that the kernel checks the file mode before the mount flag.
+
+Exit 125, the harvest file count and path bytes, and a dangling link on the image PATH were not
+measured, and the decisions in the 7.d entry above stay open.
+
+Action: decide whether `presence` reads the `#!` line of a present program, from the worker tree or
+from the `docker cp` archive, and reads a missing interpreter as `ExecRefusal::NotFound`.
+
+Origin: implementation (bean `fiddle-rkx7`, measured on 2026-10-20)
+Tags: #debt #factory #isolation

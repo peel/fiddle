@@ -346,7 +346,7 @@ impl World {
                shift\n\
                case \"$workdir\" in /workspace*) dir=\"$(cat \"$state/workspace\")${{workdir#/workspace}}\" ;; *) exit 125 ;; esac\n\
                cd \"$dir\" || exit 126\n\
-               PATH='{path}' command -v \"$1\" >/dev/null 2>&1 || {{ echo \"OCI runtime exec failed: exec failed: unable to start container process: exec: \\\"$1\\\": executable file not found in \\$PATH: unknown\" >&2; exit 127; }}\n\
+               PATH='{path}' command -v \"$1\" >/dev/null 2>&1 || {{ echo \"OCI runtime exec failed: exec failed: unable to start container process: exec: \\\"$1\\\": executable file not found in \\$PATH: unknown\"; exit 127; }}\n\
                ran=$(( $(cat \"$state/execs\" 2>/dev/null || echo 0) + 1 )); echo \"$ran\" > \"$state/execs\"\n\
                env -i $vars PATH='{path}' \"$@\" 2> \"$state/exec-$ran.err\"; status=$?\n\
                cat \"$state/exec-$ran.err\" >&2; exit $status ;;\n\

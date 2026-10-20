@@ -956,13 +956,16 @@ impl DockerWorker {
     ) -> Result<Option<ExecRefusal>, WorkerError> {
         let said = String::from_utf8_lossy(&executed.stderr);
         let docker_said = said.starts_with(DAEMON_REFUSED) || said.contains(RUNTIME_REFUSED);
+        let runtime_printed = String::from_utf8_lossy(&executed.stdout).contains(RUNTIME_REFUSED);
         Ok(match executed.status {
             Some(125) if docker_said => Some(ExecRefusal::Daemon),
-            Some(126 | 127) if docker_said => match self.presence(container, program).await? {
-                None => Some(ExecRefusal::NotFound),
-                Some(Stat::NotExecutable) => Some(ExecRefusal::NotInvocable),
-                Some(Stat::Executable | Stat::Link) => None,
-            },
+            Some(126 | 127) if docker_said || runtime_printed => {
+                match self.presence(container, program).await? {
+                    None => Some(ExecRefusal::NotFound),
+                    Some(Stat::NotExecutable) => Some(ExecRefusal::NotInvocable),
+                    Some(Stat::Executable | Stat::Link) => None,
+                }
+            }
             Some(137) => {
                 let seen = self
                     .port
