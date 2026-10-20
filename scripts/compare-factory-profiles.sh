@@ -10,7 +10,7 @@ refuse() { echo "COMPARE PROFILES: CANNOT RUN  ($*)"; exit 2; }
 
 command -v jq >/dev/null 2>&1 || refuse "jq is not on PATH, so the manifest cannot be read"
 [ -n "$MANIFEST" ] && [ -f "$MANIFEST" ] || refuse "no pilot manifest was named, or it is not a file: '${MANIFEST}'"
-jq -e 'type == "object"' "$MANIFEST" >/dev/null 2>&1 || refuse "the manifest is not a JSON object"
+jq -e . "$MANIFEST" >/dev/null 2>&1 || refuse "the manifest is not JSON"
 
 get() {
   local name="$1" filter="$2" what="$3" value
@@ -18,8 +18,66 @@ get() {
   printf -v "$name" '%s' "$value"
 }
 
+SHAPE='
+def keys_exactly($required; $optional):
+  (keys - $required - $optional) as $unknown
+  | ($required - keys) as $missing
+  | if ($unknown | length) > 0 then "an unknown key \($unknown[0])"
+    elif ($missing | length) > 0 then "no \($missing[0])"
+    else empty end;
+def text: type == "string";
+def whole($max): type == "number" and . == floor and . >= 0 and . <= $max;
+def digest: text and test("^[0-9a-f]{64}$");
+def at($where; f): (f | select(. != null) | "\($where) holds \(.)");
+def first_problem(f): first(f) // empty;
+first_problem(
+  if type != "object" then "the manifest is not a JSON object" else
+    at("the manifest"; keys_exactly(["arms","budget","cases","models","pilot","price_revision","schema","trials_per_case"]; [])),
+    (if (.schema | text) then empty else "schema is not a string" end),
+    (if (.pilot | text) then empty else "pilot is not a string" end),
+    (if (.price_revision | text) then empty else "price_revision is not a string" end),
+    (if (.trials_per_case | whole(4294967295)) then empty else "trials_per_case is not a whole number from 0 to 4294967295" end),
+    (if (.arms | type) != "array" then "arms is not a list" else
+      (.arms | to_entries[] | .key as $i | .value
+        | if type != "object" then "arms[\($i)] is not an object" else
+            at("arms[\($i)]"; keys_exactly(["arm","profile"]; [])),
+            (if (.arm | IN("minimal_final_gate","guided_final_gate","guided_on_demand","guided_on_failure")) then empty else "arms[\($i)].arm is not a known arm" end),
+            (if (.profile | text) then empty else "arms[\($i)].profile is not a string" end)
+          end) end),
+    (if (.cases | type) != "array" then "cases is not a list" else
+      (.cases | to_entries[] | .key as $i | .value
+        | if type != "object" then "cases[\($i)] is not an object" else
+            at("cases[\($i)]"; keys_exactly(["capability","kind","name"]; ["corpus"])),
+            (if (.name | text) then empty else "cases[\($i)].name is not a string" end),
+            (if (.capability | text) then empty else "cases[\($i)].capability is not a string" end),
+            (if (.kind | IN("toil","pr_repair","cve_repair","no_change","missing_input","rejection")) then empty else "cases[\($i)].kind is not a known case kind" end),
+            (.corpus | if . == null then empty
+              elif type != "object" then "cases[\($i)].corpus is neither null nor an object"
+              else at("cases[\($i)].corpus"; keys_exactly(["acceptance","case","source"]; [])),
+                   (if (.source | digest) and (.case | digest) and (.acceptance | digest) then empty
+                    else "cases[\($i)].corpus holds a value that is not a 64-character lowercase hexadecimal digest" end)
+              end)
+          end) end),
+    (if (.models | type) != "array" then "models is not a list" else
+      (.models | to_entries[] | .key as $i | .value
+        | if type != "object" then "models[\($i)] is not an object" else
+            at("models[\($i)]"; keys_exactly(["capability","model","protocol","reasoning"]; [])),
+            (if (.capability | text) and (.model | text) and (.reasoning | text) then empty else "models[\($i)] holds a capability, model or reasoning that is not a string" end),
+            (if (.protocol | IN("chat-completions","messages")) then empty else "models[\($i)].protocol is not a supported protocol" end)
+          end) end),
+    (if (.budget | type) != "object" then "budget is not an object" else
+      at("budget"; .budget | keys_exactly(["expires_at_unix_ms","max_calls","max_processed_tokens"]; ["max_cost_micros"])),
+      (.budget | to_entries[] | select(.value != null or .key != "max_cost_micros")
+        | if (.value | whole(9007199254740991)) then empty
+          else "budget.\(.key) is not a whole number this script can hold exactly (0 to 9007199254740991)" end)
+    end)
+  end)
+'
+
 positive() { case "$1" in ''|*[!0-9]*|0) return 1 ;; *) return 0 ;; esac; }
 
+get PROBLEM "$SHAPE" 'the manifest shape'
+[ -z "$PROBLEM" ] || refuse "the manifest does not parse as a $SCHEMA document: $PROBLEM"
 get SEEN '.schema' 'the schema'
 [ "$SEEN" = "$SCHEMA" ] || refuse "the manifest schema is not $SCHEMA"
 get PILOT '.pilot // ""' 'the pilot name'
@@ -40,7 +98,10 @@ get MISSING "$KINDS_REQUIRED - [.cases[].kind] | join(\", \")" 'the case kinds'
 [ -z "$MISSING" ] || refuse "the manifest declares no $MISSING case"
 get SEEN '[.cases[].kind] | length == (unique | length)' 'the case kinds'
 [ "$SEEN" = true ] || refuse "the manifest declares a case kind twice"
-[ "$CASES" = 6 ] || refuse "the manifest declares $CASES cases; the pilot runs the 6 named fixtures"
+get SEEN '[.cases[] | select(.name == "" or .capability == "")] | length' 'the case names and capabilities'
+[ "$SEEN" = 0 ] || refuse "a case names no case name or no capability"
+get SEEN '[.models[] | select(.capability == "" or .model == "" or .reasoning == "")] | length' 'the model fields'
+[ "$SEEN" = 0 ] || refuse "a model configuration names no capability, model or reasoning"
 get SEEN '[.cases[].name] | length == (unique | length)' 'the case names'
 [ "$SEEN" = true ] || refuse "the manifest names a case twice"
 

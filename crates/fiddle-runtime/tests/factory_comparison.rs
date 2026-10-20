@@ -74,6 +74,7 @@ const PLAIN_COST: u64 = 50;
 const REJECTED_COST: u64 = 70;
 const TERMINAL_COST: u64 = 30;
 const PROVIDER_CHARGE: u64 = 55;
+const ABANDONED_COSTS: [u64; 2] = [60, 40];
 
 #[test]
 fn compare_profile_economics_on_a_fixed_bounded_pilot() {
@@ -188,6 +189,32 @@ fn the_pilot_reports_denominators_unknowns_and_estimates_apart_from_charges() {
         json!({"state": "known", "total": 2 * TERMINAL_COST, "of": 2})
     );
 
+    let abandoned = cell(&summary, "guided_on_failure", "cve-repair");
+    assert_eq!(abandoned["trials"], json!(2));
+    assert_eq!(abandoned["accepted"], json!(1));
+    assert_eq!(abandoned["attempts"], json!(2));
+    assert_eq!(abandoned["calls"], json!(3));
+    assert_eq!(
+        abandoned["estimated_cost_micros"],
+        json!({"state": "known", "total": PLAIN_COST + ABANDONED_COSTS[0] + ABANDONED_COSTS[1], "of": 2}),
+        "an abandoned trial's requests, including the one that produced no candidate, are counted"
+    );
+    let abandoned_report = run
+        .reports
+        .iter()
+        .find(|report| {
+            report.arm == Arm::GuidedOnFailure && report.case == "cve-repair" && report.trial == 1
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            &abandoned_report.produced,
+            Produced::Abandoned { attempts, .. } if attempts.len() == 1
+        ),
+        "{:?}",
+        abandoned_report.produced
+    );
+
     let focal = cell(&summary, "guided_on_failure", "toil");
     assert_eq!(focal["attempts"], json!(3));
     assert_eq!(focal["retries"], json!(1));
@@ -269,6 +296,7 @@ fn aggregation_refuses_each_unsound_input_and_takes_its_corrected_twin() {
             "bound-requirements": "corpus:case", "bound-requirements-twin": "compared",
             "bound-rules": "corpus:acceptance", "bound-rules-twin": "compared",
             "bound-base": "corpus:source", "bound-base-twin": "compared",
+            "abandoned-binding": "corpus:case", "abandoned-binding-twin": "compared",
             "pin": "corpus:acceptance", "pin-twin": "compared",
             "unpinned": "unpinned", "unpinned-twin": "compared",
             "missing-trial": "incomplete", "missing-trial-twin": "compared",
@@ -449,21 +477,17 @@ fn exercise(input: Value) -> Value {
     );
     assert_eq!(input["arms"], json!(run.pilot.manifest().arms.len()));
 
-    let before = promotion_state(&run.registries);
     let comparison = run.pilot.compare(&run.reports).unwrap();
     let publication = Publication::new("jira:ISP-6F-EXERCISE", DeploymentRule::Allow);
     let published = match publication.publish(None, &comparison) {
         Ok(Proceeded::Ran(published)) => published,
         other => panic!("the comparison is published: {other:?}"),
     };
-    let after = promotion_state(&run.registries);
     let record = publication.remote_record();
-    let record_holds_only_the_comparison = record.outputs.len() == 1
-        && record.reservations.is_empty()
-        && record.accounts.is_empty()
-        && record.leases.is_empty()
-        && record.claims.is_empty()
-        && record.generations.is_empty();
+    let mut reserved = record.clone();
+    reserved.reservations.push(run.reports[0].envelope.clone());
+    let record_holds_only_the_comparison =
+        holds_only_one_output(&record) && !holds_only_one_output(&reserved);
 
     let document = publication.remote_json(published.comparison());
     let focal = cell(&document, "guided_on_failure", "toil");
@@ -517,17 +541,17 @@ fn exercise(input: Value) -> Value {
         },
         "failures_included": raw_failed > 0 && total["total"].as_u64() == Some(raw_total),
         "mismatched_corpus_refused": corpus_refusals(run),
-        "auto_profile_promotion": before != after || !record_holds_only_the_comparison,
+        "auto_profile_promotion": !record_holds_only_the_comparison,
     })
 }
 
 fn corpus_refusals(run: &Run) -> bool {
     let fields = [
-        ("source", CorpusField::Source),
-        ("case", CorpusField::Case),
-        ("acceptance", CorpusField::Acceptance),
+        CorpusField::Source,
+        CorpusField::Case,
+        CorpusField::Acceptance,
     ];
-    fields.iter().all(|(name, field)| {
+    fields.iter().all(|field| {
         let mut reports = run.reports.clone();
         let focal = focal_index(&reports);
         let held = reports[focal].corpus;
@@ -542,7 +566,7 @@ fn corpus_refusals(run: &Run) -> bool {
         );
         reports[focal].corpus = held;
         let twin = run.pilot.compare(&reports).is_ok();
-        refused && twin && !name.is_empty()
+        refused && twin
     })
 }
 
@@ -558,7 +582,19 @@ fn refusals(run: &Run) -> Value {
     let field = move |field: CorpusField| -> Mutation {
         Box::new(move |reports, _| set_field(&mut reports[focal].corpus, field, moved))
     };
+    let abandoned = run
+        .reports
+        .iter()
+        .position(|report| matches!(report.produced, Produced::Abandoned { .. }))
+        .unwrap();
     let cases: Vec<(&str, Mutation)> = vec![
+        (
+            "abandoned-binding",
+            Box::new(move |reports, _| match &mut reports[abandoned].produced {
+                Produced::Abandoned { attempts, .. } => attempts[0].binding.requirements = moved,
+                other => panic!("the abandoned trial was abandoned: {other:?}"),
+            }),
+        ),
         ("source", field(CorpusField::Source)),
         ("case", field(CorpusField::Case)),
         ("acceptance", field(CorpusField::Acceptance)),
@@ -873,22 +909,13 @@ fn changed(arm: &Value) -> Value {
     changes[0].clone()
 }
 
-fn promotion_state(registries: &BTreeMap<String, Profiles>) -> Vec<Value> {
-    registries
-        .iter()
-        .map(|(capability, profiles)| {
-            json!({
-                "capability": capability,
-                "default": profiles.default_profile().id().to_string(),
-                "default_revision": profiles.default_profile().revision().to_string(),
-                "revisions": profiles
-                    .revisions()
-                    .iter()
-                    .map(|(id, revision)| format!("{id}={revision}"))
-                    .collect::<Vec<_>>(),
-            })
-        })
-        .collect()
+fn holds_only_one_output(record: &WorkRecord) -> bool {
+    record.outputs.len() == 1
+        && record.reservations.is_empty()
+        && record.accounts.is_empty()
+        && record.leases.is_empty()
+        && record.claims.is_empty()
+        && record.generations.is_empty()
 }
 
 fn assert_quiet(text: &str, dir: &Path) {
@@ -1042,6 +1069,10 @@ fn plan(arm: Arm, kind: CaseKind, trial: u32) -> Plan {
         (Arm::GuidedOnFailure, CaseKind::Toil, _) => {
             plan.candidates = vec!["bad", "good"];
             plan.costs = vec![Some(FOCAL_COSTS[1]), Some(FOCAL_COSTS[2])];
+        }
+        (Arm::GuidedOnFailure, CaseKind::CveRepair, 1) => {
+            plan.candidates = vec!["bad"];
+            plan.costs = vec![Some(ABANDONED_COSTS[0]), Some(ABANDONED_COSTS[1])];
         }
         (Arm::MinimalFinalGate, CaseKind::CveRepair, _) => {
             plan.candidates = vec!["bad"];
