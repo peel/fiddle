@@ -2575,6 +2575,21 @@ load average of 268 to 386 the test then passed, 2 of 2 tests. The runner still 
 current lease while it works, so a run longer than its term fails the same way; that gap stays
 open.
 
+Status 2026-10-20: `bec0acd` and `21fd5aa` (bean `fiddle-5qw8`) make the runner renew its lease
+while it works, so the sentence above about the gap is no longer true. `Session::admit` in
+`crates/fiddle-runtime/src/factory/runner.rs` renews a current lease through `lease::renew` before a
+record write when half its term or less remains. A thread in
+`crates/fiddle-runtime/src/factory/renewal.rs` renews it the same way while `advance_within`, the
+acceptance check, the review, the developer and a convergent tail effect run. A renewal conflict or a
+supersession cancels the request account and stops the run before its next write. At `bec0acd`, the
+full `fiddle-acceptance` suite passed 3 times, 438 passed and 0 failed of 33 binaries each, under
+load averages of 33 to 83. At `21fd5aa` it passed once more under load averages of 87 to 142. The
+`factory_concurrent_effect` binary then passed alone under a load average of 136 at its start: 2 of
+2 tests, and 20 of 20 repetitions held the epochs `[1]`, `[2]`, `[3]`, `[4]`. Two gaps remain. The
+runner does not renew a lease while a claimed tail effect delivers, because the claim writes the
+record itself; a hung dispatch lets the lease lapse, and the recovery worker needs that. A renewal
+that takes longer than half the term lets the lease lapse, and the next write then takes a new epoch.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in
