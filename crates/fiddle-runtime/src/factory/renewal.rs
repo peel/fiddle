@@ -5,6 +5,7 @@ use std::time::Duration;
 use fiddle_core::{CapabilityId, DeploymentRule, EffectName};
 use tokio_util::sync::CancellationToken;
 
+use super::claim::{ClaimError, Renewer};
 use super::git_record::StoreError;
 use super::lease::{renew, AdmissionLease, Admitted, Clock, LeaseError};
 use super::record::RecordHead;
@@ -15,6 +16,7 @@ use crate::effect::DeploymentPolicy;
 const RENEWAL_FRACTION: u64 = 2;
 const HEARTBEAT_FRACTION: u64 = 8;
 const HEARTBEAT_CEILING_MS: u64 = 1_000;
+const DROP_PATIENCE: Duration = Duration::from_secs(10);
 
 pub(crate) fn due(lease: &AdmissionLease, clock: &dyn Clock, term_ms: u64) -> bool {
     lease.expires_at_ms().saturating_sub(clock.now_ms()) <= term_ms / RENEWAL_FRACTION
@@ -27,6 +29,12 @@ fn until_due(lease: &AdmissionLease, clock: &dyn Clock, term_ms: u64) -> Duratio
     let until_due_ms = due_at_ms.saturating_sub(clock.now_ms());
     let poll_ms = (term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS);
     Duration::from_millis(until_due_ms.min(poll_ms))
+}
+
+fn until_lapse(lease: &AdmissionLease, clock: &dyn Clock, term_ms: u64) -> Duration {
+    let until_lapse_ms = lease.expires_at_ms().saturating_sub(clock.now_ms());
+    let poll_ms = (term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS);
+    Duration::from_millis(until_lapse_ms.clamp(1, poll_ms))
 }
 
 pub(crate) fn renewed_into(account: Option<&RequestAccount>, lease: &AdmissionLease) {
@@ -72,10 +80,23 @@ pub(crate) struct Renewal {
     cancel: CancellationToken,
     clock: Arc<dyn Clock + Send + Sync>,
     term_ms: u64,
+    until_ms: Option<u64>,
     account: Option<RequestAccount>,
 }
 
 impl Renewal {
+    pub(crate) fn until(self, until_ms: u64) -> Renewal {
+        Renewal {
+            until_ms: Some(until_ms),
+            ..self
+        }
+    }
+
+    fn renewable(&self, clock: &dyn Clock) -> bool {
+        self.until_ms
+            .is_none_or(|until_ms| clock.now_ms() < until_ms)
+    }
+
     pub(crate) fn of(
         authority: &RecordAuthority,
         scope: &RecordScope<'_>,
@@ -96,6 +117,7 @@ impl Renewal {
             cancel: scope.cancel.clone(),
             clock,
             term_ms,
+            until_ms: None,
             account,
         }
     }
@@ -119,6 +141,7 @@ pub(crate) struct Kept {
 struct State {
     kept: Kept,
     stopping: bool,
+    finished: bool,
     halted: Option<Halt>,
 }
 
@@ -153,6 +176,7 @@ impl Keeper {
             state: Mutex::new(State {
                 kept: Kept { head, lease },
                 stopping: false,
+                finished: false,
                 halted: None,
             }),
             wake: Condvar::new(),
@@ -165,6 +189,8 @@ impl Keeper {
             .name("fiddle-lease-renewal".to_string())
             .spawn(move || {
                 keep(&renewing, &renewal);
+                renewing.lock().finished = true;
+                renewing.wake.notify_all();
                 let _ = done.send(());
             })
             .map_err(|error| Halt::Unstarted(error.to_string()))?;
@@ -209,6 +235,20 @@ impl Keeper {
 impl Drop for Keeper {
     fn drop(&mut self) {
         self.signal();
+        let deadline = std::time::Instant::now() + DROP_PATIENCE;
+        let mut state = self.shared.lock();
+        while !state.finished {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            state = self
+                .shared
+                .wake
+                .wait_timeout(state, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
     }
 }
 
@@ -253,10 +293,14 @@ fn keep(shared: &Shared, renewal: &Renewal) {
                     halt(shared, renewal, lapse);
                     return;
                 }
-                if due(&state.kept.lease, clock, renewal.term_ms) {
+                let renewable = renewal.renewable(clock);
+                if renewable && due(&state.kept.lease, clock, renewal.term_ms) {
                     break;
                 }
-                let wait = until_due(&state.kept.lease, clock, renewal.term_ms);
+                let wait = match renewable {
+                    true => until_due(&state.kept.lease, clock, renewal.term_ms),
+                    false => until_lapse(&state.kept.lease, clock, renewal.term_ms),
+                };
                 state = shared
                     .wake
                     .wait_timeout(state, wait)
@@ -307,4 +351,122 @@ fn halt(shared: &Shared, renewal: &Renewal, stopped: Halt) {
     }
     shared.lock().halted = Some(stopped);
     shared.halted.notify_one();
+}
+
+pub(crate) struct Claiming<'a, 'b> {
+    authority: &'a RecordAuthority,
+    scope: &'a RecordScope<'b>,
+    clock: Arc<dyn Clock + Send + Sync>,
+    term_ms: u64,
+    account: Option<RequestAccount>,
+    pub(crate) lease: AdmissionLease,
+    pub(crate) lapses: Vec<Halt>,
+}
+
+impl<'a, 'b> Claiming<'a, 'b> {
+    pub(crate) fn new(
+        authority: &'a RecordAuthority,
+        scope: &'a RecordScope<'b>,
+        clock: Arc<dyn Clock + Send + Sync>,
+        term_ms: u64,
+        account: Option<RequestAccount>,
+        lease: AdmissionLease,
+    ) -> Claiming<'a, 'b> {
+        Claiming {
+            authority,
+            scope,
+            clock,
+            term_ms,
+            account,
+            lease,
+            lapses: Vec::new(),
+        }
+    }
+}
+
+impl Renewer for Claiming<'_, '_> {
+    async fn refresh(&mut self, head: RecordHead) -> Result<Proceeded<RecordHead>, ClaimError> {
+        let clock = self.clock.as_ref();
+        if self.lease.current(head.record(), clock).is_err()
+            || !due(&self.lease, clock, self.term_ms)
+        {
+            return Ok(Proceeded::Ran(head));
+        }
+        match renew(
+            self.authority,
+            self.scope,
+            clock,
+            &head,
+            &self.lease,
+            self.term_ms,
+        )
+        .await?
+        {
+            Proceeded::Ran(Admitted { lease, head }) => {
+                renewed_into(self.account.as_ref(), &lease);
+                self.lease = lease;
+                Ok(Proceeded::Ran(head))
+            }
+            Proceeded::Conflict { current } => Ok(Proceeded::Conflict { current }),
+        }
+    }
+
+    async fn kept<F: std::future::Future>(
+        &mut self,
+        head: RecordHead,
+        deadline_ms: Option<u64>,
+        work: F,
+    ) -> Result<Proceeded<(F::Output, RecordHead)>, ClaimError> {
+        if self
+            .lease
+            .current(head.record(), self.clock.as_ref())
+            .is_err()
+        {
+            return Ok(Proceeded::Ran((work.await, head)));
+        }
+        let until_ms =
+            deadline_ms.unwrap_or_else(|| self.clock.now_ms().saturating_add(self.term_ms));
+        let renewal = Renewal::of(
+            self.authority,
+            self.scope,
+            self.clock.clone(),
+            self.term_ms,
+            self.account.clone(),
+        )
+        .until(until_ms);
+        let keeper = Keeper::start(renewal, head, self.lease.clone()).map_err(claim_error)?;
+        let mut work = std::pin::pin!(work);
+        let (done, keeper) = tokio::select! {
+            done = &mut work => (Some(done), keeper),
+            _ = keeper.halted() => (None, keeper),
+        };
+        let (Kept { head, lease }, halted) = keeper.stop().await;
+        self.lease = lease;
+        match halted {
+            None => {}
+            Some(lapse @ Halt::Lapsed { .. }) => self.lapses.push(lapse),
+            Some(Halt::Moved { current }) => return Ok(Proceeded::Conflict { current }),
+            Some(other) => return Err(claim_error(other)),
+        }
+        let done = match done {
+            Some(done) => done,
+            None => work.await,
+        };
+        Ok(Proceeded::Ran((done, head)))
+    }
+}
+
+fn claim_error(halt: Halt) -> ClaimError {
+    match halt {
+        Halt::Lease(lease) => ClaimError::Lease(lease),
+        Halt::Store(store) => ClaimError::Update(store.into()),
+        Halt::Moved { current } => ClaimError::Renewal(format!(
+            "the record moved to {}",
+            current.as_deref().unwrap_or("(absent)")
+        )),
+        Halt::Lapsed { epoch, .. } => {
+            ClaimError::Renewal(format!("the lease at epoch {epoch} lapsed"))
+        }
+        Halt::Unstarted(reason) => ClaimError::Renewal(reason),
+    }
 }

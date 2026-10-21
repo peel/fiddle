@@ -30,7 +30,7 @@ use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
-use super::renewal::{due, renewed_into, Halt, Keeper, Kept, Renewal};
+use super::renewal::{due, renewed_into, Claiming, Halt, Keeper, Kept, Renewal};
 use super::reservation::{
     envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse,
     ReservationError, Settled,
@@ -2449,8 +2449,16 @@ async fn claimed(
         epoch: lease.epoch(),
         precondition: None,
     };
+    let mut claiming = Claiming::new(
+        session.authority,
+        session.scope,
+        admission.clock.clone(),
+        admission.term_ms,
+        session.account.clone(),
+        lease.clone(),
+    );
     let delivered = executor
-        .claim(
+        .claim_renewing(
             DeliveryRequest {
                 lease: &lease,
                 step: &StepAuthority {
@@ -2460,12 +2468,28 @@ async fn claimed(
                 decision: None,
             },
             &Destined(destination),
+            &mut claiming,
         )
-        .await
-        .map_err(|source| RunError::Claim {
-            segment: segment.clone(),
-            source: Box::new(source),
-        })?;
+        .await;
+    session.lease = Some(claiming.lease);
+    for lapse in claiming.lapses {
+        if let Halt::Lapsed {
+            epoch,
+            expires_at_ms,
+            now_ms,
+        } = lapse
+        {
+            session.lapses.push(Lapse {
+                epoch,
+                expires_at_ms,
+                observed_at_ms: now_ms,
+            });
+        }
+    }
+    let delivered = delivered.map_err(|source| RunError::Claim {
+        segment: segment.clone(),
+        source: Box::new(source),
+    })?;
     let Claimed { outcome, head } = match delivered {
         Proceeded::Ran(claimed) => claimed,
         Proceeded::Conflict { current } => {

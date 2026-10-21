@@ -1653,6 +1653,14 @@ impl SemanticReviewer for Reviewer {
                     self.advance(2 * SHORT_TERM_MS);
                     tokio::time::sleep(LINGER).await;
                 }
+                Pace::AbandonInRenewal => {
+                    std::fs::write(gate_of(&self.remote), "gate").unwrap();
+                    self.advance(SHORT_TERM_MS * 3 / 5);
+                    tokio::time::sleep(RENEWAL_PATIENCE).await;
+                    return Err(ReviewUnavailable(
+                        "no renewal started while the review waited".to_string(),
+                    ));
+                }
                 Pace::Supersede => {
                     self.advance(2 * TERM_MS);
                     self.admit_successor();
@@ -1863,12 +1871,18 @@ fn go_with(
     let work = work_key();
     let request = RequestKey::derive(&work, requirement, &[], &[]).unwrap();
     let cancel = CancellationToken::new();
+    let abandoning = budget
+        .as_ref()
+        .filter(|budgeted| budgeted.pace == Pace::AbandonInRenewal)
+        .map(|_| slow_git(world));
     let authority = block(RecordAuthority::open(
         &attempt.clone,
         path(&world.remote),
         NAMESPACE,
         work,
-        record_git(),
+        abandoning.as_ref().map_or_else(record_git, |slow| {
+            GitCli::new(slow.program.clone(), String::new(), "", PATIENT)
+        }),
         &cancel,
     ))
     .unwrap();
@@ -1953,11 +1967,32 @@ fn go_with(
         .iter()
         .map(|(_, _, kind)| destination(world, kind, effect_pacer.clone()))
         .collect();
+    let claim_pacer: Option<Arc<ClaimPace>> = budget.as_ref().and_then(|budgeted| {
+        let (hung, proposal_ms) = match budgeted.pace {
+            Pace::SlowClaim => (false, 0),
+            Pace::HungClaim => (true, 0),
+            Pace::SlowProposal => (false, budgeted.term_ms * 3 / 5),
+            _ => return None,
+        };
+        Some(Arc::new(ClaimPace {
+            within: Within {
+                midstep: Midstep::Outlast,
+                clock: budgeted.clock.clone(),
+                remote: world.remote.clone(),
+                other: world.attempt("claim-other"),
+            },
+            release: hung.then(|| release_of(world)),
+            proposal_ms,
+        }))
+    });
     let claimants: Vec<Box<BuildClaimed>> = tail
         .iter()
-        .map(|(_, _, kind)| {
-            let late = pace_after_touch.clone();
-            interfering(world, kind, late)
+        .map(|(_, _, kind)| match (&claim_pacer, *kind) {
+            (Some(pacer), CLAIMED) => paced_claim(pacer.clone()),
+            _ => {
+                let late = pace_after_touch.clone();
+                interfering(world, kind, late)
+            }
         })
         .collect();
     let steps: Vec<TailStep<'_>> = tail
@@ -1981,7 +2016,7 @@ fn go_with(
         Some(budgeted) => (budgeted.clock.clone(), budgeted.term_ms),
         None => (Arc::new(Unread), 60_000),
     };
-    block(runner::run(
+    let ran = runner::run(
         &authority,
         &scope,
         &attempt.clone,
@@ -2031,7 +2066,60 @@ fn go_with(
                 metering: Metering::Tokens(contract()),
             }),
         },
-    ))
+    );
+    match abandoning {
+        None => block(ran),
+        Some(slow) => block(async {
+            tokio::select! {
+                ran = ran => ran,
+                _ = appeared(&slow.started) => Err(RunError::Renewal(ABANDONED.to_string())),
+            }
+        }),
+    }
+}
+
+struct SlowGit {
+    program: PathBuf,
+    started: PathBuf,
+}
+
+fn slow_git(world: &World) -> SlowGit {
+    let program = world.dir.path().join("slow-git");
+    let gate = gate_of(&world.remote);
+    let started = world.dir.path().join("push-started");
+    let git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = push ] && [ -f '{gate}' ]; then\n    rm -f '{gate}'\n    touch '{started}'\n    sleep {pause}\n    break\n  fi\ndone\nexec '{git}' \"$@\"\n",
+            gate = gate.display(),
+            started = started.display(),
+            pause = PUSH_PAUSE.as_secs(),
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    SlowGit { program, started }
+}
+
+fn gate_of(remote: &Path) -> PathBuf {
+    remote.with_file_name("push-gate")
+}
+
+async fn appeared(path: &Path) {
+    while !path.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 struct Accepting;
@@ -2125,6 +2213,75 @@ fn interfere(remote: &Path, attempt: &Attempt, displace: bool) {
     }
     let stored = block(authority.update(&scope, Some(head.revision()), &record)).unwrap();
     assert!(matches!(stored, CompareResult::Stored(_)));
+}
+
+struct ClaimPace {
+    within: Within,
+    release: Option<PathBuf>,
+    proposal_ms: u64,
+}
+
+struct PacedClaim(Arc<ClaimPace>);
+
+#[async_trait::async_trait]
+impl ClaimedDestination for PacedClaim {
+    fn barrier(&self) -> Barrier {
+        Barrier::Unbarred
+    }
+
+    fn resource(&self) -> String {
+        self.0.within.clock.advance(self.0.proposal_ms);
+        "fixture:accepting".to_string()
+    }
+
+    fn payload(&self) -> String {
+        "the accepted payload".to_string()
+    }
+
+    async fn dispatch(&self, _grant: &Grant<ByClaim>) -> Delivery {
+        if self.0.proposal_ms > 0 {
+            return Delivery::Delivered {
+                receipt: "accepted".to_string(),
+            };
+        }
+        if let Some(release) = &self.0.release {
+            std::fs::write(release.with_extension("dispatching"), "dispatching").unwrap();
+            appeared(release).await;
+            return Delivery::Unknown {
+                reason: "the hung dispatch was released without an answer".to_string(),
+            };
+        }
+        match self.0.within.outlast_async(None).await {
+            Ok(()) => Delivery::Delivered {
+                receipt: "accepted".to_string(),
+            },
+            Err(reason) => Delivery::Unknown { reason },
+        }
+    }
+
+    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+        Inspection::Unresolved {
+            reason: "the fixture keeps no log".to_string(),
+        }
+    }
+}
+
+fn paced_claim(pacer: Arc<ClaimPace>) -> Box<BuildClaimed> {
+    Box::new(move |_delivered: &Delivered<'_>| {
+        Ok(Box::new(PacedClaim(pacer.clone())) as Box<dyn ClaimedDestination>)
+    })
+}
+
+struct Released(PathBuf);
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "release");
+    }
+}
+
+fn release_of(world: &World) -> PathBuf {
+    world.dir.path().join("release-dispatch")
 }
 
 struct Unread;
@@ -2880,6 +3037,13 @@ const SUPERSEDED: &str = "answer the brief while a successor takes the lease";
 const CONTENDED: &str = "answer the brief while another writer moves the record";
 const ACCEPTANCE_NODE: &str = "linger/acceptance";
 const LINGER: Duration = Duration::from_millis(600);
+const PUSH_PAUSE: Duration = Duration::from_secs(2);
+const AFTER_DROP: Duration = Duration::from_secs(4);
+const ABANDONED: &str = "the test dropped the run while its renewal was in flight";
+const CLAIM_LONG: &str = "answer the brief with a claimed delivery longer than the lease term";
+const CLAIM_PROPOSED: &str = "answer the brief with a claim whose proposal is slow";
+const CLAIM_HUNG: &str = "answer the brief with a claimed delivery that hangs";
+const ABANDONED_RUN: &str = "answer the brief and drop the run while it renews";
 const LINGERED: &str = "answer the brief across a lapse the renewal sees";
 const DEVELOPED_LONG: &str = "answer the brief through a developer longer than the lease term";
 const DEVELOPED_CONTENDED: &str = "answer the brief through a developer while the record moves";
@@ -2974,6 +3138,10 @@ enum Pace {
     LapseAndLinger,
     OutlastEffect,
     ContendEffect,
+    SlowClaim,
+    HungClaim,
+    SlowProposal,
+    AbandonInRenewal,
 }
 
 struct StepClock(std::sync::atomic::AtomicU64);
@@ -4802,4 +4970,213 @@ fn an_account_of_a_lapsed_epoch_is_cancelled_when_the_new_epoch_renews() {
         epoch_two.len() >= 2,
         "the run re-acquired at epoch 2 and then renewed it: {epoch_two:?}"
     );
+}
+
+fn record_revision(remote: &Path) -> String {
+    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    git(remote, &["rev-parse", &record_ref])
+}
+
+fn claim_phases(remote: &Path) -> Vec<Value> {
+    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let shown = Command::new("git")
+        .current_dir(remote)
+        .args(["show", &format!("{record_ref}:record.json")])
+        .output()
+        .unwrap();
+    serde_json::from_slice::<Value>(&shown.stdout)
+        .ok()
+        .and_then(|record| record["claims"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|claim| claim["phase"].clone())
+        .collect()
+}
+
+fn claimed_order<'a>(run: &'a Run<'a>, pace: Pace) -> Order<'a> {
+    let mut order = run.paced(pace, SHORT_TERM_MS, metered(run.gateway, 1, None));
+    order.tail = vec![("publish", DeliveryClass::Claimed, CLAIMED)];
+    order.declared = vec![CLAIMED];
+    order
+}
+
+#[test]
+fn a_claimed_delivery_longer_than_the_lease_term_keeps_the_admitted_epoch() {
+    let world = World::new();
+    let attempt = world.attempt("claim-long");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, CLAIM_LONG, &gateway, &clock);
+    let ran = go(claimed_order(&run, Pace::SlowClaim));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let ran = ran.unwrap();
+    assert_eq!(
+        ran.suspended, None,
+        "the slow delivery was renewed and delivered"
+    );
+    let step = SHORT_TERM_MS * 3 / 5;
+    assert_eq!(clock.now_ms() - started, 2 * step);
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    assert_eq!(
+        relative(&history, started),
+        renewed_once_and_released(step),
+        "the claimed delivery keeps the one lease the run was admitted at"
+    );
+    assert_eq!(claim_phases(&world.remote), vec![json!("committed")]);
+}
+
+#[test]
+fn a_hung_claimed_delivery_lets_the_lease_lapse_after_its_bound_and_a_recovery_takes_over() {
+    let world = World::new();
+    let hung_attempt = world.attempt("claim-hung");
+    let recovery_attempt = world.attempt("claim-recovery");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let step = SHORT_TERM_MS * 3 / 5;
+    std::thread::scope(|threads| {
+        let _release = Released(release_of(&world));
+        let hung = threads.spawn(|| {
+            let run = short_run(&world, &hung_attempt, CLAIM_HUNG, &gateway, &clock);
+            go(claimed_order(&run, Pace::HungClaim))
+        });
+        let patience = std::time::Instant::now();
+        while !release_of(&world).with_extension("dispatching").exists() {
+            assert!(
+                patience.elapsed() < PATIENT,
+                "the hung run never dispatched"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(claim_phases(&world.remote), vec![json!("applying")]);
+        clock.advance(step);
+        let renewed = std::time::Instant::now();
+        while !lease_expiries(&world.remote)
+            .iter()
+            .any(|expiry| *expiry == started + step + SHORT_TERM_MS)
+        {
+            assert!(
+                renewed.elapsed() < RENEWAL_PATIENCE,
+                "the dispatch was not renewed inside its bound: {:?}",
+                lease_expiries(&world.remote)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        clock.advance(step);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            lease_expiries(&world.remote),
+            vec![started + step + SHORT_TERM_MS],
+            "past the bound of one term from the dispatch, the hung run renews no more"
+        );
+        clock.advance(step);
+        let run = short_run(&world, &recovery_attempt, CLAIM_HUNG, &gateway, &clock);
+        let recovered = go(claimed_order(&run, Pace::Steady));
+        assert_eq!(outcome(&recovered), "ran", "{:?}", recovered.as_ref().err());
+        let suspension = recovered.unwrap().suspended.expect("the recovery suspends");
+        assert_eq!(suspension.reason, "unresolved_effect");
+        let last = world.record_history().into_iter().next().unwrap();
+        assert_eq!(
+            epochs_of(&last),
+            vec![json!(2)],
+            "the recovery took epoch 2"
+        );
+        assert_eq!(claim_phases(&world.remote), vec![json!("unknown")]);
+        let before_release = record_revision(&world.remote);
+        std::fs::write(release_of(&world), "release").unwrap();
+        let hung = hung.join().unwrap();
+        assert_eq!(
+            record_revision(&world.remote),
+            before_release,
+            "the released hung run writes nothing under the successor: {:?}",
+            hung.as_ref().err()
+        );
+        assert_eq!(
+            hung.ok().map(|ran| ran
+                .lapses
+                .iter()
+                .map(|lapse| lapse.epoch)
+                .collect::<Vec<_>>()),
+            Some(vec![1]),
+            "the hung run records its own lapse"
+        );
+    });
+}
+
+#[test]
+fn a_run_dropped_while_its_renewal_is_in_flight_leaves_no_write_behind() {
+    let world = World::new();
+    let attempt = world.attempt("abandoned");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, ABANDONED_RUN, &gateway, &clock);
+    let ran = go(run.paced(
+        Pace::AbandonInRenewal,
+        SHORT_TERM_MS,
+        metered(&gateway, 1, None),
+    ));
+    assert!(
+        matches!(&ran, Err(RunError::Renewal(reason)) if reason == ABANDONED),
+        "{:?}",
+        ran.as_ref().err()
+    );
+    let at_drop = (
+        record_revision(&world.remote),
+        lease_expiries(&world.remote),
+    );
+    std::thread::sleep(AFTER_DROP);
+    let later = (
+        record_revision(&world.remote),
+        lease_expiries(&world.remote),
+    );
+    assert_eq!(
+        at_drop, later,
+        "no renewal of the dropped run lands after the drop returned"
+    );
+    assert_eq!(
+        at_drop.1,
+        vec![started + SHORT_TERM_MS * 3 / 5 + SHORT_TERM_MS],
+        "the renewal in flight at the drop landed before the drop returned"
+    );
+}
+
+#[test]
+fn a_claim_renews_a_lease_that_is_due_before_it_writes_the_claim() {
+    let world = World::new();
+    let attempt = world.attempt("claim-proposed");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, CLAIM_PROPOSED, &gateway, &clock);
+    let ran = go(claimed_order(&run, Pace::SlowProposal));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    let first_claim = history
+        .iter()
+        .find(|record| {
+            record["claims"]
+                .as_array()
+                .is_some_and(|claims| !claims.is_empty())
+        })
+        .expect("the run claims the delivery");
+    assert_eq!(
+        lease_expiries_of(first_claim)
+            .iter()
+            .map(|expiry| expiry - started)
+            .collect::<Vec<_>>(),
+        vec![SHORT_TERM_MS * 3 / 5 + SHORT_TERM_MS],
+        "the claim renewed the lease before it wrote the claim"
+    );
+    assert_eq!(epochs_of(history.last().unwrap()), vec![json!(1)]);
+}
+
+fn lease_expiries_of(record: &Value) -> Vec<u64> {
+    record["leases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|lease| lease["expires_at_ms"].as_u64())
+        .collect()
 }

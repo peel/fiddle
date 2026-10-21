@@ -402,7 +402,8 @@ impl RecordSettings {
                 | ClaimError::Contested { .. }
                 | ClaimError::Reclaimed { .. }
                 | ClaimError::Vanished { .. }
-                | ClaimError::Unbound { .. },
+                | ClaimError::Unbound { .. }
+                | ClaimError::Renewal(_),
             ) => FactoryError::Failed { reason },
         }
     }
