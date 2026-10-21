@@ -765,23 +765,33 @@ impl ContextPack {
             .into_iter()
             .find(|held| held.source == *source)
             .ok_or(RetrievalRefused::Stale { digest })?;
-        if range.start > range.end || range.end > held.source.bytes {
-            return Err(RetrievalRefused::OutOfRange {
-                digest,
-                range,
-                bytes: held.source.bytes,
-            });
-        }
-        if range.len() > self.bound.max_result_bytes {
-            return Err(RetrievalRefused::OverResultBound {
-                range,
-                max_result_bytes: self.bound.max_result_bytes,
-            });
-        }
-        let (start, end) = (range.start as usize, range.end as usize);
-        match held.text.is_char_boundary(start) && held.text.is_char_boundary(end) {
-            true => Ok(&held.text[start..end]),
-            false => Err(RetrievalRefused::NotOnCharBoundary { range }),
-        }
+        ranged(&held.source, &held.text, range, self.bound.max_result_bytes)
+    }
+}
+
+pub(crate) fn ranged<'a>(
+    source: &SourceRef,
+    text: &'a str,
+    range: ByteRange,
+    max_result_bytes: u64,
+) -> Result<&'a str, RetrievalRefused> {
+    let digest = source.digest;
+    if range.start > range.end || range.end > source.bytes {
+        return Err(RetrievalRefused::OutOfRange {
+            digest,
+            range,
+            bytes: source.bytes,
+        });
+    }
+    if range.len() > max_result_bytes {
+        return Err(RetrievalRefused::OverResultBound {
+            range,
+            max_result_bytes,
+        });
+    }
+    let (start, end) = (range.start as usize, range.end as usize);
+    match text.is_char_boundary(start) && text.is_char_boundary(end) {
+        true => Ok(&text[start..end]),
+        false => Err(RetrievalRefused::NotOnCharBoundary { range }),
     }
 }

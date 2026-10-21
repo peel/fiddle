@@ -759,6 +759,7 @@ async fn run_with(
             task: TASK,
         },
         None,
+        None,
     )
     .await;
     let changed_files = host

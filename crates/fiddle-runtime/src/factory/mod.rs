@@ -20,5 +20,6 @@ pub mod retain;
 pub mod reuse;
 pub mod runner;
 pub mod schema;
+pub mod tool_cache;
 pub mod validate;
 pub mod worker;

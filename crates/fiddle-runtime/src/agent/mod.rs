@@ -16,13 +16,14 @@ pub use rules::{
 };
 pub use tools::{
     CheckOutcome, EditFile, EditFileArgs, ListFiles, ListFilesArgs, Listing, NoArgs, ReadFile,
-    ReadFileArgs, RunCheck, RunCommand, RunCommandArgs, SearchFiles, ToolError, ToolHost,
-    WriteFile, WriteFileArgs, WriteReceipt, NOTE_ALLOWANCE_BYTES, RESULT_CAP_BYTES,
-    STREAM_CAP_BYTES,
+    ReadFileArgs, RetrieveResult, RetrieveResultArgs, RunCheck, RunCommand, RunCommandArgs,
+    SearchFiles, ToolError, ToolHost, WriteFile, WriteFileArgs, WriteReceipt, NOTE_ALLOWANCE_BYTES,
+    RESULT_CAP_BYTES, STREAM_CAP_BYTES,
 };
 pub use transcript::{TranscriptHook, TranscriptModel, Transcripts};
 
 use crate::factory::agent_profile::{Admitted, Terminal, TerminalPayloads};
+use crate::factory::tool_cache::ToolCache;
 use crate::gateway::{Redaction, Transport};
 use crate::workspace::{declared, DeclaredCommand, WorkspacePath};
 use rig_agent::agent::{NoToolConfig, OutputMode, WithBuilderTools};
@@ -492,6 +493,7 @@ pub enum Ability {
     Read,
     List,
     Search,
+    Retrieve,
     Edit,
     Write,
     Check,
@@ -504,6 +506,7 @@ impl Ability {
             Ability::Read => ReadFile::NAME,
             Ability::List => ListFiles::NAME,
             Ability::Search => SearchFiles::NAME,
+            Ability::Retrieve => RetrieveResult::NAME,
             Ability::Edit => EditFile::NAME,
             Ability::Write => WriteFile::NAME,
             Ability::Check => RunCheck::NAME,
@@ -513,7 +516,7 @@ impl Ability {
 
     pub const fn changes_the_project(self) -> bool {
         match self {
-            Ability::Read | Ability::List | Ability::Search => false,
+            Ability::Read | Ability::List | Ability::Search | Ability::Retrieve => false,
             Ability::Edit | Ability::Write | Ability::Check | Ability::Command => true,
         }
     }
@@ -586,6 +589,7 @@ where
         Ability::Read => builder.tool(ReadFile),
         Ability::List => builder.tool(ListFiles),
         Ability::Search => builder.tool(SearchFiles),
+        Ability::Retrieve => builder.tool(RetrieveResult),
         Ability::Edit => builder.tool(EditFile),
         Ability::Write => builder.tool(WriteFile),
         Ability::Check => builder.tool(RunCheck),
@@ -1005,6 +1009,7 @@ impl<P: TerminalPayloads> std::fmt::Debug for Concluded<P> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn conclude<M, P>(
     model: M,
     admitted: &Admitted,
@@ -1012,6 +1017,7 @@ pub async fn conclude<M, P>(
     host: ToolHost,
     budget: AgentBudget,
     brief: Brief<'_>,
+    cache: Option<&ToolCache>,
     transcripts: Option<&Transcripts>,
 ) -> Result<Concluded<P>, AgentError>
 where
@@ -1032,6 +1038,7 @@ where
     if abilities.contains(&Ability::Check) {
         can_run_its_check(&host)?;
     }
+    retrievable(abilities, cache)?;
     announced(
         redaction,
         &budget,
@@ -1070,6 +1077,9 @@ where
             .map(|refused| refused.to_string())
     });
     let returns = ReturnHook::concluding(check, RETURNS, redaction, transcripts);
+    if let Some(cache) = cache {
+        builder = builder.add_hook(cache.clone());
+    }
     let agent = builder.add_hook(returns.clone()).build();
 
     let mut bounded = host.clone();
@@ -1077,6 +1087,9 @@ where
     bounded.command_timeout = bounded.command_timeout.min(budget.tool_timeout);
     let mut ctx = ToolContext::new();
     ctx.insert(bounded);
+    if let Some(cache) = cache {
+        ctx.insert(cache.clone());
+    }
 
     let run = agent
         .prompt(brief.task.to_string())
@@ -1095,13 +1108,18 @@ where
             (_, Some(reason)) => return Err(AgentError::Bounded { reason }),
             (Ok(answered), None) => answered,
             (Err(error), None) => {
-                return Err(classify(
-                    StructuredOutputError::PromptError(Box::new(error)),
-                    TERMINAL,
-                    redaction,
-                    &returns.spent(),
-                    budget.max_tokens,
-                ))
+                return Err(match cache.and_then(ToolCache::exhausted) {
+                    Some(exhausted) => AgentError::Bounded {
+                        reason: exhausted.to_string(),
+                    },
+                    None => classify(
+                        StructuredOutputError::PromptError(Box::new(error)),
+                        TERMINAL,
+                        redaction,
+                        &returns.spent(),
+                        budget.max_tokens,
+                    ),
+                })
             }
         },
     };
@@ -1128,6 +1146,25 @@ where
         });
     }
     Ok(Concluded { terminal, changed })
+}
+
+fn retrievable(abilities: &[Ability], cache: Option<&ToolCache>) -> Result<(), AgentError> {
+    let looks_up = abilities.contains(&Ability::Read) || abilities.contains(&Ability::Search);
+    let retrieves = abilities.contains(&Ability::Retrieve);
+    let reason = match (cache.is_some(), looks_up, retrieves) {
+        (true, true, false) => format!(
+            "the tool cache answers a repeated lookup with a bounded reference, and this \
+             attempt does not offer {} to expand it. No model call was made",
+            RetrieveResult::NAME
+        ),
+        (false, _, true) => format!(
+            "this attempt offers {} and holds no tool cache, so there is nothing to retrieve. \
+             No model call was made",
+            RetrieveResult::NAME
+        ),
+        _ => return Ok(()),
+    };
+    Err(AgentError::Unrunnable { reason })
 }
 
 fn unanswered(max_tokens: u64) -> String {

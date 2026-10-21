@@ -1,5 +1,9 @@
 use super::{ToolReceipt, ToolReceipts};
+use crate::factory::context::source_digest;
 use crate::factory::docker_worker::{DockerWorker, WorkerError};
+use crate::factory::tool_cache::{
+    unchanged_note, CacheKey, Lookup, ToolCache, VisibilityGrant, RETRIEVE_TOOL,
+};
 use crate::workspace::declared::{resolve, DeclaredCommand, Undeclared};
 use crate::workspace::{CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspacePath};
 use rig_agent::tool::{Tool, ToolContext, ToolExecutionError};
@@ -169,6 +173,23 @@ impl Host {
         }
     }
 
+    async fn grant(&self) -> VisibilityGrant {
+        match self {
+            Host::Trusted(host) => VisibilityGrant::of(
+                "workspace",
+                host.workspace.root().as_os_str().as_encoded_bytes(),
+            ),
+            Host::Confined(host) => VisibilityGrant::of(
+                "worker",
+                host.worker
+                    .lock()
+                    .await
+                    .container()
+                    .map_or(&[][..], |container| container.as_str().as_bytes()),
+            ),
+        }
+    }
+
     fn answered_nothing_before(&self, tool: &str, args: &str) -> bool {
         self.ledger()
             .lock()
@@ -228,6 +249,7 @@ fn outcome_of<T>(result: &Result<T, ToolError>) -> &'static str {
         | Err(ToolError::EditRefused { .. })
         | Err(ToolError::ReadRefused { .. })
         | Err(ToolError::ListingRefused { .. })
+        | Err(ToolError::RetrievalRefused { .. })
         | Err(ToolError::Undeclared { .. }) => "refused",
         Err(ToolError::Cancelled) => "cancelled",
         Err(ToolError::Timeout { .. })
@@ -265,6 +287,9 @@ pub enum ToolError {
 
     #[error("the listing was refused: {reason}")]
     ListingRefused { reason: String },
+
+    #[error("the retrieval was refused: {reason}")]
+    RetrievalRefused { reason: String },
 
     #[error("{source}")]
     Undeclared {
@@ -343,6 +368,7 @@ impl ToolError {
             | ToolError::EditRefused { .. }
             | ToolError::ReadRefused { .. }
             | ToolError::ListingRefused { .. }
+            | ToolError::RetrievalRefused { .. }
             | ToolError::Undeclared { .. } => ToolExecutionError::invalid_args(message),
             ToolError::Timeout { .. } => ToolExecutionError::timeout(message),
             ToolError::Unstartable { .. } => ToolExecutionError::other(message),
@@ -436,12 +462,13 @@ impl Tool for ReadFile {
 
     async fn call(&self, ctx: &mut ToolContext, args: Self::Args) -> Result<String, ToolError> {
         let host = Host::from_context(ctx)?;
+        let cache = ctx.get::<ToolCache>().cloned();
         let started = Instant::now();
         let result = async {
             host.guard()?;
             let path = parse(&args.path)?;
             let held = host.read(&path).await?;
-            page_of_lines(
+            let page = page_of_lines(
                 &held,
                 args.offset.unwrap_or(1),
                 args.limit,
@@ -450,7 +477,21 @@ impl Tool for ReadFile {
             .map_err(|reason| ToolError::ReadRefused {
                 path: path.as_str().to_string(),
                 reason,
-            })
+            })?;
+            let Some(cache) = cache else {
+                return Ok(page);
+            };
+            let key = CacheKey {
+                tool: Self::NAME,
+                args: serde_json::json!([path.as_str(), args.offset, args.limit]).to_string(),
+                grant: host.grant().await,
+            };
+            Ok(
+                match cache.answered(key, source_digest(&held), page.clone(), false) {
+                    Lookup::Fresh(_) => page,
+                    Lookup::Unchanged(source) => unchanged_note(Self::NAME, &source),
+                },
+            )
         }
         .await;
         host.recorded(Self::NAME, started, result)
@@ -783,8 +824,9 @@ impl Tool for SearchFiles {
     async fn call(&self, ctx: &mut ToolContext, args: SearchFilesArgs) -> Result<Found, ToolError> {
         let host = Host::from_context(ctx)?;
         let started = Instant::now();
+        let cache = ctx.get::<ToolCache>().cloned();
         let asked = searched_for(&args);
-        if host.answered_nothing_before(Self::NAME, &asked) {
+        if cache.is_none() && host.answered_nothing_before(Self::NAME, &asked) {
             return host.recorded_over(
                 Self::NAME,
                 Some(asked.clone()),
@@ -810,6 +852,7 @@ impl Tool for SearchFiles {
             };
             let listed = host.list().await?;
 
+            let mut revision = String::new();
             let mut matches: Vec<Match> = Vec::new();
             let mut bytes = 0usize;
             let mut more = 0usize;
@@ -822,8 +865,10 @@ impl Tool for SearchFiles {
                     }
                 }
                 let Ok(held) = host.read(&path).await else {
+                    revision.push_str(&format!("{}\u{0}unreadable\n", path.as_str()));
                     continue;
                 };
+                revision.push_str(&format!("{}\u{0}{}\n", path.as_str(), source_digest(&held)));
                 for (at, line) in held.lines().enumerate() {
                     if !line.contains(&args.text) {
                         continue;
@@ -853,7 +898,26 @@ impl Tool for SearchFiles {
                      narrow it."
                 )),
             };
-            Ok(Found { matches, withheld })
+            let found = Found { matches, withheld };
+            let Some(cache) = cache else {
+                return Ok(found);
+            };
+            let key = CacheKey {
+                tool: Self::NAME,
+                args: asked.clone(),
+                grant: host.grant().await,
+            };
+            let answer = serde_json::to_string(&found).unwrap_or_default();
+            let nothing = found.matches.is_empty();
+            Ok(
+                match cache.answered(key, source_digest(&revision), answer, nothing) {
+                    Lookup::Fresh(_) => found,
+                    Lookup::Unchanged(source) => Found {
+                        matches: Vec::new(),
+                        withheld: Some(unchanged_note(Self::NAME, &source)),
+                    },
+                },
+            )
         }
         .await;
         let found_nothing = matches!(&result, Ok(found) if found.matches.is_empty());
@@ -896,6 +960,83 @@ fn bounded_line(line: &str) -> String {
             }
             format!("{}…", &line[..cut])
         }
+    }
+}
+
+pub struct RetrieveResult;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RetrieveResultArgs {
+    pub digest: String,
+
+    #[serde(default)]
+    pub start: Option<u64>,
+
+    #[serde(default)]
+    pub end: Option<u64>,
+}
+
+impl Tool for RetrieveResult {
+    const NAME: &'static str = RETRIEVE_TOOL;
+    type Args = RetrieveResultArgs;
+    type Output = String;
+    type Error = ToolError;
+
+    fn description(&self) -> String {
+        "Receive again an answer that read_file or search_files gave before, by the digest \
+         their note names. Give `start` and `end` to receive one byte range of it. An answer \
+         read at an earlier content revision is refused: call read_file or search_files \
+         again to read the content as it is now."
+            .into()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "digest": {
+                    "type": "string",
+                    "description": "The digest the earlier note names, 64 hexadecimal characters."
+                },
+                "start": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The first byte of the range. Leave it out to start at 0."
+                },
+                "end": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "The byte after the range. Leave it out to end at the end \
+                                    of the answer."
+                }
+            },
+            "required": ["digest"],
+            "additionalProperties": false
+        })
+    }
+
+    async fn call(&self, ctx: &mut ToolContext, args: Self::Args) -> Result<String, ToolError> {
+        let host = Host::from_context(ctx)?;
+        let cache = ctx.get::<ToolCache>().cloned();
+        let started = Instant::now();
+        let result = (|| {
+            host.guard()?;
+            let refused = |reason: String| ToolError::RetrievalRefused { reason };
+            let cache = cache.ok_or_else(|| {
+                refused("this attempt holds no answers, so there is nothing to retrieve".into())
+            })?;
+            let digest = fiddle_core::Digest::parse(&args.digest).map_err(|_| {
+                refused("the digest is not 64 lowercase hexadecimal characters".into())
+            })?;
+            cache
+                .retrieve(digest, args.start, args.end)
+                .map_err(|refusal| refused(refusal.to_string()))
+        })();
+        host.recorded(Self::NAME, started, result)
+    }
+
+    fn map_error(&self, error: Self::Error) -> ToolExecutionError {
+        error.into_execution_error()
     }
 }
 
