@@ -320,7 +320,7 @@ pub enum NodeState {
     Failed,
     Cancelled,
     Blocked { by: NodeId },
-    Exhausted { reason: String },
+    Exhausted { left: Spent, needs: Spent },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -473,15 +473,17 @@ impl Scheduler {
         state.held = batch.held;
         state.busy = batch.busy;
         state.granted = batch.granted;
+        for node in &batch.chosen {
+            if let Some(entry) = state.entries.get_mut(node) {
+                entry.state = NodeState::Running { epoch };
+            }
+        }
         state.exhaust(&self.budget);
         state.block();
         Ok(batch
             .chosen
             .into_iter()
             .map(|node| {
-                if let Some(entry) = state.entries.get_mut(&node) {
-                    entry.state = NodeState::Running { epoch };
-                }
                 let envelope = state
                     .entries
                     .get(&node)
@@ -591,12 +593,8 @@ impl State {
                 .is_ok_and(|total| within(&total, budget));
             if entry.state == NodeState::Waiting && !fits {
                 entry.state = NodeState::Exhausted {
-                    reason: format!(
-                        "the grant has {:?} left, the node needs {:?}, and a grant never \
-                         takes back what it granted",
-                        less(budget, &granted),
-                        allowance
-                    ),
+                    left: less(budget, &granted),
+                    needs: allowance,
                 };
             }
         }

@@ -21,7 +21,7 @@ use fiddle_runtime::factory::reservation::{
 };
 use fiddle_runtime::factory::scheduler::{
     Access, Claim, Envelope, Gate, Node, NodeState, Outcome, Pool, Pools, Resource, ResourceGrant,
-    ResourceKind, Scheduler, SchedulerError,
+    ResourceKind, Scheduler, SchedulerError, Started,
 };
 use fiddle_runtime::git::GitCli;
 use serde_json::{json, Value};
@@ -301,24 +301,77 @@ fn a_node_the_grant_can_never_pay_for_is_exhausted_and_blocks_its_dependents() {
         ],
     )
     .unwrap();
-    let started = scheduler
-        .admit(&Gate {
-            record: head.record(),
-            clock: &clock,
-        })
-        .unwrap();
+    let gate = Gate {
+        record: head.record(),
+        clock: &clock,
+    };
+    let started = admitted(&scheduler, &gate);
     assert_eq!(names(&started), vec!["x"]);
     let states = scheduler.states();
-    let reason = match &states[&id("y")] {
-        NodeState::Exhausted { reason } => reason.clone(),
-        other => panic!("y can never fit the grant, and it is {other:?}"),
-    };
-    assert!(
-        reason.contains("calls: 1") && reason.contains("calls: 2"),
-        "{reason}"
+    assert_eq!(
+        states[&id("y")],
+        NodeState::Exhausted {
+            left: spent(1, 100),
+            needs: spent(2, 100),
+        }
     );
     assert_eq!(states[&id("z")], NodeState::Blocked { by: id("y") });
     assert_eq!(states[&id("x")], NodeState::Running { epoch: 1 });
+}
+
+#[test]
+fn a_dependent_of_a_node_that_fits_its_grant_runs_after_it() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S11");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let head = accounted(&authority, &clock, &head, lease.generation());
+    let gate = Gate {
+        record: head.record(),
+        clock: &clock,
+    };
+    let cases = [
+        (spent(1, 100), spent(1, 100), None),
+        (spent(3, 300), spent(2, 200), Some(spent(1, 100))),
+    ];
+    let traced = cases.map(|(budget, first, second)| {
+        let scheduler = Scheduler::new(
+            ResourceGrant::root(&[], Pools::default(), budget),
+            lease.clone(),
+            vec![costing("x", &[], Some(first)), costing("z", &["x"], second)],
+        )
+        .unwrap();
+        let started = admitted(&scheduler, &gate);
+        let before = (names(&started), scheduler.states()[&id("z")].clone());
+        for started in started {
+            started.finish(Outcome::Succeeded);
+        }
+        let after = names(&admitted(&scheduler, &gate));
+        (before, after, scheduler.states()[&id("x")].clone())
+    });
+    let expected = || {
+        (
+            (vec!["x".to_string()], NodeState::Waiting),
+            vec!["z".to_string()],
+            NodeState::Succeeded,
+        )
+    };
+    assert_eq!(traced, [expected(), expected()]);
+}
+
+fn admitted(scheduler: &Scheduler, gate: &Gate<'_>) -> Vec<Started> {
+    let started = scheduler.admit(gate).unwrap();
+    let states = scheduler.states();
+    for node in &started {
+        assert_eq!(
+            states[node.node()],
+            NodeState::Running {
+                epoch: node.epoch()
+            },
+            "{states:?}"
+        );
+    }
+    started
 }
 
 #[test]
