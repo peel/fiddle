@@ -21,6 +21,9 @@ const HOME: &str = "HOME";
 const SOCKET_DIRECTORIES: [&str; 4] = ["/var/run", "/run", "/run/docker", "/run/containerd"];
 const USER_SOCKETS: &str = "/run/user";
 const DESKTOP_SOCKETS: &str = ".docker/run";
+const STAT_BYTES: usize = 64 * 1024;
+const TAR_BLOCK: usize = 512;
+const ABSENT_PATH: [&str; 2] = ["could not find the file", "no such container:path"];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -34,6 +37,28 @@ impl IsolationProfile {
         match self {
             IsolationProfile::TrustedHost => "trusted-host",
             IsolationProfile::Confined => "confined",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerGrant {
+    Implementation,
+    Evaluation { build_scratch: bool },
+}
+
+impl WorkerGrant {
+    pub fn edits_workspace(self) -> bool {
+        match self {
+            WorkerGrant::Implementation => true,
+            WorkerGrant::Evaluation { .. } => false,
+        }
+    }
+
+    pub fn build_scratch(self) -> bool {
+        match self {
+            WorkerGrant::Implementation => false,
+            WorkerGrant::Evaluation { build_scratch } => build_scratch,
         }
     }
 }
@@ -271,7 +296,21 @@ pub trait WorkerPort: Send + Sync {
 
     async fn remove_labelled(&self, label: &str) -> Result<usize, PortFault>;
 
+    async fn stat(
+        &self,
+        container: &ContainerId,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Stat>, PortFault>;
+
     fn abandon(&self, container: &ContainerId);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stat {
+    Executable,
+    NotExecutable,
+    Link,
 }
 
 pub struct DockerCli {
@@ -315,6 +354,37 @@ impl DockerCli {
             Ok(Bounded::Finished(output)) => Ok(output),
         }
     }
+}
+
+fn archived_stat(archive: &[u8]) -> Option<Stat> {
+    let mut at = 0;
+    loop {
+        let header = archive.get(at..at + TAR_BLOCK)?;
+        if header.iter().all(|byte| *byte == 0) {
+            return None;
+        }
+        let size = octal(&header[124..136])?;
+        match header[156] {
+            b'x' | b'g' | b'L' | b'K' => {
+                let blocks = size.div_ceil(TAR_BLOCK as u64);
+                at += TAR_BLOCK + usize::try_from(blocks).ok()? * TAR_BLOCK;
+            }
+            b'2' => return Some(Stat::Link),
+            b'0' | 0 => {
+                return Some(match octal(&header[100..108])? & 0o111 {
+                    0 => Stat::NotExecutable,
+                    _ => Stat::Executable,
+                })
+            }
+            _ => return Some(Stat::NotExecutable),
+        }
+    }
+}
+
+fn octal(field: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(field).ok()?;
+    let digits = text.trim_matches(|c: char| c == '\0' || c == ' ');
+    u64::from_str_radix(digits, 8).ok()
 }
 
 fn succeeded(output: Output) -> Result<Vec<u8>, PortFault> {
@@ -490,6 +560,33 @@ impl WorkerPort for DockerCli {
             self.remove(container).await?;
         }
         Ok(containers.len())
+    }
+
+    async fn stat(
+        &self,
+        container: &ContainerId,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Stat>, PortFault> {
+        let source = format!("{}:{path}", container.as_str());
+        let mut command = Command::new(&self.program);
+        command.args(["cp", &source, "-"]);
+        let captured = match run_capped(&mut command, self.timeout, cancel, STAT_BYTES).await {
+            Err(_) => return Err(PortFault::Unstartable),
+            Ok(Capped::TimedOut) => return Err(PortFault::TimedOut),
+            Ok(Capped::CancelledAfterSpawn) => return Err(PortFault::Cancelled),
+            Ok(Capped::Finished(captured)) => captured,
+        };
+        if !captured.status.success() {
+            let said = String::from_utf8_lossy(&captured.stderr).to_ascii_lowercase();
+            return match ABSENT_PATH.iter().any(|absent| said.contains(absent)) {
+                true => Ok(None),
+                false => Err(PortFault::Failed(captured.status.code())),
+            };
+        }
+        archived_stat(&captured.stdout)
+            .map(Some)
+            .ok_or(PortFault::Unreadable)
     }
 
     fn abandon(&self, container: &ContainerId) {

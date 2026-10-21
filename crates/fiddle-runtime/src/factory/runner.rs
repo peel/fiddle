@@ -30,6 +30,8 @@ use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
+pub use super::renewal::Lapse;
+use super::renewal::{due, lapse_of, renewed_into, Claiming, Halt, Keeper, Kept, Renewal};
 use super::reservation::{
     envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse,
     ReservationError, Settled,
@@ -120,7 +122,7 @@ pub struct TailStep<'a> {
 }
 
 pub struct Admission<'a> {
-    pub clock: &'a dyn Clock,
+    pub clock: Arc<dyn Clock + Send + Sync>,
     pub owner: &'a str,
     pub term_ms: u64,
 }
@@ -203,6 +205,7 @@ pub struct Ran {
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
+    pub lapses: Vec<Lapse>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -404,6 +407,9 @@ pub enum RunError {
 
     #[error(transparent)]
     Identity(#[from] IdentityError),
+
+    #[error("the admission lease cannot be renewed while the run works: {0}")]
+    Renewal(String),
 }
 
 struct Reached {
@@ -428,6 +434,7 @@ struct Session<'a, 'b> {
     account: Option<RequestAccount>,
     envelope: Option<(Digest, u64)>,
     whole: bool,
+    lapses: Vec<Lapse>,
 }
 
 impl Session<'_, '_> {
@@ -479,7 +486,7 @@ impl Session<'_, '_> {
                 retain_settling(
                     self.authority,
                     self.scope,
-                    admission.clock,
+                    admission.clock.as_ref(),
                     &lease,
                     &head,
                     &superseded,
@@ -494,7 +501,7 @@ impl Session<'_, '_> {
                 supersede_under(
                     self.authority,
                     self.scope,
-                    admission.clock,
+                    admission.clock.as_ref(),
                     &lease,
                     &head,
                     &superseded,
@@ -514,7 +521,7 @@ impl Session<'_, '_> {
                 retain_under(
                     self.authority,
                     self.scope,
-                    admission.clock,
+                    admission.clock.as_ref(),
                     &lease,
                     &head,
                     bindings,
@@ -541,16 +548,22 @@ impl Session<'_, '_> {
     }
 
     async fn admit(&mut self, admission: &Admission<'_>) -> Result<AdmissionLease, RunError> {
-        if let (Some(lease), Some(head)) = (&self.lease, &self.head) {
-            if lease.current(head.record(), admission.clock).is_ok() {
-                return Ok(lease.clone());
-            }
-        }
         for _ in 0..ADMISSION_ATTEMPTS {
+            if let Some(lease) = self.held(admission)? {
+                return self.renew_if_due(admission, lease).await;
+            }
+            if let Some(lapse) = self
+                .lease
+                .as_ref()
+                .zip(self.head.as_ref())
+                .and_then(|(lease, head)| Lapse::in_record(lease, head, admission.clock.as_ref()))
+            {
+                self.lapsed(lapse);
+            }
             match acquire(
                 self.authority,
                 self.scope,
-                admission.clock,
+                admission.clock.as_ref(),
                 self.head.as_ref(),
                 self.generation,
                 admission.owner,
@@ -574,6 +587,135 @@ impl Session<'_, '_> {
         })
     }
 
+    fn held(&self, admission: &Admission<'_>) -> Result<Option<AdmissionLease>, LeaseError> {
+        let (Some(lease), Some(head)) = (&self.lease, &self.head) else {
+            return Ok(None);
+        };
+        match lease.current(head.record(), admission.clock.as_ref()) {
+            Ok(()) => Ok(Some(lease.clone())),
+            Err(LeaseError::Expired { .. }) => Ok(None),
+            Err(superseded) => Err(superseded),
+        }
+    }
+
+    async fn renew_if_due(
+        &mut self,
+        admission: &Admission<'_>,
+        lease: AdmissionLease,
+    ) -> Result<AdmissionLease, RunError> {
+        if !due(&lease, admission.clock.as_ref(), admission.term_ms) {
+            return Ok(lease);
+        }
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        match renew(
+            self.authority,
+            self.scope,
+            admission.clock.as_ref(),
+            &head,
+            &lease,
+            admission.term_ms,
+        )
+        .await?
+        {
+            Proceeded::Ran(Admitted { lease, head }) => {
+                self.head = Some(head);
+                self.lease = Some(lease.clone());
+                renewed_into(self.account.as_ref(), &lease);
+                Ok(lease)
+            }
+            Proceeded::Conflict { current } => {
+                self.head = self.authority.read(self.scope.cancel).await?;
+                match self.held(admission) {
+                    Err(superseded) => Err(superseded.into()),
+                    Ok(_) => Err(self.moved(current)),
+                }
+            }
+        }
+    }
+
+    fn keeper(&self) -> Result<Option<Keeper>, RunError> {
+        let Some(admission) = self.admission else {
+            return Ok(None);
+        };
+        let Some(lease) = self.held(admission)? else {
+            return Ok(None);
+        };
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        let renewal = Renewal::of(
+            self.authority,
+            self.scope,
+            admission.clock.clone(),
+            admission.term_ms,
+            self.account.clone(),
+        );
+        Keeper::start(renewal, head, lease)
+            .map(Some)
+            .map_err(|halt| self.halted(halt))
+    }
+
+    async fn kept(&mut self, keeper: Keeper) -> Result<(), RunError> {
+        let (Kept { head, lease }, halted) = keeper.stop().await;
+        self.head = Some(head);
+        self.lease = Some(lease);
+        match halted {
+            None => Ok(()),
+            Some(halt) => match lapse_of(&halt) {
+                Some(lapse) => {
+                    self.lapsed(lapse);
+                    Ok(())
+                }
+                None => Err(self.halted(halt)),
+            },
+        }
+    }
+
+    fn lapsed(&mut self, lapse: Lapse) {
+        if !self.lapses.iter().any(|held| held.epoch == lapse.epoch) {
+            self.lapses.push(lapse);
+        }
+    }
+
+    fn halted(&self, halt: Halt) -> RunError {
+        match halt {
+            Halt::Lease(lease) => RunError::Lease(lease),
+            Halt::Store(store) => RunError::Store(store),
+            Halt::Moved { current } => self.moved(current),
+            Halt::Lapsed(lapse) => RunError::Lease(LeaseError::Expired {
+                generation: self.generation.0,
+                epoch: lapse.epoch,
+                expires_at_ms: lapse.expires_at_ms,
+                now_ms: lapse.observed_at_ms,
+            }),
+            Halt::Unstarted(reason) => RunError::Renewal(reason),
+        }
+    }
+
+    async fn working<F: std::future::Future>(&mut self, work: F) -> Result<F::Output, RunError> {
+        let Some(keeper) = self.keeper()? else {
+            return Ok(work.await);
+        };
+        let mut work = std::pin::pin!(work);
+        tokio::select! {
+            done = &mut work => {
+                self.kept(keeper).await?;
+                Ok(done)
+            }
+            _ = keeper.halted() => {
+                self.kept(keeper).await?;
+                Ok(work.await)
+            }
+        }
+    }
+
+    async fn working_blocking<T>(&mut self, work: impl FnOnce() -> T) -> Result<T, RunError> {
+        let keeper = self.keeper()?;
+        let done = work();
+        if let Some(keeper) = keeper {
+            self.kept(keeper).await?;
+        }
+        Ok(done)
+    }
+
     async fn release(&mut self) -> Result<(), RunError> {
         let (Some(admission), Some(lease)) = (self.admission, self.lease.take()) else {
             return Ok(());
@@ -582,13 +724,16 @@ impl Session<'_, '_> {
             let Some(head) = self.head.clone() else {
                 return Ok(());
             };
-            if lease.current(head.record(), admission.clock).is_err() {
+            if lease
+                .current(head.record(), admission.clock.as_ref())
+                .is_err()
+            {
                 return Ok(());
             }
             match renew(
                 self.authority,
                 self.scope,
-                admission.clock,
+                admission.clock.as_ref(),
                 &head,
                 &lease,
                 RELEASED_TERM_MS,
@@ -650,7 +795,7 @@ impl Session<'_, '_> {
             match settle(
                 self.authority,
                 self.scope,
-                admission.clock,
+                admission.clock.as_ref(),
                 &lease,
                 &head,
                 id,
@@ -715,7 +860,7 @@ impl Session<'_, '_> {
         let head = match reserve(
             self.authority,
             self.scope,
-            admission.clock,
+            admission.clock.as_ref(),
             &lease,
             &head,
             request,
@@ -767,7 +912,7 @@ impl Session<'_, '_> {
         match settle(
             self.authority,
             self.scope,
-            admission.clock,
+            admission.clock.as_ref(),
             &lease,
             &head,
             settling.envelope,
@@ -836,7 +981,7 @@ pub async fn run(
         .authorize(scope, held.as_deref(), &current)
         .await?;
     let budgeted = work.budget.as_ref().map(|budget| Admission {
-        clock: budget.clock.as_ref(),
+        clock: budget.clock.clone(),
         owner: budget.owner,
         term_ms: budget.term_ms,
     });
@@ -857,6 +1002,7 @@ pub async fn run(
         account: None,
         envelope: None,
         whole: false,
+        lapses: Vec::new(),
     };
     let ran = match &work.budget {
         Some(budget) => match session.budgeted(budget).await {
@@ -947,9 +1093,13 @@ async fn proceed(
         let changes = |fresh: &[(NodeId, Value)]| {
             changes_the_record(nodes, generation, &boundary, &outputs, fresh)
         };
-        let advanced = work
-            .plan
-            .advance_within(&retained, &changes, session.account.as_ref())
+        let account = session.account.clone();
+        let advanced = session
+            .working_blocking(|| {
+                work.plan
+                    .advance_within(&retained, &changes, account.as_ref())
+            })
+            .await?
             .map_err(RunError::Step)?;
         executed.extend(advanced.executed.iter().cloned());
         let keys = keyed(nodes, generation, &boundary, &outputs, &advanced.fresh)?;
@@ -1107,6 +1257,7 @@ async fn finish(
         effects,
         suspended,
         terminal,
+        lapses: std::mem::take(&mut session.lapses),
     })
 }
 
@@ -1337,21 +1488,23 @@ async fn developed(
         stop: std::sync::Mutex::new(None),
     };
     let first = resumed.as_ref().map_or(0, |resumed| resumed.attempt);
-    let developed = develop_from(
-        &Development {
-            repository,
-            requirements: &work.request,
-            oracle: acceptance.oracle,
-            validator: acceptance.validator,
-            profile: acceptance.profile,
-            account: session.account.as_ref(),
-        },
-        resumed,
-        &drafting,
-        acceptance.worker,
-        acceptance.reviewer,
-    )
-    .await;
+    let account = session.account.clone();
+    let developed = session
+        .working(develop_from(
+            &Development {
+                repository,
+                requirements: &work.request,
+                oracle: acceptance.oracle,
+                validator: acceptance.validator,
+                profile: acceptance.profile,
+                account: account.as_ref(),
+            },
+            resumed,
+            &drafting,
+            acceptance.worker,
+            acceptance.reviewer,
+        ))
+        .await?;
     let stage_node = stage(&node.path, ACCEPTANCE)?;
     let (attempts, abandoned) = match developed {
         Ok(developed) => (developed.attempts, None),
@@ -1491,6 +1644,7 @@ async fn unfinished(
             inspection: vec![],
         }),
         terminal: Some(kind),
+        lapses: std::mem::take(&mut session.lapses),
     })
 }
 
@@ -2018,19 +2172,21 @@ async fn evaluated(
             )
             .await?;
     }
-    let evaluated = accept(
-        &Request {
-            repository,
-            candidate,
-            requirements: request,
-            oracle: acceptance.oracle,
-            validator: acceptance.validator,
-            account: session.account.as_ref(),
-        },
-        acceptance.worker,
-        acceptance.reviewer,
-    )
-    .await?;
+    let account = session.account.clone();
+    let evaluated = session
+        .working(accept(
+            &Request {
+                repository,
+                candidate,
+                requirements: request,
+                oracle: acceptance.oracle,
+                validator: acceptance.validator,
+                account: account.as_ref(),
+            },
+            acceptance.worker,
+            acceptance.reviewer,
+        ))
+        .await??;
     let bytes = evaluated.evidence()?;
     let evidence = session.writer.blob(ArtifactKind::Evidence, &bytes)?;
     let binding = OutputBinding {
@@ -2160,21 +2316,20 @@ async fn delivered(
     }
     let (receipt, claim) = match built {
         Built::Applied(effect) => {
+            let scope = session.scope;
             let executor = Executor::new(
-                session.scope.capability,
-                session.scope.project.to_string(),
-                session.scope.invocation_ref.to_string(),
-                session.scope.deployment,
+                scope.capability,
+                scope.project.to_string(),
+                scope.invocation_ref.to_string(),
+                scope.deployment,
                 tail.context,
                 tail.trace,
                 ReadRetry::none(),
             );
-            let receipt: ErasedReceipt = effect
-                .run(
-                    &executor,
-                    &StepParams::for_capability(session.scope.capability),
-                )
-                .await
+            let params = StepParams::for_capability(scope.capability);
+            let receipt: ErasedReceipt = session
+                .working(effect.run(&executor, &params))
+                .await?
                 .map_err(|source| RunError::Effect {
                     segment: segment.clone(),
                     source,
@@ -2283,7 +2438,7 @@ async fn claimed(
         &requirements,
         session.authority,
         session.scope,
-        admission.clock,
+        admission.clock.as_ref(),
     );
     let proposal = DeliveryProposal {
         effect: step.kind.clone(),
@@ -2292,8 +2447,16 @@ async fn claimed(
         epoch: lease.epoch(),
         precondition: None,
     };
+    let mut claiming = Claiming::new(
+        session.authority,
+        session.scope,
+        admission.clock.clone(),
+        admission.term_ms,
+        session.account.clone(),
+        lease.clone(),
+    );
     let delivered = executor
-        .claim(
+        .claim_renewing(
             DeliveryRequest {
                 lease: &lease,
                 step: &StepAuthority {
@@ -2303,12 +2466,17 @@ async fn claimed(
                 decision: None,
             },
             &Destined(destination),
+            &mut claiming,
         )
-        .await
-        .map_err(|source| RunError::Claim {
-            segment: segment.clone(),
-            source: Box::new(source),
-        })?;
+        .await;
+    session.lease = Some(claiming.lease);
+    for lapse in claiming.lapses {
+        session.lapsed(lapse);
+    }
+    let delivered = delivered.map_err(|source| RunError::Claim {
+        segment: segment.clone(),
+        source: Box::new(source),
+    })?;
     let Claimed { outcome, head } = match delivered {
         Proceeded::Ran(claimed) => claimed,
         Proceeded::Conflict { current } => {

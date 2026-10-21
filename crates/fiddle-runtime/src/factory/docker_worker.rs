@@ -11,8 +11,11 @@ use fiddle_core::Digest;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::artifact::{ArtifactRef, FileMode, ObjectId, ObjectWriter, TreeFile};
+use super::evaluation::{install, unchanged, AcceptanceError, OracleFile};
 use super::worker::{
-    current_gid, current_uid, exposes_host, Bounds, ConfinedSpec, PortFault, WorkerPort,
+    current_gid, current_uid, exposes_host, Bounds, ConfinedSpec, PortFault, Stat, WorkerGrant,
+    WorkerPort,
 };
 use crate::workspace::command::{relativised, tool_path};
 use crate::workspace::path::{Mounted, Opening};
@@ -26,6 +29,10 @@ pub const GIT_TARGET: &str = "/workspace/.git";
 pub const TREE_SUFFIX: &str = ".worker";
 pub const CACHE_TARGETS: &str = "/caches";
 pub const SCRATCH_TARGET: &str = "/tmp";
+pub const BUILD_SCRATCH_TARGET: &str = "/scratch";
+pub const BUILD_SCRATCH_SUFFIX: &str = ".scratch";
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const PATH_PREFIX: &str = "PATH=";
 const IDLE_PROGRAM: &str = "sleep";
 const IDLE_ARGUMENT: &str = "infinity";
 const NOBODY: u32 = 65534;
@@ -59,6 +66,13 @@ const UNMADE: &str = "fiddle cannot make the worker tree beside the workspace";
 const UNCOPIED: &str = "fiddle cannot copy a project file into the worker tree";
 const UNCOMMITTED: &str = "git could not give the worker tree the commit the workspace is on";
 const WRITABLE: &str = "fiddle cannot make the history of the worker tree read-only";
+const UNSEALED: &str = "fiddle cannot make the evaluation tree read-only";
+const UNSCRATCHED: &str = "fiddle cannot make the build scratch beside the evaluation tree";
+const EVALUATED: &str = "an evaluation worker holds a retained candidate and makes no new one";
+const UNBASED: &str = "the workspace was not cut from a commit fiddle can name";
+const UNHARVESTED: &str = "fiddle cannot read a project file of the worker tree";
+const UNKNOWN_KIND: &str = "a project file of the worker tree is neither a regular file nor a link";
+const UNWRITTEN: &str = "git could not write the candidate commit into the repository";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerId(String);
@@ -103,6 +117,21 @@ impl std::fmt::Debug for Mount {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Writable {
+    EphemeralTmpfs,
+    BuildScratch,
+    Workspace,
+    Bind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HarvestBounds {
+    pub file_bytes: std::num::NonZeroU64,
+    pub total_bytes: std::num::NonZeroU64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerPlan {
     label: String,
@@ -123,6 +152,24 @@ impl ContainerPlan {
 
     pub fn mounts(&self) -> &[Mount] {
         &self.mounts
+    }
+
+    pub fn writable(&self) -> Vec<(String, Writable)> {
+        std::iter::once((SCRATCH_TARGET.to_string(), Writable::EphemeralTmpfs))
+            .chain(
+                self.mounts
+                    .iter()
+                    .filter(|mount| !mount.read_only)
+                    .map(|mount| {
+                        let kind = match mount.target.as_str() {
+                            BUILD_SCRATCH_TARGET => Writable::BuildScratch,
+                            WORKSPACE_TARGET => Writable::Workspace,
+                            _ => Writable::Bind,
+                        };
+                        (mount.target.clone(), kind)
+                    }),
+            )
+            .collect()
     }
 
     pub fn args(&self) -> Vec<String> {
@@ -237,6 +284,23 @@ pub struct InspectedState {
 pub struct InspectedConfig {
     #[serde(rename = "User", default)]
     pub user: String,
+    #[serde(rename = "Env", default)]
+    pub env: Option<Vec<String>>,
+}
+
+impl InspectedConfig {
+    fn path(&self) -> Vec<String> {
+        let path = self
+            .env
+            .iter()
+            .flatten()
+            .find_map(|entry| entry.strip_prefix(PATH_PREFIX))
+            .unwrap_or(DEFAULT_PATH);
+        path.split(':')
+            .filter(|dir| dir.starts_with('/'))
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -417,6 +481,28 @@ pub enum WorkerError {
         #[source]
         source: WorkspaceError,
     },
+
+    #[error(
+        "the evaluation worker holds the retained candidate read-only, so `{path}` is not \
+         written"
+    )]
+    ReadOnly { path: String },
+
+    #[error("the worker tree did not become a candidate commit: {0}")]
+    Unharvested(&'static str),
+
+    #[error("{0}")]
+    Fixed(AcceptanceError),
+
+    #[error(
+        "the worker tree did not become a candidate commit: `{path}` passes the declared {bound} \
+         bound of {limit} bytes"
+    )]
+    Oversize {
+        path: String,
+        bound: &'static str,
+        limit: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -529,6 +615,10 @@ impl WorkerError {
             WorkerError::Workspace(_) => "workspace",
             WorkerError::Unmaterialized(_) => "unmaterialized",
             WorkerError::PathRefused { .. } => "path_refused",
+            WorkerError::ReadOnly { .. } => "read_only",
+            WorkerError::Unharvested(_) => "unharvested",
+            WorkerError::Fixed(_) => "fixed",
+            WorkerError::Oversize { .. } => "oversize",
         }
     }
 }
@@ -539,6 +629,9 @@ pub struct DockerWorker {
     tree: Option<Tree>,
     workspace: Option<Workspace>,
     spec: ConfinedSpec,
+    grant: WorkerGrant,
+    fixed: Vec<(PathBuf, OracleFile)>,
+    path: Vec<String>,
     plan: ContainerPlan,
     environment: WorkerEnvironment,
     environments: Vec<WorkerEnvironment>,
@@ -554,62 +647,49 @@ impl DockerWorker {
         output_bytes: NonZeroUsize,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<DockerWorker, WorkerError> {
-        let home = env(HOME)
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute())
-            .ok_or(WorkerError::HomeUnset)?;
-        let cancel = workspace.cancel().clone();
-        if cancel.is_cancelled() {
-            return Err(WorkerError::Cancelled {
-                teardown: Teardown::NoWorker,
-            });
-        }
-        let tree = Tree::materialize(&workspace)?;
-        let mut mounts = vec![
-            mounted(
-                "workspace".to_string(),
-                &tree.root,
-                WORKSPACE_TARGET.to_string(),
-                false,
-                &home,
-            )?,
-            mounted(
-                "workspace history".to_string(),
-                &tree.git(),
-                GIT_TARGET.to_string(),
-                true,
-                &home,
-            )?,
-        ];
-        for cache in spec.caches() {
-            mounts.push(mounted(
-                format!("dependency cache `{}`", cache.name),
-                &cache.source,
-                format!("{CACHE_TARGETS}/{}", cache.name),
-                true,
-                &home,
-            )?);
-        }
-        let plan = ContainerPlan {
-            label: label(&workspace),
-            user: unprivileged(current_uid(), current_gid()),
-            image: spec.image().id().to_string(),
-            bounds: spec.bounds(),
-            mounts,
-        };
-        let (container, seen) = launch(port.as_ref(), &plan, spec, &cancel).await?;
-        Ok(DockerWorker {
+        let started = Started {
             port,
-            container: Some(container),
-            tree: Some(tree),
-            workspace: Some(workspace),
-            spec: spec.clone(),
-            plan,
-            environment: WorkerEnvironment::observed(spec, &seen),
-            environments: vec![WorkerEnvironment::observed(spec, &seen)],
+            spec,
             output_bytes,
-            cancel,
-        })
+            home: home_of(env)?,
+        };
+        started
+            .launched(workspace, WorkerGrant::Implementation, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluating(
+        port: Arc<dyn WorkerPort>,
+        spec: &ConfinedSpec,
+        workspace: Workspace,
+        root: &WorkspacePath,
+        oracle: &[OracleFile],
+        build_scratch: bool,
+        output_bytes: NonZeroUsize,
+        env: &(dyn Fn(&str) -> Option<String> + Sync),
+    ) -> Result<DockerWorker, WorkerError> {
+        let started = Started {
+            port,
+            spec,
+            output_bytes,
+            home: home_of(env)?,
+        };
+        started
+            .launched(
+                workspace,
+                WorkerGrant::Evaluation { build_scratch },
+                Some((root, oracle)),
+            )
+            .await
+    }
+
+    pub fn grant(&self) -> WorkerGrant {
+        self.grant
+    }
+
+    pub fn plan(&self) -> &ContainerPlan {
+        &self.plan
     }
 
     pub fn environment(&self) -> &WorkerEnvironment {
@@ -686,7 +766,10 @@ impl DockerWorker {
             )
             .await;
         match executed {
-            Ok(executed) => match self.refusal(&container, &executed).await? {
+            Ok(executed) => match self
+                .refusal(&container, &command.program, &executed)
+                .await?
+            {
                 Some(ExecRefusal::ContainerGone) => {
                     let teardown = Teardown::of(self.end().await);
                     Err(WorkerError::Unrun {
@@ -749,6 +832,11 @@ impl DockerWorker {
 
     pub fn write(&self, path: &WorkspacePath, contents: &str) -> Result<(), WorkerError> {
         let tree = self.tree.as_ref().ok_or(WorkerError::Ended)?;
+        if !self.grant.edits_workspace() {
+            return Err(WorkerError::ReadOnly {
+                path: path.as_str().to_string(),
+            });
+        }
         let mut file = path
             .open_in(tree.mounted(), Opening::Write)
             .map_err(refused)?;
@@ -761,6 +849,51 @@ impl DockerWorker {
             return Err(WorkerError::Ended);
         };
         tree.list(workspace.baseline_ignore())
+    }
+
+    pub async fn harvest(
+        &mut self,
+        message: &str,
+        bounds: HarvestBounds,
+    ) -> Result<ArtifactRef, WorkerError> {
+        if !self.grant.edits_workspace() {
+            return Err(WorkerError::Unharvested(EVALUATED));
+        }
+        if self.workspace.is_none() {
+            return Err(WorkerError::Ended);
+        }
+        self.retire().await?;
+        let (Some(tree), Some(workspace)) = (&self.tree, &self.workspace) else {
+            return Err(WorkerError::Ended);
+        };
+        let mut files: Vec<TreeFile> = Vec::new();
+        let mut total: u64 = 0;
+        for path in tree.list(workspace.baseline_ignore())? {
+            let Some(file) = tree.harvested(&path, bounds.file_bytes.get())? else {
+                continue;
+            };
+            total = total.saturating_add(file.content.len() as u64);
+            if total > bounds.total_bytes.get() {
+                return Err(WorkerError::Oversize {
+                    path: path.as_str().to_string(),
+                    bound: "total",
+                    limit: bounds.total_bytes.get(),
+                });
+            }
+            files.push(file);
+        }
+        let parent =
+            ObjectId::parse(workspace.cut_from()).map_err(|_| WorkerError::Unharvested(UNBASED))?;
+        ObjectWriter::new(workspace.fixture())
+            .map_err(|_| WorkerError::Unharvested(UNWRITTEN))?
+            .commit(&parent, &files, message)
+            .map_err(|_| WorkerError::Unharvested(UNWRITTEN))
+    }
+
+    pub fn fixed_held(&self) -> Result<(), AcceptanceError> {
+        let (installed, oracle): (Vec<PathBuf>, Vec<OracleFile>) =
+            self.fixed.iter().cloned().unzip();
+        unchanged(&installed, &oracle)
     }
 
     pub async fn end(&mut self) -> Result<(), WorkerError> {
@@ -802,6 +935,7 @@ impl DockerWorker {
             launch(self.port.as_ref(), &self.plan, &self.spec, &self.cancel).await?;
         self.environment = WorkerEnvironment::observed(&self.spec, &seen);
         self.environments.push(self.environment.clone());
+        self.path = seen.config.path();
         self.container = Some(container.clone());
         Ok(container)
     }
@@ -817,14 +951,21 @@ impl DockerWorker {
     async fn refusal(
         &self,
         container: &ContainerId,
+        program: &str,
         executed: &Executed,
     ) -> Result<Option<ExecRefusal>, WorkerError> {
         let said = String::from_utf8_lossy(&executed.stderr);
         let docker_said = said.starts_with(DAEMON_REFUSED) || said.contains(RUNTIME_REFUSED);
+        let runtime_printed = String::from_utf8_lossy(&executed.stdout).contains(RUNTIME_REFUSED);
         Ok(match executed.status {
             Some(125) if docker_said => Some(ExecRefusal::Daemon),
-            Some(126) if docker_said => Some(ExecRefusal::NotInvocable),
-            Some(127) if docker_said => Some(ExecRefusal::NotFound),
+            Some(126 | 127) if docker_said || runtime_printed => {
+                match self.presence(container, program).await? {
+                    None => Some(ExecRefusal::NotFound),
+                    Some(Stat::NotExecutable) => Some(ExecRefusal::NotInvocable),
+                    Some(Stat::Executable | Stat::Link) => None,
+                }
+            }
             Some(137) => {
                 let seen = self
                     .port
@@ -847,9 +988,144 @@ impl DockerWorker {
         })
     }
 
+    async fn presence(
+        &self,
+        container: &ContainerId,
+        program: &str,
+    ) -> Result<Option<Stat>, WorkerError> {
+        if program.contains('/') {
+            use std::os::unix::fs::PermissionsExt;
+            let tree = self.tree.as_ref().ok_or(WorkerError::Ended)?;
+            let opened = WorkspacePath::parse(program)
+                .and_then(|path| path.open_in(tree.mounted(), Opening::Read));
+            return Ok(opened
+                .ok()
+                .and_then(|file| file.metadata().ok())
+                .map(
+                    |meta| match meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
+                        true => Stat::Executable,
+                        false => Stat::NotExecutable,
+                    },
+                ));
+        }
+        for directory in &self.path {
+            let candidate = format!("{}/{program}", directory.trim_end_matches('/'));
+            let found = self
+                .port
+                .stat(container, &candidate, &self.cancel)
+                .await
+                .map_err(|fault| unstarted("cp", fault))?;
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
     fn declares(&self, command: &WorkspaceCommand) -> bool {
         self.spec.commands().iter().any(|declared| {
             declared.program == command.program && command.args.starts_with(&declared.args)
+        })
+    }
+}
+
+struct Started<'a> {
+    port: Arc<dyn WorkerPort>,
+    spec: &'a ConfinedSpec,
+    output_bytes: NonZeroUsize,
+    home: PathBuf,
+}
+
+impl Started<'_> {
+    async fn launched(
+        self,
+        workspace: Workspace,
+        grant: WorkerGrant,
+        oracle: Option<(&WorkspacePath, &[OracleFile])>,
+    ) -> Result<DockerWorker, WorkerError> {
+        let Started {
+            port,
+            spec,
+            output_bytes,
+            home,
+        } = self;
+        let cancel = workspace.cancel().clone();
+        if cancel.is_cancelled() {
+            return Err(WorkerError::Cancelled {
+                teardown: Teardown::NoWorker,
+            });
+        }
+        let mut tree = Tree::materialize(&workspace)?;
+        let fixed = match oracle {
+            None => Vec::new(),
+            Some((root, oracle)) => install(&tree.root, root, oracle)
+                .map_err(WorkerError::Fixed)?
+                .into_iter()
+                .zip(oracle.iter().cloned())
+                .collect(),
+        };
+        if !grant.edits_workspace() {
+            read_only(&tree.root).map_err(|_| WorkerError::Unmaterialized(UNSEALED))?;
+        }
+        if grant.build_scratch() {
+            tree.scratched()?;
+        }
+        let mut mounts = vec![
+            mounted(
+                "workspace".to_string(),
+                &tree.root,
+                WORKSPACE_TARGET.to_string(),
+                !grant.edits_workspace(),
+                &home,
+            )?,
+            mounted(
+                "workspace history".to_string(),
+                &tree.git(),
+                GIT_TARGET.to_string(),
+                true,
+                &home,
+            )?,
+        ];
+        for cache in spec.caches() {
+            mounts.push(mounted(
+                format!("dependency cache `{}`", cache.name),
+                &cache.source,
+                format!("{CACHE_TARGETS}/{}", cache.name),
+                true,
+                &home,
+            )?);
+        }
+        if let Some(scratch) = &tree.scratch {
+            mounts.push(mounted(
+                "build scratch".to_string(),
+                scratch,
+                BUILD_SCRATCH_TARGET.to_string(),
+                false,
+                &home,
+            )?);
+        }
+        let plan = ContainerPlan {
+            label: label(&workspace),
+            user: unprivileged(current_uid(), current_gid()),
+            image: spec.image().id().to_string(),
+            bounds: spec.bounds(),
+            mounts,
+        };
+        let (container, seen) = launch(port.as_ref(), &plan, spec, &cancel).await?;
+        Ok(DockerWorker {
+            port,
+            container: Some(container),
+            tree: Some(tree),
+            workspace: Some(workspace),
+            spec: spec.clone(),
+            grant,
+            fixed,
+            path: seen.config.path(),
+            plan,
+            environment: WorkerEnvironment::observed(spec, &seen),
+            environments: vec![WorkerEnvironment::observed(spec, &seen)],
+            output_bytes,
+            cancel,
         })
     }
 }
@@ -906,6 +1182,7 @@ async fn launch(
 
 struct Tree {
     root: PathBuf,
+    scratch: Option<PathBuf>,
     removed: bool,
 }
 
@@ -919,6 +1196,7 @@ impl Tree {
         std::fs::create_dir(&root).map_err(|_| unmade())?;
         let tree = Tree {
             root,
+            scratch: None,
             removed: false,
         };
         let listed = workspace
@@ -966,9 +1244,20 @@ impl Tree {
             }
         }
         if kind.is_file() {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::copy(&source, &target).map_err(uncopied)?;
-            let mode = kind.permissions().mode() & PERMISSION_BITS;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opened = unfollowed(&source).map_err(uncopied)?;
+            let opened_kind = opened.metadata().map_err(uncopied)?;
+            if !opened_kind.is_file() {
+                return Err(WorkerError::Unmaterialized(UNDER_LINK));
+            }
+            let mode = opened_kind.permissions().mode() & PERMISSION_BITS;
+            let mut copy = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&target)
+                .map_err(uncopied)?;
+            std::io::copy(&mut opened, &mut copy).map_err(uncopied)?;
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
                 .map_err(uncopied)?;
         } else if kind.is_symlink() {
@@ -976,6 +1265,77 @@ impl Tree {
             std::os::unix::fs::symlink(link, &target).map_err(uncopied)?;
         }
         Ok(())
+    }
+
+    fn scratched(&mut self) -> Result<(), WorkerError> {
+        let mut name = self
+            .root
+            .file_name()
+            .ok_or(WorkerError::Unmaterialized(UNSCRATCHED))?
+            .to_os_string();
+        name.push(BUILD_SCRATCH_SUFFIX);
+        let scratch = self.root.with_file_name(name);
+        std::fs::create_dir(&scratch).map_err(|_| WorkerError::Unmaterialized(UNSCRATCHED))?;
+        self.scratch = Some(scratch);
+        Ok(())
+    }
+
+    fn harvested(&self, path: &WorkspacePath, limit: u64) -> Result<Option<TreeFile>, WorkerError> {
+        let oversize = || WorkerError::Oversize {
+            path: path.as_str().to_string(),
+            bound: "file",
+            limit,
+        };
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+        let unread = |_| WorkerError::Unharvested(UNHARVESTED);
+        let relative = Path::new(path.as_str());
+        let parent = self.root.join(relative.parent().unwrap_or(Path::new("")));
+        match parent.canonicalize() {
+            Ok(real) if real == parent => {}
+            Ok(_) => return Err(WorkerError::Unharvested(UNDER_LINK)),
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(other) => return Err(unread(other)),
+        }
+        let source = self.root.join(relative);
+        let kind = match source.symlink_metadata() {
+            Ok(kind) => kind,
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(other) => return Err(unread(other)),
+        };
+        let (mode, content) = if kind.is_symlink() {
+            let link = std::fs::read_link(&source).map_err(unread)?;
+            (FileMode::Link, link.into_os_string().into_vec())
+        } else if kind.is_file() {
+            let mut opened = unfollowed(&source).map_err(unread)?;
+            let opened_kind = opened.metadata().map_err(unread)?;
+            if !opened_kind.is_file() {
+                return Err(WorkerError::Unharvested(UNKNOWN_KIND));
+            }
+            if opened_kind.len() > limit {
+                return Err(oversize());
+            }
+            let mut content = Vec::new();
+            (&mut opened)
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut content)
+                .map_err(unread)?;
+            let mode = match opened_kind.permissions().mode() & 0o100 {
+                0 => FileMode::Regular,
+                _ => FileMode::Executable,
+            };
+            (mode, content)
+        } else {
+            return Err(WorkerError::Unharvested(UNKNOWN_KIND));
+        };
+        if content.len() as u64 > limit {
+            return Err(oversize());
+        }
+        Ok(Some(TreeFile {
+            path: path.as_str().to_string(),
+            mode,
+            content,
+        }))
     }
 
     fn committed(&self, host: &Path) -> Result<(), WorkerError> {
@@ -1050,11 +1410,18 @@ impl Tree {
             return Ok(());
         }
         self.removed = true;
-        match removed_even_if_read_only(&self.root) {
-            Err(failed) if failed.kind() != std::io::ErrorKind::NotFound => Err(
-                WorkerError::Workspace("fiddle could not remove the worker tree"),
-            ),
-            _ => Ok(()),
+        let tree = removed_even_if_read_only(&self.root);
+        let scratch = self
+            .scratch
+            .as_deref()
+            .map_or(Ok(()), removed_even_if_read_only);
+        match [tree, scratch].into_iter().any(|removed| {
+            removed.is_err_and(|failed| failed.kind() != std::io::ErrorKind::NotFound)
+        }) {
+            true => Err(WorkerError::Workspace(
+                "fiddle could not remove the worker tree",
+            )),
+            false => Ok(()),
         }
     }
 }
@@ -1063,6 +1430,21 @@ impl Drop for Tree {
     fn drop(&mut self) {
         let _ = self.remove();
     }
+}
+
+fn home_of(env: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, WorkerError> {
+    env(HOME)
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or(WorkerError::HomeUnset)
+}
+
+fn unfollowed(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
 }
 
 fn hardened_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, std::io::Error> {

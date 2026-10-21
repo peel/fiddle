@@ -10,6 +10,7 @@ git-stub = []
 wiz-stub = []
 go-stub = []
 check-stub = []
+confinement-probe = []
 
 [[bin]]
 name = "gh_stub"
@@ -43,6 +44,13 @@ doc = false
 name = "check_stub"
 path = "tests/check_stub/check_stub.rs"
 required-features = ["check-stub"]
+test = false
+doc = false
+
+[[bin]]
+name = "confinement_probe"
+path = "tests/confinement_probe/confinement_probe.rs"
+required-features = ["confinement-probe"]
 test = false
 doc = false
 
@@ -83,6 +91,7 @@ fiddle-runtime = { path = ".", features = [
   "wiz-stub",
   "go-stub",
   "check-stub",
+  "confinement-probe",
 ] }
 boon = "0.6"
 capability-extension = { path = "../fiddle-acceptance/fixtures/capability-extension" }

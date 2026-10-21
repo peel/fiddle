@@ -473,6 +473,16 @@ impl<'a> DeliveryExecutor<'a> {
         request: DeliveryRequest<'_>,
         adapter: &A,
     ) -> Result<Proceeded<Claimed>, DeliveryError> {
+        self.claim_renewing(request, adapter, &mut claim::Unrenewed)
+            .await
+    }
+
+    pub async fn claim_renewing<A: ClaimedAdapter>(
+        &self,
+        request: DeliveryRequest<'_>,
+        adapter: &A,
+        renewer: &mut impl claim::Renewer,
+    ) -> Result<Proceeded<Claimed>, DeliveryError> {
         let barrier = adapter.barrier();
         let conditioned = barrier == Barrier::Precondition;
         let precondition = request.proposal.precondition.clone();
@@ -511,7 +521,7 @@ impl<'a> DeliveryExecutor<'a> {
             adapter,
             grant: &grant,
         };
-        Ok(claim::run(
+        Ok(claim::run_renewing(
             self.record,
             self.scope,
             self.clock,
@@ -519,6 +529,7 @@ impl<'a> DeliveryExecutor<'a> {
             request.lease,
             &claimed,
             &effect,
+            renewer,
         )
         .await?)
     }

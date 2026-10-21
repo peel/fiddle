@@ -24,7 +24,7 @@ use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::retain::{retain, Retention};
 use fiddle_runtime::factory::worker::{
     preflight, Bounds, Cache, ConfinedDeclaration, ConfinedSpec, Declaration, DockerCli,
-    ImageCommand, LocalImage, PortFault, Support, WorkerPort,
+    ImageCommand, LocalImage, PortFault, Stat, Support, WorkerPort,
 };
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::{Workspace, WorkspaceCommand};
@@ -360,9 +360,12 @@ fn docker_exec_failures_are_told_apart_from_the_command_exit_status() {
         json!({
             "daemon-125": {"outcome": "exec_refused", "after": ["exec"]},
             "own-125": {"outcome": {"exit": 125}, "after": ["exec"]},
-            "runtime-126": {"outcome": "not_invocable", "after": ["exec"]},
+            "runtime-126-executable": {"outcome": {"exit": 126}, "after": ["exec"]},
+            "runtime-126-plain": {"outcome": "not_invocable", "after": ["exec"]},
             "own-126": {"outcome": {"exit": 126}, "after": ["exec"]},
-            "runtime-127": {"outcome": "not_found", "after": ["exec"]},
+            "runtime-127-executable": {"outcome": {"exit": 127}, "after": ["exec"]},
+            "runtime-127-absent": {"outcome": "not_found", "after": ["exec", "cp", "cp", "cp", "cp", "cp", "cp"]},
+            "runtime-127-on-path": {"outcome": {"exit": 127}, "after": ["exec", "cp"]},
             "own-127": {"outcome": {"exit": 127}, "after": ["exec"]},
             "gone-137": {"outcome": "container_gone", "after": ["exec", "container", "kill", "rm"]},
             "own-137": {"outcome": {"exit": 137}, "after": ["exec", "container"]},
@@ -518,6 +521,8 @@ impl World {
              container) [ -f \"$state/inspect.slow\" ] && sleep 300; cat \"$state/inspect.json\"; exit 0 ;;\n\
              ps) [ -f \"$state/created\" ] && [ \"$5\" = \"label=$(cat \"$state/label\" 2>/dev/null)\" ] && echo {CONTAINER}; exit 0 ;;\n\
              kill) exit 0 ;;\n\
+             cp) [ -f \"$state/cp.answer\" ] || {{ echo \"Error response from daemon: Could not find the file ${{2#*:}} in container\" >&2; exit 1; }}\n\
+               held=\"$(cat \"$state/cp.answer\")\"; cd \"$(dirname \"$held\")\" && tar -cf - \"$(basename \"$held\")\"; exit 0 ;;\n\
              rm) [ -f \"$state/rm.fail\" ] && exit 1; exit 0 ;;\n\
              exec)\n\
                [ -f \"$state/exec.answer\" ] && {{ tail -n +2 \"$state/exec.answer\" >&2; exit \"$(head -n 1 \"$state/exec.answer\")\"; }}\n\
@@ -1392,15 +1397,71 @@ fn exercise_exec_statuses() -> Value {
     let mut measured = serde_json::Map::new();
     let mut leaked = Vec::new();
     let marker = "stderr-marker-must-not-be-echoed";
-    for (case, status, stderr, running) in [
-        ("daemon-125", 125, "Error response from daemon: refused", true),
-        ("own-125", 125, "the tool failed", true),
-        ("runtime-126", 126, "OCI runtime exec failed: exec failed: permission denied: unknown", true),
-        ("own-126", 126, "the tool denied it", true),
-        ("runtime-127", 127, "OCI runtime exec failed: exec failed: unable to start container process: exec: \"x\": executable file not found in $PATH: unknown", true),
-        ("own-127", 127, "sh: x: not found", true),
-        ("gone-137", 137, "", false),
-        ("own-137", 137, "", true),
+    let refused_126 = "OCI runtime exec failed: exec failed: permission denied: unknown";
+    let refused_127 = "OCI runtime exec failed: exec failed: unable to start container process: exec: \"x\": executable file not found in $PATH: unknown";
+    let quiet = ("scripts/quiet.sh", vec!["--quietly"]);
+    let git = ("git", vec!["rev-parse", "HEAD"]);
+    for (case, status, stderr, running, (program, args), setup) in [
+        (
+            "daemon-125",
+            125,
+            "Error response from daemon: refused",
+            true,
+            quiet.clone(),
+            "",
+        ),
+        ("own-125", 125, "the tool failed", true, quiet.clone(), ""),
+        (
+            "runtime-126-executable",
+            126,
+            refused_126,
+            true,
+            quiet.clone(),
+            "",
+        ),
+        (
+            "runtime-126-plain",
+            126,
+            refused_126,
+            true,
+            quiet.clone(),
+            "plain",
+        ),
+        (
+            "own-126",
+            126,
+            "the tool denied it",
+            true,
+            quiet.clone(),
+            "",
+        ),
+        (
+            "runtime-127-executable",
+            127,
+            refused_127,
+            true,
+            quiet.clone(),
+            "",
+        ),
+        (
+            "runtime-127-absent",
+            127,
+            refused_127,
+            true,
+            git.clone(),
+            "",
+        ),
+        (
+            "runtime-127-on-path",
+            127,
+            refused_127,
+            true,
+            git.clone(),
+            "on-path",
+        ),
+        ("own-127", 127, "sh: x: not found", true, quiet.clone(), ""),
+        ("gone-137", 137, "", false, quiet.clone(), ""),
+        ("own-137", 137, "", true, quiet.clone(), ""),
     ] {
         let world = World::new("workspaces");
         let docker = Arc::new(world.docker());
@@ -1419,11 +1480,19 @@ fn exercise_exec_statuses() -> Value {
             format!("{status}\n{stderr} {marker}\n"),
         )
         .unwrap();
+        let script = world.tree_root().join("scripts/quiet.sh");
+        match setup {
+            "plain" => {
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap()
+            }
+            "on-path" => std::fs::write(world.state.join("cp.answer"), path(&script)).unwrap(),
+            _ => {}
+        }
         let mut answer = world.inspected();
         answer["State"]["Running"] = json!(running);
         world.answer_inspect(&answer);
         let before = world.calls().len();
-        let outcome = runtime.block_on(worker.run(&command("scripts/quiet.sh", &["--quietly"], PATIENT)));
+        let outcome = runtime.block_on(worker.run(&command(program, &args, PATIENT)));
         let after = world.verbs()[before..].to_vec();
         measured.insert(
             case.to_string(),
@@ -1442,6 +1511,7 @@ fn exercise_exec_statuses() -> Value {
             }),
         );
         std::fs::remove_file(world.state.join("exec.answer")).unwrap();
+        let _ = std::fs::remove_file(world.state.join("cp.answer"));
         let _ = runtime.block_on(worker.end());
     }
     measured.insert("leaked".to_string(), json!(leaked));
@@ -1559,6 +1629,15 @@ impl WorkerPort for Counting {
 
     async fn remove_labelled(&self, label: &str) -> Result<usize, PortFault> {
         self.inner.remove_labelled(label).await
+    }
+
+    async fn stat(
+        &self,
+        container: &ContainerId,
+        path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Stat>, PortFault> {
+        self.inner.stat(container, path, cancel).await
     }
 
     fn abandon(&self, container: &ContainerId) {
