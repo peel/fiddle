@@ -2629,6 +2629,19 @@ flight, so a renewal that stalls for longer than that can still land after the d
 that expires outside a renewal phase was re-acquired in `admit` with no `Lapse`. At `19e525c`
 `admit` records that `Lapse` when it re-acquires after its own lease expired.
 
+Status 2026-10-21: at `c5025fc` a renewal before the claim settle that conflicts or fails is no
+longer discarded. `dispatch_once` in `crates/fiddle-runtime/src/factory/claim.rs` still settles the
+delivered outcome under the claim's epoch, and then returns the conflict or the error. So the run
+stops before its next write, with `RunError::Moved` for a conflict and `RunError::Claim` for an
+error. That replaces the clause above that says the next write of the run meets the conflict.
+
+Status 2026-10-21: the status line that records two runs at 19 of 20 names them by round. The
+one called iteration 3 is the full `fiddle-acceptance` run of 2026-10-20 (23:01 to 23:20), logged in
+`uk8f/5qw8/it3/full-fiddle-acceptance.log` in the session scratchpad. The one called iteration 4 is
+the lone run of the `factory_concurrent_effect` binary of 2026-10-21 (01:47 to 02:22), logged in
+`uk8f/5qw8/it4/race-alone.log`. Those numbers count the implementer rounds of bean `fiddle-5qw8`,
+not the entries of its Evaluation Log.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in
