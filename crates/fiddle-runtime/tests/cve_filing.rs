@@ -383,6 +383,12 @@ async fn run(seed: &Path, site: Option<&StubJira>, filing: Option<TicketFiling>)
     let evidence = capability
         .execute(ExecutionInput::unobserved(grant, WORK_ID, INVOCATION_REF))
         .await;
+    if let Err(why) = &evidence {
+        panic!(
+            "the run stopped before it wrote any report, so no report file can be read: \
+             {why} ({why:?})"
+        );
+    }
 
     Ran {
         evidence: evidence.map_err(|why| why.to_string()),
