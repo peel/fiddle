@@ -177,6 +177,49 @@ pub enum ClaimError {
 
     #[error(transparent)]
     Update(#[from] RecordUpdateError),
+
+    #[error("the admission lease cannot be renewed while the claim runs: {0}")]
+    Renewal(String),
+}
+
+pub trait Renewer {
+    fn refresh(
+        &mut self,
+        head: RecordHead,
+    ) -> impl Future<Output = Result<Proceeded<RecordHead>, ClaimError>>;
+
+    fn kept<F: Future>(
+        &mut self,
+        head: RecordHead,
+        deadline_ms: Option<u64>,
+        work: F,
+    ) -> impl Future<Output = Result<Proceeded<(F::Output, RecordHead)>, ClaimError>>;
+}
+
+pub struct Unrenewed;
+
+impl Renewer for Unrenewed {
+    async fn refresh(&mut self, head: RecordHead) -> Result<Proceeded<RecordHead>, ClaimError> {
+        Ok(Proceeded::Ran(head))
+    }
+
+    async fn kept<F: Future>(
+        &mut self,
+        head: RecordHead,
+        _deadline_ms: Option<u64>,
+        work: F,
+    ) -> Result<Proceeded<(F::Output, RecordHead)>, ClaimError> {
+        Ok(Proceeded::Ran((work.await, head)))
+    }
+}
+
+macro_rules! proceed {
+    ($outcome:expr) => {
+        match $outcome {
+            Proceeded::Ran(value) => value,
+            Proceeded::Conflict { current } => return Ok(Proceeded::Conflict { current }),
+        }
+    };
 }
 
 pub async fn run(
@@ -188,17 +231,39 @@ pub async fn run(
     request: &ClaimRequest,
     effect: &impl ClaimedEffect,
 ) -> Result<Proceeded<Claimed>, ClaimError> {
-    let head = match entry(observed, request.id) {
-        None => match claim(authority, scope, clock, observed, lease, request.clone()).await? {
-            Proceeded::Ran(head) => head,
-            Proceeded::Conflict { current } => return Ok(Proceeded::Conflict { current }),
-        },
+    run_renewing(
+        authority,
+        scope,
+        clock,
+        observed,
+        lease,
+        request,
+        effect,
+        &mut Unrenewed,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_renewing(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    clock: &dyn Clock,
+    observed: &RecordHead,
+    lease: &AdmissionLease,
+    request: &ClaimRequest,
+    effect: &impl ClaimedEffect,
+    renewer: &mut impl Renewer,
+) -> Result<Proceeded<Claimed>, ClaimError> {
+    let observed = proceed!(renewer.refresh(observed.clone()).await?);
+    let head = match entry(&observed, request.id) {
+        None => proceed!(claim(authority, scope, clock, &observed, lease, request.clone()).await?),
         Some(entry) => {
             same_identity(entry, request)?;
             match entry.phase {
                 ClaimPhase::Applying | ClaimPhase::Unknown => {
                     return recover_without_redispatch(
-                        authority, scope, clock, observed, lease, request, effect,
+                        authority, scope, clock, &observed, lease, request, effect, renewer,
                     )
                     .await;
                 }
@@ -214,18 +279,24 @@ pub async fn run(
             }
         }
     };
-    dispatch_once(authority, scope, clock, &head, lease, request.id, effect).await
+    dispatch_once(
+        authority, scope, clock, head, lease, request.id, effect, renewer,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_once(
     authority: &RecordAuthority,
     scope: &RecordScope<'_>,
     clock: &dyn Clock,
-    head: &RecordHead,
+    head: RecordHead,
     lease: &AdmissionLease,
     id: Digest,
     effect: &impl ClaimedEffect,
+    renewer: &mut impl Renewer,
 ) -> Result<Proceeded<Claimed>, ClaimError> {
+    let head = &proceed!(renewer.refresh(head).await?);
     lease.current(head.record(), clock)?;
     let bar = effect.bar();
     let unbound = match &bar {
@@ -239,6 +310,10 @@ async fn dispatch_once(
             bar: bar.kind(),
         });
     }
+    let deadline_ms = match &bar {
+        Some(DispatchBar::Deadline { at_ms }) => Some(*at_ms),
+        _ => None,
+    };
     let record = advanced(
         head,
         id,
@@ -254,7 +329,12 @@ async fn dispatch_once(
         CompareResult::Stored(head) => head,
         CompareResult::Conflict { current } => return Ok(Proceeded::Conflict { current }),
     };
-    let (phase, receipt, outcome) = match effect.dispatch().await {
+    let (delivered, applying) = proceed!(
+        renewer
+            .kept(applying, deadline_ms, effect.dispatch())
+            .await?
+    );
+    let (phase, receipt, outcome) = match delivered {
         Delivery::Delivered { receipt } => (
             ClaimPhase::Committed,
             Some(receipt.clone()),
@@ -267,6 +347,13 @@ async fn dispatch_once(
         ),
         Delivery::Unknown { reason } => (ClaimPhase::Unknown, None, Outcome::Suspended(reason)),
     };
+    let (applying, unrenewed) = match renewer.refresh(applying.clone()).await {
+        Ok(Proceeded::Ran(renewed)) => (renewed, None),
+        Ok(Proceeded::Conflict { current }) => {
+            (applying, Some(Ok(Proceeded::Conflict { current })))
+        }
+        Err(error) => (applying, Some(Err(error))),
+    };
     let head = settle(
         authority,
         scope,
@@ -277,9 +364,13 @@ async fn dispatch_once(
         receipt,
     )
     .await?;
+    if let Some(unrenewed) = unrenewed {
+        return unrenewed;
+    }
     Ok(Proceeded::Ran(outcome.claimed(authority, id, head)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn recover_without_redispatch(
     authority: &RecordAuthority,
     scope: &RecordScope<'_>,
@@ -288,11 +379,18 @@ async fn recover_without_redispatch(
     lease: &AdmissionLease,
     request: &ClaimRequest,
     effect: &impl ClaimedEffect,
+    renewer: &mut impl Renewer,
 ) -> Result<Proceeded<Claimed>, ClaimError> {
     lease.current(observed.record(), clock)?;
     let id = request.id;
     let carried = entry(observed, id).and_then(|entry| entry.bar.clone());
-    let (settling, receipt, outcome) = match effect.inspect().await {
+    let (inspected, observed) = proceed!(
+        renewer
+            .kept(observed.clone(), None, effect.inspect())
+            .await?
+    );
+    let observed = &proceed!(renewer.refresh(observed).await?);
+    let (settling, receipt, outcome) = match inspected {
         Inspection::Committed { receipt } => (
             ClaimPhase::Committed,
             Some(receipt.clone()),
@@ -321,7 +419,7 @@ async fn recover_without_redispatch(
         Proceeded::Conflict { current } => return Ok(Proceeded::Conflict { current }),
     };
     match outcome {
-        None => dispatch_once(authority, scope, clock, &head, lease, id, effect).await,
+        None => dispatch_once(authority, scope, clock, head, lease, id, effect, renewer).await,
         Some(outcome) => Ok(Proceeded::Ran(outcome.claimed(authority, id, head))),
     }
 }

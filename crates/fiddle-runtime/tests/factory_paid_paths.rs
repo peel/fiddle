@@ -25,7 +25,7 @@ use fiddle_runtime::factory::budget::{
     CacheReport, EstimatedCost, PriceProfile, PriceRevision, Pricing, ProviderContract,
     ReasoningReport, Reservation, UsageShape,
 };
-use fiddle_runtime::factory::lease::{acquire, AdmissionLease, Admitted, Clock};
+use fiddle_runtime::factory::lease::{acquire, renew, AdmissionLease, Admitted, Clock};
 use fiddle_runtime::factory::record::{Basis, Purpose, RecordHead};
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use fiddle_runtime::factory::reservation::{
@@ -1815,4 +1815,167 @@ fn git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_renewed_lease_extends_its_account_and_the_deadline_of_a_request_in_flight() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(renewing())
+}
+
+async fn renewing() {
+    const FIRST_TERM_MS: u64 = 3_000;
+    const RENEWED_TERM_MS: u64 = 5_000;
+    let world = World::new();
+    let work = work_key("jira:ISP-P9");
+    let generation = generation_of(&work);
+    let authority = open(&world.clone_of("a"), path(&world.remote), work.clone()).await;
+    let clock = Arc::new(TestClock::at(ACQUIRED_AT));
+    let cancel = CancellationToken::new();
+    let (lease, head) =
+        leased_for(&authority, clock.as_ref(), None, generation, FIRST_TERM_MS).await;
+    let head = stored(
+        open_account(
+            &authority,
+            &scope(&cancel),
+            clock.as_ref(),
+            Some(&head),
+            generation,
+            BudgetLimits {
+                max_calls: 100,
+                max_processed_tokens: 100 * ROOMY_TOKENS,
+                max_cost_micros: None,
+                expires_at_unix_ms: DEADLINE,
+            },
+            Spent::default(),
+            None,
+        )
+        .await,
+    );
+    let head = stored(
+        reserve(
+            &authority,
+            &scope(&cancel),
+            clock.as_ref(),
+            &lease,
+            &head,
+            EnvelopeRequest {
+                label: "renewed".to_string(),
+                purpose: Purpose::Implementation,
+                allowance: Reservation {
+                    calls: 4,
+                    processed_tokens: ROOMY_TOKENS,
+                    cost: None,
+                },
+            },
+        )
+        .await,
+    );
+    let envelope = envelope_id(generation, lease.epoch(), "renewed");
+    let account = RequestAccount::open(
+        &head,
+        &lease,
+        envelope,
+        tokens_only(),
+        clock.clone(),
+        &cancel,
+    )
+    .expect("the account opens under the first term");
+    let gateway = Gateway::new(&account);
+    gateway.script("slow", [Step::Hang]);
+    let asked = |path: &str| {
+        MockCompletionModel::new([])
+            .completion_request(format!("{PATH_MARK}{path}"))
+            .max_tokens(64)
+            .build()
+    };
+    let started = std::time::Instant::now();
+    let in_flight = {
+        let model = account.model(gateway.clone());
+        let request = asked("slow");
+        tokio::spawn(async move { model.completion(request).await })
+    };
+    gateway.arrived("slow").await;
+    let renewed = match renew(
+        &authority,
+        &scope(&cancel),
+        clock.as_ref(),
+        &head,
+        &lease,
+        RENEWED_TERM_MS,
+    )
+    .await
+    {
+        Ok(Proceeded::Ran(Admitted { lease, .. })) => lease,
+        other => panic!("the current owner renews its lease: {other:?}"),
+    };
+    assert!(
+        account.renewed(&renewed),
+        "the account takes its own renewed lease"
+    );
+    assert_eq!(account.lease_expires_at_ms(), ACQUIRED_AT + RENEWED_TERM_MS);
+    let overdue = in_flight.await.unwrap();
+    let waited = started.elapsed();
+    assert_eq!(
+        overdue.as_ref().err().and_then(Refused::of),
+        Some(&Refused::Overdue {
+            envelope,
+            expires_at_unix_ms: ACQUIRED_AT + RENEWED_TERM_MS,
+        })
+    );
+    assert!(
+        waited >= Duration::from_millis(RENEWED_TERM_MS),
+        "the request in flight keeps the renewed deadline, not the first one: {waited:?}"
+    );
+
+    let other_work = work_key("jira:ISP-P10");
+    let other_authority = open(
+        &world.clone_of("b"),
+        path(&world.remote),
+        other_work.clone(),
+    )
+    .await;
+    let (foreign, _) = leased_for(
+        &other_authority,
+        clock.as_ref(),
+        None,
+        generation_of(&other_work),
+        10 * RENEWED_TERM_MS,
+    )
+    .await;
+    assert!(
+        !account.renewed(&foreign),
+        "a lease of another generation does not extend this account"
+    );
+    assert_eq!(account.lease_expires_at_ms(), ACQUIRED_AT + RENEWED_TERM_MS);
+
+    gateway.script(
+        "after",
+        [Step::answer(
+            MockTurn::text("after").with_usage(usage(100, 10)),
+        )],
+    );
+    clock.set(ACQUIRED_AT + FIRST_TERM_MS);
+    account
+        .model(gateway.clone())
+        .completion(asked("after"))
+        .await
+        .expect("a request after the first term is paid under the renewed lease");
+    clock.set(ACQUIRED_AT + RENEWED_TERM_MS);
+    let lapsed = account
+        .model(gateway.clone())
+        .completion(asked("after"))
+        .await;
+    assert_eq!(
+        lapsed.as_ref().err().and_then(Refused::of),
+        Some(&Refused::LeaseLapsed {
+            envelope,
+            expires_at_ms: ACQUIRED_AT + RENEWED_TERM_MS,
+        }),
+        "the renewed lease still lapses at its own expiry"
+    );
 }

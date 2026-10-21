@@ -2579,6 +2579,73 @@ load average of 268 to 386 the test then passed, 2 of 2 tests. The runner still 
 current lease while it works, so a run longer than its term fails the same way; that gap stays
 open.
 
+Status 2026-10-20: `bec0acd` and `21fd5aa` (bean `fiddle-5qw8`) make the runner renew its lease
+while it works, so the sentence above about the gap is no longer true. `Session::admit` in
+`crates/fiddle-runtime/src/factory/runner.rs` renews a current lease through `lease::renew` before a
+record write when half its term or less remains. A thread in
+`crates/fiddle-runtime/src/factory/renewal.rs` renews it the same way while `advance_within`, the
+acceptance check, the review, the developer and a convergent tail effect run. A renewal conflict or a
+supersession cancels the request account and stops the run before its next write. At `bec0acd`, the
+full `fiddle-acceptance` suite passed 3 times, 438 passed and 0 failed of 33 binaries each, under
+load averages of 33 to 83. At `21fd5aa` it passed once more under load averages of 87 to 142. The
+`factory_concurrent_effect` binary then passed alone under a load average of 136 at its start: 2 of
+2 tests, and 20 of 20 repetitions held the epochs `[1]`, `[2]`, `[3]`, `[4]`. Two gaps remain. The
+runner does not renew a lease while a claimed tail effect delivers, because the claim writes the
+record itself; a hung dispatch lets the lease lapse, and the recovery worker needs that. A renewal
+that takes longer than half the term lets the lease lapse, and the next write then takes a new epoch.
+
+Correction 2026-10-21: the last sentence above is not precise. A renewal starts when half the term
+or less remains. If its record write takes longer than that remaining half, the lease is expired
+until the write lands. In that interval the request account refuses each paid request. If no other
+worker acquires the lease in that interval, the write still lands, and the run keeps its epoch. If
+another worker acquires it, the renewal conflicts, and the run stops. If the renewal thread wakes
+after the lease expired, or the lease is expired when the phase ends, the run records a `Lapse`.
+A finished run returns it in `Ran::lapses` (`crates/fiddle-runtime/src/factory/runner.rs`). Only
+after a lapse does the next write take a new epoch.
+
+Status 2026-10-21: the claimed-delivery gap named above is closed. `claim::run_renewing` in
+`crates/fiddle-runtime/src/factory/claim.rs` renews the lease before each claim write when half the
+term or less remains. A renewal thread keeps it while the claim dispatches or inspects. That thread
+renews only until a bound: the dispatch deadline of the claim when its barrier sets one, or else one
+lease term after the dispatch or the inspection starts. So a hung dispatch lets the lease lapse less
+than one term after that bound, and a recovery worker can then take the next epoch.
+
+Correction 2026-10-21: at `9b724ff` the line above was not true of one claim write. The settle after
+a dispatch had no renewal. At `19e525c` `dispatch_once` in `crates/fiddle-runtime/src/factory/claim.rs`
+renews a due lease before that settle too, so all four claim writes (the claim entry, Applying, the
+settle and the write after an inspection) follow a renewal when half the term or less remains. If
+the renewal before the settle conflicts or fails, the settle still runs, and the next write of the
+run meets the conflict.
+
+Status 2026-10-21: the race test held 19 of 20 repetitions in two more runs. In the full
+`fiddle-acceptance` run of bean `fiddle-5qw8` iteration 3 (load average 75.60 at its start), the
+control worker ended at epoch 4, not 3. Its lease lapsed while its claimed delivery ran, which was
+the claimed-delivery gap that `e950182` closed. In the lone run of the `factory_concurrent_effect`
+binary in iteration 4 (load average 59.36 at its start and 194.87 at its end), the epochs were
+`[1]`, `[2]`, `[2]`, `[4]`. The recovery worker exited 11: its lease at epoch 2 had expired 112 s
+before the clock reading. The control worker exited 11 with `fiddle::factory::record_unavailable`,
+because one `git fetch` passed its 120 s timeout. The lease term in that test is 10 s. A renewal is
+itself a git write, so renewal cannot cover a git operation that stalls for longer than the term.
+
+Status 2026-10-21: two limits of the renewal remain. `Keeper::drop` in
+`crates/fiddle-runtime/src/factory/renewal.rs` waits at most 10 s (`DROP_PATIENCE`) for a renewal in
+flight, so a renewal that stalls for longer than that can still land after the drop returns. A lease
+that expires outside a renewal phase was re-acquired in `admit` with no `Lapse`. At `19e525c`
+`admit` records that `Lapse` when it re-acquires after its own lease expired.
+
+Status 2026-10-21: at `c5025fc` a renewal before the claim settle that conflicts or fails is no
+longer discarded. `dispatch_once` in `crates/fiddle-runtime/src/factory/claim.rs` still settles the
+delivered outcome under the claim's epoch, and then returns the conflict or the error. So the run
+stops before its next write, with `RunError::Moved` for a conflict and `RunError::Claim` for an
+error. That replaces the clause above that says the next write of the run meets the conflict.
+
+Status 2026-10-21: the status line that records two runs at 19 of 20 names them by round. The
+one called iteration 3 is the full `fiddle-acceptance` run of 2026-10-20 (23:01 to 23:20), logged in
+`uk8f/5qw8/it3/full-fiddle-acceptance.log` in the session scratchpad. The one called iteration 4 is
+the lone run of the `factory_concurrent_effect` binary of 2026-10-21 (01:47 to 02:22), logged in
+`uk8f/5qw8/it4/race-alone.log`. Those numbers count the implementer rounds of bean `fiddle-5qw8`,
+not the entries of its Evaluation Log.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in

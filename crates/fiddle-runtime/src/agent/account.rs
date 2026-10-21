@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -188,7 +189,8 @@ impl Statement {
 struct Shared {
     envelope: Digest,
     limits: BudgetLimits,
-    lease_expires_at_ms: u64,
+    lease: AdmissionLease,
+    lease_expires_at_ms: AtomicU64,
     allowance: Spent,
     metering: Metering,
     clock: Arc<dyn Clock + Send + Sync>,
@@ -269,7 +271,8 @@ impl RequestAccount {
         let shared = Arc::new(Shared {
             envelope,
             limits,
-            lease_expires_at_ms: lease.expires_at_ms(),
+            lease: lease.clone(),
+            lease_expires_at_ms: AtomicU64::new(lease.expires_at_ms()),
             allowance,
             metering,
             clock,
@@ -295,6 +298,10 @@ impl RequestAccount {
         self.shared.cancel.cancel();
     }
 
+    pub fn is_cancelled(&self) -> bool {
+        self.shared.cancel.is_cancelled()
+    }
+
     pub fn statement(&self) -> Statement {
         let ledger = self.ledger();
         Statement {
@@ -317,6 +324,23 @@ impl RequestAccount {
 
     pub fn now_ms(&self) -> u64 {
         self.shared.clock.now_ms()
+    }
+
+    pub fn renewed(&self, lease: &AdmissionLease) -> bool {
+        let held = &self.shared.lease;
+        let same = lease.generation() == held.generation()
+            && lease.owner() == held.owner()
+            && lease.epoch() == held.epoch();
+        if same {
+            self.shared
+                .lease_expires_at_ms
+                .fetch_max(lease.expires_at_ms(), Ordering::SeqCst);
+        }
+        same
+    }
+
+    pub fn lease_expires_at_ms(&self) -> u64 {
+        self.shared.lease_expires_at_ms.load(Ordering::SeqCst)
     }
 
     pub fn exhausted(&self) -> Option<Refused> {
@@ -366,10 +390,11 @@ impl RequestAccount {
         )
         .map_err(bounded)?;
         let wanted = reservation.spent();
-        if now_ms >= self.shared.lease_expires_at_ms {
+        let lease_expires_at_ms = self.lease_expires_at_ms();
+        if now_ms >= lease_expires_at_ms {
             return Err(Refused::LeaseLapsed {
                 envelope,
-                expires_at_ms: self.shared.lease_expires_at_ms,
+                expires_at_ms: lease_expires_at_ms,
             });
         }
         let mut ledger = self.ledger();
@@ -407,11 +432,25 @@ impl RequestAccount {
         self.shared
             .limits
             .expires_at_unix_ms
-            .min(self.shared.lease_expires_at_ms)
+            .min(self.lease_expires_at_ms())
     }
 
     fn remaining(&self) -> Duration {
         Duration::from_millis(self.deadline_ms().saturating_sub(self.now_ms()))
+    }
+
+    async fn overdue(&self) {
+        let mut deadline = self.deadline_ms();
+        let mut wait = self.remaining();
+        loop {
+            tokio::time::sleep(wait).await;
+            let extended = self.deadline_ms();
+            if extended <= deadline {
+                return;
+            }
+            wait = Duration::from_millis(extended - deadline);
+            deadline = extended;
+        }
     }
 }
 
@@ -532,14 +571,13 @@ where
         let allowance = account
             .reserve_request(estimated_input, maximum_output)
             .map_err(Refused::into_error)?;
-        let remaining = account.remaining();
         tokio::select! {
             biased;
             _ = account.shared.cancel.cancelled() => {
                 drop(allowance);
                 Err(Refused::CancelledInFlight { envelope }.into_error())
             }
-            _ = tokio::time::sleep(remaining) => {
+            _ = account.overdue() => {
                 drop(allowance);
                 Err(Refused::Overdue {
                     envelope,

@@ -14,6 +14,7 @@ pub mod plan;
 pub mod record;
 pub mod record_authority;
 pub mod registry;
+pub(crate) mod renewal;
 pub mod reservation;
 pub mod retain;
 pub mod reuse;
