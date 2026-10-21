@@ -2606,6 +2606,29 @@ renews only until a bound: the dispatch deadline of the claim when its barrier s
 lease term after the dispatch or the inspection starts. So a hung dispatch lets the lease lapse less
 than one term after that bound, and a recovery worker can then take the next epoch.
 
+Correction 2026-10-21: at `9b724ff` the line above was not true of one claim write. The settle after
+a dispatch had no renewal. At `19e525c` `dispatch_once` in `crates/fiddle-runtime/src/factory/claim.rs`
+renews a due lease before that settle too, so all four claim writes (the claim entry, Applying, the
+settle and the write after an inspection) follow a renewal when half the term or less remains. If
+the renewal before the settle conflicts or fails, the settle still runs, and the next write of the
+run meets the conflict.
+
+Status 2026-10-21: the race test held 19 of 20 repetitions in two more runs. In the full
+`fiddle-acceptance` run of bean `fiddle-5qw8` iteration 3 (load average 75.60 at its start), the
+control worker ended at epoch 4, not 3. Its lease lapsed while its claimed delivery ran, which was
+the claimed-delivery gap that `e950182` closed. In the lone run of the `factory_concurrent_effect`
+binary in iteration 4 (load average 59.36 at its start and 194.87 at its end), the epochs were
+`[1]`, `[2]`, `[2]`, `[4]`. The recovery worker exited 11: its lease at epoch 2 had expired 112 s
+before the clock reading. The control worker exited 11 with `fiddle::factory::record_unavailable`,
+because one `git fetch` passed its 120 s timeout. The lease term in that test is 10 s. A renewal is
+itself a git write, so renewal cannot cover a git operation that stalls for longer than the term.
+
+Status 2026-10-21: two limits of the renewal remain. `Keeper::drop` in
+`crates/fiddle-runtime/src/factory/renewal.rs` waits at most 10 s (`DROP_PATIENCE`) for a renewal in
+flight, so a renewal that stalls for longer than that can still land after the drop returns. A lease
+that expires outside a renewal phase was re-acquired in `admit` with no `Lapse`. At `19e525c`
+`admit` records that `Lapse` when it re-acquires after its own lease expired.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in
