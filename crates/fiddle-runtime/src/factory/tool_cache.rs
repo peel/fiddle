@@ -56,6 +56,15 @@ impl std::fmt::Debug for CacheKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+pub struct Epoch(u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observed {
+    pub revision: Digest,
+    pub epoch: Epoch,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Lookup {
     Fresh(SourceRef),
@@ -64,14 +73,15 @@ pub enum Lookup {
 
 struct Answer {
     key: CacheKey,
-    revision: Digest,
+    observed: Observed,
     source: SourceRef,
     text: String,
 }
 
 struct State {
+    epoch: Epoch,
     answers: Vec<Answer>,
-    retired: HashSet<Digest>,
+    retired: HashSet<(VisibilityGrant, Digest)>,
     seen: HashSet<Digest>,
     repeated: u32,
     exhausted: Option<NoProgress>,
@@ -125,6 +135,7 @@ impl ToolCache {
                 allowance,
                 max_result_bytes: bound.max_result_bytes,
                 state: Mutex::new(State {
+                    epoch: Epoch(0),
                     answers: Vec::new(),
                     retired: HashSet::new(),
                     seen: HashSet::new(),
@@ -143,45 +154,56 @@ impl ToolCache {
         self.state().exhausted.clone()
     }
 
+    pub fn epoch(&self) -> Epoch {
+        self.state().epoch
+    }
+
+    pub fn changed(&self) {
+        let mut state = self.state();
+        state.epoch = Epoch(state.epoch.0.saturating_add(1));
+    }
+
     pub fn answered(
         &self,
         key: CacheKey,
-        revision: Digest,
+        observed: Observed,
         text: String,
         found_nothing: bool,
     ) -> Lookup {
         let digest = source_digest(&text);
+        let grant = key.grant;
         let mut state = self.state();
         let held = state.answers.iter().position(|answer| answer.key == key);
         let lookup = match held {
             Some(at)
-                if state.answers[at].revision == revision
+                if state.answers[at].observed.revision == observed.revision
                     && state.answers[at].source.digest == digest =>
             {
-                Lookup::Unchanged(state.answers[at].source.clone())
+                let answer = &mut state.answers[at];
+                answer.observed.epoch = answer.observed.epoch.max(observed.epoch);
+                Lookup::Unchanged(answer.source.clone())
             }
             _ => {
                 let source = SourceRef {
                     name: format!("{} {}", key.tool, key.args),
-                    revision: revision.to_string(),
+                    revision: observed.revision.to_string(),
                     digest,
                     bytes: text.len() as u64,
                 };
                 let answer = Answer {
                     key,
-                    revision,
+                    observed,
                     source: source.clone(),
                     text,
                 };
                 if let Some(at) = held {
                     let replaced = std::mem::replace(&mut state.answers[at], answer);
                     if replaced.source.digest != digest {
-                        state.retired.insert(replaced.source.digest);
+                        state.retired.insert((grant, replaced.source.digest));
                     }
                 } else {
                     state.answers.push(answer);
                 }
-                state.retired.remove(&digest);
                 Lookup::Fresh(source)
             }
         };
@@ -204,6 +226,7 @@ impl ToolCache {
     pub fn retrieve(
         &self,
         digest: Digest,
+        grant: VisibilityGrant,
         start: Option<u64>,
         end: Option<u64>,
     ) -> Result<String, RetrievalRefused> {
@@ -211,12 +234,15 @@ impl ToolCache {
         let held = state
             .answers
             .iter()
-            .find(|answer| answer.source.digest == digest);
-        let Some(answer) = held else {
-            return Err(match state.retired.contains(&digest) {
-                true => RetrievalRefused::Stale { digest },
-                false => RetrievalRefused::Unknown { digest },
-            });
+            .filter(|answer| answer.key.grant == grant && answer.source.digest == digest)
+            .max_by_key(|answer| answer.observed.epoch);
+        let answer = match held {
+            Some(answer) if answer.observed.epoch == state.epoch => answer,
+            Some(_) => return Err(RetrievalRefused::Stale { digest }),
+            None if state.retired.contains(&(grant, digest)) => {
+                return Err(RetrievalRefused::Stale { digest })
+            }
+            None => return Err(RetrievalRefused::Unknown { digest }),
         };
         let range = ByteRange {
             start: start.unwrap_or(0),
@@ -276,8 +302,15 @@ mod tests {
         }
     }
 
-    fn revision(text: &str) -> Digest {
-        source_digest(text)
+    fn revision(text: &str) -> Observed {
+        Observed {
+            revision: source_digest(text),
+            epoch: Epoch(0),
+        }
+    }
+
+    fn grant() -> VisibilityGrant {
+        key("").grant
     }
 
     #[test]
@@ -330,12 +363,12 @@ mod tests {
         };
         held.answered(key("a"), revision("two"), "new".to_string(), false);
         assert_eq!(
-            held.retrieve(old.digest, None, None),
+            held.retrieve(old.digest, grant(), None, None),
             Err(RetrievalRefused::Stale { digest: old.digest })
         );
         let foreign = source_digest("never answered");
         assert_eq!(
-            held.retrieve(foreign, None, None),
+            held.retrieve(foreign, grant(), None, None),
             Err(RetrievalRefused::Unknown { digest: foreign })
         );
     }
@@ -348,12 +381,37 @@ mod tests {
             panic!("the first answer is fresh");
         };
         assert!(matches!(
-            held.retrieve(source.digest, None, None),
+            held.retrieve(source.digest, grant(), None, None),
             Err(RetrievalRefused::OverResultBound { .. })
         ));
         assert_eq!(
-            held.retrieve(source.digest, Some(0), Some(64)),
+            held.retrieve(source.digest, grant(), Some(0), Some(64)),
             Ok("x".repeat(64))
+        );
+    }
+
+    #[test]
+    fn a_change_makes_every_held_answer_stale_until_a_lookup_sees_it_again() {
+        let held = cache(5);
+        let Lookup::Fresh(source) = held.answered(key("a"), revision("one"), "kept".into(), false)
+        else {
+            panic!("the first answer is fresh");
+        };
+        held.changed();
+        assert_eq!(
+            held.retrieve(source.digest, grant(), None, None),
+            Err(RetrievalRefused::Stale {
+                digest: source.digest
+            })
+        );
+        let seen_again = Observed {
+            epoch: held.epoch(),
+            ..revision("one")
+        };
+        held.answered(key("a"), seen_again, "kept".into(), false);
+        assert_eq!(
+            held.retrieve(source.digest, grant(), None, None),
+            Ok("kept".to_string())
         );
     }
 }

@@ -205,13 +205,24 @@ impl std::fmt::Display for ByteRange {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRef {
     pub name: String,
     pub revision: String,
     pub digest: Digest,
     pub bytes: u64,
+}
+
+impl std::fmt::Debug for SourceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceRef")
+            .field("name", &source_digest(&self.name))
+            .field("revision", &source_digest(&self.revision))
+            .field("digest", &self.digest)
+            .field("bytes", &self.bytes)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

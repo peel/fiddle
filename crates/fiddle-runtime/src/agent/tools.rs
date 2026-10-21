@@ -2,7 +2,7 @@ use super::{ToolReceipt, ToolReceipts};
 use crate::factory::context::source_digest;
 use crate::factory::docker_worker::{DockerWorker, WorkerError};
 use crate::factory::tool_cache::{
-    unchanged_note, CacheKey, Lookup, ToolCache, VisibilityGrant, RETRIEVE_TOOL,
+    unchanged_note, CacheKey, Lookup, Observed, ToolCache, VisibilityGrant, RETRIEVE_TOOL,
 };
 use crate::workspace::declared::{resolve, DeclaredCommand, Undeclared};
 use crate::workspace::{CommandResult, Workspace, WorkspaceCommand, WorkspaceError, WorkspacePath};
@@ -253,6 +253,7 @@ fn outcome_of<T>(result: &Result<T, ToolError>) -> &'static str {
         | Err(ToolError::Undeclared { .. }) => "refused",
         Err(ToolError::Cancelled) => "cancelled",
         Err(ToolError::Timeout { .. })
+        | Err(ToolError::Unheld { .. })
         | Err(ToolError::Failed { .. })
         | Err(ToolError::Unstartable { .. }) => "failed",
         Err(ToolError::Confined {
@@ -290,6 +291,12 @@ pub enum ToolError {
 
     #[error("the retrieval was refused: {reason}")]
     RetrievalRefused { reason: String },
+
+    #[error("the answer could not be held for retrieval: {source}")]
+    Unheld {
+        #[source]
+        source: serde_json::Error,
+    },
 
     #[error("{source}")]
     Undeclared {
@@ -372,7 +379,9 @@ impl ToolError {
             | ToolError::Undeclared { .. } => ToolExecutionError::invalid_args(message),
             ToolError::Timeout { .. } => ToolExecutionError::timeout(message),
             ToolError::Unstartable { .. } => ToolExecutionError::other(message),
-            ToolError::Failed { .. } => ToolExecutionError::other(message),
+            ToolError::Failed { .. } | ToolError::Unheld { .. } => {
+                ToolExecutionError::other(message)
+            }
             ToolError::Confined {
                 source: WorkerError::Undeclared,
                 ..
@@ -467,6 +476,7 @@ impl Tool for ReadFile {
         let result = async {
             host.guard()?;
             let path = parse(&args.path)?;
+            let epoch = cache.as_ref().map(ToolCache::epoch);
             let held = host.read(&path).await?;
             let page = page_of_lines(
                 &held,
@@ -478,7 +488,7 @@ impl Tool for ReadFile {
                 path: path.as_str().to_string(),
                 reason,
             })?;
-            let Some(cache) = cache else {
+            let (Some(cache), Some(epoch)) = (cache, epoch) else {
                 return Ok(page);
             };
             let key = CacheKey {
@@ -486,12 +496,14 @@ impl Tool for ReadFile {
                 args: serde_json::json!([path.as_str(), args.offset, args.limit]).to_string(),
                 grant: host.grant().await,
             };
-            Ok(
-                match cache.answered(key, source_digest(&held), page.clone(), false) {
-                    Lookup::Fresh(_) => page,
-                    Lookup::Unchanged(source) => unchanged_note(Self::NAME, &source),
-                },
-            )
+            let observed = Observed {
+                revision: source_digest(&held),
+                epoch,
+            };
+            Ok(match cache.answered(key, observed, page.clone(), false) {
+                Lookup::Fresh(_) => page,
+                Lookup::Unchanged(source) => unchanged_note(Self::NAME, &source),
+            })
         }
         .await;
         host.recorded(Self::NAME, started, result)
@@ -552,6 +564,7 @@ impl Tool for WriteFile {
         args: Self::Args,
     ) -> Result<WriteReceipt, ToolError> {
         let host = Host::from_context(ctx)?;
+        let cache = ctx.get::<ToolCache>().cloned();
         let started = Instant::now();
         let result = async {
             host.guard()?;
@@ -563,6 +576,7 @@ impl Tool for WriteFile {
             })
         }
         .await;
+        changed(cache.as_ref());
         host.recorded(Self::NAME, started, result)
     }
 
@@ -626,6 +640,7 @@ impl Tool for EditFile {
         args: Self::Args,
     ) -> Result<WriteReceipt, ToolError> {
         let host = Host::from_context(ctx)?;
+        let cache = ctx.get::<ToolCache>().cloned();
         let started = Instant::now();
         let result = async {
             host.guard()?;
@@ -659,6 +674,7 @@ impl Tool for EditFile {
             })
         }
         .await;
+        changed(cache.as_ref());
         host.recorded(Self::NAME, started, result)
     }
 
@@ -850,6 +866,7 @@ impl Tool for SearchFiles {
                 Some(path) => Some(parse(path)?),
                 None => None,
             };
+            let epoch = cache.as_ref().map(ToolCache::epoch);
             let listed = host.list().await?;
 
             let mut revision = String::new();
@@ -899,28 +916,35 @@ impl Tool for SearchFiles {
                 )),
             };
             let found = Found { matches, withheld };
-            let Some(cache) = cache else {
-                return Ok(found);
+            let nothing = found.matches.is_empty();
+            let (Some(cache), Some(epoch)) = (cache, epoch) else {
+                return Ok((found, nothing));
             };
             let key = CacheKey {
                 tool: Self::NAME,
                 args: asked.clone(),
                 grant: host.grant().await,
             };
-            let answer = serde_json::to_string(&found).unwrap_or_default();
-            let nothing = found.matches.is_empty();
-            Ok(
-                match cache.answered(key, source_digest(&revision), answer, nothing) {
-                    Lookup::Fresh(_) => found,
-                    Lookup::Unchanged(source) => Found {
+            let answer =
+                serde_json::to_string(&found).map_err(|source| ToolError::Unheld { source })?;
+            let observed = Observed {
+                revision: source_digest(&revision),
+                epoch,
+            };
+            Ok(match cache.answered(key, observed, answer, nothing) {
+                Lookup::Fresh(_) => (found, nothing),
+                Lookup::Unchanged(source) => (
+                    Found {
                         matches: Vec::new(),
                         withheld: Some(unchanged_note(Self::NAME, &source)),
                     },
-                },
-            )
+                    false,
+                ),
+            })
         }
         .await;
-        let found_nothing = matches!(&result, Ok(found) if found.matches.is_empty());
+        let found_nothing = matches!(&result, Ok((_, true)));
+        let result = result.map(|(found, _)| found);
         host.recorded_over(Self::NAME, Some(asked), found_nothing, started, result)
     }
 
@@ -1019,7 +1043,7 @@ impl Tool for RetrieveResult {
         let host = Host::from_context(ctx)?;
         let cache = ctx.get::<ToolCache>().cloned();
         let started = Instant::now();
-        let result = (|| {
+        let result = async {
             host.guard()?;
             let refused = |reason: String| ToolError::RetrievalRefused { reason };
             let cache = cache.ok_or_else(|| {
@@ -1029,9 +1053,10 @@ impl Tool for RetrieveResult {
                 refused("the digest is not 64 lowercase hexadecimal characters".into())
             })?;
             cache
-                .retrieve(digest, args.start, args.end)
+                .retrieve(digest, host.grant().await, args.start, args.end)
                 .map_err(|refusal| refused(refusal.to_string()))
-        })();
+        }
+        .await;
         host.recorded(Self::NAME, started, result)
     }
 
@@ -1065,6 +1090,7 @@ impl Tool for RunCheck {
 
     async fn call(&self, ctx: &mut ToolContext, _args: NoArgs) -> Result<CheckOutcome, ToolError> {
         let host = Host::from_context(ctx)?;
+        let cache = ctx.get::<ToolCache>().cloned();
         let started = Instant::now();
         let result = async {
             host.guard()?;
@@ -1076,6 +1102,7 @@ impl Tool for RunCheck {
             })
         }
         .await;
+        changed(cache.as_ref());
         host.recorded(Self::NAME, started, result)
     }
 
@@ -1137,6 +1164,7 @@ impl Tool for RunCommand {
         args: Self::Args,
     ) -> Result<CheckOutcome, ToolError> {
         let host = Host::from_context(ctx)?;
+        let cache = ctx.get::<ToolCache>().cloned();
         let started = Instant::now();
         let result = async {
             host.guard()?;
@@ -1155,11 +1183,18 @@ impl Tool for RunCommand {
             })
         }
         .await;
+        changed(cache.as_ref());
         host.recorded(Self::NAME, started, result)
     }
 
     fn map_error(&self, error: Self::Error) -> ToolExecutionError {
         error.into_execution_error()
+    }
+}
+
+fn changed(cache: Option<&ToolCache>) {
+    if let Some(cache) = cache {
+        cache.changed();
     }
 }
 

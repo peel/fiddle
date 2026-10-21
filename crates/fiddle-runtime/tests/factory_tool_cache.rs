@@ -5,16 +5,19 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fiddle_runtime::agent::tools::{ReadFile, ReadFileArgs};
+use fiddle_runtime::agent::tools::{
+    ReadFile, ReadFileArgs, RetrieveResult, RetrieveResultArgs, SearchFiles, SearchFilesArgs,
+};
 use fiddle_runtime::agent::{
     conclude, Ability, AgentBudget, AgentError, Brief, Offer, ToolHost, ToolReceipts,
 };
+use fiddle_runtime::core::Digest;
 use fiddle_runtime::factory::agent_profile::{
     preflight, Admitted, OutputProtocol, Terminal, TerminalAttempt, TerminalPayloads,
     ToolChoiceMode, TransportProfile,
 };
-use fiddle_runtime::factory::context::ContextBound;
-use fiddle_runtime::factory::tool_cache::{NoProgressAllowance, ToolCache};
+use fiddle_runtime::factory::context::{ContextBound, SourceRef};
+use fiddle_runtime::factory::tool_cache::{Lookup, NoProgressAllowance, ToolCache};
 use fiddle_runtime::gateway::Transport;
 use fiddle_runtime::workspace::{Workspace, WorkspaceCommand, WorkspacePath};
 use fiddle_runtime::{Protocol, Redaction};
@@ -73,6 +76,7 @@ enum Step {
     Call(&'static str, Value),
     RetrieveLatestRef,
     RetrieveEarliestRef,
+    RetrieveRef(usize),
     Answer,
 }
 
@@ -130,11 +134,15 @@ fn digest_in(text: &str) -> Option<String> {
     (digest.len() == 64).then_some(digest)
 }
 
-fn referenced(request: &CompletionRequest, latest: bool) -> String {
-    let refs: Vec<String> = tool_results(request)
+fn references(request: &CompletionRequest) -> Vec<String> {
+    tool_results(request)
         .iter()
         .filter_map(|text| digest_in(text))
-        .collect();
+        .collect()
+}
+
+fn referenced(request: &CompletionRequest, latest: bool) -> String {
+    let refs = references(request);
     let chosen = match latest {
         true => refs.last(),
         false => refs.first(),
@@ -180,6 +188,11 @@ impl CompletionModel for Scripted {
                 id,
                 "retrieve_result",
                 json!({"digest": referenced(&request, false)}),
+            ),
+            Step::RetrieveRef(at) => MockTurn::tool_call(
+                id,
+                "retrieve_result",
+                json!({"digest": references(&request)[at]}),
             ),
             Step::Answer => MockTurn::text(
                 json!({"terminal": "no_change", "payload": {"reason": "nothing to do"}})
@@ -424,7 +437,6 @@ fn exercise(input: Value) -> Value {
         json!({
             "unchanged_results_use_bounded_refs": results[0] == first
                 && bounded_ref(&results[1], &first)
-                && search_results.len() == allowance as usize
                 && search_results.iter().skip(1).all(|result| bounded_ref(result, &search_results[0])),
             "changed_content_returns_fresh": changed_on_disk == second
                 && results[4] == second
@@ -435,7 +447,8 @@ fn exercise(input: Value) -> Value {
                 && named == exhausted.as_ref().map(ToString::to_string)
                 && named.as_deref().is_some_and(|reason| reason.contains("no-progress allowance")
                     && reason.contains("does not show that the work cannot be done")),
-            "unbounded_paid_loop": bounded.requests.len() > allowance as usize + 1,
+            "unbounded_paid_loop": bounded.requests.len() > allowance as usize + 1
+                || search_results.len() != allowance as usize,
             "bounded_model_calls": bounded.requests.len(),
             "uncached_model_calls": uncached.requests.len(),
             "uncached_outcome_accepted": uncached.outcome.is_ok(),
@@ -608,11 +621,191 @@ fn the_debug_form_of_a_cache_quotes_no_answer() {
     let first = big("first");
     seeded(&reader, BIG, &first);
     runtime.block_on(read_through(&reader, &held));
-    let shown = format!("{held:?}");
+    let reference = runtime.block_on(read_through(&reader, &held));
+    let digest = digest_in(&reference).expect("the repeat is a bounded reference");
+    let source = SourceRef {
+        name: format!("read_file [\"{BIG}\",null,null]"),
+        revision: reader.workspace.root().display().to_string(),
+        digest: Digest::parse(&digest).unwrap(),
+        bytes: first.len() as u64,
+    };
+    let shown = format!(
+        "{held:?} {source:?} {:?}",
+        Lookup::Unchanged(source.clone())
+    );
     assert!(!shown.contains("first_000"), "{shown}");
     assert!(!shown.contains(BIG), "{shown}");
     assert!(
         !shown.contains(&reader.workspace.root().display().to_string()),
         "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_reference_retrieved_after_a_write_without_a_fresh_read_is_refused_as_stale() {
+    let (reader, _reader_dir) = host();
+    let first = big("first");
+    seeded(&reader, BIG, &first);
+    let held = cache(8);
+    let read = ran(
+        &reader,
+        vec![
+            read_big(),
+            read_big(),
+            Step::Call(
+                "write_file",
+                json!({"path": BIG, "contents": big("second")}),
+            ),
+            Step::RetrieveLatestRef,
+            Step::Answer,
+        ],
+        Some(&held),
+        true,
+        8,
+    )
+    .await;
+    assert_eq!(read.results.len(), 4, "{:#?}", read.results);
+    assert!(
+        read.results[3].contains("another revision") && !read.results[3].contains("first_000"),
+        "a write after the reference makes its digest stale before any read sees the change: {:?}",
+        read.results[3]
+    );
+}
+
+#[tokio::test]
+async fn ranged_and_search_references_that_cover_a_changed_file_are_refused_as_stale() {
+    let (reader, _reader_dir) = host();
+    let first = big("first");
+    seeded(&reader, BIG, &first);
+    let held = cache(8);
+    let ranged = Step::Call("read_file", json!({"path": BIG, "offset": 1, "limit": 10}));
+    let searched = search("pub fn first_00");
+    let read = ran(
+        &reader,
+        vec![
+            ranged.clone(),
+            ranged,
+            searched.clone(),
+            searched,
+            Step::Call(
+                "write_file",
+                json!({"path": BIG, "contents": big("second")}),
+            ),
+            read_big(),
+            Step::RetrieveRef(0),
+            Step::RetrieveRef(1),
+            Step::Answer,
+        ],
+        Some(&held),
+        true,
+        12,
+    )
+    .await;
+    assert_eq!(read.results.len(), 8, "{:#?}", read.results);
+    assert!(
+        digest_in(&read.results[1]).is_some(),
+        "{:?}",
+        read.results[1]
+    );
+    assert!(
+        digest_in(&read.results[3]).is_some(),
+        "{:?}",
+        read.results[3]
+    );
+    assert!(
+        read.results[5].contains("second_000"),
+        "the full read is done again and is fresh: {:?}",
+        read.results[5]
+    );
+    let served: Vec<&str> = [(6, "a ranged read"), (7, "a search")]
+        .into_iter()
+        .filter(|(at, _)| {
+            !read.results[*at].contains("another revision")
+                || read.results[*at].contains("first_00")
+        })
+        .map(|(_, what)| what)
+        .collect();
+    assert!(
+        served.is_empty(),
+        "each reference that covers the changed file is refused as stale, and these were served: \
+         {served:?}"
+    );
+}
+
+async fn retrieve_through(
+    host: &ToolHost,
+    cache: &ToolCache,
+    digest: &str,
+) -> Result<String, String> {
+    let mut ctx = ToolContext::new();
+    ctx.insert(host.clone());
+    ctx.insert(cache.clone());
+    RetrieveResult
+        .call(
+            &mut ctx,
+            RetrieveResultArgs {
+                digest: digest.to_string(),
+                start: None,
+                end: None,
+            },
+        )
+        .await
+        .map_err(|refused| refused.to_string())
+}
+
+#[tokio::test]
+async fn a_retrieval_under_another_grant_is_refused_as_unknown() {
+    let shared = cache(3);
+    let (left, _left_dir) = host();
+    let (right, _right_dir) = host();
+    let first = big("first");
+    seeded(&left, BIG, &first);
+    seeded(&right, BIG, &big("other"));
+
+    read_through(&left, &shared).await;
+    let reference = read_through(&left, &shared).await;
+    let digest = digest_in(&reference).expect("the repeat is a bounded reference");
+
+    let across = retrieve_through(&right, &shared, &digest).await;
+    let own = retrieve_through(&left, &shared, &digest).await;
+
+    assert!(
+        across
+            .as_ref()
+            .is_err_and(|refused| refused.contains("holds no source")),
+        "another workspace cannot read this workspace's answer by its digest: {across:?}"
+    );
+    assert_eq!(own, Ok(first));
+}
+
+#[tokio::test]
+async fn an_unchanged_search_is_not_recorded_as_a_search_that_found_nothing() {
+    let held = cache(8);
+    let (searcher, _searcher_dir) = host();
+    for _ in 0..2 {
+        let mut ctx = ToolContext::new();
+        ctx.insert(searcher.clone());
+        ctx.insert(held.clone());
+        SearchFiles
+            .call(
+                &mut ctx,
+                SearchFilesArgs {
+                    text: "no line holds this".to_string(),
+                    path: None,
+                },
+            )
+            .await
+            .expect("the search runs");
+    }
+    let flags: Vec<bool> = searcher
+        .receipts()
+        .calls
+        .iter()
+        .map(|call| call.found_nothing)
+        .collect();
+    assert_eq!(
+        flags,
+        vec![true, false],
+        "the first search found nothing, and the repeat answered with a reference"
     );
 }
