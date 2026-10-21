@@ -2819,3 +2819,26 @@ from the `docker cp` archive, and reads a missing interpreter as `ExecRefusal::N
 
 Origin: implementation (bean `fiddle-rkx7`, measured on 2026-10-20)
 Tags: #debt #factory #isolation
+
+### 2026-10-21 — Concurrent costed nodes cannot both reserve an envelope yet
+`factory::reservation::reserve` refuses a second open envelope for one generation and epoch. When
+the record holds an envelope of that generation and epoch with no settlement, `reserve` returns
+`ReservationError::EnvelopeOpen` (`crates/fiddle-runtime/src/factory/reservation.rs`, line 182).
+Task 6.b in `docs/plans/2026-10-16-observation-driven-capabilities.md` (line 2353) says this:
+"Within F5 preflight refuse unavailable concurrent forms."
+
+`factory::scheduler` can start two costed nodes in one epoch. Each `Started::envelope` names its
+own envelope id, and `unreserved` counts a running node in memory until the record holds that id.
+When 8.d reserves an envelope for each running node, the second `reserve` call is refused.
+
+`Node.cost` is `Option<Envelope>`. It holds two meanings: the node's allowance counts against the
+grant and the account room, and the node has an envelope in the record. 8.d may need two types for
+these two meanings.
+
+Action: in 8.d (bean `fiddle-egeg`), decide how concurrent costed nodes reserve. Either one epoch
+holds more than one open envelope under the same atomic epoch check, or the nodes share one
+envelope. Then decide whether to split `Option<Envelope>`.
+
+Origin: implementation (bean `fiddle-hhsl`, evaluation 2, read off the source at `a572128`)
+Owner: 8.d
+Tags: #debt #factory #budget

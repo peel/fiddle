@@ -277,7 +277,109 @@ fn a_grant_budget_caps_every_node_that_runs_under_it_together() {
         names(&scheduler.admit(&gate).unwrap()),
         Vec::<String>::new()
     );
-    assert_eq!(scheduler.states()[&id("y")], NodeState::Waiting);
+    assert!(
+        matches!(scheduler.states()[&id("y")], NodeState::Exhausted { .. }),
+        "{:?}",
+        scheduler.states()
+    );
+}
+
+#[test]
+fn a_node_the_grant_can_never_pay_for_is_exhausted_and_blocks_its_dependents() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S8");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let head = accounted(&authority, &clock, &head, lease.generation());
+    let scheduler = Scheduler::new(
+        ResourceGrant::root(&[], Pools::default(), spent(2, 200)),
+        lease,
+        vec![
+            costing("x", &[], Some(spent(1, 100))),
+            costing("y", &[], Some(spent(2, 100))),
+            costing("z", &["y"], Some(spent(1, 100))),
+        ],
+    )
+    .unwrap();
+    let started = scheduler
+        .admit(&Gate {
+            record: head.record(),
+            clock: &clock,
+        })
+        .unwrap();
+    assert_eq!(names(&started), vec!["x"]);
+    let states = scheduler.states();
+    let reason = match &states[&id("y")] {
+        NodeState::Exhausted { reason } => reason.clone(),
+        other => panic!("y can never fit the grant, and it is {other:?}"),
+    };
+    assert!(
+        reason.contains("calls: 1") && reason.contains("calls: 2"),
+        "{reason}"
+    );
+    assert_eq!(states[&id("z")], NodeState::Blocked { by: id("y") });
+    assert_eq!(states[&id("x")], NodeState::Running { epoch: 1 });
+}
+
+#[test]
+fn a_node_cannot_name_an_envelope_of_the_runner() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S9");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, _) = leased(&authority, &clock, None, OWNER);
+    let outcomes = ["run", "verify", "running", "verify-b"].map(|label| {
+        schedule_outcome(
+            &lease,
+            vec![Node {
+                cost: Some(Envelope {
+                    label: label.to_string(),
+                    allowance: node_cost(),
+                }),
+                ..node("a", &[], vec![], Pools::default())
+            }],
+        )
+    });
+    assert_eq!(outcomes, ["reserved", "reserved", "accepted", "accepted"]);
+}
+
+#[test]
+fn a_node_that_sends_paid_requests_names_its_envelope_and_a_command_may_be_free() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S10");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, _) = leased(&authority, &clock, None, OWNER);
+    let outcomes = [
+        pools(1, 0, 0),
+        pools(0, 0, 1),
+        pools(0, 1, 0),
+        Pools::default(),
+    ]
+    .map(|demand| {
+        schedule_outcome(
+            &lease,
+            vec![Node {
+                demand,
+                ..costing("a", &[], None)
+            }],
+        )
+    });
+    assert_eq!(
+        outcomes,
+        ["unbudgeted", "unbudgeted", "accepted", "accepted"]
+    );
+}
+
+fn schedule_outcome(lease: &AdmissionLease, nodes: Vec<Node>) -> String {
+    match Scheduler::new(
+        ResourceGrant::root(&[], pools(1, 1, 1), phase_budget()),
+        lease.clone(),
+        nodes,
+    ) {
+        Ok(_) => "accepted".to_string(),
+        Err(SchedulerError::ReservedEnvelope(_)) => "reserved".to_string(),
+        Err(SchedulerError::Unbudgeted(_)) => "unbudgeted".to_string(),
+        Err(other) => format!("unexpected:{other}"),
+    }
 }
 
 #[test]
@@ -423,7 +525,10 @@ fn a_node_whose_cost_cannot_be_added_leaves_the_batch_before_it_running() {
         NodeState::Running { epoch: 1 },
         "{states:?}"
     );
-    assert_eq!(states[&id("b")], NodeState::Waiting, "{states:?}");
+    assert!(
+        matches!(states[&id("b")], NodeState::Exhausted { .. }),
+        "{states:?}"
+    );
 }
 
 #[test]

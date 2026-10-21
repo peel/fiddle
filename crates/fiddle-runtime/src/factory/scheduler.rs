@@ -7,6 +7,7 @@ use fiddle_core::{BudgetError, BudgetLimits, Digest, NodeId, Spent};
 use super::lease::{AdmissionLease, Clock, LeaseError};
 use super::record::WorkRecord;
 use super::reservation::{envelope_id, implementation_room};
+use super::runner::{RUN_ENVELOPE, VERIFY_ENVELOPE};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ResourceKind {
@@ -177,6 +178,15 @@ pub enum SchedulerError {
         granted: Spent,
     },
 
+    #[error("the envelope label `{0}` names an envelope of the runner; a node names another")]
+    ReservedEnvelope(String),
+
+    #[error(
+        "node `{0}` needs a model request or a provider slot and names no envelope, so nothing \
+         would count its paid requests against the grant or the account"
+    )]
+    Unbudgeted(String),
+
     #[error("more than one node reserves the envelope `{0}`")]
     DuplicateEnvelope(String),
 
@@ -310,6 +320,7 @@ pub enum NodeState {
     Failed,
     Cancelled,
     Blocked { by: NodeId },
+    Exhausted { reason: String },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -390,7 +401,14 @@ impl Scheduler {
             if entries.contains_key(&node.id) {
                 return Err(SchedulerError::DuplicateNode(node.id.as_str().to_string()));
             }
+            let paid = node.demand.model > 0 || node.demand.provider > 0;
+            if paid && node.cost.is_none() {
+                return Err(SchedulerError::Unbudgeted(node.id.as_str().to_string()));
+            }
             if let Some(envelope) = &node.cost {
+                if [RUN_ENVELOPE, VERIFY_ENVELOPE].contains(&envelope.label.as_str()) {
+                    return Err(SchedulerError::ReservedEnvelope(envelope.label.clone()));
+                }
                 if !labels.insert(envelope.label.clone()) {
                     return Err(SchedulerError::DuplicateEnvelope(envelope.label.clone()));
                 }
@@ -455,6 +473,8 @@ impl Scheduler {
         state.held = batch.held;
         state.busy = batch.busy;
         state.granted = batch.granted;
+        state.exhaust(&self.budget);
+        state.block();
         Ok(batch
             .chosen
             .into_iter()
@@ -544,6 +564,7 @@ impl State {
                                     NodeState::Failed
                                         | NodeState::Cancelled
                                         | NodeState::Blocked { .. }
+                                        | NodeState::Exhausted { .. }
                                 )
                             })
                         })
@@ -557,6 +578,26 @@ impl State {
                 if let Some(entry) = self.entries.get_mut(&id) {
                     entry.state = NodeState::Blocked { by };
                 }
+            }
+        }
+    }
+
+    fn exhaust(&mut self, budget: &Spent) {
+        let granted = self.granted;
+        for entry in self.entries.values_mut() {
+            let allowance = entry.allowance();
+            let fits = granted
+                .checked_add(&allowance)
+                .is_ok_and(|total| within(&total, budget));
+            if entry.state == NodeState::Waiting && !fits {
+                entry.state = NodeState::Exhausted {
+                    reason: format!(
+                        "the grant has {:?} left, the node needs {:?}, and a grant never \
+                         takes back what it granted",
+                        less(budget, &granted),
+                        allowance
+                    ),
+                };
             }
         }
     }
