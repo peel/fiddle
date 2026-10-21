@@ -20,7 +20,7 @@ use fiddle_runtime::factory::reservation::{
     Settled,
 };
 use fiddle_runtime::factory::scheduler::{
-    Access, Claim, Gate, Node, NodeState, Outcome, Pool, Pools, Resource, ResourceGrant,
+    Access, Claim, Envelope, Gate, Node, NodeState, Outcome, Pool, Pools, Resource, ResourceGrant,
     ResourceKind, Scheduler, SchedulerError,
 };
 use fiddle_runtime::git::GitCli;
@@ -88,10 +88,10 @@ fn a_cancelled_node_releases_its_claims_and_blocks_its_dependents() {
     let grant = ResourceGrant::root(
         &[claim(&repo, Access::Write)],
         Pools::default(),
-        node_cost(),
+        phase_budget(),
     );
     let scheduler = Scheduler::new(
-        &grant,
+        grant,
         lease,
         vec![
             node(
@@ -143,15 +143,17 @@ fn a_child_grant_cannot_exceed_its_parent() {
     let branch = resource(ResourceKind::Branch, "feature/scheduler");
     let workspace = resource(ResourceKind::Workspace, "repo");
     let tracker = resource(ResourceKind::Tracker, "ISP-1");
-    let parent = ResourceGrant::root(
-        &[
-            claim(&branch, Access::Read),
-            claim(&workspace, Access::Write),
-        ],
-        pools(1, 1, 1),
-        spent(2, 200),
-    );
-    let narrower = parent.child(
+    let parent = || {
+        ResourceGrant::root(
+            &[
+                claim(&branch, Access::Read),
+                claim(&workspace, Access::Write),
+            ],
+            pools(1, 1, 1),
+            spent(2, 200),
+        )
+    };
+    let narrower = parent().child(
         &[
             claim(&branch, Access::Read),
             claim(&workspace, Access::Read),
@@ -162,28 +164,21 @@ fn a_child_grant_cannot_exceed_its_parent() {
     assert!(narrower.is_ok(), "{narrower:?}");
 
     let refused = [
-        parent.child(
+        parent().child(
             &[claim(&branch, Access::Write)],
             pools(0, 0, 0),
             spent(0, 0),
         ),
-        parent.child(
+        parent().child(
             &[claim(&tracker, Access::Read)],
             pools(0, 0, 0),
             spent(0, 0),
         ),
-        parent.child(&[], pools(2, 0, 0), spent(0, 0)),
-        parent.child(&[], pools(0, 0, 2), spent(0, 0)),
-        parent.child(&[], pools(0, 0, 0), spent(3, 0)),
+        parent().child(&[], pools(2, 0, 0), spent(0, 0)),
+        parent().child(&[], pools(0, 0, 2), spent(0, 0)),
+        parent().child(&[], pools(0, 0, 0), spent(3, 0)),
     ]
-    .map(|outcome| match outcome {
-        Err(SchedulerError::ClaimBeyondGrant { granted, .. }) => {
-            format!("claim:{}", granted.map_or("none", Access::as_str))
-        }
-        Err(SchedulerError::PoolBeyondGrant { pool, .. }) => format!("pool:{}", pool.as_str()),
-        Err(SchedulerError::BudgetBeyondGrant { .. }) => "budget".to_string(),
-        other => format!("unexpected:{other:?}"),
-    });
+    .map(|outcome| refusal_of(&outcome));
     assert_eq!(
         refused,
         [
@@ -197,6 +192,241 @@ fn a_child_grant_cannot_exceed_its_parent() {
 }
 
 #[test]
+fn sibling_grants_together_stay_within_their_parent() {
+    let workspace = resource(ResourceKind::Workspace, "repo");
+    let cache = resource(ResourceKind::Cache, "tools");
+    let mut parent = ResourceGrant::root(
+        &[
+            claim(&workspace, Access::Write),
+            claim(&cache, Access::Write),
+        ],
+        pools(1, 1, 0),
+        spent(2, 200),
+    );
+    let first = parent.child(
+        &[
+            claim(&workspace, Access::Write),
+            claim(&cache, Access::Read),
+        ],
+        pools(1, 0, 0),
+        spent(2, 100),
+    );
+    assert!(first.is_ok(), "{first:?}");
+    let siblings = [
+        parent.child(&[], pools(0, 0, 0), spent(1, 0)),
+        parent.child(&[], pools(0, 0, 0), spent(0, 101)),
+        parent.child(
+            &[claim(&workspace, Access::Read)],
+            pools(0, 0, 0),
+            spent(0, 0),
+        ),
+        parent.child(&[claim(&cache, Access::Write)], pools(0, 0, 0), spent(0, 0)),
+        parent.child(&[], pools(1, 0, 0), spent(0, 0)),
+        parent.child(
+            &[claim(&cache, Access::Read)],
+            pools(0, 1, 0),
+            spent(0, 100),
+        ),
+    ]
+    .map(|outcome| refusal_of(&outcome));
+    assert_eq!(
+        siblings,
+        [
+            "budget",
+            "budget",
+            "claim:none",
+            "claim:read",
+            "pool:model request",
+            "accepted"
+        ]
+    );
+    assert_eq!(parent.pools(), pools(0, 0, 0));
+    assert_eq!(parent.budget(), spent(0, 0));
+}
+
+#[test]
+fn a_grant_budget_caps_every_node_that_runs_under_it_together() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S5");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let head = accounted(&authority, &clock, &head, lease.generation());
+    let scheduler = Scheduler::new(
+        ResourceGrant::root(&[], Pools::default(), node_cost()),
+        lease,
+        vec![
+            costing("x", &[], Some(node_cost())),
+            costing("y", &[], Some(node_cost())),
+        ],
+    )
+    .unwrap();
+    let gate = Gate {
+        record: head.record(),
+        clock: &clock,
+    };
+    let first = scheduler.admit(&gate).unwrap();
+    assert_eq!(names(&first), vec!["x"]);
+    assert_eq!(
+        names(&scheduler.admit(&gate).unwrap()),
+        Vec::<String>::new()
+    );
+    for started in first {
+        started.finish(Outcome::Succeeded);
+    }
+    assert_eq!(
+        names(&scheduler.admit(&gate).unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(scheduler.states()[&id("y")], NodeState::Waiting);
+}
+
+#[test]
+fn a_running_node_whose_envelope_the_record_holds_is_counted_once() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S6");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let generation = lease.generation();
+    let cancel = CancellationToken::new();
+    let opened = match block(open_account(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        Some(&head),
+        generation,
+        BudgetLimits {
+            max_calls: 12,
+            max_processed_tokens: 100_000,
+            max_cost_micros: None,
+            expires_at_unix_ms: DEADLINE,
+        },
+        spent(2, 2_000),
+        None,
+    )) {
+        Ok(Proceeded::Ran(head)) => head,
+        other => panic!("the account opens: {other:?}"),
+    };
+    let room = |head: &RecordHead| {
+        implementation_room(head.record(), generation)
+            .unwrap()
+            .unwrap()
+            .calls
+    };
+    assert_eq!(room(&opened), 10);
+    let gate = |record| Gate {
+        record,
+        clock: &clock,
+    };
+    let scheduler = || {
+        Scheduler::new(
+            ResourceGrant::root(&[], Pools::default(), phase_budget()),
+            lease.clone(),
+            vec![
+                costing("a", &[], Some(spent(6, 600))),
+                costing("b", &["g"], Some(spent(4, 400))),
+                costing("c", &["g"], Some(spent(1, 100))),
+                costing("g", &[], None),
+            ],
+        )
+        .unwrap()
+    };
+    let running = |scheduler: &Scheduler| {
+        let first = scheduler.admit(&gate(opened.record())).unwrap();
+        assert_eq!(names(&first), vec!["a", "g"]);
+        assert_eq!(
+            first[0].envelope(),
+            Some(envelope_id(generation, lease.epoch(), "a"))
+        );
+        assert_eq!(first[1].envelope(), None);
+        let mut first = first.into_iter();
+        let held = first.next().unwrap();
+        first.next().unwrap().finish(Outcome::Succeeded);
+        held
+    };
+    let recorded = scheduler();
+    let unrecorded = scheduler();
+    let held = [running(&recorded), running(&unrecorded)];
+    let reserved = match block(reserve(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        &lease,
+        &opened,
+        EnvelopeRequest {
+            label: "a".to_string(),
+            purpose: Purpose::Implementation,
+            allowance: Reservation {
+                calls: 6,
+                processed_tokens: 600,
+                cost: None,
+            },
+        },
+    )) {
+        Ok(Proceeded::Ran(head)) => head,
+        other => panic!("node a reserves its envelope: {other:?}"),
+    };
+    assert_eq!(room(&reserved), 4);
+
+    let counted = [
+        names(&recorded.admit(&gate(reserved.record())).unwrap()),
+        names(&unrecorded.admit(&gate(opened.record())).unwrap()),
+    ];
+    assert_eq!(counted, [vec!["b"], vec!["b"]]);
+    assert_eq!(recorded.states()[&id("c")], NodeState::Waiting);
+    assert_eq!(unrecorded.states()[&id("c")], NodeState::Waiting);
+    drop(held);
+}
+
+#[test]
+fn a_node_whose_cost_cannot_be_added_leaves_the_batch_before_it_running() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S7");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let cancel = CancellationToken::new();
+    let head = match block(open_account(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        Some(&head),
+        lease.generation(),
+        BudgetLimits {
+            max_calls: 100,
+            max_processed_tokens: u64::MAX,
+            max_cost_micros: None,
+            expires_at_unix_ms: DEADLINE,
+        },
+        spent(2, 2_000),
+        None,
+    )) {
+        Ok(Proceeded::Ran(head)) => head,
+        other => panic!("the account opens: {other:?}"),
+    };
+    let scheduler = Scheduler::new(
+        ResourceGrant::root(&[], Pools::default(), spent(10, u64::MAX)),
+        lease,
+        vec![
+            costing("a", &[], Some(spent(1, u64::MAX - 2_000))),
+            costing("b", &[], Some(spent(1, 2_001))),
+        ],
+    )
+    .unwrap();
+    let admitted = scheduler.admit(&Gate {
+        record: head.record(),
+        clock: &clock,
+    });
+    let started = admitted.as_ref().map(|started| names(started));
+    assert_eq!(started.ok(), Some(vec!["a".to_string()]));
+    let states = scheduler.states();
+    assert_eq!(
+        states[&id("a")],
+        NodeState::Running { epoch: 1 },
+        "{states:?}"
+    );
+    assert_eq!(states[&id("b")], NodeState::Waiting, "{states:?}");
+}
+
+#[test]
 fn a_schedule_outside_its_grant_or_with_a_bad_dependency_is_refused_and_no_account_starts_nothing()
 {
     let world = World::new();
@@ -204,12 +434,14 @@ fn a_schedule_outside_its_grant_or_with_a_bad_dependency_is_refused_and_no_accou
     let clock = TestClock::at(ACQUIRED_AT);
     let (lease, head) = leased(&authority, &clock, None, OWNER);
     let repo = resource(ResourceKind::Workspace, "repo");
-    let grant = ResourceGrant::root(&[claim(&repo, Access::Read)], pools(1, 1, 1), node_cost());
-    let refusal = |nodes: Vec<Node>| match Scheduler::new(&grant, lease.clone(), nodes) {
+    let grant = || ResourceGrant::root(&[claim(&repo, Access::Read)], pools(1, 1, 1), node_cost());
+    let refusal = |nodes: Vec<Node>| match Scheduler::new(grant(), lease.clone(), nodes) {
         Ok(_) => "accepted".to_string(),
         Err(SchedulerError::ClaimBeyondGrant { .. }) => "claim".to_string(),
         Err(SchedulerError::PoolBeyondGrant { .. }) => "pool".to_string(),
         Err(SchedulerError::DuplicateNode(_)) => "duplicate".to_string(),
+        Err(SchedulerError::DuplicateEnvelope(_)) => "envelope".to_string(),
+        Err(SchedulerError::BudgetBeyondGrant { .. }) => "budget".to_string(),
         Err(SchedulerError::UnknownDependency { .. }) => "unknown".to_string(),
         Err(SchedulerError::Cycle(_)) => "cycle".to_string(),
         Err(other) => format!("unexpected:{other}"),
@@ -232,17 +464,37 @@ fn a_schedule_outside_its_grant_or_with_a_bad_dependency_is_refused_and_no_accou
             node("b", &["a"], vec![], Pools::default()),
         ]),
         refusal(vec![
+            node("a", &[], vec![], Pools::default()),
+            Node {
+                cost: Some(Envelope {
+                    label: "a".to_string(),
+                    allowance: node_cost(),
+                }),
+                ..node("b", &[], vec![], Pools::default())
+            },
+        ]),
+        refusal(vec![costing("a", &[], Some(spent(2, 100)))]),
+        refusal(vec![
             node("a", &[], vec![claim(&repo, Access::Read)], pools(1, 1, 1)),
             node("b", &["a"], vec![], Pools::default()),
         ]),
     ];
     assert_eq!(
         outcomes,
-        ["claim", "pool", "duplicate", "unknown", "cycle", "accepted"]
+        [
+            "claim",
+            "pool",
+            "duplicate",
+            "unknown",
+            "cycle",
+            "envelope",
+            "budget",
+            "accepted"
+        ]
     );
 
     let scheduler = Scheduler::new(
-        &grant,
+        grant(),
         lease,
         vec![node("a", &[], vec![], Pools::default())],
     )
@@ -311,7 +563,7 @@ fn exercise(input: Value) -> Value {
     let (lease, head) = leased(&authority, &clock, None, OWNER);
     let generation = lease.generation();
     accounted(&authority, &clock, &head, generation);
-    let grant = ResourceGrant::root(&shared(Access::Write), limits, node_cost());
+    let grant = || ResourceGrant::root(&shared(Access::Write), limits, phase_budget());
 
     let mut nodes = Vec::new();
     for (index, access) in accesses.iter().enumerate() {
@@ -344,7 +596,7 @@ fn exercise(input: Value) -> Value {
         .iter()
         .map(|node| node.id.as_str().to_string())
         .collect();
-    let scheduler = Scheduler::new(&grant, lease.clone(), nodes).unwrap();
+    let scheduler = Scheduler::new(grant(), lease.clone(), nodes).unwrap();
     let observed = || observe(&authority).record().clone();
     let admitted = drive(&scheduler, &observed, &clock);
     let blocked: Vec<Value> = scheduler
@@ -360,12 +612,12 @@ fn exercise(input: Value) -> Value {
     let before = observe(&authority);
     let (successor, _) = leased(&authority, &clock, Some(&before), SUCCESSOR);
     let stale = drive(
-        &Scheduler::new(&grant, lease, pair("stale")).unwrap(),
+        &Scheduler::new(grant(), lease, pair("stale")).unwrap(),
         &observed,
         &clock,
     );
     let current = drive(
-        &Scheduler::new(&grant, successor.clone(), pair("stale")).unwrap(),
+        &Scheduler::new(grant(), successor.clone(), pair("stale")).unwrap(),
         &observed,
         &clock,
     );
@@ -373,13 +625,13 @@ fn exercise(input: Value) -> Value {
     let open = observe(&authority);
     exhaust(&authority, &clock, &successor, &open);
     let exhausted = drive(
-        &Scheduler::new(&grant, successor.clone(), pair("budget")).unwrap(),
+        &Scheduler::new(grant(), successor.clone(), pair("budget")).unwrap(),
         &observed,
         &clock,
     );
     let unspent = || open.record().clone();
     let open_budget = drive(
-        &Scheduler::new(&grant, successor, pair("budget")).unwrap(),
+        &Scheduler::new(grant(), successor, pair("budget")).unwrap(),
         &unspent,
         &clock,
     );
@@ -487,6 +739,18 @@ fn drive(scheduler: &Scheduler, observe: &dyn Fn() -> WorkRecord, clock: &TestCl
     }
     let log = log.lock().unwrap().clone();
     Driven { log, refusal }
+}
+
+fn refusal_of(outcome: &Result<ResourceGrant, SchedulerError>) -> String {
+    match outcome {
+        Ok(_) => "accepted".to_string(),
+        Err(SchedulerError::ClaimBeyondGrant { granted, .. }) => {
+            format!("claim:{}", granted.map_or("none", Access::as_str))
+        }
+        Err(SchedulerError::PoolBeyondGrant { pool, .. }) => format!("pool:{}", pool.as_str()),
+        Err(SchedulerError::BudgetBeyondGrant { .. }) => "budget".to_string(),
+        Err(other) => format!("unexpected:{other:?}"),
+    }
 }
 
 fn refusal_name(error: &SchedulerError) -> String {
@@ -689,8 +953,25 @@ fn node(name: &str, depends_on: &[&str], claims: Vec<Claim>, demand: Pools) -> N
         depends_on: depends_on.iter().map(|name| id(name)).collect(),
         claims,
         demand,
-        cost: node_cost(),
+        cost: Some(Envelope {
+            label: name.to_string(),
+            allowance: node_cost(),
+        }),
     }
+}
+
+fn costing(name: &str, depends_on: &[&str], allowance: Option<Spent>) -> Node {
+    Node {
+        cost: allowance.map(|allowance| Envelope {
+            label: name.to_string(),
+            allowance,
+        }),
+        ..node(name, depends_on, vec![], Pools::default())
+    }
+}
+
+fn phase_budget() -> Spent {
+    spent(20, 2_000)
 }
 
 fn claim(resource: &Resource, access: Access) -> Claim {

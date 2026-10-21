@@ -6,7 +6,7 @@ use fiddle_core::{BudgetError, BudgetLimits, Digest, NodeId, Spent};
 
 use super::lease::{AdmissionLease, Clock, LeaseError};
 use super::record::WorkRecord;
-use super::reservation::implementation_room;
+use super::reservation::{envelope_id, implementation_room};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ResourceKind {
@@ -177,6 +177,9 @@ pub enum SchedulerError {
         granted: Spent,
     },
 
+    #[error("more than one node reserves the envelope `{0}`")]
+    DuplicateEnvelope(String),
+
     #[error("more than one node is named `{0}`")]
     DuplicateNode(String),
 
@@ -199,7 +202,7 @@ pub enum SchedulerError {
     Budget(#[from] BudgetError),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct ResourceGrant {
     claims: BTreeMap<Resource, Access>,
     pools: Pools,
@@ -216,7 +219,7 @@ impl ResourceGrant {
     }
 
     pub fn child(
-        &self,
+        &mut self,
         claims: &[Claim],
         pools: Pools,
         budget: Spent,
@@ -228,6 +231,14 @@ impl ResourceGrant {
             &child.pools,
             &child.budget,
         )?;
+        for (resource, access) in &child.claims {
+            match access {
+                Access::Write => self.claims.remove(resource),
+                Access::Read => self.claims.insert(resource.clone(), Access::Read),
+            };
+        }
+        self.pools = self.pools.minus(&child.pools);
+        self.budget = less(&self.budget, &child.budget);
         Ok(child)
     }
 
@@ -282,7 +293,13 @@ pub struct Node {
     pub depends_on: Vec<NodeId>,
     pub claims: Vec<Claim>,
     pub demand: Pools,
-    pub cost: Spent,
+    pub cost: Option<Envelope>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Envelope {
+    pub label: String,
+    pub allowance: Spent,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -310,45 +327,73 @@ struct Entry {
     depends_on: Vec<NodeId>,
     claims: BTreeMap<Resource, Access>,
     demand: Pools,
-    cost: Spent,
+    cost: Option<Envelope>,
     state: NodeState,
 }
 
+impl Entry {
+    fn allowance(&self) -> Spent {
+        self.cost
+            .as_ref()
+            .map_or_else(Spent::default, |envelope| envelope.allowance)
+    }
+}
+
+#[derive(Clone)]
 enum Holding {
     Readers(u32),
     Writer,
+}
+
+struct Batch {
+    held: BTreeMap<Resource, Holding>,
+    busy: Pools,
+    committed: Spent,
+    granted: Spent,
+    chosen: Vec<NodeId>,
 }
 
 struct State {
     entries: BTreeMap<NodeId, Entry>,
     held: BTreeMap<Resource, Holding>,
     busy: Pools,
-    committed: Spent,
+    granted: Spent,
 }
 
 pub struct Scheduler {
     lease: AdmissionLease,
     limits: Pools,
+    budget: Spent,
     state: Arc<Mutex<State>>,
 }
 
 impl Scheduler {
     pub fn new(
-        grant: &ResourceGrant,
+        grant: ResourceGrant,
         lease: AdmissionLease,
         nodes: Vec<Node>,
     ) -> Result<Scheduler, SchedulerError> {
         let mut entries = BTreeMap::new();
+        let mut labels = BTreeSet::new();
         for node in nodes {
             let claims = canonical(&node.claims);
+            let allowance = node
+                .cost
+                .as_ref()
+                .map_or_else(Spent::default, |envelope| envelope.allowance);
             grant.covers(
                 &format!("node `{}`", node.id.as_str()),
                 &claims,
                 &node.demand,
-                &node.cost,
+                &allowance,
             )?;
             if entries.contains_key(&node.id) {
                 return Err(SchedulerError::DuplicateNode(node.id.as_str().to_string()));
+            }
+            if let Some(envelope) = &node.cost {
+                if !labels.insert(envelope.label.clone()) {
+                    return Err(SchedulerError::DuplicateEnvelope(envelope.label.clone()));
+                }
             }
             entries.insert(
                 node.id,
@@ -365,11 +410,12 @@ impl Scheduler {
         Ok(Scheduler {
             lease,
             limits: grant.pools,
+            budget: grant.budget,
             state: Arc::new(Mutex::new(State {
                 entries,
                 held: BTreeMap::new(),
                 busy: Pools::default(),
-                committed: Spent::default(),
+                granted: Spent::default(),
             })),
         })
     }
@@ -394,18 +440,42 @@ impl Scheduler {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let mut started = Vec::new();
+        let mut batch = Batch {
+            held: state.held.clone(),
+            busy: state.busy,
+            committed: state.unreserved(gate.record, &self.lease),
+            granted: state.granted,
+            chosen: Vec::new(),
+        };
         for node in ready {
-            if state.take(&node, &self.limits, &room, epoch)? {
-                started.push(Started {
-                    node,
-                    epoch,
-                    state: self.state.clone(),
-                    open: true,
-                });
+            if let Some(entry) = state.entries.get(&node) {
+                batch.offer(node, entry, &self.limits, &room, &self.budget);
             }
         }
-        Ok(started)
+        state.held = batch.held;
+        state.busy = batch.busy;
+        state.granted = batch.granted;
+        Ok(batch
+            .chosen
+            .into_iter()
+            .map(|node| {
+                if let Some(entry) = state.entries.get_mut(&node) {
+                    entry.state = NodeState::Running { epoch };
+                }
+                let envelope = state
+                    .entries
+                    .get(&node)
+                    .and_then(|entry| entry.cost.as_ref())
+                    .map(|envelope| envelope_id(self.lease.generation(), epoch, &envelope.label));
+                Started {
+                    node,
+                    epoch,
+                    envelope,
+                    state: self.state.clone(),
+                    open: true,
+                }
+            })
+            .collect())
     }
 
     pub fn states(&self) -> BTreeMap<NodeId, NodeState> {
@@ -420,6 +490,7 @@ impl Scheduler {
 pub struct Started {
     node: NodeId,
     epoch: u64,
+    envelope: Option<Digest>,
     state: Arc<Mutex<State>>,
     open: bool,
 }
@@ -431,6 +502,10 @@ impl Started {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub fn envelope(&self) -> Option<Digest> {
+        self.envelope
     }
 
     pub fn finish(mut self, outcome: Outcome) {
@@ -486,43 +561,19 @@ impl State {
         }
     }
 
-    fn take(
-        &mut self,
-        node: &NodeId,
-        limits: &Pools,
-        room: &Spent,
-        epoch: u64,
-    ) -> Result<bool, SchedulerError> {
-        let Some(entry) = self.entries.get(node) else {
-            return Ok(false);
-        };
-        let busy = self.busy.plus(&entry.demand);
-        let committed = self.committed.checked_add(&entry.cost)?;
-        let free =
-            entry.claims.iter().all(
-                |(resource, access)| match (self.held.get(resource), access) {
-                    (None, _) => true,
-                    (Some(Holding::Readers(_)), Access::Read) => true,
-                    (Some(_), _) => false,
-                },
-            );
-        if busy.beyond(limits).is_some() || !within(&committed, room) || !free {
-            return Ok(false);
-        }
-        for (resource, access) in &entry.claims {
-            let holding = match (self.held.get(resource), access) {
-                (Some(Holding::Readers(count)), Access::Read) => Holding::Readers(count + 1),
-                (_, Access::Read) => Holding::Readers(1),
-                (_, Access::Write) => Holding::Writer,
-            };
-            self.held.insert(resource.clone(), holding);
-        }
-        self.busy = busy;
-        self.committed = committed;
-        if let Some(entry) = self.entries.get_mut(node) {
-            entry.state = NodeState::Running { epoch };
-        }
-        Ok(true)
+    fn unreserved(&self, record: &WorkRecord, lease: &AdmissionLease) -> Spent {
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry.state, NodeState::Running { .. }))
+            .filter(|entry| {
+                entry.cost.as_ref().is_some_and(|envelope| {
+                    let id = envelope_id(lease.generation(), lease.epoch(), &envelope.label);
+                    !record.reservations.iter().any(|reserved| reserved.id == id)
+                })
+            })
+            .fold(Spent::default(), |total, entry| {
+                plus(&total, &entry.allowance())
+            })
     }
 
     fn release(&mut self, node: &NodeId, ended: NodeState) {
@@ -541,17 +592,45 @@ impl State {
             };
         }
         self.busy = self.busy.minus(&entry.demand);
-        self.committed = Spent {
-            calls: self.committed.calls.saturating_sub(entry.cost.calls),
-            processed_tokens: self
-                .committed
-                .processed_tokens
-                .saturating_sub(entry.cost.processed_tokens),
-            cost_micros: self
-                .committed
-                .cost_micros
-                .saturating_sub(entry.cost.cost_micros),
+    }
+}
+
+impl Batch {
+    fn offer(&mut self, node: NodeId, entry: &Entry, limits: &Pools, room: &Spent, budget: &Spent) {
+        let allowance = entry.allowance();
+        let busy = self.busy.plus(&entry.demand);
+        let committed = self.committed.checked_add(&allowance).ok();
+        let granted = self.granted.checked_add(&allowance).ok();
+        let free =
+            entry.claims.iter().all(
+                |(resource, access)| match (self.held.get(resource), access) {
+                    (None, _) => true,
+                    (Some(Holding::Readers(_)), Access::Read) => true,
+                    (Some(_), _) => false,
+                },
+            );
+        let (Some(committed), Some(granted)) = (committed, granted) else {
+            return;
         };
+        if busy.beyond(limits).is_some()
+            || !within(&committed, room)
+            || !within(&granted, budget)
+            || !free
+        {
+            return;
+        }
+        for (resource, access) in &entry.claims {
+            let holding = match (self.held.get(resource), access) {
+                (Some(Holding::Readers(count)), Access::Read) => Holding::Readers(count + 1),
+                (_, Access::Read) => Holding::Readers(1),
+                (_, Access::Write) => Holding::Writer,
+            };
+            self.held.insert(resource.clone(), holding);
+        }
+        self.busy = busy;
+        self.committed = committed;
+        self.granted = granted;
+        self.chosen.push(node);
     }
 }
 
@@ -607,6 +686,22 @@ fn canonical(claims: &[Claim]) -> BTreeMap<Resource, Access> {
         *access = (*access).max(claim.access);
     }
     merged
+}
+
+fn plus(left: &Spent, right: &Spent) -> Spent {
+    Spent {
+        calls: left.calls.saturating_add(right.calls),
+        processed_tokens: left.processed_tokens.saturating_add(right.processed_tokens),
+        cost_micros: left.cost_micros.saturating_add(right.cost_micros),
+    }
+}
+
+fn less(left: &Spent, right: &Spent) -> Spent {
+    Spent {
+        calls: left.calls.saturating_sub(right.calls),
+        processed_tokens: left.processed_tokens.saturating_sub(right.processed_tokens),
+        cost_micros: left.cost_micros.saturating_sub(right.cost_micros),
+    }
 }
 
 fn within(wanted: &Spent, room: &Spent) -> bool {
