@@ -2599,6 +2599,13 @@ after the lease expired, or the lease is expired when the phase ends, the run re
 A finished run returns it in `Ran::lapses` (`crates/fiddle-runtime/src/factory/runner.rs`). Only
 after a lapse does the next write take a new epoch.
 
+Status 2026-10-21: the claimed-delivery gap named above is closed. `claim::run_renewing` in
+`crates/fiddle-runtime/src/factory/claim.rs` renews the lease before each claim write when half the
+term or less remains. A renewal thread keeps it while the claim dispatches or inspects. That thread
+renews only until a bound: the dispatch deadline of the claim when its barrier sets one, or else one
+lease term after the dispatch or the inspection starts. So a hung dispatch lets the lease lapse less
+than one term after that bound, and a recovery worker can then take the next epoch.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in
