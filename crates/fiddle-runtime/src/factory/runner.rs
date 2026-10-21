@@ -41,6 +41,7 @@ use super::retain::{
     Settling,
 };
 use super::reuse::{assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
+use super::scheduler::exhaustion;
 use crate::agent::account::{AccountError, Metering, RequestAccount};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
@@ -814,21 +815,10 @@ impl Session<'_, '_> {
             .ok_or(RunError::Reservation(ReservationError::NoAccount {
                 generation: self.generation.0,
             }))?;
-        let money = budget.limits.max_cost_micros.is_some();
-        if room.calls == 0 || room.processed_tokens == 0 || (money && room.cost_micros == 0) {
-            return Err(RunError::Exhausted {
-                reason: format!(
-                    "after its verification reserve the generation has {} calls, {} processed \
-                     tokens and {} cost micros left for implementation",
-                    room.calls,
-                    room.processed_tokens,
-                    budget
-                        .limits
-                        .max_cost_micros
-                        .map_or("unlimited".to_string(), |_| room.cost_micros.to_string()),
-                ),
-            });
+        if let Some(reason) = exhaustion(&room, &budget.limits) {
+            return Err(RunError::Exhausted { reason });
         }
+        let money = budget.limits.max_cost_micros.is_some();
         let allowance = budget.allowance.spent();
         self.whole = allowance.calls >= room.calls
             && allowance.processed_tokens >= room.processed_tokens
