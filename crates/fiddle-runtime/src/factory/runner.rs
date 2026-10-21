@@ -30,7 +30,7 @@ use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
-use super::renewal::{due, renewed_into, Claiming, Halt, Keeper, Kept, Renewal};
+use super::renewal::{due, lapse_of, renewed_into, Claiming, Halt, Keeper, Kept, Renewal};
 use super::reservation::{
     envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse,
     ReservationError, Settled,
@@ -558,6 +558,21 @@ impl Session<'_, '_> {
             if let Some(lease) = self.held(admission)? {
                 return self.renew_if_due(admission, lease).await;
             }
+            if let (Some(lease), Some(head)) = (&self.lease, &self.head) {
+                if let Err(LeaseError::Expired {
+                    epoch,
+                    expires_at_ms,
+                    now_ms,
+                    ..
+                }) = lease.current(head.record(), admission.clock.as_ref())
+                {
+                    self.lapsed(Lapse {
+                        epoch,
+                        expires_at_ms,
+                        observed_at_ms: now_ms,
+                    });
+                }
+            }
             match acquire(
                 self.authority,
                 self.scope,
@@ -657,19 +672,19 @@ impl Session<'_, '_> {
         self.lease = Some(lease);
         match halted {
             None => Ok(()),
-            Some(Halt::Lapsed {
-                epoch,
-                expires_at_ms,
-                now_ms,
-            }) => {
-                self.lapses.push(Lapse {
-                    epoch,
-                    expires_at_ms,
-                    observed_at_ms: now_ms,
-                });
-                Ok(())
-            }
-            Some(halt) => Err(self.halted(halt)),
+            Some(halt) => match lapse_of(&halt) {
+                Some(lapse) => {
+                    self.lapsed(lapse);
+                    Ok(())
+                }
+                None => Err(self.halted(halt)),
+            },
+        }
+    }
+
+    fn lapsed(&mut self, lapse: Lapse) {
+        if !self.lapses.iter().any(|held| held.epoch == lapse.epoch) {
+            self.lapses.push(lapse);
         }
     }
 
@@ -2473,18 +2488,7 @@ async fn claimed(
         .await;
     session.lease = Some(claiming.lease);
     for lapse in claiming.lapses {
-        if let Halt::Lapsed {
-            epoch,
-            expires_at_ms,
-            now_ms,
-        } = lapse
-        {
-            session.lapses.push(Lapse {
-                epoch,
-                expires_at_ms,
-                observed_at_ms: now_ms,
-            });
-        }
+        session.lapsed(lapse);
     }
     let delivered = delivered.map_err(|source| RunError::Claim {
         segment: segment.clone(),

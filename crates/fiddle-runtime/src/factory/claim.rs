@@ -347,6 +347,10 @@ async fn dispatch_once(
         ),
         Delivery::Unknown { reason } => (ClaimPhase::Unknown, None, Outcome::Suspended(reason)),
     };
+    let applying = match renewer.refresh(applying.clone()).await {
+        Ok(Proceeded::Ran(renewed)) => renewed,
+        Ok(Proceeded::Conflict { .. }) | Err(_) => applying,
+    };
     let head = settle(
         authority,
         scope,

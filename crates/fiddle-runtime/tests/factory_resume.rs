@@ -1963,15 +1963,20 @@ fn go_with(
             other: world.attempt("effect-other"),
         }))
     });
+    let build_lapse: Option<Arc<StepClock>> = budget
+        .as_ref()
+        .filter(|budgeted| budgeted.pace == Pace::LapseInBuild)
+        .map(|budgeted| budgeted.clock.clone());
     let builders: Vec<Box<BuildEffect>> = tail
         .iter()
-        .map(|(_, _, kind)| destination(world, kind, effect_pacer.clone()))
+        .map(|(_, _, kind)| destination(world, kind, effect_pacer.clone(), build_lapse.clone()))
         .collect();
     let claim_pacer: Option<Arc<ClaimPace>> = budget.as_ref().and_then(|budgeted| {
-        let (hung, proposal_ms) = match budgeted.pace {
-            Pace::SlowClaim => (false, 0),
-            Pace::HungClaim => (true, 0),
-            Pace::SlowProposal => (false, budgeted.term_ms * 3 / 5),
+        let (hung, proposal_ms, window_ms) = match budgeted.pace {
+            Pace::SlowClaim => (false, 0, None),
+            Pace::HungClaim => (true, 0, None),
+            Pace::SlowProposal => (false, budgeted.term_ms * 3 / 5, None),
+            Pace::LateDispatch => (false, 0, Some(DISPATCH_WINDOW_MS)),
             _ => return None,
         };
         Some(Arc::new(ClaimPace {
@@ -1983,6 +1988,7 @@ fn go_with(
             },
             release: hung.then(|| release_of(world)),
             proposal_ms,
+            window_ms,
         }))
     });
     let claimants: Vec<Box<BuildClaimed>> = tail
@@ -2219,6 +2225,7 @@ struct ClaimPace {
     within: Within,
     release: Option<PathBuf>,
     proposal_ms: u64,
+    window_ms: Option<u64>,
 }
 
 struct PacedClaim(Arc<ClaimPace>);
@@ -2226,7 +2233,10 @@ struct PacedClaim(Arc<ClaimPace>);
 #[async_trait::async_trait]
 impl ClaimedDestination for PacedClaim {
     fn barrier(&self) -> Barrier {
-        Barrier::Unbarred
+        match self.0.window_ms {
+            Some(window_ms) => Barrier::Deadline { window_ms },
+            None => Barrier::Unbarred,
+        }
     }
 
     fn resource(&self) -> String {
@@ -2239,6 +2249,12 @@ impl ClaimedDestination for PacedClaim {
     }
 
     async fn dispatch(&self, _grant: &Grant<ByClaim>) -> Delivery {
+        if self.0.window_ms.is_some() {
+            self.0.within.clock.advance(SHORT_TERM_MS * 3 / 5);
+            return Delivery::Delivered {
+                receipt: "accepted".to_string(),
+            };
+        }
         if self.0.proposal_ms > 0 {
             return Delivery::Delivered {
                 receipt: "accepted".to_string(),
@@ -2292,7 +2308,12 @@ impl Clock for Unread {
     }
 }
 
-fn destination(world: &World, kind: &'static str, pacer: Option<Arc<Within>>) -> Box<BuildEffect> {
+fn destination(
+    world: &World,
+    kind: &'static str,
+    pacer: Option<Arc<Within>>,
+    lapse: Option<Arc<StepClock>>,
+) -> Box<BuildEffect> {
     let (state, log, down) = match kind {
         PUBLISH => ("published", "publish.log", None),
         LINK => ("linked", "link.log", Some(world.tracker_down())),
@@ -2302,6 +2323,9 @@ fn destination(world: &World, kind: &'static str, pacer: Option<Arc<Within>>) ->
     let log = world.destination.join(log);
     Box::new(
         move |delivered: &Delivered<'_>| -> Result<Box<dyn DynEffect>, EffectError> {
+            if let Some(clock) = &lapse {
+                clock.advance(2 * SHORT_TERM_MS);
+            }
             Ok(Box::new(Destination {
                 kind,
                 state: state.clone(),
@@ -3041,6 +3065,9 @@ const PUSH_PAUSE: Duration = Duration::from_secs(2);
 const AFTER_DROP: Duration = Duration::from_secs(4);
 const ABANDONED: &str = "the test dropped the run while its renewal was in flight";
 const CLAIM_LONG: &str = "answer the brief with a claimed delivery longer than the lease term";
+const DISPATCH_WINDOW_MS: u64 = 100;
+const CLAIM_LATE: &str = "answer the brief with a claim whose dispatch ends with the lease due";
+const LAPSED_IN_BUILD: &str = "answer the brief with a lapse outside any renewal";
 const CLAIM_PROPOSED: &str = "answer the brief with a claim whose proposal is slow";
 const CLAIM_HUNG: &str = "answer the brief with a claimed delivery that hangs";
 const ABANDONED_RUN: &str = "answer the brief and drop the run while it renews";
@@ -3141,6 +3168,8 @@ enum Pace {
     SlowClaim,
     HungClaim,
     SlowProposal,
+    LateDispatch,
+    LapseInBuild,
     AbandonInRenewal,
 }
 
@@ -5179,4 +5208,65 @@ fn lease_expiries_of(record: &Value) -> Vec<u64> {
         .flatten()
         .filter_map(|lease| lease["expires_at_ms"].as_u64())
         .collect()
+}
+
+#[test]
+fn the_settle_after_a_dispatch_carries_a_lease_renewed_when_the_dispatch_ended_due() {
+    let world = World::new();
+    let attempt = world.attempt("claim-late");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, CLAIM_LATE, &gateway, &clock);
+    let ran = go(claimed_order(&run, Pace::LateDispatch));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(ran.unwrap().suspended, None);
+    let history: Vec<Value> = world.record_history().into_iter().rev().collect();
+    let settled = history
+        .iter()
+        .find(|record| {
+            record["claims"]
+                .as_array()
+                .is_some_and(|claims| claims.iter().any(|claim| claim["phase"] == "committed"))
+        })
+        .expect("the run settles the claim");
+    assert_eq!(
+        lease_expiries_of(settled)
+            .iter()
+            .map(|expiry| expiry - started)
+            .collect::<Vec<_>>(),
+        vec![SHORT_TERM_MS * 3 / 5 + SHORT_TERM_MS],
+        "the record that settles the claim carries the lease renewed after the dispatch"
+    );
+    assert_eq!(epochs_of(history.last().unwrap()), vec![json!(1)]);
+}
+
+#[test]
+fn a_lease_that_lapses_outside_a_renewal_phase_is_recorded_when_the_run_admits_again() {
+    let world = World::new();
+    let attempt = world.attempt("lapsed-in-build");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, LAPSED_IN_BUILD, &gateway, &clock);
+    let mut order = run.paced(
+        Pace::LapseInBuild,
+        SHORT_TERM_MS,
+        metered(&gateway, 1, None),
+    );
+    order.tail = vec![("publish", DeliveryClass::Convergent, PUBLISH)];
+    order.declared = vec![PUBLISH];
+    let ran = go(order);
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        ran.unwrap().lapses,
+        vec![Lapse {
+            epoch: 1,
+            expires_at_ms: started + SHORT_TERM_MS,
+            observed_at_ms: started + 2 * SHORT_TERM_MS,
+        }],
+        "the lapse is recorded when the run re-acquires the lease"
+    );
+    let last = world.record_history().into_iter().next().unwrap();
+    assert_eq!(epochs_of(&last), vec![json!(2)]);
 }

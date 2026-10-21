@@ -10,6 +10,7 @@ use super::git_record::StoreError;
 use super::lease::{renew, AdmissionLease, Admitted, Clock, LeaseError};
 use super::record::RecordHead;
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RECORD_UPDATED};
+use super::runner::Lapse;
 use crate::agent::account::RequestAccount;
 use crate::effect::DeploymentPolicy;
 
@@ -252,6 +253,21 @@ impl Drop for Keeper {
     }
 }
 
+pub(crate) fn lapse_of(halt: &Halt) -> Option<Lapse> {
+    match halt {
+        Halt::Lapsed {
+            epoch,
+            expires_at_ms,
+            now_ms,
+        } => Some(Lapse {
+            epoch: *epoch,
+            expires_at_ms: *expires_at_ms,
+            observed_at_ms: *now_ms,
+        }),
+        _ => None,
+    }
+}
+
 fn lapsed(kept: &Kept, clock: &dyn Clock) -> Option<Halt> {
     match kept.lease.current(kept.head.record(), clock) {
         Err(LeaseError::Expired {
@@ -360,7 +376,7 @@ pub(crate) struct Claiming<'a, 'b> {
     term_ms: u64,
     account: Option<RequestAccount>,
     pub(crate) lease: AdmissionLease,
-    pub(crate) lapses: Vec<Halt>,
+    pub(crate) lapses: Vec<Lapse>,
 }
 
 impl<'a, 'b> Claiming<'a, 'b> {
@@ -444,7 +460,7 @@ impl Renewer for Claiming<'_, '_> {
         self.lease = lease;
         match halted {
             None => {}
-            Some(lapse @ Halt::Lapsed { .. }) => self.lapses.push(lapse),
+            Some(lapse @ Halt::Lapsed { .. }) => self.lapses.extend(lapse_of(&lapse)),
             Some(Halt::Moved { current }) => return Ok(Proceeded::Conflict { current }),
             Some(other) => return Err(claim_error(other)),
         }
