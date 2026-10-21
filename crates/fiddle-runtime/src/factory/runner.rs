@@ -30,6 +30,7 @@ use super::plan::{NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
+pub use super::renewal::Lapse;
 use super::renewal::{due, lapse_of, renewed_into, Claiming, Halt, Keeper, Kept, Renewal};
 use super::reservation::{
     envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse,
@@ -205,13 +206,6 @@ pub struct Ran {
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
     pub lapses: Vec<Lapse>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Lapse {
-    pub epoch: u64,
-    pub expires_at_ms: u64,
-    pub observed_at_ms: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -558,20 +552,13 @@ impl Session<'_, '_> {
             if let Some(lease) = self.held(admission)? {
                 return self.renew_if_due(admission, lease).await;
             }
-            if let (Some(lease), Some(head)) = (&self.lease, &self.head) {
-                if let Err(LeaseError::Expired {
-                    epoch,
-                    expires_at_ms,
-                    now_ms,
-                    ..
-                }) = lease.current(head.record(), admission.clock.as_ref())
-                {
-                    self.lapsed(Lapse {
-                        epoch,
-                        expires_at_ms,
-                        observed_at_ms: now_ms,
-                    });
-                }
+            if let Some(lapse) = self
+                .lease
+                .as_ref()
+                .zip(self.head.as_ref())
+                .and_then(|(lease, head)| Lapse::in_record(lease, head, admission.clock.as_ref()))
+            {
+                self.lapsed(lapse);
             }
             match acquire(
                 self.authority,
@@ -693,15 +680,11 @@ impl Session<'_, '_> {
             Halt::Lease(lease) => RunError::Lease(lease),
             Halt::Store(store) => RunError::Store(store),
             Halt::Moved { current } => self.moved(current),
-            Halt::Lapsed {
-                epoch,
-                expires_at_ms,
-                now_ms,
-            } => RunError::Lease(LeaseError::Expired {
+            Halt::Lapsed(lapse) => RunError::Lease(LeaseError::Expired {
                 generation: self.generation.0,
-                epoch,
-                expires_at_ms,
-                now_ms,
+                epoch: lapse.epoch,
+                expires_at_ms: lapse.expires_at_ms,
+                now_ms: lapse.observed_at_ms,
             }),
             Halt::Unstarted(reason) => RunError::Renewal(reason),
         }

@@ -1875,14 +1875,21 @@ fn go_with(
         .as_ref()
         .filter(|budgeted| budgeted.pace == Pace::AbandonInRenewal)
         .map(|_| slow_git(world));
+    let failing = budget
+        .as_ref()
+        .filter(|budgeted| budgeted.pace == Pace::RefreshFails)
+        .map(|_| wrapped_git(world, "exit 1"));
     let authority = block(RecordAuthority::open(
         &attempt.clone,
         path(&world.remote),
         NAMESPACE,
         work,
-        abandoning.as_ref().map_or_else(record_git, |slow| {
-            GitCli::new(slow.program.clone(), String::new(), "", PATIENT)
-        }),
+        abandoning
+            .as_ref()
+            .or(failing.as_ref())
+            .map_or_else(record_git, |wrapped| {
+                GitCli::new(wrapped.program.clone(), String::new(), "", PATIENT)
+            }),
         &cancel,
     ))
     .unwrap();
@@ -1972,11 +1979,23 @@ fn go_with(
         .map(|(_, _, kind)| destination(world, kind, effect_pacer.clone(), build_lapse.clone()))
         .collect();
     let claim_pacer: Option<Arc<ClaimPace>> = budget.as_ref().and_then(|budgeted| {
-        let (hung, proposal_ms, window_ms) = match budgeted.pace {
-            Pace::SlowClaim => (false, 0, None),
-            Pace::HungClaim => (true, 0, None),
-            Pace::SlowProposal => (false, budgeted.term_ms * 3 / 5, None),
-            Pace::LateDispatch => (false, 0, Some(DISPATCH_WINDOW_MS)),
+        let (hung, proposal_ms, window_ms, after_dispatch) = match budgeted.pace {
+            Pace::SlowClaim => (false, 0, None, AfterDispatch::Nothing),
+            Pace::HungClaim => (true, 0, None, AfterDispatch::Nothing),
+            Pace::SlowProposal => (
+                false,
+                budgeted.term_ms * 3 / 5,
+                None,
+                AfterDispatch::Nothing,
+            ),
+            Pace::LateDispatch => (false, 0, Some(DISPATCH_WINDOW_MS), AfterDispatch::Nothing),
+            Pace::RefreshConflicts => (
+                false,
+                0,
+                Some(DISPATCH_WINDOW_MS),
+                AfterDispatch::RivalWrite,
+            ),
+            Pace::RefreshFails => (false, 0, Some(DISPATCH_WINDOW_MS), AfterDispatch::GatePush),
             _ => return None,
         };
         Some(Arc::new(ClaimPace {
@@ -1989,6 +2008,7 @@ fn go_with(
             release: hung.then(|| release_of(world)),
             proposal_ms,
             window_ms,
+            after_dispatch,
         }))
     });
     let claimants: Vec<Box<BuildClaimed>> = tail
@@ -2090,7 +2110,11 @@ struct SlowGit {
 }
 
 fn slow_git(world: &World) -> SlowGit {
-    let program = world.dir.path().join("slow-git");
+    wrapped_git(world, &format!("sleep {}", PUSH_PAUSE.as_secs()))
+}
+
+fn wrapped_git(world: &World, action: &str) -> SlowGit {
+    let program = world.dir.path().join("wrapped-git");
     let gate = gate_of(&world.remote);
     let started = world.dir.path().join("push-started");
     let git = String::from_utf8(
@@ -2106,10 +2130,9 @@ fn slow_git(world: &World) -> SlowGit {
     std::fs::write(
         &program,
         format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = push ] && [ -f '{gate}' ]; then\n    rm -f '{gate}'\n    touch '{started}'\n    sleep {pause}\n    break\n  fi\ndone\nexec '{git}' \"$@\"\n",
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = push ] && [ -f '{gate}' ]; then\n    rm -f '{gate}'\n    touch '{started}'\n    {action}\n    break\n  fi\ndone\nexec '{git}' \"$@\"\n",
             gate = gate.display(),
             started = started.display(),
-            pause = PUSH_PAUSE.as_secs(),
         ),
     )
     .unwrap();
@@ -2226,6 +2249,14 @@ struct ClaimPace {
     release: Option<PathBuf>,
     proposal_ms: u64,
     window_ms: Option<u64>,
+    after_dispatch: AfterDispatch,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AfterDispatch {
+    Nothing,
+    RivalWrite,
+    GatePush,
 }
 
 struct PacedClaim(Arc<ClaimPace>);
@@ -2251,6 +2282,13 @@ impl ClaimedDestination for PacedClaim {
     async fn dispatch(&self, _grant: &Grant<ByClaim>) -> Delivery {
         if self.0.window_ms.is_some() {
             self.0.within.clock.advance(SHORT_TERM_MS * 3 / 5);
+            match self.0.after_dispatch {
+                AfterDispatch::Nothing => {}
+                AfterDispatch::RivalWrite => self.0.within.touch(),
+                AfterDispatch::GatePush => {
+                    std::fs::write(gate_of(&self.0.within.remote), "gate").unwrap()
+                }
+            }
             return Delivery::Delivered {
                 receipt: "accepted".to_string(),
             };
@@ -3066,6 +3104,8 @@ const AFTER_DROP: Duration = Duration::from_secs(4);
 const ABANDONED: &str = "the test dropped the run while its renewal was in flight";
 const CLAIM_LONG: &str = "answer the brief with a claimed delivery longer than the lease term";
 const DISPATCH_WINDOW_MS: u64 = 100;
+const SETTLE_CONTENDED: &str = "answer the brief while a rival writes before the claim settles";
+const SETTLE_UNRENEWED: &str = "answer the brief while the renewal before the settle fails";
 const CLAIM_LATE: &str = "answer the brief with a claim whose dispatch ends with the lease due";
 const LAPSED_IN_BUILD: &str = "answer the brief with a lapse outside any renewal";
 const CLAIM_PROPOSED: &str = "answer the brief with a claim whose proposal is slow";
@@ -3170,6 +3210,8 @@ enum Pace {
     SlowProposal,
     LateDispatch,
     LapseInBuild,
+    RefreshConflicts,
+    RefreshFails,
     AbandonInRenewal,
 }
 
@@ -5269,4 +5311,81 @@ fn a_lease_that_lapses_outside_a_renewal_phase_is_recorded_when_the_run_admits_a
     );
     let last = world.record_history().into_iter().next().unwrap();
     assert_eq!(epochs_of(&last), vec![json!(2)]);
+}
+
+fn settled_claims(remote: &Path) -> Vec<Value> {
+    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let shown = Command::new("git")
+        .current_dir(remote)
+        .args(["show", &format!("{record_ref}:record.json")])
+        .output()
+        .unwrap();
+    serde_json::from_slice::<Value>(&shown.stdout)
+        .ok()
+        .and_then(|record| record["claims"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|claim| json!({"phase": claim["phase"], "epoch": claim["epoch"], "receipt": claim["receipt"]}))
+        .collect()
+}
+
+fn assert_settled_and_stopped(world: &World, started: u64) {
+    assert_eq!(
+        settled_claims(&world.remote),
+        vec![json!({"phase": "committed", "epoch": 1, "receipt": "accepted"})],
+        "the settle records the delivered outcome under the claim's epoch"
+    );
+    let last = world.record_history().into_iter().next().unwrap();
+    assert!(
+        !holds_output(&last, "implement/publish"),
+        "the run writes no tail output after the failed renewal"
+    );
+    assert_eq!(
+        lease_expiries_of(&last)
+            .iter()
+            .map(|expiry| expiry - started)
+            .collect::<Vec<_>>(),
+        vec![SHORT_TERM_MS],
+        "the lease was not renewed"
+    );
+}
+
+#[test]
+fn a_renewal_that_conflicts_before_the_settle_still_settles_and_stops_the_run() {
+    let world = World::new();
+    let attempt = world.attempt("settle-contended");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, SETTLE_CONTENDED, &gateway, &clock);
+    let ran = go(claimed_order(&run, Pace::RefreshConflicts));
+    assert!(
+        matches!(&ran, Err(RunError::Moved { .. })),
+        "the conflict before the settle stops the run: {:?}",
+        ran.as_ref().err()
+    );
+    assert_settled_and_stopped(&world, started);
+}
+
+#[test]
+fn a_renewal_that_fails_before_the_settle_still_settles_and_stops_the_run() {
+    let world = World::new();
+    let attempt = world.attempt("settle-unrenewed");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let started = clock.now_ms();
+    let run = short_run(&world, &attempt, SETTLE_UNRENEWED, &gateway, &clock);
+    let ran = go(claimed_order(&run, Pace::RefreshFails));
+    let source = match &ran {
+        Err(RunError::Claim { source, .. }) => source.to_string(),
+        other => panic!(
+            "the failed renewal before the settle stops the run: {:?}",
+            other.as_ref().err()
+        ),
+    };
+    assert!(
+        source.contains("git"),
+        "the run returns the renewal's git failure: {source}"
+    );
+    assert_settled_and_stopped(&world, started);
 }

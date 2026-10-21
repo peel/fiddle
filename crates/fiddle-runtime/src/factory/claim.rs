@@ -347,9 +347,12 @@ async fn dispatch_once(
         ),
         Delivery::Unknown { reason } => (ClaimPhase::Unknown, None, Outcome::Suspended(reason)),
     };
-    let applying = match renewer.refresh(applying.clone()).await {
-        Ok(Proceeded::Ran(renewed)) => renewed,
-        Ok(Proceeded::Conflict { .. }) | Err(_) => applying,
+    let (applying, unrenewed) = match renewer.refresh(applying.clone()).await {
+        Ok(Proceeded::Ran(renewed)) => (renewed, None),
+        Ok(Proceeded::Conflict { current }) => {
+            (applying, Some(Ok(Proceeded::Conflict { current })))
+        }
+        Err(error) => (applying, Some(Err(error))),
     };
     let head = settle(
         authority,
@@ -361,6 +364,9 @@ async fn dispatch_once(
         receipt,
     )
     .await?;
+    if let Some(unrenewed) = unrenewed {
+        return unrenewed;
+    }
     Ok(Proceeded::Ran(outcome.claimed(authority, id, head)))
 }
 

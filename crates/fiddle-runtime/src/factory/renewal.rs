@@ -10,7 +10,6 @@ use super::git_record::StoreError;
 use super::lease::{renew, AdmissionLease, Admitted, Clock, LeaseError};
 use super::record::RecordHead;
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RECORD_UPDATED};
-use super::runner::Lapse;
 use crate::agent::account::RequestAccount;
 use crate::effect::DeploymentPolicy;
 
@@ -50,14 +49,8 @@ pub(crate) fn renewed_into(account: Option<&RequestAccount>, lease: &AdmissionLe
 pub(crate) enum Halt {
     Lease(LeaseError),
     Store(StoreError),
-    Moved {
-        current: Option<String>,
-    },
-    Lapsed {
-        epoch: u64,
-        expires_at_ms: u64,
-        now_ms: u64,
-    },
+    Moved { current: Option<String> },
+    Lapsed(Lapse),
     Unstarted(String),
 }
 
@@ -253,35 +246,52 @@ impl Drop for Keeper {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Lapse {
+    pub epoch: u64,
+    pub expires_at_ms: u64,
+    pub observed_at_ms: u64,
+}
+
+impl Lapse {
+    pub(crate) fn of(error: &LeaseError) -> Option<Lapse> {
+        match error {
+            LeaseError::Expired {
+                epoch,
+                expires_at_ms,
+                now_ms,
+                ..
+            } => Some(Lapse {
+                epoch: *epoch,
+                expires_at_ms: *expires_at_ms,
+                observed_at_ms: *now_ms,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn in_record(
+        lease: &AdmissionLease,
+        head: &RecordHead,
+        clock: &dyn Clock,
+    ) -> Option<Lapse> {
+        lease
+            .current(head.record(), clock)
+            .err()
+            .as_ref()
+            .and_then(Lapse::of)
+    }
+}
+
 pub(crate) fn lapse_of(halt: &Halt) -> Option<Lapse> {
     match halt {
-        Halt::Lapsed {
-            epoch,
-            expires_at_ms,
-            now_ms,
-        } => Some(Lapse {
-            epoch: *epoch,
-            expires_at_ms: *expires_at_ms,
-            observed_at_ms: *now_ms,
-        }),
+        Halt::Lapsed(lapse) => Some(lapse.clone()),
         _ => None,
     }
 }
 
 fn lapsed(kept: &Kept, clock: &dyn Clock) -> Option<Halt> {
-    match kept.lease.current(kept.head.record(), clock) {
-        Err(LeaseError::Expired {
-            epoch,
-            expires_at_ms,
-            now_ms,
-            ..
-        }) => Some(Halt::Lapsed {
-            epoch,
-            expires_at_ms,
-            now_ms,
-        }),
-        _ => None,
-    }
+    Lapse::in_record(&kept.lease, &kept.head, clock).map(Halt::Lapsed)
 }
 
 fn keep(shared: &Shared, renewal: &Renewal) {
@@ -361,7 +371,7 @@ fn keep(shared: &Shared, renewal: &Renewal) {
 }
 
 fn halt(shared: &Shared, renewal: &Renewal, stopped: Halt) {
-    let lapse = matches!(stopped, Halt::Lapsed { .. });
+    let lapse = matches!(stopped, Halt::Lapsed(_));
     if let Some(account) = renewal.account.as_ref().filter(|_| !lapse) {
         account.cancel();
     }
@@ -460,7 +470,7 @@ impl Renewer for Claiming<'_, '_> {
         self.lease = lease;
         match halted {
             None => {}
-            Some(lapse @ Halt::Lapsed { .. }) => self.lapses.extend(lapse_of(&lapse)),
+            Some(Halt::Lapsed(lapse)) => self.lapses.push(lapse),
             Some(Halt::Moved { current }) => return Ok(Proceeded::Conflict { current }),
             Some(other) => return Err(claim_error(other)),
         }
@@ -480,8 +490,8 @@ fn claim_error(halt: Halt) -> ClaimError {
             "the record moved to {}",
             current.as_deref().unwrap_or("(absent)")
         )),
-        Halt::Lapsed { epoch, .. } => {
-            ClaimError::Renewal(format!("the lease at epoch {epoch} lapsed"))
+        Halt::Lapsed(lapse) => {
+            ClaimError::Renewal(format!("the lease at epoch {} lapsed", lapse.epoch))
         }
         Halt::Unstarted(reason) => ClaimError::Renewal(reason),
     }
