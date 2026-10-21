@@ -19,7 +19,9 @@ use fiddle_runtime::factory::agent_profile::{
 use fiddle_runtime::factory::context::{ContextBound, SourceRef};
 use fiddle_runtime::factory::tool_cache::{Lookup, NoProgressAllowance, ToolCache};
 use fiddle_runtime::gateway::Transport;
-use fiddle_runtime::workspace::{Workspace, WorkspaceCommand, WorkspacePath};
+use fiddle_runtime::workspace::{
+    DeclaredCommand, Extend, Workspace, WorkspaceCommand, WorkspacePath,
+};
 use fiddle_runtime::{Protocol, Redaction};
 use rig_agent::tool::{Tool, ToolContext};
 use rig_core::completion::message::{ToolResultContent, UserContent};
@@ -281,22 +283,22 @@ fn budget(max_turns: usize) -> AgentBudget {
     }
 }
 
-fn tools(retrieve: bool) -> Vec<Ability> {
-    let mut tools = Offer::Repair.abilities(false);
+fn tools(retrieve: bool, declares_commands: bool) -> Vec<Ability> {
+    let mut tools = Offer::Repair.abilities(declares_commands);
     if retrieve {
         tools.push(Ability::Retrieve);
     }
     tools
 }
 
-fn admitted(retrieve: bool) -> Admitted {
+fn admitted(retrieve: bool, declares_commands: bool) -> Admitted {
     preflight(
         &TransportProfile::supported(Protocol::ChatCompletions),
         Protocol::ChatCompletions,
         TerminalAttempt {
             output: OutputProtocol::Prompted,
             tool_choice: ToolChoiceMode::Auto,
-            tools: tools(retrieve),
+            tools: tools(retrieve, declares_commands),
             cancellable: true,
         },
         None,
@@ -333,7 +335,7 @@ async fn ran(
     let model = Scripted::of(steps);
     let outcome = conclude::<_, Lookups>(
         model.clone(),
-        &admitted(retrieve),
+        &admitted(retrieve, !host.commands.is_empty()),
         &Redaction::of("sk-tool-cache-loopback-only-5e1a"),
         host.clone(),
         budget(max_turns),
@@ -625,7 +627,7 @@ fn the_debug_form_of_a_cache_quotes_no_answer() {
     let digest = digest_in(&reference).expect("the repeat is a bounded reference");
     let source = SourceRef {
         name: format!("read_file [\"{BIG}\",null,null]"),
-        revision: reader.workspace.root().display().to_string(),
+        revision: digest.clone(),
         digest: Digest::parse(&digest).unwrap(),
         bytes: first.len() as u64,
     };
@@ -807,5 +809,63 @@ async fn an_unchanged_search_is_not_recorded_as_a_search_that_found_nothing() {
         flags,
         vec![true, false],
         "the first search found nothing, and the repeat answered with a reference"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_a_check_and_a_command_each_make_an_earlier_reference_stale() {
+    let mutations = [
+        (
+            "edit_file",
+            Step::Call(
+                "edit_file",
+                json!({"path": BIG, "find": "first_000", "replace": "edited_000"}),
+            ),
+        ),
+        ("run_check", Step::Call("run_check", json!({}))),
+        (
+            "run_command",
+            Step::Call("run_command", json!({"program": "git", "args": ["status"]})),
+        ),
+    ];
+    let mut served = Vec::new();
+    for (name, mutation) in mutations {
+        let (mut reader, _reader_dir) = host();
+        reader.commands = Arc::new(vec![DeclaredCommand {
+            program: "git".to_string(),
+            args: vec!["status".to_string()],
+            extend: Extend::None,
+        }]);
+        let first = big("first");
+        seeded(&reader, BIG, &first);
+        let held = cache(8);
+        let read = ran(
+            &reader,
+            vec![
+                read_big(),
+                read_big(),
+                mutation,
+                Step::RetrieveLatestRef,
+                Step::Answer,
+            ],
+            Some(&held),
+            true,
+            8,
+        )
+        .await;
+        assert_eq!(read.results.len(), 4, "{name}: {:#?}", read.results);
+        assert!(
+            digest_in(&read.results[1]).is_some(),
+            "{name}: {:?}",
+            read.results[1]
+        );
+        if !read.results[3].contains("another revision") || read.results[3].contains("first_001") {
+            served.push(name);
+        }
+    }
+    assert!(
+        served.is_empty(),
+        "a tool that can change the project makes every earlier reference stale, and these \
+         served one: {served:?}"
     );
 }

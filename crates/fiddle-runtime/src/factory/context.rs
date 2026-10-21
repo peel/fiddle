@@ -218,7 +218,7 @@ impl std::fmt::Debug for SourceRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SourceRef")
             .field("name", &source_digest(&self.name))
-            .field("revision", &source_digest(&self.revision))
+            .field("revision", &self.revision)
             .field("digest", &self.digest)
             .field("bytes", &self.bytes)
             .finish()

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,7 +13,9 @@ use fiddle_runtime::agent::tools::{
 };
 use fiddle_runtime::agent::{ToolHost, ToolReceipts};
 use fiddle_runtime::core::AttemptId;
+use fiddle_runtime::factory::context::ContextBound;
 use fiddle_runtime::factory::docker_worker::DockerWorker;
+use fiddle_runtime::factory::tool_cache::{NoProgressAllowance, ToolCache};
 use fiddle_runtime::factory::worker::{
     preflight, Bounds, ConfinedDeclaration, ConfinedSpec, Declaration, DockerCli, ImageCommand,
     WorkerPort,
@@ -1425,4 +1427,74 @@ fn git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_cached_read_is_refused_while_the_worker_holds_no_container() {
+    let runtime = runtime();
+    let world = World::new();
+    let docker = Arc::new(world.docker());
+    let spec = world.spec(&runtime, &docker);
+    let cancel = CancellationToken::new();
+    let worker = runtime
+        .block_on(DockerWorker::start(
+            docker.clone(),
+            &spec,
+            world.workspace(cancel.clone()),
+            NonZeroUsize::new(OUTPUT_BYTES).unwrap(),
+            &world.env(),
+        ))
+        .unwrap();
+    let host = WorkerHost {
+        worker: Arc::new(tokio::sync::Mutex::new(worker)),
+        cancel,
+        check: command("scripts/flood.sh", PATIENT),
+        commands: Arc::new(declared()),
+        command_timeout: QUICK,
+        receipts: Arc::new(Mutex::new(ToolReceipts::default())),
+    };
+    let cache = ToolCache::for_attempt(
+        NoProgressAllowance {
+            max_repeated_queries: NonZeroU32::new(8).unwrap(),
+        },
+        ContextBound {
+            max_prompt_tokens: 64 * 1024,
+            max_result_bytes: 32 * 1024,
+        },
+    );
+    let mut ctx = ToolContext::new();
+    ctx.insert(host.clone());
+    ctx.insert(cache);
+
+    let before = called(&runtime, &mut ctx, &ReadFile, read("src/lib.rs"));
+    called(&runtime, &mut ctx, &RunCommand, run("scripts/slow.sh", &[]));
+    let containerless = runtime.block_on(async { host.worker.lock().await.container().is_none() });
+    let during = called(&runtime, &mut ctx, &ReadFile, read("src/lib.rs"));
+    let next = called(&runtime, &mut ctx, &RunCommand, run("cat", &["src/lib.rs"]));
+    let after = called(&runtime, &mut ctx, &ReadFile, read("src/lib.rs"));
+    runtime
+        .block_on(async { host.worker.lock().await.end().await })
+        .unwrap();
+
+    assert_eq!(before.text, LIBRARY);
+    assert!(
+        containerless,
+        "a timed-out command retires the container and keeps the tree"
+    );
+    assert!(
+        !during.ok && during.text.contains("holds no container"),
+        "a read cannot be bound to a worker that has no container, so it is refused rather \
+         than held under a grant every such worker shares: {}",
+        during.text
+    );
+    assert!(
+        next.ok,
+        "the next command starts a container: {}",
+        next.text
+    );
+    assert!(
+        after.ok && after.outcome == "ok",
+        "with a container the read is answered again: {}",
+        after.text
+    );
 }

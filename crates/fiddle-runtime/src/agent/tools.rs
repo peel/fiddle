@@ -173,20 +173,16 @@ impl Host {
         }
     }
 
-    async fn grant(&self) -> VisibilityGrant {
+    async fn grant(&self) -> Result<VisibilityGrant, ToolError> {
         match self {
-            Host::Trusted(host) => VisibilityGrant::of(
+            Host::Trusted(host) => Ok(VisibilityGrant::of(
                 "workspace",
                 host.workspace.root().as_os_str().as_encoded_bytes(),
-            ),
-            Host::Confined(host) => VisibilityGrant::of(
-                "worker",
-                host.worker
-                    .lock()
-                    .await
-                    .container()
-                    .map_or(&[][..], |container| container.as_str().as_bytes()),
-            ),
+            )),
+            Host::Confined(host) => match host.worker.lock().await.container() {
+                Some(container) => Ok(VisibilityGrant::of("worker", container.as_str().as_bytes())),
+                None => Err(ToolError::Ungranted),
+            },
         }
     }
 
@@ -250,6 +246,7 @@ fn outcome_of<T>(result: &Result<T, ToolError>) -> &'static str {
         | Err(ToolError::ReadRefused { .. })
         | Err(ToolError::ListingRefused { .. })
         | Err(ToolError::RetrievalRefused { .. })
+        | Err(ToolError::Ungranted)
         | Err(ToolError::Undeclared { .. }) => "refused",
         Err(ToolError::Cancelled) => "cancelled",
         Err(ToolError::Timeout { .. })
@@ -291,6 +288,12 @@ pub enum ToolError {
 
     #[error("the retrieval was refused: {reason}")]
     RetrievalRefused { reason: String },
+
+    #[error(
+        "the confined worker holds no container now, so no answer can be bound to it. Run a \
+         declared command, which starts a new container, and then ask again"
+    )]
+    Ungranted,
 
     #[error("the answer could not be held for retrieval: {source}")]
     Unheld {
@@ -379,7 +382,7 @@ impl ToolError {
             | ToolError::Undeclared { .. } => ToolExecutionError::invalid_args(message),
             ToolError::Timeout { .. } => ToolExecutionError::timeout(message),
             ToolError::Unstartable { .. } => ToolExecutionError::other(message),
-            ToolError::Failed { .. } | ToolError::Unheld { .. } => {
+            ToolError::Failed { .. } | ToolError::Unheld { .. } | ToolError::Ungranted => {
                 ToolExecutionError::other(message)
             }
             ToolError::Confined {
@@ -494,7 +497,7 @@ impl Tool for ReadFile {
             let key = CacheKey {
                 tool: Self::NAME,
                 args: serde_json::json!([path.as_str(), args.offset, args.limit]).to_string(),
-                grant: host.grant().await,
+                grant: host.grant().await?,
             };
             let observed = Observed {
                 revision: source_digest(&held),
@@ -923,7 +926,7 @@ impl Tool for SearchFiles {
             let key = CacheKey {
                 tool: Self::NAME,
                 args: asked.clone(),
-                grant: host.grant().await,
+                grant: host.grant().await?,
             };
             let answer =
                 serde_json::to_string(&found).map_err(|source| ToolError::Unheld { source })?;
@@ -1053,7 +1056,7 @@ impl Tool for RetrieveResult {
                 refused("the digest is not 64 lowercase hexadecimal characters".into())
             })?;
             cache
-                .retrieve(digest, host.grant().await, args.start, args.end)
+                .retrieve(digest, host.grant().await?, args.start, args.end)
                 .map_err(|refusal| refused(refusal.to_string()))
         }
         .await;
