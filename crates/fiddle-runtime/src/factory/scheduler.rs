@@ -315,12 +315,19 @@ pub struct Envelope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NodeState {
     Waiting,
+    WaitingForRoom { needs: Spent, left: Spent },
     Running { epoch: u64 },
     Succeeded,
     Failed,
     Cancelled,
     Blocked { by: NodeId },
     Exhausted { left: Spent, needs: Spent },
+}
+
+impl NodeState {
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, NodeState::Waiting | NodeState::WaitingForRoom { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -448,7 +455,7 @@ impl Scheduler {
             .entries
             .iter()
             .filter(|(_, entry)| {
-                entry.state == NodeState::Waiting
+                entry.state.is_waiting()
                     && entry.depends_on.iter().all(|dependency| {
                         state
                             .entries
@@ -458,6 +465,7 @@ impl Scheduler {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let considered = ready.clone();
         let mut batch = Batch {
             held: state.held.clone(),
             busy: state.busy,
@@ -470,12 +478,20 @@ impl Scheduler {
                 batch.offer(node, entry, &self.limits, &room, &self.budget);
             }
         }
+        let committed = batch.committed;
         state.held = batch.held;
         state.busy = batch.busy;
         state.granted = batch.granted;
         for node in &batch.chosen {
             if let Some(entry) = state.entries.get_mut(node) {
                 entry.state = NodeState::Running { epoch };
+            }
+        }
+        for node in &considered {
+            if let Some(entry) = state.entries.get_mut(node) {
+                if entry.state.is_waiting() {
+                    entry.state = waiting(&committed, entry, &room);
+                }
             }
         }
         state.exhaust(&self.budget);
@@ -554,7 +570,7 @@ impl State {
             let blocked: Vec<(NodeId, NodeId)> = self
                 .entries
                 .iter()
-                .filter(|(_, entry)| entry.state == NodeState::Waiting)
+                .filter(|(_, entry)| entry.state.is_waiting())
                 .filter_map(|(id, entry)| {
                     entry
                         .depends_on
@@ -591,7 +607,7 @@ impl State {
             let fits = granted
                 .checked_add(&allowance)
                 .is_ok_and(|total| within(&total, budget));
-            if entry.state == NodeState::Waiting && !fits {
+            if entry.state.is_waiting() && !fits {
                 entry.state = NodeState::Exhausted {
                     left: less(budget, &granted),
                     needs: allowance,
@@ -631,6 +647,21 @@ impl State {
             };
         }
         self.busy = self.busy.minus(&entry.demand);
+        self.block();
+    }
+}
+
+fn waiting(committed: &Spent, entry: &Entry, room: &Spent) -> NodeState {
+    let needs = entry.allowance();
+    let fits = committed
+        .checked_add(&needs)
+        .is_ok_and(|total| within(&total, room));
+    match fits {
+        true => NodeState::Waiting,
+        false => NodeState::WaitingForRoom {
+            needs,
+            left: less(room, committed),
+        },
     }
 }
 

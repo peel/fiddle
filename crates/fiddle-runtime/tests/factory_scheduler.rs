@@ -13,11 +13,11 @@ use fiddle_runtime::core::{
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::budget::Reservation;
 use fiddle_runtime::factory::lease::{acquire, AdmissionLease, Admitted, Clock};
-use fiddle_runtime::factory::record::{Purpose, RecordHead, WorkRecord};
+use fiddle_runtime::factory::record::{Amendment, Purpose, RecordHead, WorkRecord};
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use fiddle_runtime::factory::reservation::{
-    envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest, EnvelopeUse,
-    Settled,
+    amend, envelope_id, implementation_room, open_account, reserve, settle, EnvelopeRequest,
+    EnvelopeUse, Settled,
 };
 use fiddle_runtime::factory::scheduler::{
     Access, Claim, Envelope, Gate, Node, NodeState, Outcome, Pool, Pools, Resource, ResourceGrant,
@@ -36,6 +36,8 @@ const OWNER: &str = "scheduler";
 const SUCCESSOR: &str = "successor";
 const FAILING: &str = "upstream";
 const DEPENDENTS: [&str; 2] = ["downstream", "after-downstream"];
+const RACE_ITERATIONS: usize = 200;
+const RACE_ROUNDS: usize = 10_000;
 
 #[test]
 fn admit_nodes_under_resource_and_provider_limits() {
@@ -375,6 +377,253 @@ fn admitted(scheduler: &Scheduler, gate: &Gate<'_>) -> Vec<Started> {
 }
 
 #[test]
+fn a_failed_or_cancelled_node_blocks_its_dependents_as_it_ends() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S12");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let head = accounted(&authority, &clock, &head, lease.generation());
+    let gate = Gate {
+        record: head.record(),
+        clock: &clock,
+    };
+    let scheduler = Scheduler::new(
+        ResourceGrant::root(&[], Pools::default(), phase_budget()),
+        lease,
+        vec![
+            costing("k", &[], Some(node_cost())),
+            costing("kd", &["k"], Some(node_cost())),
+            costing("x", &[], Some(node_cost())),
+            costing("y", &["z"], Some(node_cost())),
+            costing("z", &["x"], Some(node_cost())),
+        ],
+    )
+    .unwrap();
+    let mut started = admitted(&scheduler, &gate).into_iter();
+    let k = started.next().unwrap();
+    let x = started.next().unwrap();
+    assert_eq!((k.node().as_str(), x.node().as_str()), ("k", "x"));
+    x.finish(Outcome::Failed);
+    drop(k);
+    let states = scheduler.states();
+    assert_eq!(
+        [&states[&id("z")], &states[&id("y")], &states[&id("kd")]],
+        [
+            &NodeState::Blocked { by: id("x") },
+            &NodeState::Blocked { by: id("z") },
+            &NodeState::Blocked { by: id("k") },
+        ]
+    );
+}
+
+#[test]
+fn a_node_the_room_cannot_hold_yet_names_its_need_and_starts_when_the_room_grows() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S13");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let generation = lease.generation();
+    let cancel = CancellationToken::new();
+    let limits = |max_calls| BudgetLimits {
+        max_calls,
+        max_processed_tokens: 100_000,
+        max_cost_micros: None,
+        expires_at_unix_ms: DEADLINE,
+    };
+    let opened = match block(open_account(
+        &authority,
+        &scope(&cancel),
+        &clock,
+        Some(&head),
+        generation,
+        limits(12),
+        spent(2, 2_000),
+        None,
+    )) {
+        Ok(Proceeded::Ran(head)) => head,
+        other => panic!("the account opens: {other:?}"),
+    };
+    let scheduler = Scheduler::new(
+        ResourceGrant::root(&[], Pools::default(), phase_budget()),
+        lease,
+        vec![costing("big", &[], Some(spent(11, 100)))],
+    )
+    .unwrap();
+    let waiting = admitted(
+        &scheduler,
+        &Gate {
+            record: opened.record(),
+            clock: &clock,
+        },
+    );
+    assert_eq!(names(&waiting), Vec::<String>::new());
+    match scheduler.states()[&id("big")] {
+        NodeState::WaitingForRoom { needs, left } => {
+            assert_eq!((needs, left.calls), (spent(11, 100), 10))
+        }
+        ref other => panic!("big waits for room, and it is {other:?}"),
+    }
+    let amended = match block(amend(
+        &authority,
+        &scope(&cancel),
+        &opened,
+        generation,
+        Amendment {
+            operator: "operator".to_string(),
+            reason: "the node needs eleven calls".to_string(),
+            limits: limits(14),
+        },
+    )) {
+        Ok(Proceeded::Ran(head)) => head,
+        other => panic!("the operator amends the account: {other:?}"),
+    };
+    let started = admitted(
+        &scheduler,
+        &Gate {
+            record: amended.record(),
+            clock: &clock,
+        },
+    );
+    assert_eq!(names(&started), vec!["big"]);
+}
+
+#[test]
+fn two_threads_admitting_and_finishing_together_never_share_a_claim_or_pass_a_pool() {
+    let world = World::new();
+    let authority = world.authority("jira:ISP-S14");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let (lease, head) = leased(&authority, &clock, None, OWNER);
+    let head = accounted(&authority, &clock, &head, lease.generation());
+    let repo = resource(ResourceKind::Workspace, "repo");
+    let model_limit = 2;
+    let mut failures = Vec::new();
+    for iteration in 0..RACE_ITERATIONS {
+        let scheduler = Scheduler::new(
+            ResourceGrant::root(
+                &[claim(&repo, Access::Write)],
+                pools(model_limit, 0, 0),
+                phase_budget(),
+            ),
+            lease.clone(),
+            vec![
+                node(
+                    "r1",
+                    &[],
+                    vec![claim(&repo, Access::Read)],
+                    Pools::default(),
+                ),
+                node(
+                    "r2",
+                    &[],
+                    vec![claim(&repo, Access::Read)],
+                    Pools::default(),
+                ),
+                node(
+                    "w1",
+                    &[],
+                    vec![claim(&repo, Access::Write)],
+                    Pools::default(),
+                ),
+                node(
+                    "w2",
+                    &[],
+                    vec![claim(&repo, Access::Write)],
+                    Pools::default(),
+                ),
+                node("m1", &[], vec![], pools(1, 0, 0)),
+                node("m2", &[], vec![], pools(1, 0, 0)),
+                node("m3", &[], vec![], pools(1, 0, 0)),
+                node("f", &[], vec![], Pools::default()),
+                node("fd", &["f"], vec![], Pools::default()),
+                node("k", &[], vec![], Pools::default()),
+                node("kd", &["k"], vec![], Pools::default()),
+            ],
+        )
+        .unwrap();
+        let observed = Mutex::new((0usize, 0u32, 0u32, Vec::<String>::new()));
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| {
+                    for _ in 0..RACE_ROUNDS {
+                        let started = scheduler
+                            .admit(&Gate {
+                                record: head.record(),
+                                clock: &clock,
+                            })
+                            .unwrap();
+                        let named: Vec<String> = started
+                            .iter()
+                            .map(|node| node.node().as_str().to_string())
+                            .collect();
+                        {
+                            let mut held = observed.lock().unwrap();
+                            let (readers, writers, models, faults) = &mut *held;
+                            for name in &named {
+                                match name.chars().next() {
+                                    Some('r') => *readers += 1,
+                                    Some('w') => *writers += 1,
+                                    Some('m') => *models += 1,
+                                    _ => {}
+                                }
+                                if *writers > 1 || (*writers == 1 && *readers > 0) {
+                                    faults.push(format!("{iteration}: {name} shares repo"));
+                                }
+                                if *models > model_limit {
+                                    faults.push(format!("{iteration}: {name} passes the pool"));
+                                }
+                            }
+                        }
+                        std::thread::yield_now();
+                        for (node, name) in started.into_iter().zip(named) {
+                            {
+                                let mut held = observed.lock().unwrap();
+                                let (readers, writers, models, _) = &mut *held;
+                                match name.chars().next() {
+                                    Some('r') => *readers -= 1,
+                                    Some('w') => *writers -= 1,
+                                    Some('m') => *models -= 1,
+                                    _ => {}
+                                }
+                            }
+                            match name.as_str() {
+                                "f" => node.finish(Outcome::Failed),
+                                "k" => drop(node),
+                                _ => node.finish(Outcome::Succeeded),
+                            }
+                        }
+                        if scheduler.states().values().all(terminal) {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                });
+            }
+        });
+        failures.extend(observed.into_inner().unwrap().3);
+        let unfinished: Vec<String> = scheduler
+            .states()
+            .into_iter()
+            .filter(|(_, state)| !terminal(state))
+            .map(|(node, state)| format!("{iteration}: {} ends {state:?}", node.as_str()))
+            .collect();
+        failures.extend(unfinished);
+    }
+    println!("iterations {RACE_ITERATIONS}, failures {}", failures.len());
+    assert_eq!(failures, Vec::<String>::new());
+}
+
+fn terminal(state: &NodeState) -> bool {
+    matches!(
+        state,
+        NodeState::Succeeded
+            | NodeState::Failed
+            | NodeState::Cancelled
+            | NodeState::Blocked { .. }
+            | NodeState::Exhausted { .. }
+    )
+}
+
+#[test]
 fn a_node_cannot_name_an_envelope_of_the_runner() {
     let world = World::new();
     let authority = world.authority("jira:ISP-S9");
@@ -527,8 +776,12 @@ fn a_running_node_whose_envelope_the_record_holds_is_counted_once() {
         names(&unrecorded.admit(&gate(opened.record())).unwrap()),
     ];
     assert_eq!(counted, [vec!["b"], vec!["b"]]);
-    assert_eq!(recorded.states()[&id("c")], NodeState::Waiting);
-    assert_eq!(unrecorded.states()[&id("c")], NodeState::Waiting);
+    let short = |scheduler: &Scheduler| match scheduler.states()[&id("c")] {
+        NodeState::WaitingForRoom { needs, left } => (needs, left.calls),
+        ref other => panic!("c waits for room, and it is {other:?}"),
+    };
+    assert_eq!(short(&recorded), (spent(1, 100), 0));
+    assert_eq!(short(&unrecorded), (spent(1, 100), 0));
     drop(held);
 }
 
