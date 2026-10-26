@@ -29,6 +29,7 @@ use fiddle_runtime::factory::evaluation::{
     Conclusion, Draft as Drafted, Drafter, Judgment, Oracle, ReviewRequest, ReviewUnavailable,
     SemanticReview, SemanticReviewer, TrustedHost, Validator,
 };
+use fiddle_runtime::factory::fan_out::{JoinPolicy, Partial, Selection};
 use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::lease::{acquire, renew, Admitted, LeaseError};
 use fiddle_runtime::factory::plan::{
@@ -5389,4 +5390,268 @@ fn a_renewal_that_fails_before_the_settle_still_settles_and_stops_the_run() {
         "the run returns the renewal's git failure: {source}"
     );
     assert_settled_and_stopped(&world, started);
+}
+
+const FANNED: &str = "answer the brief through a fan-out of variants";
+
+#[test]
+fn a_capability_fan_out_through_the_runner_retains_each_slot_and_a_restart_reuses_them() {
+    let world = World::new();
+    let first = world.attempt("fanned-first");
+    let restart = world.attempt("fanned-restart");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let lanes = world.logs.join("lanes.log");
+    let run = |attempt| Run {
+        world: &world,
+        attempt,
+        requirement: FANNED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let (first_run, restart_run) = (run(&first), run(&restart));
+    let plan = || spread(&lanes, &["good", "fine"], None);
+    let ran = go(first_run.paced(Pace::Steady, TERM_MS, plan()));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let after_first = slot_states(&world, FANNED);
+    assert_eq!(
+        after_first,
+        json!([["variants/0", "accepted", 1], ["variants/1", "accepted", 1]]),
+        "each lane of the capability's own fan-out is a recorded slot"
+    );
+    assert_eq!(lines(&lanes), 2);
+
+    let rerun = go(restart_run.paced(Pace::Steady, TERM_MS, plan()));
+    assert_eq!(outcome(&rerun), "ran", "{:?}", rerun.as_ref().err());
+    assert_eq!(lines(&lanes), 2, "the restart reuses both settled slots");
+    assert_eq!(slot_states(&world, FANNED), after_first);
+}
+
+const FANNED_BY_POLICY: &str = "answer the brief from two of three variants";
+const FANNED_STRICTLY: &str = "answer the brief from all three variants";
+
+#[test]
+fn a_join_policy_through_the_runner_keeps_a_rejected_sibling_out_and_reuses_every_settled_slot() {
+    let world = World::new();
+    let first = world.attempt("policy-first");
+    let restart = world.attempt("policy-restart");
+    let strict = world.attempt("policy-strict");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let lanes = world.logs.join("lanes.log");
+    let run = |attempt, requirement| Run {
+        world: &world,
+        attempt,
+        requirement,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let two = JoinPolicy::new(2, Partial::Sufficient, Selection::Every).unwrap();
+    let three = JoinPolicy::new(3, Partial::Sufficient, Selection::Every).unwrap();
+    let variants = ["good", "bad", "fine"];
+    let (first_run, restart_run, strict_run) = (
+        run(&first, FANNED_BY_POLICY),
+        run(&restart, FANNED_BY_POLICY),
+        run(&strict, FANNED_STRICTLY),
+    );
+
+    let ran = go(first_run.paced(Pace::Steady, TERM_MS, spread(&lanes, &variants, Some(two))));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        output_of(&ran, &first, "join"),
+        json!({"answer": ANSWER, "from": "good | fine"})
+    );
+    let settled = slot_states(&world, FANNED_BY_POLICY);
+    assert_eq!(
+        settled,
+        json!([
+            ["variants/0", "accepted", 1],
+            ["variants/1", "rejected", 1],
+            ["variants/2", "accepted", 1]
+        ])
+    );
+    assert_eq!(lines(&lanes), 3);
+
+    let rerun = go(restart_run.paced(Pace::Steady, TERM_MS, spread(&lanes, &variants, Some(two))));
+    assert_eq!(outcome(&rerun), "ran", "{:?}", rerun.as_ref().err());
+    assert_eq!(
+        lines(&lanes),
+        3,
+        "no settled slot runs again, the rejected one included"
+    );
+    assert_eq!(slot_states(&world, FANNED_BY_POLICY), settled);
+
+    let refused = go(strict_run.paced(
+        Pace::Steady,
+        TERM_MS,
+        spread(&lanes, &variants, Some(three)),
+    ));
+    match &refused {
+        Err(RunError::FanOutUnreachable {
+            required,
+            accepted,
+            rejected,
+            ..
+        }) => assert_eq!(
+            (*required, *accepted, rejected.clone()),
+            (3, 2, vec!["variants/1".to_string()])
+        ),
+        other => panic!("a join that three successes cannot reach is refused: {other:?}"),
+    }
+    assert_eq!(
+        slot_states(&world, FANNED_STRICTLY),
+        json!([
+            ["variants/0", "accepted", 1],
+            ["variants/1", "rejected", 1],
+            ["variants/2", "accepted", 1]
+        ]),
+        "the refused join still retains every slot it settled"
+    );
+}
+
+fn output_of(ran: &Result<Ran, RunError>, attempt: &Attempt, node: &str) -> Value {
+    let binding = ran
+        .as_ref()
+        .unwrap()
+        .outputs
+        .iter()
+        .find(|output| output.key.node.as_str() == node)
+        .cloned()
+        .unwrap();
+    let json = binding
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.kind == ArtifactKind::Json)
+        .unwrap();
+    serde_json::from_slice(&git_bytes(
+        &attempt.clone,
+        &["cat-file", "blob", json.object.as_str()],
+    ))
+    .unwrap()
+}
+
+fn slot_states(world: &World, requirement: &str) -> Value {
+    let current = generation(requirement);
+    let record = world.record_history().into_iter().next().unwrap();
+    let mut states: Vec<Value> = record["slots"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| serde_json::to_value(current.0).unwrap() == entry["key"]["generation"])
+        .map(|entry| {
+            let state = entry["outcome"]
+                .as_object()
+                .and_then(|outcome| outcome.keys().next().cloned())
+                .unwrap_or_default();
+            json!([entry["key"]["node"], state, entry["epoch"]])
+        })
+        .collect();
+    states.sort_by_key(|state| state[0].as_str().unwrap_or_default().to_string());
+    json!(states)
+}
+
+fn spread(
+    log: &Path,
+    variants: &[&'static str],
+    policy: Option<JoinPolicy>,
+) -> Result<Plan<Value>, PlanError> {
+    let lanes = fan_out(
+        "variants",
+        3,
+        step(
+            "attempt",
+            Attempted {
+                log: log.to_path_buf(),
+            },
+        )?,
+    )?;
+    let lanes = match policy {
+        Some(policy) => lanes.join_with("join", policy, Gather)?,
+        None => lanes.join("join", Gather)?,
+    };
+    let flow = step(
+        "spread",
+        Spread {
+            variants: variants.iter().map(|variant| variant.to_string()).collect(),
+        },
+    )?
+    .sequence(lanes)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+struct Spread {
+    variants: Vec<String>,
+}
+
+impl PureStep for Spread {
+    type Input = Brief;
+    type Output = Vec<String>;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the brief spreads into variants")
+    }
+
+    fn run(&self, _input: Brief) -> Result<Vec<String>, StepFailure> {
+        Ok(self.variants.clone())
+    }
+}
+
+struct Attempted {
+    log: PathBuf,
+}
+
+impl PureStep for Attempted {
+    type Input = String;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the variant is attempted")
+    }
+
+    fn run(&self, variant: String) -> Result<Draft, StepFailure> {
+        use std::io::Write;
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .map_err(|error| StepFailure(error.to_string()))?;
+        writeln!(log, "{variant}").map_err(|error| StepFailure(error.to_string()))?;
+        match variant.as_str() {
+            "bad" => Err(StepFailure(format!(
+                "the variant `{variant}` failed its check"
+            ))),
+            _ => Ok(Draft { answer: variant }),
+        }
+    }
+}
+
+struct Gather;
+
+impl PureStep for Gather {
+    type Input = Vec<Draft>;
+    type Output = Derived;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the accepted variants gather into one answer")
+    }
+
+    fn run(&self, input: Vec<Draft>) -> Result<Derived, StepFailure> {
+        Ok(Derived {
+            answer: ANSWER.to_string(),
+            from: input
+                .into_iter()
+                .map(|draft| draft.answer)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        })
+    }
 }

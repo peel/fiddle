@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fiddle_core::{
     DefinitionDigest, Digest, EffectName, GenerationId, HumanDecisionRequirement, IdentityError,
@@ -12,11 +13,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::artifact::{ArtifactKind, ObjectReader, ObjectWriter, ResolvedArtifact};
 use super::git_record::StoreError;
-use super::lease::{AdmissionLease, Clock, LeaseError};
+use super::lease::{renew, AdmissionLease, Admitted, Clock, LeaseError};
 use super::plan::{FanOut, Payload, Plan, PlanError};
 use super::record::{CompareResult, OutputBinding, RecordHead, SlotEntry, SlotRecord, WorkRecord};
-use super::record_authority::{RecordAuthority, RecordScope, RecordUpdateError};
+use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, EffectAuthority};
+use super::renewal::{due, renewed_into};
 use super::runner::{controller, written};
 use super::scheduler::{
     Claim, Funding, Gate, Node, NodeState, Outcome, Pools, ResourceGrant, Scheduler,
@@ -27,8 +29,11 @@ use crate::agent::account::{Refused, RequestAccount};
 const LANE_DEFINITION: &str = "fan_out.lane";
 const SLOT_INPUT: &str = "fan_out.input";
 const WRITE_ATTEMPTS: usize = 3;
+const HEARTBEAT_FRACTION: u64 = 8;
+const HEARTBEAT_CEILING_MS: u64 = 1_000;
 const CANCELLED: &str = "the slot was cancelled before its outcome was accepted";
 const PANICKED: &str = "the child stopped with a panic before it produced an outcome";
+const THE_LEASE: &str = "the admission lease";
 
 #[derive(Debug, thiserror::Error)]
 pub enum FanOutError {
@@ -51,6 +56,12 @@ pub enum FanOutError {
         granted: Option<HumanDecisionRequirement>,
     },
 
+    #[error(
+        "node `{0}` is produced by an agent, and a fan-out child runs no agent step, because its \
+         lane runs outside the attempt account"
+    )]
+    ProducedLane(String),
+
     #[error("a child of the fan-out asks for more than its parent grants: {0}")]
     Grant(SchedulerError),
 
@@ -69,6 +80,12 @@ pub enum FanOutError {
          generation at epoch {epoch}"
     )]
     EnvelopeNotOpen { envelope: Digest, epoch: u64 },
+
+    #[error(
+        "the attempt account debits the envelope {account}, and the children share the envelope \
+         {envelope}; a share is held only on the envelope it names"
+    )]
+    ForeignAccount { account: Digest, envelope: Digest },
 
     #[error("the share of slot `{slot}` cannot be held on the attempt envelope: {refused}")]
     Share { slot: String, refused: Refused },
@@ -94,7 +111,7 @@ pub enum FanOutError {
         cause: &'static str,
     },
 
-    #[error("the record moved {attempts} times while the outcome of slot `{slot}` was written")]
+    #[error("the record moved {attempts} times while {slot} was written")]
     Moved { slot: String, attempts: usize },
 
     #[error(
@@ -188,6 +205,7 @@ pub struct Attempt<'a> {
     pub clock: &'a dyn Clock,
     pub lease: &'a AdmissionLease,
     pub account: Option<&'a RequestAccount>,
+    pub term_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +227,7 @@ pub struct Fanned<P> {
     pub slots: Vec<SlotResult<P>>,
     pub admitted: Vec<NodeId>,
     pub revision: String,
+    pub lease: AdmissionLease,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,6 +282,14 @@ impl JoinPolicy {
         }
     }
 
+    pub(crate) fn every(lanes: u32) -> JoinPolicy {
+        JoinPolicy {
+            required: lanes.max(1),
+            partial: Partial::AwaitAll,
+            selection: Selection::Every,
+        }
+    }
+
     pub fn required_successes(&self) -> u32 {
         self.required
     }
@@ -276,18 +303,18 @@ impl JoinPolicy {
     }
 
     pub fn join<P: Clone>(&self, slots: &[SlotResult<P>]) -> Joined<P> {
+        self.settle(slots.to_vec())
+    }
+
+    pub fn settle<P>(&self, slots: Vec<SlotResult<P>>) -> Joined<P> {
         let mut accepted = Vec::new();
         let mut rejected = Vec::new();
         let mut open = Vec::new();
         for result in slots {
-            match &result.outcome {
-                SlotOutcome::Accepted(output) => {
-                    accepted.push((result.slot.clone(), output.clone()))
-                }
-                SlotOutcome::Rejected { .. } => rejected.push(result.slot.clone()),
-                SlotOutcome::Cancelled { .. } | SlotOutcome::Unstarted(_) => {
-                    open.push(result.slot.clone())
-                }
+            match result.outcome {
+                SlotOutcome::Accepted(output) => accepted.push((result.slot, output)),
+                SlotOutcome::Rejected { .. } => rejected.push(result.slot),
+                SlotOutcome::Cancelled { .. } | SlotOutcome::Unstarted(_) => open.push(result.slot),
             }
         }
         let required = self.required as usize;
@@ -340,8 +367,22 @@ struct Finished<P> {
     cancelled: bool,
 }
 
-pub struct Children<E, P> {
-    fan_out: FanOut<E, P>,
+struct Running<P> {
+    head: RecordHead,
+    lease: AdmissionLease,
+    generation: GenerationId,
+    scheduler: Scheduler,
+    writer: ObjectWriter,
+    sender: mpsc::UnboundedSender<Finished<P>>,
+    receiver: mpsc::UnboundedReceiver<Finished<P>>,
+    running: BTreeMap<NodeId, Started>,
+    outcomes: BTreeMap<NodeId, SlotOutcome<P>>,
+    admitted: Vec<NodeId>,
+}
+
+pub(crate) struct Slots<P> {
+    segment: String,
+    bound: u32,
     authority: Vec<EffectAuthority>,
     producer: ProducerDigest,
     claims: Vec<Claim>,
@@ -352,27 +393,15 @@ pub struct Children<E, P> {
     children: Vec<Child<P>>,
 }
 
+pub struct Children<E, P> {
+    fan_out: FanOut<E, P>,
+    slots: Slots<P>,
+}
+
 impl<E: Payload, P: Payload> Children<E, P> {
     pub fn new(parent: Parent<'_>, fan_out: FanOut<E, P>) -> Result<Children<E, P>, FanOutError> {
-        let envelope = parent.envelope;
-        if !within(&parent.budget, &envelope.allowance) {
-            return Err(FanOutError::BudgetBeyondEnvelope {
-                envelope: envelope.id,
-                budget: parent.budget,
-                allowance: envelope.allowance,
-            });
-        }
-        Ok(Children {
-            authority: parent.capability.requirements.authority.clone(),
-            producer: controller(parent.capability)?,
-            remaining: ResourceGrant::root(&parent.claims, parent.pools, parent.budget),
-            claims: parent.claims,
-            pools: parent.pools,
-            budget: parent.budget,
-            envelope,
-            fan_out,
-            children: Vec::new(),
-        })
+        let slots = Slots::new(parent, fan_out.segment(), fan_out.bound())?;
+        Ok(Children { fan_out, slots })
     }
 
     pub fn add(
@@ -381,37 +410,93 @@ impl<E: Payload, P: Payload> Children<E, P> {
         bounds: Bounds,
         cancel: CancellationToken,
     ) -> Result<NodeId, FanOutError> {
-        let bound = self.fan_out.bound();
-        let index = match u32::try_from(self.children.len()) {
-            Ok(index) if index < bound => index,
-            _ => {
-                return Err(FanOutError::BoundExceeded {
-                    segment: self.fan_out.segment().to_string(),
-                    bound,
-                })
-            }
-        };
+        let index = self.slots.next()?;
         let encoded = serde_json::to_vec(&item)
             .map_err(|error| PlanError::BoundaryInput(error.to_string()))?;
         let plan = self.fan_out.lane(index, item)?;
+        self.slots.add(plan, &encoded, bounds, cancel)
+    }
+
+    pub async fn run(self, attempt: &Attempt<'_>) -> Result<Fanned<P>, FanOutError> {
+        self.slots.run(attempt).await
+    }
+}
+
+impl<P: Payload> Slots<P> {
+    pub(crate) fn new(
+        parent: Parent<'_>,
+        segment: &str,
+        bound: u32,
+    ) -> Result<Slots<P>, FanOutError> {
+        let envelope = parent.envelope;
+        if !within(&parent.budget, &envelope.allowance) {
+            return Err(FanOutError::BudgetBeyondEnvelope {
+                envelope: envelope.id,
+                budget: parent.budget,
+                allowance: envelope.allowance,
+            });
+        }
+        Ok(Slots {
+            segment: segment.to_string(),
+            bound,
+            authority: parent.capability.requirements.authority.clone(),
+            producer: controller(parent.capability)?,
+            remaining: ResourceGrant::root(&parent.claims, parent.pools, parent.budget),
+            claims: parent.claims,
+            pools: parent.pools,
+            budget: parent.budget,
+            envelope,
+            children: Vec::new(),
+        })
+    }
+
+    fn next(&self) -> Result<u32, FanOutError> {
+        match u32::try_from(self.children.len()) {
+            Ok(index) if index < self.bound => Ok(index),
+            _ => Err(FanOutError::BoundExceeded {
+                segment: self.segment.clone(),
+                bound: self.bound,
+            }),
+        }
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        plan: Plan<P>,
+        encoded: &[u8],
+        bounds: Bounds,
+        cancel: CancellationToken,
+    ) -> Result<NodeId, FanOutError> {
+        let index = self.next()?;
         for node in plan.nodes() {
+            if node.producer.is_some() {
+                return Err(FanOutError::ProducedLane(node.path.as_str().to_string()));
+            }
             for wanted in &node.requirements.authority {
                 self.authorized(node.path.as_str(), wanted)?;
             }
         }
+        if let Some(pool) = bounds.pools.beyond(&self.pools) {
+            return Err(FanOutError::Grant(SchedulerError::PoolBeyondGrant {
+                holder: "the child grant".to_string(),
+                pool,
+                wanted: bounds.pools.of(pool),
+                granted: self.pools.of(pool),
+            }));
+        }
         self.remaining
-            .child(&bounds.claims, bounds.pools, bounds.budget)
+            .child(&bounds.claims, Pools::default(), bounds.budget)
             .map_err(FanOutError::Grant)?;
         let definitions: Vec<&[u8]> = plan
             .nodes()
             .iter()
             .map(|node| node.definition.0 .0.as_slice())
             .collect();
-        let slot = self.fan_out.slot(index)?;
+        let slot = NodeId::parse(&format!("{}/{index}", self.segment))?;
         self.children.push(Child {
             slot: slot.clone(),
             definition: DefinitionDigest(Digest::of_fields(LANE_DEFINITION, &definitions)),
-            input: Digest::of_fields(SLOT_INPUT, &[&encoded]),
+            input: Digest::of_fields(SLOT_INPUT, &[encoded]),
             plan: Arc::new(plan),
             bounds,
             cancel,
@@ -419,8 +504,16 @@ impl<E: Payload, P: Payload> Children<E, P> {
         Ok(slot)
     }
 
-    pub async fn run(self, attempt: &Attempt<'_>) -> Result<Fanned<P>, FanOutError> {
-        let mut head = read(attempt).await?;
+    pub(crate) async fn run(self, attempt: &Attempt<'_>) -> Result<Fanned<P>, FanOutError> {
+        if let Some(account) = attempt.account {
+            if account.envelope() != self.envelope.id {
+                return Err(FanOutError::ForeignAccount {
+                    account: account.envelope(),
+                    envelope: self.envelope.id,
+                });
+            }
+        }
+        let head = read(attempt).await?;
         attempt.lease.current(head.record(), attempt.clock)?;
         let generation = attempt.lease.generation();
         let reader = ObjectReader::new(attempt.repository).map_err(|_| FanOutError::Repository)?;
@@ -452,107 +545,30 @@ impl<E: Payload, P: Payload> Children<E, P> {
         let grant = ResourceGrant::root(&self.claims, self.pools, self.budget);
         let scheduler =
             Scheduler::new(grant, attempt.lease.clone(), nodes).map_err(FanOutError::Scheduler)?;
-        let (sender, mut receiver) = mpsc::unbounded_channel::<Finished<P>>();
-        let mut running: BTreeMap<NodeId, Started> = BTreeMap::new();
-        let mut admitted = Vec::new();
-        loop {
-            let gate = Gate {
-                record: head.record(),
-                clock: attempt.clock,
-            };
-            for started in scheduler.admit(&gate).map_err(FanOutError::Scheduler)? {
-                let child = self.child(started.node())?;
-                let share = attempt
-                    .account
-                    .map(|account| account.withhold(child.bounds.budget))
-                    .transpose()
-                    .map_err(|refused| FanOutError::Share {
-                        slot: child.slot.as_str().to_string(),
-                        refused,
-                    })?;
-                let plan = Arc::clone(&child.plan);
-                let token = child.cancel.clone();
-                let slot = child.slot.clone();
-                let report = sender.clone();
-                std::thread::spawn(move || {
-                    let ran = match token.is_cancelled() {
-                        true => None,
-                        false => Some(
-                            catch_unwind(AssertUnwindSafe(|| plan.run()))
-                                .map_err(|_| PANICKED.to_string())
-                                .and_then(|ran| {
-                                    ran.map(|ran| ran.output).map_err(|error| error.to_string())
-                                }),
-                        ),
-                    };
-                    drop(share);
-                    let cancelled = token.is_cancelled();
-                    let _ = report.send(Finished {
-                        slot,
-                        ran,
-                        cancelled,
-                    });
-                });
-                admitted.push(started.node().clone());
-                running.insert(started.node().clone(), started);
-            }
-            let Some(waiting) = running.keys().next() else {
-                break;
-            };
-            let Finished {
-                slot,
-                ran,
-                cancelled,
-            } = receiver.recv().await.ok_or_else(|| FanOutError::Lost {
-                slot: waiting.as_str().to_string(),
-            })?;
-            let lost = || FanOutError::Lost {
-                slot: slot.as_str().to_string(),
-            };
-            let started = running.remove(&slot).ok_or_else(lost)?;
-            let key = self.child(&slot)?.key(generation);
-            let (record, outcome, ended, binding) = match ran {
-                _ if cancelled => cancelled_slot(),
-                None => cancelled_slot(),
-                Some(Err(reason)) => (
-                    SlotRecord::Rejected {
-                        reason: reason.clone(),
-                    },
-                    SlotOutcome::Rejected { reason },
-                    Some(Outcome::Failed),
-                    None,
-                ),
-                Some(Ok(output)) => {
-                    let binding = self.bound(&writer, &key, &output)?;
-                    (
-                        SlotRecord::Accepted {
-                            output: binding.id(),
-                        },
-                        SlotOutcome::Accepted(output),
-                        Some(Outcome::Succeeded),
-                        Some(binding),
-                    )
-                }
-            };
-            let entry = SlotEntry {
-                key,
-                epoch: attempt.lease.epoch(),
-                outcome: record,
-            };
-            head = recorded(attempt, head, &entry, binding.as_ref()).await?;
-            match ended {
-                Some(outcome) => started.finish(outcome),
-                None => drop(started),
-            }
-            outcomes.insert(slot, outcome);
+        let (sender, receiver) = mpsc::unbounded_channel::<Finished<P>>();
+        let mut run = Running {
+            head,
+            lease: attempt.lease.clone(),
+            generation,
+            scheduler,
+            writer,
+            sender,
+            receiver,
+            running: BTreeMap::new(),
+            outcomes,
+            admitted: Vec::new(),
+        };
+        if let Err(error) = self.drive(attempt, &mut run).await {
+            self.drain(attempt, &mut run).await;
+            return Err(error);
         }
-        let states = scheduler.states();
+        let states = run.scheduler.states();
         let slots = self
             .children
             .iter()
             .map(|child| SlotResult {
                 slot: child.slot.clone(),
-                outcome: outcomes.remove(&child.slot).unwrap_or_else(|| {
+                outcome: run.outcomes.remove(&child.slot).unwrap_or_else(|| {
                     SlotOutcome::Unstarted(
                         states
                             .get(&child.slot)
@@ -564,9 +580,139 @@ impl<E: Payload, P: Payload> Children<E, P> {
             .collect();
         Ok(Fanned {
             slots,
-            admitted,
-            revision: head.revision().to_string(),
+            admitted: run.admitted,
+            revision: run.head.revision().to_string(),
+            lease: run.lease,
         })
+    }
+
+    async fn drive(&self, attempt: &Attempt<'_>, run: &mut Running<P>) -> Result<(), FanOutError> {
+        loop {
+            kept(attempt, run).await?;
+            let gate = Gate {
+                record: run.head.record(),
+                clock: attempt.clock,
+            };
+            let admitted = run.scheduler.admit(&gate).map_err(FanOutError::Scheduler)?;
+            for started in admitted {
+                self.start(attempt, run, started)?;
+            }
+            let Some(waiting) = run.running.keys().next().cloned() else {
+                return Ok(());
+            };
+            let finished = next(attempt, run, &waiting).await?;
+            self.settle(attempt, run, finished).await?;
+        }
+    }
+
+    fn start(
+        &self,
+        attempt: &Attempt<'_>,
+        run: &mut Running<P>,
+        started: Started,
+    ) -> Result<(), FanOutError> {
+        let child = self.child(started.node())?;
+        let share = attempt
+            .account
+            .map(|account| account.withhold(child.bounds.budget))
+            .transpose()
+            .map_err(|refused| FanOutError::Share {
+                slot: child.slot.as_str().to_string(),
+                refused,
+            })?;
+        let plan = Arc::clone(&child.plan);
+        let token = child.cancel.clone();
+        let slot = child.slot.clone();
+        let report = run.sender.clone();
+        std::thread::spawn(move || {
+            let ran = match token.is_cancelled() {
+                true => None,
+                false => Some(
+                    catch_unwind(AssertUnwindSafe(|| plan.run()))
+                        .map_err(|_| PANICKED.to_string())
+                        .and_then(|ran| {
+                            ran.map(|ran| ran.output).map_err(|error| error.to_string())
+                        }),
+                ),
+            };
+            drop(share);
+            let cancelled = token.is_cancelled();
+            let _ = report.send(Finished {
+                slot,
+                ran,
+                cancelled,
+            });
+        });
+        run.admitted.push(started.node().clone());
+        run.running.insert(started.node().clone(), started);
+        Ok(())
+    }
+
+    async fn drain(&self, attempt: &Attempt<'_>, run: &mut Running<P>) {
+        let mut recording = true;
+        while !run.running.is_empty() {
+            let Some(finished) = run.receiver.recv().await else {
+                return;
+            };
+            if recording {
+                recording = self.settle(attempt, run, finished).await.is_ok();
+            } else {
+                run.running.remove(&finished.slot);
+            }
+        }
+    }
+
+    async fn settle(
+        &self,
+        attempt: &Attempt<'_>,
+        run: &mut Running<P>,
+        finished: Finished<P>,
+    ) -> Result<(), FanOutError> {
+        let Finished {
+            slot,
+            ran,
+            cancelled,
+        } = finished;
+        let started = run.running.remove(&slot).ok_or_else(|| FanOutError::Lost {
+            slot: slot.as_str().to_string(),
+        })?;
+        let key = self.child(&slot)?.key(run.generation);
+        let (record, outcome, ended, binding) = match ran {
+            _ if cancelled => cancelled_slot(),
+            None => cancelled_slot(),
+            Some(Err(reason)) => (
+                SlotRecord::Rejected {
+                    reason: reason.clone(),
+                },
+                SlotOutcome::Rejected { reason },
+                Some(Outcome::Failed),
+                None,
+            ),
+            Some(Ok(output)) => {
+                let binding = self.bound(&run.writer, &key, &output)?;
+                (
+                    SlotRecord::Accepted {
+                        output: binding.id(),
+                    },
+                    SlotOutcome::Accepted(output),
+                    Some(Outcome::Succeeded),
+                    Some(binding),
+                )
+            }
+        };
+        kept(attempt, run).await?;
+        let entry = SlotEntry {
+            key,
+            epoch: run.lease.epoch(),
+            outcome: record,
+        };
+        run.head = recorded(attempt, run, &entry, binding.as_ref()).await?;
+        match ended {
+            Some(outcome) => started.finish(outcome),
+            None => drop(started),
+        }
+        run.outcomes.insert(slot, outcome);
+        Ok(())
     }
 
     fn child(&self, slot: &NodeId) -> Result<&Child<P>, FanOutError> {
@@ -630,6 +776,68 @@ impl<E: Payload, P: Payload> Children<E, P> {
             artifacts: vec![candidate, json, evidence],
             evidence: vec![],
         })
+    }
+}
+
+async fn next<P>(
+    attempt: &Attempt<'_>,
+    run: &mut Running<P>,
+    waiting: &NodeId,
+) -> Result<Finished<P>, FanOutError> {
+    let poll = Duration::from_millis(
+        (attempt.term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS),
+    );
+    loop {
+        match tokio::time::timeout(poll, run.receiver.recv()).await {
+            Ok(Some(finished)) => return Ok(finished),
+            Ok(None) => {
+                return Err(FanOutError::Lost {
+                    slot: waiting.as_str().to_string(),
+                })
+            }
+            Err(_) => kept(attempt, run).await?,
+        }
+    }
+}
+
+async fn kept<P>(attempt: &Attempt<'_>, run: &mut Running<P>) -> Result<(), FanOutError> {
+    if !due(&run.lease, attempt.clock, attempt.term_ms) {
+        return Ok(());
+    }
+    for _ in 0..WRITE_ATTEMPTS {
+        let renewed = renew(
+            attempt.authority,
+            attempt.scope,
+            attempt.clock,
+            &run.head,
+            &run.lease,
+            attempt.term_ms,
+        )
+        .await
+        .map_err(leased)?;
+        match renewed {
+            Proceeded::Ran(Admitted { lease, head }) => {
+                renewed_into(attempt.account, &lease);
+                run.lease = lease;
+                run.head = head;
+                return Ok(());
+            }
+            Proceeded::Conflict { .. } => run.head = read(attempt).await?,
+        }
+    }
+    Err(FanOutError::Moved {
+        slot: THE_LEASE.to_string(),
+        attempts: WRITE_ATTEMPTS,
+    })
+}
+
+fn leased(error: LeaseError) -> FanOutError {
+    match error {
+        LeaseError::Update(update) => FanOutError::Record {
+            action: "renewed",
+            cause: update_cause(&update),
+        },
+        other => FanOutError::Lease(other),
     }
 }
 
@@ -700,15 +908,16 @@ async fn read(attempt: &Attempt<'_>) -> Result<RecordHead, FanOutError> {
         .ok_or(FanOutError::NoRecord)
 }
 
-async fn recorded(
+async fn recorded<P>(
     attempt: &Attempt<'_>,
-    mut head: RecordHead,
+    run: &Running<P>,
     entry: &SlotEntry,
     binding: Option<&OutputBinding>,
 ) -> Result<RecordHead, FanOutError> {
-    let slot = entry.key.node.as_str().to_string();
+    let slot = format!("the outcome of slot `{}`", entry.key.node.as_str());
+    let mut head = run.head.clone();
     for _ in 0..WRITE_ATTEMPTS {
-        attempt.lease.current(head.record(), attempt.clock)?;
+        run.lease.current(head.record(), attempt.clock)?;
         let next = slotted(head.record(), entry, binding)?;
         let stored = attempt
             .authority
@@ -731,7 +940,10 @@ async fn recorded(
                         })?
                         .len();
                     if missing > 0 {
-                        return Err(FanOutError::NotRetained { slot, missing });
+                        return Err(FanOutError::NotRetained {
+                            slot: entry.key.node.as_str().to_string(),
+                            missing,
+                        });
                     }
                 }
                 return Ok(stored);

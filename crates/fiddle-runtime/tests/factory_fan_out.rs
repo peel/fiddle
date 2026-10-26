@@ -215,8 +215,15 @@ fn two_costed_children_run_together_on_the_one_attempt_envelope() {
     let clock = Arc::new(TestClock::at(ACQUIRED_AT));
     let (lease, head) = leased(&authority, clock.as_ref(), None, OWNER);
     let head = accounted(&authority, clock.as_ref(), &head, lease.generation());
-    let head = reserved(&authority, clock.as_ref(), &lease, &head, spent(4, 400));
-    let envelope = envelope_id(lease.generation(), lease.epoch(), ENVELOPE);
+    let head = reserved_as(
+        &authority,
+        clock.as_ref(),
+        &lease,
+        &head,
+        spent(4, 400),
+        "pair",
+    );
+    let envelope = envelope_id(lease.generation(), lease.epoch(), "pair");
     let shared = SharedEnvelope::open(head.record(), &lease, envelope).unwrap();
     let cancel = CancellationToken::new();
     let account = RequestAccount::open(
@@ -249,6 +256,7 @@ fn two_costed_children_run_together_on_the_one_attempt_envelope() {
         clock: clock.as_ref(),
         lease: &lease,
         account: Some(&account),
+        term_ms: TERM_MS,
     }))
     .unwrap();
 
@@ -394,6 +402,328 @@ fn a_node_that_reserves_its_own_envelope_still_names_it() {
         Some(envelope_id(lease.generation(), lease.epoch(), "own"))
     );
     assert_eq!(started[0].share(), None);
+}
+
+const SHORT_TERM_MS: u64 = 1_000;
+const TICK_MS: u64 = 600;
+
+#[test]
+fn a_fan_out_longer_than_its_lease_term_renews_and_keeps_its_admitted_epoch() {
+    let world = World::new();
+    let authority = world.authority("a");
+    let clock = Arc::new(TestClock::at(ACQUIRED_AT));
+    let (lease, head) = leased_for(&authority, clock.as_ref(), None, OWNER, SHORT_TERM_MS);
+    let head = accounted(&authority, clock.as_ref(), &head, lease.generation());
+    let head = reserved(&authority, clock.as_ref(), &lease, &head, spent(6, 600));
+    let envelope = envelope_id(lease.generation(), lease.epoch(), ENVELOPE);
+    let shared = SharedEnvelope::open(head.record(), &lease, envelope).unwrap();
+    let lanes = fan_out(
+        SEGMENT,
+        3,
+        step(
+            "variant",
+            Ticking {
+                clock: clock.clone(),
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let capability = tournament();
+    let mut sequential = parent(&capability, spent(6, 600), shared);
+    sequential.pools = pools(1, 0, 0);
+    let mut children = Children::new(sequential, lanes).unwrap();
+    for name in ["one", "two", "three"] {
+        children
+            .add(
+                name.to_string(),
+                bounds(spent(2, 200)),
+                CancellationToken::new(),
+            )
+            .unwrap();
+    }
+    let cancel = CancellationToken::new();
+    let scope = scope(&cancel);
+    let repository = world.clone_of("a");
+    let fanned = block(children.run(&Attempt {
+        authority: &authority,
+        scope: &scope,
+        repository: &repository,
+        clock: clock.as_ref(),
+        lease: &lease,
+        account: None,
+        term_ms: SHORT_TERM_MS,
+    }));
+    let fanned = match fanned {
+        Ok(fanned) => fanned,
+        Err(error) => panic!("the fan-out outlasts its term: {error}"),
+    };
+    assert!(
+        clock.now_ms() >= lease.expires_at_ms() + TICK_MS,
+        "the children ran past the first term"
+    );
+    assert_eq!(fanned.lease.epoch(), lease.epoch());
+    assert!(fanned.lease.expires_at_ms() > clock.now_ms());
+    let record = observe(&authority);
+    let epochs: Vec<u64> = record
+        .record()
+        .slots
+        .iter()
+        .map(|entry| entry.epoch)
+        .collect();
+    assert_eq!(epochs, vec![lease.epoch(); 3]);
+    assert_eq!(
+        record.record().leases[0].epoch,
+        lease.epoch(),
+        "renewal keeps the admitted epoch"
+    );
+}
+
+#[test]
+fn an_account_of_another_envelope_is_refused_before_any_child_runs() {
+    let world = World::new();
+    let authority = world.authority("a");
+    let clock = Arc::new(TestClock::at(ACQUIRED_AT));
+    let (lease, head) = leased(&authority, clock.as_ref(), None, OWNER);
+    let head = accounted(&authority, clock.as_ref(), &head, lease.generation());
+    let head = reserved_as(
+        &authority,
+        clock.as_ref(),
+        &lease,
+        &head,
+        spent(4, 400),
+        "foreign",
+    );
+    let first = envelope_id(lease.generation(), lease.epoch(), "foreign");
+    let cancel = CancellationToken::new();
+    let account = RequestAccount::open(
+        &head,
+        &lease,
+        first,
+        Metering::Tokens(contract()),
+        clock.clone(),
+        &cancel,
+    )
+    .unwrap();
+    let head = settled_envelope(&authority, clock.as_ref(), &lease, &head, first);
+    let head = reserved_as(
+        &authority,
+        clock.as_ref(),
+        &lease,
+        &head,
+        spent(4, 400),
+        "second",
+    );
+    let second = envelope_id(lease.generation(), lease.epoch(), "second");
+    let shared = SharedEnvelope::open(head.record(), &lease, second).unwrap();
+    let lanes = fan_out(
+        SEGMENT,
+        1,
+        step(
+            "variant",
+            Variant {
+                cancelling: CancellationToken::new(),
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut children = Children::new(parent(&tournament(), spent(4, 400), shared), lanes).unwrap();
+    children
+        .add(
+            "accepted".to_string(),
+            bounds(spent(1, 100)),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let scope = scope(&cancel);
+    let repository = world.clone_of("a");
+    let refused = block(children.run(&Attempt {
+        authority: &authority,
+        scope: &scope,
+        repository: &repository,
+        clock: clock.as_ref(),
+        lease: &lease,
+        account: Some(&account),
+        term_ms: TERM_MS,
+    }));
+    match refused {
+        Err(FanOutError::ForeignAccount {
+            account: named,
+            envelope: shared_id,
+        }) => {
+            assert_eq!((named, shared_id), (first, second))
+        }
+        other => panic!(
+            "an account of another envelope is refused: {:?}",
+            other.err()
+        ),
+    }
+    assert!(observe(&authority).record().slots.is_empty());
+}
+
+#[test]
+fn an_early_refusal_still_records_the_children_already_running() {
+    let world = World::new();
+    let authority = world.authority("a");
+    let clock = Arc::new(TestClock::at(ACQUIRED_AT));
+    let (lease, head) = leased(&authority, clock.as_ref(), None, OWNER);
+    let head = accounted(&authority, clock.as_ref(), &head, lease.generation());
+    let head = reserved_as(
+        &authority,
+        clock.as_ref(),
+        &lease,
+        &head,
+        spent(4, 400),
+        "early",
+    );
+    let envelope = envelope_id(lease.generation(), lease.epoch(), "early");
+    let shared = SharedEnvelope::open(head.record(), &lease, envelope).unwrap();
+    let cancel = CancellationToken::new();
+    let account = RequestAccount::open(
+        &head,
+        &lease,
+        envelope,
+        Metering::Tokens(contract()),
+        clock.clone(),
+        &cancel,
+    )
+    .unwrap();
+    let elsewhere = account.withhold(spent(1, 100)).unwrap();
+    let lanes = fan_out(SEGMENT, 2, step("variant", Slow).unwrap()).unwrap();
+    let mut children = Children::new(parent(&tournament(), spent(4, 400), shared), lanes).unwrap();
+    for name in ["slow", "second"] {
+        children
+            .add(
+                name.to_string(),
+                bounds(spent(2, 200)),
+                CancellationToken::new(),
+            )
+            .unwrap();
+    }
+    let scope = scope(&cancel);
+    let repository = world.clone_of("a");
+    let refused = block(children.run(&Attempt {
+        authority: &authority,
+        scope: &scope,
+        repository: &repository,
+        clock: clock.as_ref(),
+        lease: &lease,
+        account: Some(&account),
+        term_ms: TERM_MS,
+    }));
+    drop(elsewhere);
+    match refused {
+        Err(FanOutError::Share { slot, .. }) => assert_eq!(slot, "variants/1"),
+        other => panic!("the second share is refused: {:?}", other.err()),
+    }
+    let recorded: Vec<(String, bool)> = observe(&authority)
+        .record()
+        .slots
+        .iter()
+        .map(|entry| {
+            (
+                entry.key.node.as_str().to_string(),
+                matches!(entry.outcome, SlotRecord::Accepted { .. }),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![("variants/0".to_string(), true)],
+        "the child that was running when the fan-out stopped keeps its accepted outcome"
+    );
+}
+
+#[test]
+fn a_plan_run_without_a_record_applies_the_declared_join_policy_inline() {
+    let plan = |required| {
+        let lanes = fan_out(
+            SEGMENT,
+            3,
+            step(
+                "variant",
+                Variant {
+                    cancelling: CancellationToken::new(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let policy = JoinPolicy::new(required, Partial::Sufficient, Selection::Every).unwrap();
+        Plan::new(
+            vec![
+                "accepted".to_string(),
+                "rejected".to_string(),
+                "kept".to_string(),
+            ],
+            lanes.join_with("join", policy, Tally).unwrap(),
+        )
+    };
+    let passed = plan(2).run().unwrap();
+    assert_eq!(
+        passed.output,
+        vec!["accepted".to_string(), "kept".to_string()]
+    );
+    match plan(3).run() {
+        Err(PlanError::JoinNotMet {
+            path,
+            required,
+            accepted,
+        }) => assert_eq!((path.as_str(), required, accepted), (SEGMENT, 3, 2)),
+        other => panic!("three successes cannot be met: {:?}", other.err()),
+    }
+}
+
+struct Tally;
+
+impl PureStep for Tally {
+    type Input = Vec<Scored>;
+    type Output = Vec<String>;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements(vec![])
+    }
+
+    fn run(&self, scored: Vec<Scored>) -> Result<Vec<String>, StepFailure> {
+        Ok(scored.into_iter().map(|scored| scored.variant).collect())
+    }
+}
+
+struct Ticking {
+    clock: Arc<TestClock>,
+}
+
+impl PureStep for Ticking {
+    type Input = String;
+    type Output = Scored;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements(vec![])
+    }
+
+    fn run(&self, variant: String) -> Result<Scored, StepFailure> {
+        self.clock.advance(TICK_MS);
+        Ok(Scored { variant, score: 1 })
+    }
+}
+
+struct Slow;
+
+impl PureStep for Slow {
+    type Input = String;
+    type Output = Scored;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements(vec![])
+    }
+
+    fn run(&self, variant: String) -> Result<Scored, StepFailure> {
+        if variant == "slow" {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Ok(Scored { variant, score: 3 })
+    }
 }
 
 #[test]
@@ -660,6 +990,7 @@ fn fanned_out(
         clock,
         lease,
         account: None,
+        term_ms: TERM_MS,
     }))
     .unwrap()
 }
@@ -1076,6 +1407,16 @@ fn leased(
     observed: Option<&RecordHead>,
     owner: &str,
 ) -> (AdmissionLease, RecordHead) {
+    leased_for(authority, clock, observed, owner, TERM_MS)
+}
+
+fn leased_for(
+    authority: &RecordAuthority,
+    clock: &dyn Clock,
+    observed: Option<&RecordHead>,
+    owner: &str,
+    term_ms: u64,
+) -> (AdmissionLease, RecordHead) {
     let generation = GenerationId::of(
         &RequestKey::derive(authority.work(), "score the candidates", &[], &[]).unwrap(),
     );
@@ -1086,7 +1427,7 @@ fn leased(
         observed,
         generation,
         owner,
-        TERM_MS,
+        term_ms,
     )) {
         Ok(Proceeded::Ran(Admitted { lease, head })) => (lease, head),
         other => panic!("{owner} acquires the lease: {other:?}"),
@@ -1127,6 +1468,17 @@ fn reserved(
     head: &RecordHead,
     allowance: Spent,
 ) -> RecordHead {
+    reserved_as(authority, clock, lease, head, allowance, ENVELOPE)
+}
+
+fn reserved_as(
+    authority: &RecordAuthority,
+    clock: &dyn Clock,
+    lease: &AdmissionLease,
+    head: &RecordHead,
+    allowance: Spent,
+    label: &str,
+) -> RecordHead {
     let cancel = CancellationToken::new();
     match block(reserve(
         authority,
@@ -1135,7 +1487,7 @@ fn reserved(
         lease,
         head,
         EnvelopeRequest {
-            label: ENVELOPE.to_string(),
+            label: label.to_string(),
             purpose: Purpose::Implementation,
             allowance: Reservation {
                 calls: allowance.calls,
@@ -1175,6 +1527,10 @@ struct TestClock(AtomicU64);
 impl TestClock {
     fn at(now_ms: u64) -> TestClock {
         TestClock(AtomicU64::new(now_ms))
+    }
+
+    fn advance(&self, by_ms: u64) {
+        self.0.fetch_add(by_ms, Ordering::SeqCst);
     }
 }
 

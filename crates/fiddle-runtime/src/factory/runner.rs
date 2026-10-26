@@ -24,9 +24,10 @@ use super::evaluation::{
     DraftSensors, Drafter, EvaluationBinding, GateFailure, NoCandidate, Oracle, Reading, Request,
     Resumed, SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
 };
+use super::fan_out::{Attempt, Bounds, FanOutError, Joined, Parent, SharedEnvelope, Slots};
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
-use super::plan::{NodeDescriptor, Plan, PlanError};
+use super::plan::{FanOutRequest, NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
@@ -41,7 +42,7 @@ use super::retain::{
     Settling,
 };
 use super::reuse::{assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
-use super::scheduler::exhaustion;
+use super::scheduler::{exhaustion, Pools};
 use crate::agent::account::{AccountError, Metering, RequestAccount};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
@@ -411,6 +412,33 @@ pub enum RunError {
 
     #[error("the admission lease cannot be renewed while the run works: {0}")]
     Renewal(String),
+
+    #[error(transparent)]
+    FanOut(#[from] FanOutError),
+
+    #[error(
+        "the join at `{at}` waits: it requires {required} accepted lanes, {accepted} are \
+         accepted, and {} are still open",
+        .open.join(", ")
+    )]
+    FanOutSuspended {
+        at: String,
+        required: u32,
+        accepted: u32,
+        open: Vec<String>,
+    },
+
+    #[error(
+        "the join at `{at}` cannot be met: it requires {required} accepted lanes, {accepted} are \
+         accepted, and {} were rejected",
+        .rejected.join(", ")
+    )]
+    FanOutUnreachable {
+        at: String,
+        required: u32,
+        accepted: u32,
+        rejected: Vec<String>,
+    },
 }
 
 struct Reached {
@@ -943,6 +971,91 @@ impl Session<'_, '_> {
         }
     }
 
+    async fn fanned_out(
+        &mut self,
+        capability: &CapabilityDescriptor,
+        repository: &Path,
+        request: FanOutRequest,
+    ) -> Result<Vec<Value>, RunError> {
+        let admission = self.admission.ok_or(RunError::Empty)?;
+        let lease = self.admit(admission).await?;
+        let head = self.head.clone().ok_or(RunError::Empty)?;
+        let (envelope, _) = self.envelope.ok_or(RunError::Empty)?;
+        let FanOutRequest {
+            at,
+            bound,
+            policy,
+            lanes,
+        } = request;
+        let mut slots = Slots::new(
+            Parent {
+                capability,
+                claims: vec![],
+                pools: Pools::default(),
+                budget: Spent::default(),
+                envelope: SharedEnvelope::open(head.record(), &lease, envelope)?,
+            },
+            at.as_str(),
+            bound,
+        )?;
+        for lane in lanes {
+            slots.add(
+                lane.plan,
+                &lane.item,
+                Bounds {
+                    claims: vec![],
+                    pools: Pools::default(),
+                    budget: Spent::default(),
+                },
+                self.scope.cancel.child_token(),
+            )?;
+        }
+        let fanned = slots
+            .run(&Attempt {
+                authority: self.authority,
+                scope: self.scope,
+                repository,
+                clock: admission.clock.as_ref(),
+                lease: &lease,
+                account: self.account.as_ref(),
+                term_ms: admission.term_ms,
+            })
+            .await?;
+        self.lease = Some(fanned.lease.clone());
+        self.head = self.authority.read(self.scope.cancel).await?;
+        let paths = |slots: Vec<NodeId>| {
+            slots
+                .into_iter()
+                .map(|slot| slot.as_str().to_string())
+                .collect()
+        };
+        match policy.settle(fanned.slots) {
+            Joined::Passed { selected } => {
+                Ok(selected.into_iter().map(|(_, output)| output).collect())
+            }
+            Joined::Suspended {
+                required,
+                accepted,
+                open,
+            } => Err(RunError::FanOutSuspended {
+                at: at.as_str().to_string(),
+                required,
+                accepted,
+                open: paths(open),
+            }),
+            Joined::Unreachable {
+                required,
+                accepted,
+                rejected,
+            } => Err(RunError::FanOutUnreachable {
+                at: at.as_str().to_string(),
+                required,
+                accepted,
+                rejected: paths(rejected),
+            }),
+        }
+    }
+
     fn evidence(&self, value: &Value) -> Result<ArtifactRef, RunError> {
         let bytes = serde_json::to_vec(value)
             .map_err(|error| RunError::Unserializable("evidence", error.to_string()))?;
@@ -1062,7 +1175,9 @@ async fn proceed(
     let boundary = work.input.to_string();
     let mut executed: Vec<NodeId> = Vec::new();
     let mut finished = None;
-    for _ in 0..=nodes.len() {
+    let mut fanned: BTreeMap<NodeId, Vec<Value>> = BTreeMap::new();
+    let passes = nodes.len().saturating_mul(2).saturating_add(1);
+    for _ in 0..passes {
         let outputs = session.outputs().to_vec();
         let keys = keyed(nodes, generation, &boundary, &outputs, &[])?;
         let observed = Current {
@@ -1084,10 +1199,15 @@ async fn proceed(
             changes_the_record(nodes, generation, &boundary, &outputs, fresh)
         };
         let account = session.account.clone();
+        let delegating = session.envelope.is_some();
         let advanced = session
-            .working_blocking(|| {
-                work.plan
-                    .advance_within(&retained, &changes, account.as_ref())
+            .working_blocking(|| match delegating {
+                true => work
+                    .plan
+                    .advance_fanning(&retained, &changes, account.as_ref(), &fanned),
+                false => work
+                    .plan
+                    .advance_within(&retained, &changes, account.as_ref()),
             })
             .await?
             .map_err(RunError::Step)?;
@@ -1112,13 +1232,21 @@ async fn proceed(
                 .publish(&bindings, advanced.output.is_some())
                 .await?;
         }
+        if let Some(request) = advanced.fan_out {
+            let at = request.at.clone();
+            let selected = session
+                .fanned_out(work.descriptor, repository, request)
+                .await?;
+            fanned.insert(at, selected);
+            continue;
+        }
         if let Some(output) = advanced.output {
             finished = Some((output, advanced.visited));
             break;
         }
     }
     let Some((output, visited)) = finished else {
-        return Err(RunError::Unbounded(nodes.len() + 1));
+        return Err(RunError::Unbounded(passes));
     };
     let terminal = visited.last().cloned().ok_or(RunError::Empty)?;
     let keys = keyed(nodes, generation, &boundary, session.outputs(), &[])?;

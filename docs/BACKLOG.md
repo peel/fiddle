@@ -2852,3 +2852,7 @@ within the allowance of that envelope. `factory::fan_out` runs its children as s
 the attempt names its `RequestAccount`, each running child holds its share on it through `withhold`.
 `factory_fan_out::two_costed_children_run_together_on_the_one_attempt_envelope` runs two costed
 children together and finds one open reservation in the record.
+Status: Scope stated 2026-10-26 by 8.d iteration 2. The closure covers `Funding::Share` nodes
+only. `Scheduler::admit` still admits two `Funding::Envelope` nodes in one epoch. Each names its
+own envelope, and when both reserve, the second `reserve` returns `ReservationError::EnvelopeOpen`.
+`factory::fan_out` makes only `Funding::Share` nodes, so its children never reach that refusal.

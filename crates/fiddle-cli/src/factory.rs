@@ -28,6 +28,7 @@ use fiddle_runtime::factory::claim::ClaimError;
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
 use fiddle_runtime::factory::evaluation::Drafter;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
+use fiddle_runtime::factory::fan_out::FanOutError;
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::lease::{Clock, LeaseError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
@@ -357,7 +358,12 @@ impl RecordSettings {
                 Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
                 Recurrence::Permanent => FactoryError::Failed { reason },
             },
-            RunError::Lease(lease) => self.lease_refusal(lease),
+            RunError::Lease(lease) | RunError::FanOut(FanOutError::Lease(lease)) => {
+                self.lease_refusal(lease)
+            }
+            RunError::FanOut(FanOutError::Record { .. }) => {
+                FactoryError::RecordUnavailable { reason }
+            }
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
@@ -388,7 +394,10 @@ impl RecordSettings {
             | RunError::Unfinished(_)
             | RunError::Write(_)
             | RunError::Identity(_)
-            | RunError::Renewal(_) => FactoryError::Failed { reason },
+            | RunError::Renewal(_)
+            | RunError::FanOut(_)
+            | RunError::FanOutSuspended { .. }
+            | RunError::FanOutUnreachable { .. } => FactoryError::Failed { reason },
         }
     }
 

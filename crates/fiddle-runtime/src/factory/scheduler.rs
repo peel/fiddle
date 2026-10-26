@@ -116,7 +116,7 @@ impl Pools {
         }
     }
 
-    fn beyond(&self, limit: &Pools) -> Option<Pool> {
+    pub fn beyond(&self, limit: &Pools) -> Option<Pool> {
         [Pool::Model, Pool::Command, Pool::Provider]
             .into_iter()
             .find(|pool| self.of(*pool) > limit.of(*pool))

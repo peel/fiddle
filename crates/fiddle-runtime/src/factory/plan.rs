@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::fan_out::{JoinPolicy, Joined, SlotOutcome, SlotResult};
 use super::registry::ContractRequirements;
 use super::schema::{self, SchemaError};
 use super::validate::{self, PreflightError, Validated};
@@ -126,6 +127,16 @@ pub enum PlanError {
 
     #[error("the retained output of `{path}` does not match the declared output type: {reason}")]
     Retained { path: String, reason: String },
+
+    #[error(
+        "the join at `{path}` requires {required} accepted lanes, and {accepted} lanes were \
+         accepted"
+    )]
+    JoinNotMet {
+        path: String,
+        required: u32,
+        accepted: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,6 +189,31 @@ struct Execution<'a> {
     pause: Option<&'a Pause<'a>>,
     paused: bool,
     account: Option<&'a RequestAccount>,
+    fanned: Option<&'a BTreeMap<NodeId, Vec<Value>>>,
+    request: Option<FanOutRequest>,
+}
+
+pub struct FanOutRequest {
+    pub at: NodeId,
+    pub bound: u32,
+    pub policy: JoinPolicy,
+    pub lanes: Vec<LaneRequest>,
+}
+
+pub struct LaneRequest {
+    pub plan: Plan<Value>,
+    pub item: Vec<u8>,
+}
+
+impl std::fmt::Debug for FanOutRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FanOutRequest")
+            .field("at", &self.at)
+            .field("bound", &self.bound)
+            .field("policy", &self.policy)
+            .field("lanes", &self.lanes.len())
+            .finish()
+    }
 }
 
 pub type Pause<'a> = dyn Fn(&[(NodeId, Value)]) -> bool + Sync + 'a;
@@ -216,6 +252,7 @@ pub struct Advanced<T> {
     pub visited: Vec<NodeId>,
     pub executed: Vec<NodeId>,
     pub fresh: Vec<(NodeId, Value)>,
+    pub fan_out: Option<FanOutRequest>,
 }
 
 pub fn schema_of<T: JsonSchema>() -> Value {
@@ -400,6 +437,30 @@ impl<E: Payload, P: Payload> FanOut<E, P> {
     where
         S: PureStep<Input = Vec<P>>,
     {
+        self.joined(segment, None, step)
+    }
+
+    pub fn join_with<S>(
+        self,
+        segment: &str,
+        policy: JoinPolicy,
+        step: S,
+    ) -> Result<Flow<Vec<E>, S::Output>, PlanError>
+    where
+        S: PureStep<Input = Vec<P>>,
+    {
+        self.joined(segment, Some(policy), step)
+    }
+
+    fn joined<S>(
+        self,
+        segment: &str,
+        declared: Option<JoinPolicy>,
+        step: S,
+    ) -> Result<Flow<Vec<E>, S::Output>, PlanError>
+    where
+        S: PureStep<Input = Vec<P>>,
+    {
         let FanOut {
             segment: lanes_at,
             bound,
@@ -426,21 +487,98 @@ impl<E: Payload, P: Payload> FanOut<E, P> {
                 .into_iter()
                 .map(|node| entered(node, &lane_exits)),
         );
+        let lane_nodes = lane.nodes;
         let (lane, join) = (lane.run, joiner.run);
         let run: Runner<Vec<E>, S::Output> = Arc::new(move |trace, prefix, items: Vec<E>| {
+            let at = joined(prefix, &lanes_at);
             if items.len() > bound as usize {
                 return Err(Halt::Failed(PlanError::FanOutExceeded {
-                    path: joined(prefix, &lanes_at),
+                    path: at,
                     bound,
                     items: items.len(),
                 }));
             }
-            let mut outputs = Vec::with_capacity(items.len());
-            for (index, item) in items.into_iter().enumerate() {
-                let at = joined(prefix, &joined(&lanes_at, &index.to_string()));
-                outputs.push(lane(trace, &at, item)?);
+            let count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+            if let Some(fanned) = trace.fanned.filter(|_| count > 0) {
+                let path = NodeId::parse(&at)?;
+                if let Some(selected) = fanned.get(&path) {
+                    let outputs = selected
+                        .iter()
+                        .map(|value| {
+                            serde_json::from_value(value.clone()).map_err(|error| {
+                                PlanError::Retained {
+                                    path: at.clone(),
+                                    reason: error.to_string(),
+                                }
+                            })
+                        })
+                        .collect::<Result<Vec<P>, PlanError>>()?;
+                    return join(trace, prefix, outputs);
+                }
+                if trace.paused {
+                    return Err(Halt::Paused);
+                }
+                let mut lanes = Vec::with_capacity(items.len());
+                for (index, item) in items.into_iter().enumerate() {
+                    let slot = joined(&at, &index.to_string());
+                    let encoded = serde_json::to_vec(&item)
+                        .map_err(|error| PlanError::BoundaryInput(error.to_string()))?;
+                    let run = Arc::clone(&lane);
+                    let nodes = relocate(&lane_nodes, &slot)?;
+                    let runner: Runner<E, P> =
+                        Arc::new(move |trace, _, input| run(trace, &slot, input));
+                    lanes.push(LaneRequest {
+                        plan: Plan::rooted(item, nodes, runner).erase(),
+                        item: encoded,
+                    });
+                }
+                trace.request = Some(FanOutRequest {
+                    at: path,
+                    bound,
+                    policy: declared.unwrap_or_else(|| JoinPolicy::every(count)),
+                    lanes,
+                });
+                return Err(Halt::Paused);
             }
-            join(trace, prefix, outputs)
+            let Some(policy) = declared else {
+                let mut outputs = Vec::with_capacity(items.len());
+                for (index, item) in items.into_iter().enumerate() {
+                    outputs.push(lane(trace, &joined(&at, &index.to_string()), item)?);
+                }
+                return join(trace, prefix, outputs);
+            };
+            let mut slots = Vec::with_capacity(items.len());
+            for (index, item) in items.into_iter().enumerate() {
+                let slot = joined(&at, &index.to_string());
+                let outcome = match lane(trace, &slot, item) {
+                    Ok(output) => SlotOutcome::Accepted(output),
+                    Err(Halt::Failed(failure @ PlanError::Step { .. })) => SlotOutcome::Rejected {
+                        reason: failure.to_string(),
+                    },
+                    Err(halt) => return Err(halt),
+                };
+                slots.push(SlotResult {
+                    slot: NodeId::parse(&slot)?,
+                    outcome,
+                });
+            }
+            match policy.settle(slots) {
+                Joined::Passed { selected } => join(
+                    trace,
+                    prefix,
+                    selected.into_iter().map(|(_, output)| output).collect(),
+                ),
+                Joined::Suspended {
+                    required, accepted, ..
+                }
+                | Joined::Unreachable {
+                    required, accepted, ..
+                } => Err(Halt::Failed(PlanError::JoinNotMet {
+                    path: at,
+                    required,
+                    accepted,
+                })),
+            }
         });
         Ok(Flow {
             nodes,
@@ -523,35 +661,39 @@ impl<I: Payload, O: Payload> Flow<I, O> {
     }
 
     fn relocated(&self, at: &str) -> Result<Vec<NodeDescriptor>, PlanError> {
-        self.nodes
-            .iter()
-            .map(|node| {
-                Ok(NodeDescriptor {
-                    path: under(at, &node.path)?,
-                    depends_on: node
-                        .depends_on
-                        .iter()
-                        .map(|dependency| under(at, dependency))
-                        .collect::<Result<_, _>>()?,
-                    within: node
-                        .within
-                        .iter()
-                        .map(|inner| {
-                            Ok(Enclosure {
-                                path: under(at, &inner.path)?,
-                                construct: inner.construct,
-                            })
-                        })
-                        .collect::<Result<_, PlanError>>()?,
-                    ..node.clone()
-                })
-            })
-            .collect()
+        relocate(&self.nodes, at)
     }
 
     fn exits_under(&self, at: &str) -> Result<Vec<NodeId>, PlanError> {
         self.exits.iter().map(|exit| under(at, exit)).collect()
     }
+}
+
+fn relocate(nodes: &[NodeDescriptor], at: &str) -> Result<Vec<NodeDescriptor>, PlanError> {
+    nodes
+        .iter()
+        .map(|node| {
+            Ok(NodeDescriptor {
+                path: under(at, &node.path)?,
+                depends_on: node
+                    .depends_on
+                    .iter()
+                    .map(|dependency| under(at, dependency))
+                    .collect::<Result<_, _>>()?,
+                within: node
+                    .within
+                    .iter()
+                    .map(|inner| {
+                        Ok(Enclosure {
+                            path: under(at, &inner.path)?,
+                            construct: inner.construct,
+                        })
+                    })
+                    .collect::<Result<_, PlanError>>()?,
+                ..node.clone()
+            })
+        })
+        .collect()
 }
 
 impl<T: Payload> Plan<T> {
@@ -587,7 +729,7 @@ impl<T: Payload> Plan<T> {
 
     pub fn run(&self) -> Result<Ran<T>, PlanError> {
         let retained = BTreeMap::new();
-        let advanced = self.execute(&retained, None, None)?;
+        let advanced = self.execute(&retained, None, None, None)?;
         match advanced.output {
             Some(output) => Ok(Ran {
                 output,
@@ -602,7 +744,7 @@ impl<T: Payload> Plan<T> {
         retained: &BTreeMap<NodeId, Value>,
         pause: &Pause<'_>,
     ) -> Result<Advanced<T>, PlanError> {
-        self.execute(retained, Some(pause), None)
+        self.execute(retained, Some(pause), None, None)
     }
 
     pub fn advance_within(
@@ -611,7 +753,17 @@ impl<T: Payload> Plan<T> {
         pause: &Pause<'_>,
         account: Option<&RequestAccount>,
     ) -> Result<Advanced<T>, PlanError> {
-        self.execute(retained, Some(pause), account)
+        self.execute(retained, Some(pause), account, None)
+    }
+
+    pub fn advance_fanning(
+        &self,
+        retained: &BTreeMap<NodeId, Value>,
+        pause: &Pause<'_>,
+        account: Option<&RequestAccount>,
+        fanned: &BTreeMap<NodeId, Vec<Value>>,
+    ) -> Result<Advanced<T>, PlanError> {
+        self.execute(retained, Some(pause), account, Some(fanned))
     }
 
     fn execute(
@@ -619,6 +771,7 @@ impl<T: Payload> Plan<T> {
         retained: &BTreeMap<NodeId, Value>,
         pause: Option<&Pause<'_>>,
         account: Option<&RequestAccount>,
+        fanned: Option<&BTreeMap<NodeId, Vec<Value>>>,
     ) -> Result<Advanced<T>, PlanError> {
         validate::structure(&self.input_schema, &self.nodes)?;
         let mut trace = Execution {
@@ -629,6 +782,8 @@ impl<T: Payload> Plan<T> {
             pause,
             paused: false,
             account,
+            fanned,
+            request: None,
         };
         let output = match (self.run)(&mut trace) {
             Ok(output) => Some(output),
@@ -640,6 +795,7 @@ impl<T: Payload> Plan<T> {
             visited: trace.visited,
             executed: trace.executed,
             fresh: trace.fresh,
+            fan_out: trace.request,
         })
     }
 
