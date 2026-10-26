@@ -1564,7 +1564,8 @@ impl Developer for Drafting<'_> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *measured = Some(measured.unwrap_or_default().plus(context.measured()));
         }
-        let value = drafted.map_err(|reason| self.stopped(Stop::Failed(reason)))?;
+        let value = within_allowance(drafted, context.as_ref())
+            .map_err(|reason| self.stopped(Stop::Failed(reason)))?;
         drop(withheld);
         let (json, candidate) = written(&self.writer, self.generation, self.node, &value)
             .map_err(|error| self.stopped(Stop::Failed(error.to_string())))?;
@@ -2144,6 +2145,21 @@ pub(crate) fn controller(
         context_policy: NOTHING.to_string(),
         feedback: NOTHING.to_string(),
     })
+}
+
+fn within_allowance(
+    drafted: Result<Value, String>,
+    context: Option<&AttemptContext>,
+) -> Result<Value, String> {
+    let value = drafted?;
+    match context.filter(|context| context.measured().exhausted > 0) {
+        None => Ok(value),
+        Some(context) => Err(format!(
+            "the developer returned a draft after the no-progress allowance of {} was \
+             exhausted, so the draft is not evaluated",
+            context.settings().allowance.max_repeated_queries
+        )),
+    }
 }
 
 fn accumulated(
@@ -2933,6 +2949,96 @@ mod tests {
         fn run(&self, input: String) -> Result<String, StepFailure> {
             Ok(input)
         }
+    }
+
+    struct Unsensed;
+
+    #[async_trait::async_trait]
+    impl DraftSensors for Unsensed {
+        fn offered(&self) -> Vec<&str> {
+            vec![]
+        }
+
+        async fn sense(&self, _name: &str, _draft: &Value) -> Result<Reading, SensorRefused> {
+            Err(SensorRefused::NotOffered)
+        }
+    }
+
+    struct Swallowing;
+
+    #[async_trait::async_trait]
+    impl Drafter for Swallowing {
+        async fn draft(&self, draft: &Draft<'_>) -> Result<Value, String> {
+            let context = draft.context.ok_or("no context")?;
+            for _ in 0..8 {
+                let looked_up = context.answered(
+                    crate::factory::tool_cache::CacheKey {
+                        tool: "read_file",
+                        args: "src/lib.rs".to_string(),
+                        grant: crate::factory::tool_cache::VisibilityGrant::of("workspace", b"one"),
+                    },
+                    crate::factory::tool_cache::Observed {
+                        revision: crate::factory::context::source_digest("revision-one"),
+                        epoch: context.cache().epoch(),
+                    },
+                    "pub fn last_index() {}".to_string(),
+                    false,
+                );
+                if looked_up.is_err() {
+                    break;
+                }
+            }
+            Ok(serde_json::json!({"terminal": "finished", "payload": {"answer": "42"}}))
+        }
+    }
+
+    #[test]
+    fn a_developer_that_swallows_the_no_progress_refusal_does_not_finish_its_attempt() {
+        let context = AttemptContext::open(ContextSettings {
+            bound: crate::factory::context::ContextBound {
+                max_prompt_tokens: 4096,
+                max_result_bytes: 4096,
+            },
+            estimator: crate::factory::context::TokenEstimator::ConservativeBytes,
+            allowance: crate::factory::tool_cache::NoProgressAllowance {
+                max_repeated_queries: std::num::NonZeroU32::new(2).unwrap(),
+            },
+            reuse: crate::factory::tool_cache::Reuse::Reference,
+        });
+        let input = serde_json::json!({"text": "answer"});
+        let drafted = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(Swallowing.draft(&Draft {
+                input: &input,
+                attempt: 0,
+                failure: None,
+                account: None,
+                sensors: &Unsensed,
+                context: Some(&context),
+            }));
+        assert!(drafted.is_ok(), "the developer swallowed the refusal");
+        assert_eq!(context.measured().exhausted, 1);
+        let stopped = within_allowance(drafted, Some(&context))
+            .expect_err("a draft finished after the allowance was exhausted");
+        assert_eq!(
+            stopped,
+            "the developer returned a draft after the no-progress allowance of 2 was \
+             exhausted, so the draft is not evaluated"
+        );
+        let fresh = AttemptContext::open(context.settings());
+        assert_eq!(
+            within_allowance(Ok(Value::from(1)), Some(&fresh)),
+            Ok(Value::from(1))
+        );
+        assert_eq!(
+            within_allowance(Ok(Value::from(1)), None),
+            Ok(Value::from(1))
+        );
+        assert_eq!(
+            within_allowance(Err("refused".to_string()), Some(&context)),
+            Err("refused".to_string())
+        );
     }
 
     #[test]
