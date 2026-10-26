@@ -22,18 +22,22 @@ pub(crate) fn due(lease: &AdmissionLease, clock: &dyn Clock, term_ms: u64) -> bo
     lease.expires_at_ms().saturating_sub(clock.now_ms()) <= term_ms / RENEWAL_FRACTION
 }
 
+pub(crate) fn heartbeat(term_ms: u64) -> u64 {
+    (term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS)
+}
+
 fn until_due(lease: &AdmissionLease, clock: &dyn Clock, term_ms: u64) -> Duration {
     let due_at_ms = lease
         .expires_at_ms()
         .saturating_sub(term_ms / RENEWAL_FRACTION);
     let until_due_ms = due_at_ms.saturating_sub(clock.now_ms());
-    let poll_ms = (term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS);
+    let poll_ms = heartbeat(term_ms);
     Duration::from_millis(until_due_ms.min(poll_ms))
 }
 
 fn until_lapse(lease: &AdmissionLease, clock: &dyn Clock, term_ms: u64) -> Duration {
     let until_lapse_ms = lease.expires_at_ms().saturating_sub(clock.now_ms());
-    let poll_ms = (term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS);
+    let poll_ms = heartbeat(term_ms);
     Duration::from_millis(until_lapse_ms.clamp(1, poll_ms))
 }
 

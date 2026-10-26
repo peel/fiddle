@@ -29,7 +29,7 @@ use fiddle_runtime::factory::evaluation::{
     Conclusion, Draft as Drafted, Drafter, Judgment, Oracle, ReviewRequest, ReviewUnavailable,
     SemanticReview, SemanticReviewer, TrustedHost, Validator,
 };
-use fiddle_runtime::factory::fan_out::{JoinPolicy, Partial, Selection};
+use fiddle_runtime::factory::fan_out::{FanOutError, JoinPolicy, Partial, Selection};
 use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::lease::{acquire, renew, Admitted, LeaseError};
 use fiddle_runtime::factory::plan::{
@@ -5597,7 +5597,10 @@ impl PureStep for Spread {
     type Output = Vec<String>;
 
     fn requirements(&self) -> ContractRequirements {
-        requirements("the brief spreads into variants")
+        requirements(&format!(
+            "the brief spreads into the variants {}",
+            self.variants.join(", ")
+        ))
     }
 
     fn run(&self, _input: Brief) -> Result<Vec<String>, StepFailure> {
@@ -5654,4 +5657,252 @@ impl PureStep for Gather {
                 .join(" | "),
         })
     }
+}
+
+const FANNED_THEN_REMARKED: &str = "answer the brief from variants and remark on the result";
+
+#[test]
+fn a_paid_step_after_a_fanned_join_runs_once_and_a_restart_reuses_it() {
+    let world = World::new();
+    let first = world.attempt("remark-first");
+    let restart = world.attempt("remark-restart");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let lanes = world.logs.join("lanes.log");
+    let run = |attempt| Run {
+        world: &world,
+        attempt,
+        requirement: FANNED_THEN_REMARKED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let (first_run, restart_run) = (run(&first), run(&restart));
+    let plan = || remarked(&lanes, &gateway);
+    let ran = go(first_run.paced(Pace::Steady, TERM_MS, plan()));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    let remarks = || {
+        gateway
+            .log()
+            .iter()
+            .filter(|entry| entry.as_str() == IMPLEMENT)
+            .count()
+    };
+    assert_eq!(remarks(), 1, "the paid step after the join runs once");
+    assert_eq!(
+        output_of(&ran, &first, "finish"),
+        json!({"answer": ANSWER, "from": "good | fine remarked finished"})
+    );
+    assert_eq!(lines(&lanes), 2);
+
+    let rerun = go(restart_run.paced(Pace::Steady, TERM_MS, plan()));
+    assert_eq!(outcome(&rerun), "ran", "{:?}", rerun.as_ref().err());
+    assert_eq!(
+        remarks(),
+        1,
+        "the restart reuses the paid step's accepted output"
+    );
+    assert_eq!(lines(&lanes), 2, "the restart reuses both settled slots");
+}
+
+fn remarked(log: &Path, gateway: &Gateway) -> Result<Plan<Value>, PlanError> {
+    let lanes = fan_out(
+        "variants",
+        3,
+        step(
+            "attempt",
+            Attempted {
+                log: log.to_path_buf(),
+            },
+        )?,
+    )?
+    .join("join", Gather)?;
+    let flow = step(
+        "spread",
+        Spread {
+            variants: vec!["good".to_string(), "fine".to_string()],
+        },
+    )?
+    .sequence(lanes)?
+    .then(
+        "remark",
+        Remark {
+            gateway: gateway.clone(),
+        },
+    )?
+    .then("finish", Finish)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+struct Remark {
+    gateway: Gateway,
+}
+
+impl PureStep for Remark {
+    type Input = Derived;
+    type Output = Derived;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the gathered answer is remarked on through a paid request")
+    }
+
+    fn run(&self, _input: Derived) -> Result<Derived, StepFailure> {
+        Err(StepFailure(
+            "the remark ran without an account, so it sends no request".to_string(),
+        ))
+    }
+
+    fn run_accounted(
+        &self,
+        input: Derived,
+        account: &RequestAccount,
+    ) -> Result<Derived, StepFailure> {
+        let model = account.model(self.gateway.clone());
+        let request = MockCompletionModel::new([])
+            .completion_request(format!("{IMPLEMENT} {}", input.from))
+            .max_tokens(64)
+            .build();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(model.completion(request))
+                })
+                .join()
+                .unwrap()
+        })
+        .map_err(|error| StepFailure(error.to_string()))?;
+        Ok(Derived {
+            answer: input.answer,
+            from: format!("{} remarked", input.from),
+        })
+    }
+}
+
+const FANNED_BY_AGENT: &str = "answer the brief through lanes that an agent produces";
+
+#[test]
+fn a_fan_out_lane_produced_by_an_agent_is_refused_before_any_node_runs() {
+    let world = World::new();
+    let attempt = world.attempt("produced-lane");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: FANNED_BY_AGENT,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let ran = go(run.paced(Pace::Steady, TERM_MS, produced_lanes(&gateway)));
+    match &ran {
+        Err(RunError::FanOut(FanOutError::ProducedLane(path))) => {
+            assert_eq!(path, "variants/0/attempt")
+        }
+        other => panic!(
+            "a lane an agent produces is refused: {:?}",
+            other.as_ref().err()
+        ),
+    }
+    assert!(gateway.log().is_empty(), "{:?}", gateway.log());
+    assert_eq!(
+        world.record_refs(),
+        0,
+        "nothing was written before the refusal"
+    );
+}
+
+fn produced_lanes(gateway: &Gateway) -> Result<Plan<Value>, PlanError> {
+    let lanes = fan_out(
+        "variants",
+        2,
+        step(
+            "attempt",
+            Metered {
+                gateway: gateway.clone(),
+                turns: 1,
+                sabotage: None,
+                linger: None,
+                within: None,
+            },
+        )?,
+    )?
+    .join("join", Gather)?;
+    let flow = step("spread", Briefs)?.sequence(lanes)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+struct Briefs;
+
+impl PureStep for Briefs {
+    type Input = Brief;
+    type Output = Vec<Brief>;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements("the brief is copied for each lane")
+    }
+
+    fn run(&self, input: Brief) -> Result<Vec<Brief>, StepFailure> {
+        Ok(vec![
+            Brief {
+                text: input.text.clone(),
+            },
+            Brief { text: input.text },
+        ])
+    }
+}
+
+const FANNED_THEN_CHANGED: &str = "answer the brief from variants that change between runs";
+
+#[test]
+fn a_changed_lane_outcome_runs_the_join_again() {
+    let world = World::new();
+    let first = world.attempt("changed-first");
+    let second = world.attempt("changed-second");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let lanes = world.logs.join("lanes.log");
+    let run = |attempt| Run {
+        world: &world,
+        attempt,
+        requirement: FANNED_THEN_CHANGED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let (first_run, second_run) = (run(&first), run(&second));
+    let ran = go(first_run.paced(
+        Pace::Steady,
+        TERM_MS,
+        spread(&lanes, &["good", "fine"], None),
+    ));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        output_of(&ran, &first, "join"),
+        json!({"answer": ANSWER, "from": "good | fine"})
+    );
+    let changed = go(second_run.paced(
+        Pace::Steady,
+        TERM_MS,
+        spread(&lanes, &["good", "other"], None),
+    ));
+    assert_eq!(outcome(&changed), "ran", "{:?}", changed.as_ref().err());
+    assert_eq!(
+        output_of(&changed, &second, "join"),
+        json!({"answer": ANSWER, "from": "good | other"}),
+        "the join reads the new lane outcomes, not its earlier output"
+    );
 }

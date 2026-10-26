@@ -18,7 +18,7 @@ use super::plan::{FanOut, Payload, Plan, PlanError};
 use super::record::{CompareResult, OutputBinding, RecordHead, SlotEntry, SlotRecord, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, EffectAuthority};
-use super::renewal::{due, renewed_into};
+use super::renewal::{due, heartbeat, renewed_into};
 use super::runner::{controller, written};
 use super::scheduler::{
     Claim, Funding, Gate, Node, NodeState, Outcome, Pools, ResourceGrant, Scheduler,
@@ -29,8 +29,6 @@ use crate::agent::account::{Refused, RequestAccount};
 const LANE_DEFINITION: &str = "fan_out.lane";
 const SLOT_INPUT: &str = "fan_out.input";
 const WRITE_ATTEMPTS: usize = 3;
-const HEARTBEAT_FRACTION: u64 = 8;
-const HEARTBEAT_CEILING_MS: u64 = 1_000;
 const CANCELLED: &str = "the slot was cancelled before its outcome was accepted";
 const PANICKED: &str = "the child stopped with a panic before it produced an outcome";
 const THE_LEASE: &str = "the admission lease";
@@ -111,8 +109,17 @@ pub enum FanOutError {
         cause: &'static str,
     },
 
-    #[error("the record moved {attempts} times while {slot} was written")]
-    Moved { slot: String, attempts: usize },
+    #[error(
+        "the record moved {attempts} times while {slot} was written; it moved from {} to {}",
+        .held.as_deref().unwrap_or("(absent)"),
+        .current.as_deref().unwrap_or("(absent)")
+    )]
+    Moved {
+        slot: String,
+        attempts: usize,
+        held: Option<String>,
+        current: Option<String>,
+    },
 
     #[error(
         "slot `{slot}` is already settled as {settled}, so a later outcome does not replace it"
@@ -650,9 +657,19 @@ impl<P: Payload> Slots<P> {
 
     async fn drain(&self, attempt: &Attempt<'_>, run: &mut Running<P>) {
         let mut recording = true;
-        while !run.running.is_empty() {
-            let Some(finished) = run.receiver.recv().await else {
-                return;
+        while let Some(waiting) = run.running.keys().next().cloned() {
+            let finished = match recording {
+                true => match next(attempt, run, &waiting).await {
+                    Ok(finished) => finished,
+                    Err(_) => {
+                        recording = false;
+                        continue;
+                    }
+                },
+                false => match run.receiver.recv().await {
+                    Some(finished) => finished,
+                    None => return,
+                },
             };
             if recording {
                 recording = self.settle(attempt, run, finished).await.is_ok();
@@ -784,9 +801,7 @@ async fn next<P>(
     run: &mut Running<P>,
     waiting: &NodeId,
 ) -> Result<Finished<P>, FanOutError> {
-    let poll = Duration::from_millis(
-        (attempt.term_ms / HEARTBEAT_FRACTION).clamp(1, HEARTBEAT_CEILING_MS),
-    );
+    let poll = Duration::from_millis(heartbeat(attempt.term_ms));
     loop {
         match tokio::time::timeout(poll, run.receiver.recv()).await {
             Ok(Some(finished)) => return Ok(finished),
@@ -804,6 +819,7 @@ async fn kept<P>(attempt: &Attempt<'_>, run: &mut Running<P>) -> Result<(), FanO
     if !due(&run.lease, attempt.clock, attempt.term_ms) {
         return Ok(());
     }
+    let held = Some(run.head.revision().to_string());
     for _ in 0..WRITE_ATTEMPTS {
         let renewed = renew(
             attempt.authority,
@@ -828,6 +844,8 @@ async fn kept<P>(attempt: &Attempt<'_>, run: &mut Running<P>) -> Result<(), FanO
     Err(FanOutError::Moved {
         slot: THE_LEASE.to_string(),
         attempts: WRITE_ATTEMPTS,
+        held,
+        current: Some(run.head.revision().to_string()),
     })
 }
 
@@ -916,6 +934,7 @@ async fn recorded<P>(
 ) -> Result<RecordHead, FanOutError> {
     let slot = format!("the outcome of slot `{}`", entry.key.node.as_str());
     let mut head = run.head.clone();
+    let held = Some(head.revision().to_string());
     for _ in 0..WRITE_ATTEMPTS {
         run.lease.current(head.record(), attempt.clock)?;
         let next = slotted(head.record(), entry, binding)?;
@@ -954,6 +973,8 @@ async fn recorded<P>(
     Err(FanOutError::Moved {
         slot,
         attempts: WRITE_ATTEMPTS,
+        held,
+        current: Some(head.revision().to_string()),
     })
 }
 

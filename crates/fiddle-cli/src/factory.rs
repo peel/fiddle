@@ -45,6 +45,7 @@ use fiddle_runtime::factory::retain::RetainError;
 use fiddle_runtime::factory::runner::{
     self, Admission, Blocking, RunError, Stage, Suspension, Tail, TailStep, Work,
 };
+use fiddle_runtime::factory::scheduler::SchedulerError;
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 pub use fiddle_runtime::factory::worker::IsolationProfile;
 use fiddle_runtime::factory::worker::{
@@ -361,9 +362,58 @@ impl RecordSettings {
             RunError::Lease(lease) | RunError::FanOut(FanOutError::Lease(lease)) => {
                 self.lease_refusal(lease)
             }
-            RunError::FanOut(FanOutError::Record { .. }) => {
-                FactoryError::RecordUnavailable { reason }
+            RunError::FanOutSuspended { .. } => FactoryError::JoinWaiting { reason },
+            RunError::FanOutUnreachable { .. } => FactoryError::Rejected { reason },
+            RunError::FanOut(FanOutError::Moved { held, current, .. }) => {
+                FactoryError::RecordMoved { held, current }
             }
+            RunError::FanOut(
+                FanOutError::Record { .. }
+                | FanOutError::Repository
+                | FanOutError::NoRecord
+                | FanOutError::NotRetained { .. },
+            ) => FactoryError::RecordUnavailable { reason },
+            RunError::FanOut(
+                FanOutError::Share { .. }
+                | FanOutError::Scheduler(SchedulerError::Exhausted { .. }),
+            ) => FactoryError::BudgetExhausted { reason },
+            RunError::FanOut(FanOutError::Scheduler(SchedulerError::Stale(_))) => {
+                FactoryError::AdmissionHeld { reason }
+            }
+            RunError::FanOut(
+                FanOutError::Hydrate { .. }
+                | FanOutError::ConflictingOutput { .. }
+                | FanOutError::Settled { .. },
+            ) => FactoryError::RecordCorrupt { reason },
+            RunError::FanOut(
+                FanOutError::NoSuccessRequired
+                | FanOutError::BoundExceeded { .. }
+                | FanOutError::AuthorityBeyondParent { .. }
+                | FanOutError::ProducedLane(_)
+                | FanOutError::Grant(_)
+                | FanOutError::BudgetBeyondEnvelope { .. }
+                | FanOutError::EnvelopeNotOpen { .. }
+                | FanOutError::ForeignAccount { .. }
+                | FanOutError::Scheduler(
+                    SchedulerError::NonCanonical { .. }
+                    | SchedulerError::ClaimBeyondGrant { .. }
+                    | SchedulerError::PoolBeyondGrant { .. }
+                    | SchedulerError::BudgetBeyondGrant { .. }
+                    | SchedulerError::ReservedEnvelope(_)
+                    | SchedulerError::Unbudgeted(_)
+                    | SchedulerError::DuplicateEnvelope(_)
+                    | SchedulerError::ShareClosed { .. }
+                    | SchedulerError::DuplicateNode(_)
+                    | SchedulerError::UnknownDependency { .. }
+                    | SchedulerError::Cycle(_)
+                    | SchedulerError::NoAccount { .. }
+                    | SchedulerError::Budget(_),
+                )
+                | FanOutError::Plan(_)
+                | FanOutError::Identity(_)
+                | FanOutError::Unwritable { .. }
+                | FanOutError::Lost { .. },
+            ) => FactoryError::Failed { reason },
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
@@ -394,10 +444,7 @@ impl RecordSettings {
             | RunError::Unfinished(_)
             | RunError::Write(_)
             | RunError::Identity(_)
-            | RunError::Renewal(_)
-            | RunError::FanOut(_)
-            | RunError::FanOutSuspended { .. }
-            | RunError::FanOutUnreachable { .. } => FactoryError::Failed { reason },
+            | RunError::Renewal(_) => FactoryError::Failed { reason },
         }
     }
 
@@ -1326,6 +1373,13 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::tail_awaiting))]
     TailAwaiting { reason: String },
 
+    #[error("the join waits for lanes that are still open: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::join_waiting),
+        help("run again; the record keeps every settled lane, and only open lanes run")
+    )]
+    JoinWaiting { reason: String },
+
     #[error("the observed run failed: {reason}")]
     #[diagnostic(code(fiddle::factory::failed))]
     Failed { reason: String },
@@ -1397,6 +1451,7 @@ impl FactoryError {
             FactoryError::Rejected { .. } => Exit::Rejected,
             FactoryError::RecordAwaiting { .. }
             | FactoryError::TailAwaiting { .. }
+            | FactoryError::JoinWaiting { .. }
             | FactoryError::BudgetExhausted { .. } => Exit::Waiting,
             FactoryError::RecordDenied { .. }
             | FactoryError::RecordCorrupt { .. }
@@ -2733,6 +2788,71 @@ mod tests {
                 ("tail_incomplete", 11),
                 ("failed", 20),
                 ("record_unavailable", 11),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_fan_out_refusal_maps_to_its_own_error_and_exit() {
+        use fiddle_runtime::agent::account::Refused;
+        use fiddle_runtime::core::Digest;
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let envelope = Digest::of_fields("fixture.envelope", &[]);
+        let mapped = |error: RunError| {
+            let error = store.run_refusal(error);
+            let named = match &error {
+                FactoryError::JoinWaiting { .. } => "join_waiting",
+                FactoryError::Rejected { .. } => "rejected",
+                FactoryError::RecordMoved { .. } => "record_moved",
+                FactoryError::RecordUnavailable { .. } => "record_unavailable",
+                FactoryError::BudgetExhausted { .. } => "budget_exhausted",
+                FactoryError::Failed { .. } => "failed",
+                _ => "other",
+            };
+            (named, crate::exit::code(error.exit()))
+        };
+        assert_eq!(
+            [
+                mapped(RunError::FanOutSuspended {
+                    at: "variants".to_string(),
+                    required: 2,
+                    accepted: 1,
+                    open: vec!["variants/2".to_string()],
+                }),
+                mapped(RunError::FanOutUnreachable {
+                    at: "variants".to_string(),
+                    required: 3,
+                    accepted: 2,
+                    rejected: vec!["variants/1".to_string()],
+                }),
+                mapped(RunError::FanOut(FanOutError::Moved {
+                    slot: "the outcome of slot `variants/0`".to_string(),
+                    attempts: 3,
+                    held: Some("held".to_string()),
+                    current: Some("current".to_string()),
+                })),
+                mapped(RunError::FanOut(FanOutError::Repository)),
+                mapped(RunError::FanOut(FanOutError::NoRecord)),
+                mapped(RunError::FanOut(FanOutError::Share {
+                    slot: "variants/1".to_string(),
+                    refused: Refused::Closed { envelope },
+                })),
+                mapped(RunError::FanOut(FanOutError::ProducedLane(
+                    "variants/0/attempt".to_string()
+                ))),
+            ],
+            [
+                ("join_waiting", 10),
+                ("rejected", 12),
+                ("record_moved", 11),
+                ("record_unavailable", 11),
+                ("record_unavailable", 11),
+                ("budget_exhausted", 10),
+                ("failed", 20),
             ]
         );
     }

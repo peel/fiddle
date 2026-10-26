@@ -24,10 +24,12 @@ use super::evaluation::{
     DraftSensors, Drafter, EvaluationBinding, GateFailure, NoCandidate, Oracle, Reading, Request,
     Resumed, SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
 };
-use super::fan_out::{Attempt, Bounds, FanOutError, Joined, Parent, SharedEnvelope, Slots};
+use super::fan_out::{
+    Attempt, Bounds, FanOutError, Joined, Parent, SharedEnvelope, SlotOutcome, SlotResult, Slots,
+};
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
-use super::plan::{FanOutRequest, NodeDescriptor, Plan, PlanError};
+use super::plan::{Construct, FanOutRequest, NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
 use super::registry::{CapabilityDescriptor, ContractRequirements, EffectAuthority};
@@ -41,7 +43,7 @@ use super::retain::{
     retain, retain_settling, retain_under, supersede, supersede_under, RetainError, Retention,
     Settling,
 };
-use super::reuse::{assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
+use super::reuse::{assess_settled, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
 use super::scheduler::{exhaustion, Pools};
 use crate::agent::account::{AccountError, Metering, RequestAccount};
 use crate::effect::{
@@ -66,6 +68,8 @@ const RELEASED_TERM_MS: u64 = 0;
 const NEEDS_INPUT: &str = "needs_input";
 const ATTEMPT: &str = "attempt";
 const FAILURE: &str = "failure";
+const REJECTED_LANE: &str = "factory.fan_out.rejected";
+const UNUSED_LANE: &str = "factory.fan_out.unused";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryClass {
@@ -975,8 +979,9 @@ impl Session<'_, '_> {
         &mut self,
         capability: &CapabilityDescriptor,
         repository: &Path,
+        nodes: &[NodeDescriptor],
         request: FanOutRequest,
-    ) -> Result<Vec<Value>, RunError> {
+    ) -> Result<(Vec<Value>, BTreeMap<NodeId, Digest>), RunError> {
         let admission = self.admission.ok_or(RunError::Empty)?;
         let lease = self.admit(admission).await?;
         let head = self.head.clone().ok_or(RunError::Empty)?;
@@ -987,6 +992,7 @@ impl Session<'_, '_> {
             policy,
             lanes,
         } = request;
+        let items = lanes.len();
         let mut slots = Slots::new(
             Parent {
                 capability,
@@ -1029,10 +1035,12 @@ impl Session<'_, '_> {
                 .map(|slot| slot.as_str().to_string())
                 .collect()
         };
+        let settled = settled_lanes(nodes, &at, bound, items, &fanned.slots)?;
         match policy.settle(fanned.slots) {
-            Joined::Passed { selected } => {
-                Ok(selected.into_iter().map(|(_, output)| output).collect())
-            }
+            Joined::Passed { selected } => Ok((
+                selected.into_iter().map(|(_, output)| output).collect(),
+                settled,
+            )),
             Joined::Suspended {
                 required,
                 accepted,
@@ -1176,10 +1184,11 @@ async fn proceed(
     let mut executed: Vec<NodeId> = Vec::new();
     let mut finished = None;
     let mut fanned: BTreeMap<NodeId, Vec<Value>> = BTreeMap::new();
+    let mut slotted: BTreeMap<NodeId, Digest> = BTreeMap::new();
     let passes = nodes.len().saturating_mul(2).saturating_add(1);
     for _ in 0..passes {
         let outputs = session.outputs().to_vec();
-        let keys = keyed(nodes, generation, &boundary, &outputs, &[])?;
+        let keys = keyed(nodes, generation, &boundary, &outputs, &[], &slotted)?;
         let observed = Current {
             generation,
             inputs: keys
@@ -1190,13 +1199,14 @@ async fn proceed(
             producers: BTreeMap::new(),
         };
         let checks = ArtifactChecks::inspect(&session.reader, &outputs);
-        let assessment = assess(&work.plan, &observed, &outputs, &checks)?;
+        let settled: BTreeSet<NodeId> = slotted.keys().cloned().collect();
+        let assessment = assess_settled(&work.plan, &observed, &outputs, &checks, &settled)?;
         if !assessment.permits_mutation() {
             return Err(blocked(&assessment));
         }
-        let retained = hydrated(session, &keys, assessment.nodes())?;
+        let retained = hydrated(session, &keys, assessment.nodes(), &settled)?;
         let changes = |fresh: &[(NodeId, Value)]| {
-            changes_the_record(nodes, generation, &boundary, &outputs, fresh)
+            changes_the_record(nodes, generation, &boundary, &outputs, fresh, &slotted)
         };
         let account = session.account.clone();
         let delegating = session.envelope.is_some();
@@ -1212,7 +1222,14 @@ async fn proceed(
             .await?
             .map_err(RunError::Step)?;
         executed.extend(advanced.executed.iter().cloned());
-        let keys = keyed(nodes, generation, &boundary, &outputs, &advanced.fresh)?;
+        let keys = keyed(
+            nodes,
+            generation,
+            &boundary,
+            &outputs,
+            &advanced.fresh,
+            &slotted,
+        )?;
         let mut bindings = Vec::with_capacity(advanced.fresh.len());
         for (node, value) in &advanced.fresh {
             let descriptor = nodes
@@ -1234,10 +1251,11 @@ async fn proceed(
         }
         if let Some(request) = advanced.fan_out {
             let at = request.at.clone();
-            let selected = session
-                .fanned_out(work.descriptor, repository, request)
+            let (selected, lanes) = session
+                .fanned_out(work.descriptor, repository, nodes, request)
                 .await?;
             fanned.insert(at, selected);
+            slotted.extend(lanes);
             continue;
         }
         if let Some(output) = advanced.output {
@@ -1249,7 +1267,14 @@ async fn proceed(
         return Err(RunError::Unbounded(passes));
     };
     let terminal = visited.last().cloned().ok_or(RunError::Empty)?;
-    let keys = keyed(nodes, generation, &boundary, session.outputs(), &[])?;
+    let keys = keyed(
+        nodes,
+        generation,
+        &boundary,
+        session.outputs(),
+        &[],
+        &slotted,
+    )?;
     let outputs: Vec<OutputBinding> = visited
         .iter()
         .filter_map(|node| session.intact(&keys[node]).cloned())
@@ -1516,7 +1541,14 @@ async fn developed(
     let generation = session.generation;
     let boundary = work.input.to_string();
     let node = nodes.first().ok_or(RunError::Empty)?;
-    let keys = keyed(nodes, generation, &boundary, session.outputs(), &[])?;
+    let keys = keyed(
+        nodes,
+        generation,
+        &boundary,
+        session.outputs(),
+        &[],
+        &BTreeMap::new(),
+    )?;
     let key = keys[&node.path].clone();
     let mut resumed = None;
     if let Some(binding) = session.intact(&key).cloned() {
@@ -1868,6 +1900,15 @@ fn supported(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> 
             return Err(RunError::Cadence(acceptance.profile.feedback()));
         }
     }
+    if let Some(lane) = nodes.iter().find(|node| {
+        node.producer.is_some()
+            && node
+                .within
+                .iter()
+                .any(|enclosure| matches!(enclosure.construct, Construct::FanOut { .. }))
+    }) {
+        return Err(FanOutError::ProducedLane(lane.path.as_str().to_string()).into());
+    }
     let enclosed: BTreeSet<&NodeId> = nodes
         .iter()
         .filter(|node| !node.within.is_empty())
@@ -2024,12 +2065,50 @@ pub(crate) fn controller(
     })
 }
 
+fn settled_lanes(
+    nodes: &[NodeDescriptor],
+    at: &NodeId,
+    bound: u32,
+    items: usize,
+    slots: &[SlotResult<Value>],
+) -> Result<BTreeMap<NodeId, Digest>, RunError> {
+    let mut settled = BTreeMap::new();
+    for index in 0..bound {
+        let lane = format!("{}/{index}/", at.as_str());
+        let digest = match slots.get(index as usize) {
+            Some(SlotResult {
+                outcome: SlotOutcome::Accepted(output),
+                ..
+            }) => {
+                let bytes = serde_json::to_vec(output)
+                    .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
+                artifact_digest(ArtifactKind::Json, &bytes)
+            }
+            Some(SlotResult {
+                outcome: SlotOutcome::Rejected { reason },
+                ..
+            }) => Digest::of_fields(REJECTED_LANE, &[reason.as_bytes()]),
+            Some(_) => continue,
+            None if (index as usize) >= items => Digest::of_fields(UNUSED_LANE, &[]),
+            None => continue,
+        };
+        for node in nodes
+            .iter()
+            .filter(|node| node.path.as_str().starts_with(&lane))
+        {
+            settled.insert(node.path.clone(), digest);
+        }
+    }
+    Ok(settled)
+}
+
 fn keyed(
     nodes: &[NodeDescriptor],
     generation: GenerationId,
     boundary: &str,
     outputs: &[OutputBinding],
     fresh: &[(NodeId, Value)],
+    slotted: &BTreeMap<NodeId, Digest>,
 ) -> Result<BTreeMap<NodeId, NodeKey>, RunError> {
     let mut keys: BTreeMap<NodeId, NodeKey> = BTreeMap::new();
     let mut pending: Vec<&NodeDescriptor> = nodes.iter().collect();
@@ -2052,7 +2131,10 @@ fn keyed(
                         })?;
                         Some(artifact_digest(ArtifactKind::Json, &bytes))
                     }
-                    None => json_under(outputs, &keys[dependency]).map(|json| json.digest),
+                    None => slotted
+                        .get(dependency)
+                        .copied()
+                        .or_else(|| json_under(outputs, &keys[dependency]).map(|json| json.digest)),
                 };
                 upstream.push(dependency.as_str().as_bytes().to_vec());
                 upstream.push(match produced {
@@ -2083,11 +2165,12 @@ fn changes_the_record(
     boundary: &str,
     outputs: &[OutputBinding],
     fresh: &[(NodeId, Value)],
+    slotted: &BTreeMap<NodeId, Digest>,
 ) -> bool {
     let Some((node, value)) = fresh.last() else {
         return false;
     };
-    let Ok(keys) = keyed(nodes, generation, boundary, outputs, fresh) else {
+    let Ok(keys) = keyed(nodes, generation, boundary, outputs, fresh, slotted) else {
         return true;
     };
     let Ok(bytes) = serde_json::to_vec(value) else {
@@ -2158,10 +2241,11 @@ fn hydrated(
     session: &Session<'_, '_>,
     keys: &BTreeMap<NodeId, NodeKey>,
     assessed: &BTreeMap<NodeId, Reuse>,
+    settled: &BTreeSet<NodeId>,
 ) -> Result<BTreeMap<NodeId, Value>, RunError> {
     let mut retained = BTreeMap::new();
     for (node, reuse) in assessed {
-        if *reuse != Reuse::Valid {
+        if *reuse != Reuse::Valid || settled.contains(node) {
             continue;
         }
         let unreadable = |reason: String| RunError::Hydrate {

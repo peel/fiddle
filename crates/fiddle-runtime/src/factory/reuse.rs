@@ -113,6 +113,16 @@ pub fn assess<T: Payload>(
     outputs: &[OutputBinding],
     artifacts: &ArtifactChecks,
 ) -> Result<Assessment, ReuseError> {
+    assess_settled(plan, current, outputs, artifacts, &BTreeSet::new())
+}
+
+pub fn assess_settled<T: Payload>(
+    plan: &Plan<T>,
+    current: &Current,
+    outputs: &[OutputBinding],
+    artifacts: &ArtifactChecks,
+    settled: &BTreeSet<NodeId>,
+) -> Result<Assessment, ReuseError> {
     validate::structure(plan.input_schema(), plan.nodes())?;
     let mut facts = BTreeMap::new();
     for fact in &current.facts {
@@ -156,7 +166,10 @@ pub fn assess<T: Payload>(
             "preflight structure refuses cycles and missing ports"
         );
         for node in ready {
-            let own = assessor.own(node, &keys[&node.path]);
+            let own = match settled.contains(&node.path) {
+                true => Own::default(),
+                false => assessor.own(node, &keys[&node.path]),
+            };
             blocking.extend(own.unavailable.iter().cloned());
             blocking.extend(own.lost.iter().cloned());
             let upstream = node
