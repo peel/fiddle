@@ -447,7 +447,29 @@ echo cargo-test-v2 > "$DIR/runner"
 run
 assert_exit "unknown runner -> exit 2" 2 "$RC"
 
-EXPECTED_CASES=26
+begin "Test 27: a setup script nextest reports as a suite is not counted as a test"
+nx_fixture nx-setup-pass
+nx_list "${GREEN_LIST[@]}"
+nx_junit "@setup-script:acceptance-fixtures acceptance-fixtures pass" "${GREEN_JUNIT[@]}"
+nx_doc fiddle_core fiddle_macros
+run
+assert_exit "passing setup script -> exit 0" 0 "$RC"
+assert_contains "TOTALS counts only tests" "TOTALS: 5 passed, 0 failed, 1 ignored, 4 of 4 binaries" "$OUT"
+assert_contains "the setup script is stated on its own" "setup scripts: 1 passed, 0 failed of 1" "$OUT"
+assert_absent "the setup script is not over-counted" "OVER-COUNTED" "$OUT"
+
+begin "Test 28: a failed setup script is named, and the tests it kept from running are refused"
+nx_fixture nx-setup-fail
+nx_list "${GREEN_LIST[@]}"
+nx_junit "@setup-script:acceptance-fixtures acceptance-fixtures fail"
+nx_doc fiddle_core fiddle_macros
+run
+assert_exit "failed setup script -> exit 3" 3 "$RC"
+assert_contains "names the failed setup script" "!! @setup-script:acceptance-fixtures" "$OUT"
+assert_contains "states it" "setup scripts: 0 passed, 1 failed of 1" "$OUT"
+assert_contains "refuses the run" "REPORT REFUSED" "$OUT"
+
+EXPECTED_CASES=28
 echo ""
 echo "Results: $PASS passed, $FAIL failed, $((PASS + FAIL)) assertions in $CASES of $EXPECTED_CASES cases"
 [ "$CASES" -eq "$EXPECTED_CASES" ] || { echo "INCOMPLETE: $CASES of $EXPECTED_CASES cases ran"; exit 2; }

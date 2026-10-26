@@ -104,18 +104,27 @@ read -r _ HEADS CLOSED MISFILED < <(grep '^E' "$OBSERVED.raw")
 read -r _ H_TESTS H_FAIL H_ERR < <(grep '^H' "$OBSERVED.raw")
 case "$H_TESTS$H_FAIL$H_ERR" in *[!0-9]*|"") refuse "REPORT UNRELIABLE: the <testsuites> header in $JUNIT carries no tests, failures or errors count." ;; esac
 
-awk -F'\t' '$1 == "T" { print $2 "\t" $3 "\t" $4 }' "$OBSERVED.raw" | LC_ALL=C sort > "$OBSERVED"
+SETUP="$LOG_DIR/setup-scripts"
+awk -F'\t' '$1 == "T" { print $2 "\t" $3 "\t" $4 }' "$OBSERVED.raw" | LC_ALL=C sort > "$OBSERVED.all"
+ALL_CASES=$(wc -l < "$OBSERVED.all" | tr -d ' ')
+ALL_FAIL=$(awk -F'\t' '$3 == "fail"' "$OBSERVED.all" | wc -l | tr -d ' ')
+SUITE_SUM=$(awk -F'\t' '$1 == "S" { n += $3 } END { print n + 0 }' "$OBSERVED.raw")
+
+[ "$ALL_CASES" = "$H_TESTS" ] && [ "$ALL_CASES" = "$SUITE_SUM" ] \
+  || refuse "REPORT UNRELIABLE: $JUNIT holds $ALL_CASES test cases, its suites declare $SUITE_SUM and its header $H_TESTS."
+[ "$ALL_FAIL" = "$((H_FAIL + H_ERR))" ] \
+  || refuse "REPORT UNRELIABLE: $JUNIT marks $ALL_FAIL test cases failed but its header counts $H_FAIL failures and $H_ERR errors."
+
+awk -F'\t' 'index($1, "@setup-script:") == 1' "$OBSERVED.all" > "$SETUP"
+awk -F'\t' 'index($1, "@setup-script:") != 1' "$OBSERVED.all" > "$OBSERVED"
 cut -f1,2 "$OBSERVED" > "$OBSERVED_TESTS"
 cut -f1 "$OBSERVED" | LC_ALL=C sort -u > "$OBSERVED_BINS"
 CASES=$(wc -l < "$OBSERVED" | tr -d ' ')
 CASE_FAIL=$(awk -F'\t' '$3 == "fail"' "$OBSERVED" | wc -l | tr -d ' ')
-SUITE_SUM=$(awk -F'\t' '$1 == "S" { n += $3 } END { print n + 0 }' "$OBSERVED.raw")
+SETUP_N=$(wc -l < "$SETUP" | tr -d ' ')
+SETUP_FAIL=$(awk -F'\t' '$3 != "pass"' "$SETUP" | wc -l | tr -d ' ')
 DUPLICATES=$(uniq -d "$OBSERVED_TESTS" | wc -l | tr -d ' ')
 
-[ "$CASES" = "$H_TESTS" ] && [ "$CASES" = "$SUITE_SUM" ] \
-  || refuse "REPORT UNRELIABLE: $JUNIT holds $CASES test cases, its suites declare $SUITE_SUM and its header $H_TESTS."
-[ "$CASE_FAIL" = "$((H_FAIL + H_ERR))" ] \
-  || refuse "REPORT UNRELIABLE: $JUNIT marks $CASE_FAIL test cases failed but its header counts $H_FAIL failures and $H_ERR errors."
 [ "$DUPLICATES" = "0" ] \
   || refuse "REPORT UNRELIABLE: $DUPLICATES tests appear more than once in $JUNIT, so a pass can hide a failure."
 
@@ -157,8 +166,9 @@ awk -F'\t' -v failing="$LOG_DIR/failing" '
 ' "$OBSERVED" | sort
 : >> "$LOG_DIR/failing"
 awk -F'\t' '{ printf "  %-47s %d\n", "doc:" $1, $2 }' "$OBSERVED_DOCS.raw"
-if [ -s "$LOG_DIR/failing" ] || [ "$DOC_F" != "0" ]; then
+if [ -s "$LOG_DIR/failing" ] || [ "$DOC_F" != "0" ] || [ "$SETUP_FAIL" != "0" ]; then
   echo; echo "FAILING LANES:"
+  awk -F'\t' '$3 != "pass" { printf "  !! %-44s setup script FAILED\n", $1 }' "$SETUP"
   cat "$LOG_DIR/failing"
   awk -F'\t' '$3 > 0 { printf "  !! %-44s %d passed, %d FAILED\n", "doc:" $1, $2, $3 }' "$OBSERVED_DOCS.raw"
 fi
@@ -172,6 +182,7 @@ printf '\n  TOTALS: %d passed, %d failed, %d ignored, %d of %d binaries\n' \
   "$PASSED" "$FAILURES" "$IGNORED" $((REPORTED_BINS + REPORTED_DOCS)) $((EXPECTED_BIN_N + DOC_EXPECTED))
 printf '  of which doc-tests: %d passed, %d failed, %d ignored, %d of %d crates\n' \
   "$DOC_P" "$DOC_F" "$DOC_G" "$REPORTED_DOCS" "$DOC_EXPECTED"
+printf '  setup scripts: %d passed, %d failed of %d\n' $((SETUP_N - SETUP_FAIL)) "$SETUP_FAIL" "$SETUP_N"
 printf '  nextest: %d of %d listed tests ran, %d listed ignored; %d listed binaries, %d hold no test to run\n' \
   "$(comm -12 "$EXPECTED_TESTS" "$OBSERVED_TESTS" | wc -l | tr -d ' ')" "$EXPECTED_N" "$LIST_IGNORED" "$LISTED_BINS" "$EMPTY_N"
 if [ "$EMPTY_N" -gt 0 ]; then
@@ -210,5 +221,5 @@ if [ -n "$UNLISTED$UNLISTED_DOCS" ]; then
   refuse "REPORT REFUSED: the enumeration and the result disagree."
 fi
 
-[ "$FAILURES" -eq 0 ] || exit 1
+[ "$FAILURES" -eq 0 ] && [ "$SETUP_FAIL" -eq 0 ] || exit 1
 exit 0
