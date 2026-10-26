@@ -83,6 +83,54 @@ fn the_binary_under_test_is_built_beside_this_test_binary() {
     );
 }
 
+#[test]
+fn the_nextest_setup_builds_every_fixture_the_harness_would_build() {
+    let script = read(&support::repo_root().join("scripts/nextest-build-fixtures.sh"));
+    let built: Vec<&str> = script
+        .lines()
+        .filter_map(|line| line.strip_prefix("build "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .collect();
+    assert!(
+        !built.is_empty(),
+        "the setup script names no fixture, so the comparison would pass vacuously"
+    );
+    assert_eq!(
+        built,
+        support::PREBUILT_FIXTURES,
+        "the nextest setup script and the harness disagree on which fixtures are prebuilt, \
+         so a fixture the script omits is built per process under nextest"
+    );
+
+    let harness = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/mod.rs"));
+    let mut named: Vec<&str> = harness
+        .split("runtime_fixture(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    named.extend(["fiddle", "capability-extension"]);
+    let unlisted: Vec<&&str> = named
+        .iter()
+        .filter(|name| !support::PREBUILT_FIXTURES.contains(name))
+        .collect();
+    assert!(
+        named.len() > 2 && unlisted.is_empty(),
+        "the harness builds {unlisted:?}, which the nextest setup script does not prebuild"
+    );
+
+    if std::env::var_os("NEXTEST").is_some() {
+        let missing: Vec<String> = support::PREBUILT_FIXTURES
+            .iter()
+            .map(|name| support::prebuilt_variable(name))
+            .filter(|variable| std::env::var_os(variable).is_none())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "under nextest these fixtures were not prebuilt: {missing:?}"
+        );
+    }
+}
+
 fn offending_lines(src: &str) -> Vec<usize> {
     code_only(src)
         .lines()

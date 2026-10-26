@@ -64,6 +64,7 @@
             pkgs.jq
             pkgs.go
             pkgs.sccache
+            pkgs.cargo-nextest
           ];
 
           env = {

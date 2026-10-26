@@ -30,6 +30,32 @@ suite that changes it, and a stale constant fails as a gate reporting complete c
 describes — the same mistake one layer down. `TOTALS` remains the single authoritative summary: any figure
 quoted from a gate run comes from that line, including its denominator.
 
+**The local gate runs nextest, so its denominator comes from nextest's listing.** `scripts/gate.sh` runs
+`cargo nextest run --workspace --all-features --no-fail-fast --profile gate`, which runs test binaries in
+parallel and each test in its own process. It then runs `cargo test --workspace --all-features --doc`, because
+nextest does not run doc-tests. It writes `nextest` into a `runner` file in the log directory, and
+`scripts/gate-report.sh` hands such a directory to `scripts/gate-report-nextest.sh`. That report takes the
+expected tests from `cargo nextest list --workspace --all-features --message-format json` and the observed
+tests from the `gate` profile's JUnit file. It takes the doc-test crates from the `doctest` targets in
+`cargo metadata` and their results from the doc-test log. `M` counts the listed binaries that hold at least
+one non-ignored test, plus the doc-test crates: measured at 372ab7d, **126 = 120 + 6**. The listing holds 127
+binaries, and 7 of them hold no test to run, so they cannot appear in the JUnit. The report names them and
+checks 120 + 7 = 127 rather than count them as reported. The cargo-test denominator was 133 = 127 + 6, because
+libtest prints a result line for a binary with no test. The report exits 3 and prints no `PASS` when the
+listing, the JUnit or the doc-test log is missing, empty or unparseable, when a listed binary or a listed
+non-ignored test is absent from the JUnit, when the JUnit header, suites and cases disagree, or when a test
+appears twice. A second line under `TOTALS` states the doc-tests' share. nextest writes a setup script
+into the JUnit as a suite named `@setup-script:<name>`, so the report counts those on their own line, and a
+failed setup script fails the gate. CI (`.github/workflows/rust.yml`)
+still runs `cargo test` and writes no `runner` file, so it takes the cargo-test path above.
+
+**A per-process build races its siblings.** Under nextest each acceptance test is its own process, and the
+harness built `fiddle` and its stubs with `cargo build` once per process. A fresh build still unlinks and
+relinks `target/debug/<bin>`: 115 no-op builds of `gh_stub` made 7 of 10860 concurrent runs of it fail with
+`No such file or directory`, and two gate runs lost 4 and 1 acceptance tests that way. So
+`scripts/nextest-build-fixtures.sh` builds every fixture once, as a nextest setup script, and exports each
+path as `FIDDLE_PREBUILT_<NAME>`. Under nextest the harness refuses to build a fixture whose path is unset.
+
 **`--no-fail-fast` does not disturb the table's positional attribution, and the report now checks rather than
 assumes it.** The awk matches each `test result:` line to the most recent `Running` header, which is an
 assumption about cargo's output ordering. Verified against three deliberate failures placed early, middle and

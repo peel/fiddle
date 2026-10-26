@@ -23,15 +23,28 @@ nix develop -c bash -uo pipefail -c '
   t0=$(date +%s); cargo fmt --all --check                                              > "$LOG_DIR/fmt.log"    2>&1 || fail=1
   t1=$(date +%s); cargo clippy --workspace --all-targets --all-features -- -D warnings > "$LOG_DIR/clippy.log" 2>&1 || fail=1
   t2=$(date +%s)
-  if cargo test --workspace --all-features --no-run --message-format=json > "$LOG_DIR/targets.json" 2> "$LOG_DIR/targets.log" \
-     && cargo metadata --no-deps --format-version 1 > "$LOG_DIR/metadata.json" 2> "$LOG_DIR/metadata.log"; then
-    : > "$LOG_DIR/enumerated"
+  unset NEXTEST_PROFILE NEXTEST_RETRIES NEXTEST_RUN_IGNORED NEXTEST_FAIL_FAST
+  echo nextest > "$LOG_DIR/runner"
+  if cargo metadata --no-deps --format-version 1 > "$LOG_DIR/metadata.json" 2> "$LOG_DIR/metadata.log"; then
+    : > "$LOG_DIR/doc-enumerated"
   else
     fail=1
   fi
-  cargo test --workspace --all-features --no-fail-fast > "$LOG_DIR/test.log" 2>&1 || fail=1
+  TARGET_DIR=$(jq -r .target_directory "$LOG_DIR/metadata.json" 2>/dev/null)
+  [ -n "$TARGET_DIR" ] && [ "$TARGET_DIR" != null ] || TARGET_DIR=target
+  JUNIT_SRC="$TARGET_DIR/nextest/gate/junit.xml"
+  rm -f "$JUNIT_SRC"
+  if cargo nextest list --workspace --all-features --message-format json > "$LOG_DIR/nextest-list.json" 2> "$LOG_DIR/list.log"; then
+    : > "$LOG_DIR/listed"
+  else
+    fail=1
+  fi
+  cargo nextest run --workspace --all-features --no-fail-fast --profile gate > "$LOG_DIR/test.log" 2>&1 || fail=1
+  [ -f "$JUNIT_SRC" ] && cp "$JUNIT_SRC" "$LOG_DIR/junit.xml"
   t3=$(date +%s)
-  printf "fmt %ds  clippy %ds  test %ds\n" $((t1-t0)) $((t2-t1)) $((t3-t2))
+  cargo test --workspace --all-features --doc > "$LOG_DIR/doc.log" 2>&1 || fail=1
+  t4=$(date +%s)
+  printf "fmt %ds  clippy %ds  test %ds  doc-tests %ds\n" $((t1-t0)) $((t2-t1)) $((t3-t2)) $((t4-t3))
   exit $fail
 ' _ "$LOG_DIR" || INNER=1
 [ "$INNER" -ne 0 ] && FAILED=1
@@ -46,7 +59,11 @@ if [ "$REPORT" -eq 3 ] || [ "$REPORT" -eq 2 ]; then trap - EXIT; exit 3; fi
 for L in fmt clippy; do
   if [ -s "$LOG_DIR/$L.log" ] && [ "$INNER" -ne 0 ]; then echo "--- $L ---"; tail -20 "$LOG_DIR/$L.log"; fi
 done
-[ "$FAILED" -ne 0 ] && { echo "--- last failing test output ---"; grep -B 2 -A 12 '^failures:' "$TEST_LOG" 2>/dev/null | head -40; }
+if [ "$FAILED" -ne 0 ]; then
+  echo "--- last failing test output ---"
+  sed -n '/^ *Summary \[/,$p' "$TEST_LOG" 2>/dev/null | head -40
+  grep -B 2 -A 12 '^failures:' "$LOG_DIR/doc.log" 2>/dev/null | head -40
+fi
 
 if [ "$MODE" != "--quick" ]; then
   SHELL_PASS=0; SHELL_FAIL=0; SHELL_TOTAL=0

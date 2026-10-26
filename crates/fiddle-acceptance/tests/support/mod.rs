@@ -10,6 +10,9 @@ use tempfile::TempDir;
 pub fn fiddle_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
+        if let Some(prebuilt) = prebuilt("fiddle") {
+            return prebuilt;
+        }
         let mut build = std::process::Command::new(env!("CARGO"));
         build
             .current_dir(repo_root())
@@ -105,6 +108,9 @@ pub fn confinement_probe_binary() -> &'static Path {
 pub fn capability_extension_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
+        if let Some(prebuilt) = prebuilt("capability-extension") {
+            return prebuilt;
+        }
         let mut build = std::process::Command::new(env!("CARGO"));
         build
             .current_dir(repo_root())
@@ -222,7 +228,60 @@ pub fn resolved_closure(
     seen
 }
 
+pub const PREBUILT_FIXTURES: &[&str] = &[
+    "fiddle",
+    "gh_stub",
+    "git_stub",
+    "wiz_stub",
+    "check_stub",
+    "confinement_probe",
+    "capability-extension",
+];
+
+pub fn prebuilt_variable(name: &str) -> String {
+    format!(
+        "FIDDLE_PREBUILT_{}",
+        name.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
+fn prebuilt(name: &str) -> Option<PathBuf> {
+    let variable = prebuilt_variable(name);
+    let under_nextest = std::env::var_os("NEXTEST").is_some();
+    let Some(value) = std::env::var_os(&variable) else {
+        assert!(
+            !under_nextest,
+            "nextest runs every test in its own process, and a per-process `cargo build` of \
+             `{name}` replaces the executable while sibling tests run it; {variable} is unset, \
+             so the setup script in .config/nextest.toml did not build the fixtures first"
+        );
+        return None;
+    };
+    let path = PathBuf::from(value);
+    let test_exe = std::env::current_exe().expect("could not locate this test binary");
+    let own_profile = test_exe
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|dir| dir.canonicalize().ok());
+    let built_profile = path.parent().and_then(|dir| dir.canonicalize().ok());
+    assert!(
+        own_profile.is_some() && own_profile == built_profile,
+        "{variable} names {}, which was not built under this test binary's profile {}",
+        path.display(),
+        test_exe.display()
+    );
+    assert!(
+        path.is_file(),
+        "{variable} names {}, but no file is there",
+        path.display()
+    );
+    Some(path)
+}
+
 fn runtime_fixture(name: &str, feature: &str) -> PathBuf {
+    if let Some(prebuilt) = prebuilt(name) {
+        return prebuilt;
+    }
     let mut build = std::process::Command::new(env!("CARGO"));
     build
         .current_dir(repo_root())
