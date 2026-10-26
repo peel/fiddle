@@ -167,7 +167,7 @@ pub fn assess_settled<T: Payload>(
         );
         for node in ready {
             let own = match settled.contains(&node.path) {
-                true => Own::default(),
+                true => assessor.available(node),
                 false => assessor.own(node, &keys[&node.path]),
             };
             blocking.extend(own.unavailable.iter().cloned());
@@ -216,7 +216,7 @@ struct Own {
 }
 
 impl Assessor<'_> {
-    fn own(&self, node: &NodeDescriptor, key: &NodeKey) -> Own {
+    fn available(&self, node: &NodeDescriptor) -> Own {
         let path = node.path.as_str();
         let mut own = Own::default();
         for source in &node.requirements.facts {
@@ -225,6 +225,12 @@ impl Assessor<'_> {
                     .push(format!("fact `{source}` required by node `{path}`"));
             }
         }
+        own
+    }
+
+    fn own(&self, node: &NodeDescriptor, key: &NodeKey) -> Own {
+        let path = node.path.as_str();
+        let mut own = self.available(node);
         if !own.unavailable.is_empty() {
             return own;
         }

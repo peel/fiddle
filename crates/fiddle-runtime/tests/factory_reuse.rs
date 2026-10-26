@@ -11,7 +11,7 @@ use fiddle_runtime::factory::plan::{fan_out, step, Plan, PureStep, StepFailure};
 use fiddle_runtime::factory::record::OutputBinding;
 use fiddle_runtime::factory::registry::ContractRequirements;
 use fiddle_runtime::factory::reuse::{
-    assess, ArtifactChecks, Assessment, Current, Reuse, ReuseError,
+    assess, assess_settled, ArtifactChecks, Assessment, Current, Reuse, ReuseError,
 };
 use serde_json::{json, Value};
 
@@ -828,4 +828,56 @@ fn git(dir: &Path, args: &[&str]) {
         "git {args:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn a_settled_node_still_needs_the_facts_it_reads() {
+    let work = WorkKey::derive("fiddle", &"jira:ISP-R9".parse::<InvocationRef>().unwrap()).unwrap();
+    let generation = GenerationId::of(&RequestKey::derive(&work, "read", &[], &[]).unwrap());
+    let plan = Plan::new("brief".to_string(), step("read", ReadsIssue).unwrap());
+    let settled = BTreeSet::from([node("read")]);
+    let assessed = |facts: Vec<FactBinding>| {
+        let current = Current {
+            generation,
+            inputs: BTreeMap::from([(node("read"), input_digest("brief"))]),
+            facts,
+            producers: BTreeMap::new(),
+        };
+        assess_settled(&plan, &current, &[], &ArtifactChecks::default(), &settled)
+            .unwrap()
+            .nodes()[&node("read")]
+            .clone()
+    };
+    assert_eq!(
+        assessed(vec![]),
+        Reuse::Unavailable {
+            sources: vec!["fact `tracker/issue` required by node `read`".to_string()]
+        }
+    );
+    assert_eq!(
+        assessed(vec![
+            FactBinding::observe("tracker/issue", "r1", b"body").unwrap()
+        ]),
+        Reuse::Valid
+    );
+}
+
+struct ReadsIssue;
+
+impl PureStep for ReadsIssue {
+    type Input = String;
+    type Output = String;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec!["tracker/issue".to_string()],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "the issue is read".to_string(),
+        }
+    }
+
+    fn run(&self, input: String) -> Result<String, StepFailure> {
+        Ok(input)
+    }
 }

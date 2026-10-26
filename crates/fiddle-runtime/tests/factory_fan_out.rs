@@ -690,6 +690,121 @@ impl PureStep for Tally {
     }
 }
 
+const DRAIN_PAUSE: Duration = Duration::from_millis(400);
+
+#[test]
+fn children_drained_after_an_early_refusal_renew_the_lease_and_keep_their_outcomes() {
+    let world = World::new();
+    let authority = world.authority("a");
+    let clock = Arc::new(TestClock::at(ACQUIRED_AT));
+    let (lease, head) = leased_for(&authority, clock.as_ref(), None, OWNER, SHORT_TERM_MS);
+    let head = accounted(&authority, clock.as_ref(), &head, lease.generation());
+    let head = reserved_as(
+        &authority,
+        clock.as_ref(),
+        &lease,
+        &head,
+        spent(4, 400),
+        "drain",
+    );
+    let envelope = envelope_id(lease.generation(), lease.epoch(), "drain");
+    let shared = SharedEnvelope::open(head.record(), &lease, envelope).unwrap();
+    let cancel = CancellationToken::new();
+    let account = RequestAccount::open(
+        &head,
+        &lease,
+        envelope,
+        Metering::Tokens(contract()),
+        clock.clone(),
+        &cancel,
+    )
+    .unwrap();
+    let elsewhere = account.withhold(spent(1, 100)).unwrap();
+    let lanes = fan_out(
+        SEGMENT,
+        2,
+        step(
+            "variant",
+            Outlasting {
+                clock: clock.clone(),
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut children = Children::new(parent(&tournament(), spent(4, 400), shared), lanes).unwrap();
+    for name in ["slow", "second"] {
+        children
+            .add(
+                name.to_string(),
+                bounds(spent(2, 200)),
+                CancellationToken::new(),
+            )
+            .unwrap();
+    }
+    let scope = scope(&cancel);
+    let repository = world.clone_of("a");
+    let refused = block(children.run(&Attempt {
+        authority: &authority,
+        scope: &scope,
+        repository: &repository,
+        clock: clock.as_ref(),
+        lease: &lease,
+        account: Some(&account),
+        term_ms: SHORT_TERM_MS,
+    }));
+    drop(elsewhere);
+    match refused {
+        Err(FanOutError::Share { slot, .. }) => assert_eq!(slot, "variants/1"),
+        other => panic!("the second share is refused: {:?}", other.err()),
+    }
+    assert!(
+        clock.now_ms() > lease.expires_at_ms(),
+        "the drained child ran past the first term"
+    );
+    let record = observe(&authority);
+    let recorded: Vec<(String, bool, u64)> = record
+        .record()
+        .slots
+        .iter()
+        .map(|entry| {
+            (
+                entry.key.node.as_str().to_string(),
+                matches!(entry.outcome, SlotRecord::Accepted { .. }),
+                entry.epoch,
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![("variants/0".to_string(), true, lease.epoch())],
+        "the drain renews the lease while it waits, so the outcome is still recorded"
+    );
+    assert_eq!(record.record().leases[0].epoch, lease.epoch());
+}
+
+struct Outlasting {
+    clock: Arc<TestClock>,
+}
+
+impl PureStep for Outlasting {
+    type Input = String;
+    type Output = Scored;
+
+    fn requirements(&self) -> ContractRequirements {
+        requirements(vec![])
+    }
+
+    fn run(&self, variant: String) -> Result<Scored, StepFailure> {
+        if variant == "slow" {
+            self.clock.advance(TICK_MS);
+            std::thread::sleep(DRAIN_PAUSE);
+            self.clock.advance(TICK_MS);
+        }
+        Ok(Scored { variant, score: 4 })
+    }
+}
+
 struct Ticking {
     clock: Arc<TestClock>,
 }

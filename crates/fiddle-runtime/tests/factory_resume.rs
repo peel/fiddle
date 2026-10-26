@@ -5906,3 +5906,104 @@ fn a_changed_lane_outcome_runs_the_join_again() {
         "the join reads the new lane outcomes, not its earlier output"
     );
 }
+
+const FANNED_WITH_FACT: &str = "answer the brief from variants that read the issue";
+
+#[test]
+fn a_changed_fact_runs_a_settled_lane_that_reads_it_again() {
+    let world = World::new();
+    let first = world.attempt("fact-first");
+    let second = world.attempt("fact-second");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let lanes = world.logs.join("lanes.log");
+    let run = |attempt| Run {
+        world: &world,
+        attempt,
+        requirement: FANNED_WITH_FACT,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let (first_run, second_run) = (run(&first), run(&second));
+    let ordered = |run, fact| reading_order(run, &lanes, fact);
+    let ran = go(ordered(&first_run, issue_at("r1", "the issue asks for 42")));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(lines(&lanes), 2);
+    let unchanged = go(ordered(
+        &second_run,
+        issue_at("r1", "the issue asks for 42"),
+    ));
+    assert_eq!(outcome(&unchanged), "ran", "{:?}", unchanged.as_ref().err());
+    assert_eq!(
+        lines(&lanes),
+        2,
+        "an unchanged fact reuses both settled lanes"
+    );
+    let third = world.attempt("fact-third");
+    let third_run = run(&third);
+    let changed = go(ordered(
+        &third_run,
+        issue_at("r2", "the issue asks for 42 in words"),
+    ));
+    assert_eq!(outcome(&changed), "ran", "{:?}", changed.as_ref().err());
+    assert_eq!(
+        lines(&lanes),
+        4,
+        "a changed fact runs both lanes that read it again"
+    );
+}
+
+fn reading_order<'a>(run: &'a Run<'a>, log: &Path, fact: FactBinding) -> Order<'a> {
+    let mut order = run.paced(Pace::Steady, TERM_MS, reading_lanes(log));
+    order.facts = vec![fact];
+    order
+}
+
+fn reading_lanes(log: &Path) -> Result<Plan<Value>, PlanError> {
+    let lanes = fan_out(
+        "variants",
+        2,
+        step(
+            "attempt",
+            ReadingIssue {
+                log: log.to_path_buf(),
+            },
+        )?,
+    )?
+    .join("join", Gather)?;
+    let flow = step(
+        "spread",
+        Spread {
+            variants: vec!["good".to_string(), "fine".to_string()],
+        },
+    )?
+    .sequence(lanes)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+struct ReadingIssue {
+    log: PathBuf,
+}
+
+impl PureStep for ReadingIssue {
+    type Input = String;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![ISSUE.to_string()],
+            ..requirements("the variant is attempted against the issue")
+        }
+    }
+
+    fn run(&self, variant: String) -> Result<Draft, StepFailure> {
+        Attempted {
+            log: self.log.clone(),
+        }
+        .run(variant)
+    }
+}

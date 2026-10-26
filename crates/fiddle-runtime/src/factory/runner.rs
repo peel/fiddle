@@ -70,6 +70,7 @@ const ATTEMPT: &str = "attempt";
 const FAILURE: &str = "failure";
 const REJECTED_LANE: &str = "factory.fan_out.rejected";
 const UNUSED_LANE: &str = "factory.fan_out.unused";
+const UNNEEDED_LANE: &str = "factory.fan_out.unneeded";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryClass {
@@ -1005,9 +1006,11 @@ impl Session<'_, '_> {
             bound,
         )?;
         for lane in lanes {
+            let mut input = lane.item;
+            input.extend(read_facts(lane.plan.nodes(), self.facts));
             slots.add(
                 lane.plan,
-                &lane.item,
+                &input,
                 Bounds {
                     claims: vec![],
                     pools: Pools::default(),
@@ -1035,7 +1038,8 @@ impl Session<'_, '_> {
                 .map(|slot| slot.as_str().to_string())
                 .collect()
         };
-        let settled = settled_lanes(nodes, &at, bound, items, &fanned.slots)?;
+        let passed = matches!(policy.join(&fanned.slots), Joined::Passed { .. });
+        let settled = settled_lanes(nodes, &at, bound, items, passed, &fanned.slots)?;
         match policy.settle(fanned.slots) {
             Joined::Passed { selected } => Ok((
                 selected.into_iter().map(|(_, output)| output).collect(),
@@ -2065,11 +2069,28 @@ pub(crate) fn controller(
     })
 }
 
+fn read_facts(lane: &[NodeDescriptor], facts: &[FactBinding]) -> Vec<u8> {
+    let read: BTreeSet<&str> = lane
+        .iter()
+        .flat_map(|node| node.requirements.facts.iter().map(String::as_str))
+        .collect();
+    facts
+        .iter()
+        .filter(|fact| read.contains(fact.source.as_str()))
+        .flat_map(|fact| {
+            let mut bytes = fact.source.as_bytes().to_vec();
+            bytes.extend_from_slice(&fact.digest.0);
+            bytes
+        })
+        .collect()
+}
+
 fn settled_lanes(
     nodes: &[NodeDescriptor],
     at: &NodeId,
     bound: u32,
     items: usize,
+    passed: bool,
     slots: &[SlotResult<Value>],
 ) -> Result<BTreeMap<NodeId, Digest>, RunError> {
     let mut settled = BTreeMap::new();
@@ -2088,6 +2109,7 @@ fn settled_lanes(
                 outcome: SlotOutcome::Rejected { reason },
                 ..
             }) => Digest::of_fields(REJECTED_LANE, &[reason.as_bytes()]),
+            Some(_) if passed => Digest::of_fields(UNNEEDED_LANE, &[]),
             Some(_) => continue,
             None if (index as usize) >= items => Digest::of_fields(UNUSED_LANE, &[]),
             None => continue,
@@ -2712,5 +2734,91 @@ async fn claimed(
             },
             Some((reason, detail, inspection)),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factory::plan::{fan_out, step, PureStep, StepFailure};
+    use crate::factory::scheduler::NodeState;
+
+    struct Echo;
+
+    impl PureStep for Echo {
+        type Input = String;
+        type Output = String;
+
+        fn requirements(&self) -> ContractRequirements {
+            ContractRequirements {
+                facts: vec![],
+                authority: vec![],
+                resources: vec![],
+                acceptance: "the variant is echoed".to_string(),
+            }
+        }
+
+        fn run(&self, input: String) -> Result<String, StepFailure> {
+            Ok(input)
+        }
+    }
+
+    struct Count;
+
+    impl PureStep for Count {
+        type Input = Vec<String>;
+        type Output = u32;
+
+        fn requirements(&self) -> ContractRequirements {
+            ContractRequirements {
+                facts: vec![],
+                authority: vec![],
+                resources: vec![],
+                acceptance: "the echoes are counted".to_string(),
+            }
+        }
+
+        fn run(&self, input: Vec<String>) -> Result<u32, StepFailure> {
+            Ok(input.len() as u32)
+        }
+    }
+
+    #[test]
+    fn a_passed_join_settles_its_open_lanes_and_an_unpassed_join_does_not() {
+        let flow = fan_out("variants", 3, step("echo", Echo).unwrap())
+            .unwrap()
+            .join("join", Count)
+            .unwrap();
+        let plan = Plan::new(vec!["a".to_string()], flow);
+        let at = NodeId::parse("variants").unwrap();
+        let slot = |index: u32| NodeId::parse(&format!("variants/{index}")).unwrap();
+        let slots = vec![
+            SlotResult {
+                slot: slot(0),
+                outcome: SlotOutcome::Accepted(Value::from("a")),
+            },
+            SlotResult {
+                slot: slot(1),
+                outcome: SlotOutcome::Cancelled {
+                    reason: "cancelled".to_string(),
+                },
+            },
+            SlotResult {
+                slot: slot(2),
+                outcome: SlotOutcome::Unstarted(NodeState::Waiting),
+            },
+        ];
+        let settled = |passed| {
+            settled_lanes(plan.nodes(), &at, 3, 3, passed, &slots)
+                .unwrap()
+                .into_keys()
+                .map(|node| node.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            settled(true),
+            ["variants/0/echo", "variants/1/echo", "variants/2/echo"]
+        );
+        assert_eq!(settled(false), ["variants/0/echo"]);
     }
 }
