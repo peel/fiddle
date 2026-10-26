@@ -96,6 +96,7 @@ fn completion(content: &str, received: &str) -> String {
 #[derive(Default)]
 struct Served {
     bodies: Vec<String>,
+    tokens: u64,
     current: usize,
     peak: usize,
     released: bool,
@@ -155,6 +156,10 @@ impl Stub {
         self.bodies().len()
     }
 
+    fn tokens(&self) -> u64 {
+        self.served.0.lock().unwrap().tokens
+    }
+
     fn peak(&self) -> usize {
         self.served.0.lock().unwrap().peak
     }
@@ -193,6 +198,11 @@ fn serve(
         }
     }
     let reply = answer(&body);
+    let usage = serde_json::from_str::<Value>(&reply)
+        .ok()
+        .and_then(|sent| sent["usage"]["total_tokens"].as_u64())
+        .unwrap_or(0);
+    served.0.lock().unwrap().tokens += usage;
     let _ = stream.write_all(
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
@@ -575,6 +585,7 @@ struct Trial {
     requests: usize,
     bytes: usize,
     reviews: usize,
+    served_tokens: Option<u64>,
     checks: usize,
     links: usize,
 }
@@ -604,6 +615,7 @@ impl Trial {
             "requests": self.requests,
             "bytes": self.bytes,
             "processed_tokens": payload["budget"]["actual"]["processed_tokens"],
+            "served_tokens": self.served_tokens,
             "calls": payload["budget"]["actual"]["calls"],
             "context": payload["context"],
         })
@@ -625,6 +637,8 @@ fn trial(world: &World, arm: &'static str, workload: Workload) -> Trial {
         requests: bodies.len(),
         bytes: bodies.iter().map(String::len).sum(),
         reviews: gateways.reviewer.served(),
+        served_tokens: (gateways.paid() > 0)
+            .then(|| gateways.model.tokens() + gateways.reviewer.tokens()),
         checks: world.checks() - checks,
         links: world.links() - links,
     }
@@ -640,10 +654,14 @@ fn economics(trials: &[&Trial]) -> Value {
         .iter()
         .map(|trial| trial.requests + trial.reviews)
         .sum();
-    let tokens: u64 = trials
+    let reported: Vec<u64> = trials
         .iter()
         .filter_map(|trial| trial.run.payload()["budget"]["actual"]["processed_tokens"].as_u64())
-        .sum();
+        .collect();
+    let served: Vec<u64> = trials
+        .iter()
+        .filter_map(|trial| trial.served_tokens)
+        .collect();
     json!({
         "evidence": "scripted",
         "trials": trials.len(),
@@ -651,7 +669,13 @@ fn economics(trials: &[&Trial]) -> Value {
         "accepted_outcomes": accepted,
         "requests": requests,
         "request_bytes": bytes,
-        "reported_processed_tokens": tokens,
+        "served_tokens": served.iter().sum::<u64>(),
+        "token_trials": [served.len(), trials.len()],
+        "reported_processed_tokens": {
+            "sum": reported.iter().sum::<u64>(),
+            "trials": [reported.len(), trials.len()],
+            "note": "a failed run prints no report, so this sum leaves out its tokens",
+        },
         "request_bytes_per_accepted_outcome": bytes.checked_div(accepted),
     })
 }
@@ -690,7 +714,22 @@ fn paired(world: &World) -> (Value, Vec<Launched>) {
         && distinct.0.bytes == distinct.1.bytes;
     let stuck = ARMS.map(|arm| {
         let trial = find(arm, "stuck");
-        json!({"exit": trial.run.code, "requests": trial.requests, "reviews": trial.reviews})
+        let said: String = trial
+            .run
+            .stderr
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let counted = said
+            .split_once("the attempt context counted ")
+            .and_then(|(_, rest)| rest.split_once(" exhausted attempts"))
+            .map(|(counts, _)| format!("{counts} exhausted attempts"));
+        json!({
+            "exit": trial.run.code,
+            "requests": trial.requests,
+            "reviews": trial.reviews,
+            "counted": counted,
+        })
     });
     let per_arm = ARMS.map(|arm| {
         let of_arm: Vec<&Trial> = trials.iter().filter(|trial| trial.arm == arm).collect();
@@ -967,10 +1006,9 @@ fn exercise(input: Value) -> Value {
 
     let concurrency_limits_hold = two["exit"] == json!(0)
         && two["probes"] == json!(4)
-        && two["peak"]
-            .as_u64()
-            .is_some_and(|peak| (1..=2).contains(&peak))
+        && two["peak"] == json!(2)
         && four["exit"] == json!(0)
+        && four["probes"] == json!(4)
         && four["peak"].as_u64().is_some_and(|peak| peak > 2);
     let tail_first_paid = tail["first"]["paid"].as_u64().unwrap_or(0);
     json!({
@@ -983,6 +1021,12 @@ fn exercise(input: Value) -> Value {
         "partial_outputs_visible": partial["partial_outputs_visible"],
         "concurrency_limits_hold": concurrency_limits_hold,
         "no_progress": paired["stuck"],
+        "token_trials": paired["arms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|arm| arm["economics"]["token_trials"].clone())
+            .collect::<Vec<_>>(),
         "failed_trials_counted": paired["arms"]
             .as_array()
             .into_iter()
@@ -1027,10 +1071,17 @@ fn measure_context_savings_and_partial_fan_out_through_the_cli() {
     assert_eq!(
         measured["no_progress"],
         json!([
-            {"exit": 20, "requests": MAX_REPEATED_QUERIES + 1, "reviews": 0},
-            {"exit": 20, "requests": MAX_REPEATED_QUERIES + 1, "reviews": 0},
+            {"exit": 20, "requests": MAX_REPEATED_QUERIES + 1, "reviews": 0,
+             "counted": "1 attempts, 4 lookups, 3 unchanged lookups, 14595 withheld bytes and 1 exhausted attempts"},
+            {"exit": 20, "requests": MAX_REPEATED_QUERIES + 1, "reviews": 0,
+             "counted": "1 attempts, 4 lookups, 0 unchanged lookups, 0 withheld bytes and 1 exhausted attempts"},
         ]),
         "{measured:#}"
+    );
+    assert_eq!(
+        measured["token_trials"],
+        json!([[3, 3], [3, 3]]),
+        "a trial was dropped from the token total: {measured:#}"
     );
     assert_eq!(
         measured["failed_trials_counted"],

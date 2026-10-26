@@ -1725,11 +1725,12 @@ async fn developed(
             acceptance.reviewer,
         ))
         .await?;
-    session.measured = drafting
+    let measured = drafting
         .measured
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
+    session.measured = accumulated(session.measured, measured);
     let stage_node = stage(&node.path, ACCEPTANCE)?;
     let (attempts, abandoned) = match developed {
         Ok(developed) => (developed.attempts, None),
@@ -1796,15 +1797,18 @@ async fn developed(
             .await;
         }
         Some(Stop::Failed(reason)) => {
-            return Err(RunError::Development(format!(
-                "{reason}; {} attempts were evaluated and retained before it",
-                attempts.len()
+            return Err(RunError::Development(counted(
+                format!(
+                    "{reason}; {} attempts were evaluated and retained before it",
+                    attempts.len()
+                ),
+                session.measured,
             )));
         }
         _ => {}
     }
     if let Some(reason) = abandoned {
-        return Err(RunError::Development(reason));
+        return Err(RunError::Development(counted(reason, session.measured)));
     }
     let (output, candidate, binding, accepted, verdict) = last.ok_or(RunError::Empty)?;
     if verdict != Verdict::Accepted {
@@ -2140,6 +2144,31 @@ pub(crate) fn controller(
         context_policy: NOTHING.to_string(),
         feedback: NOTHING.to_string(),
     })
+}
+
+fn accumulated(
+    held: Option<ContextMeasure>,
+    measured: Option<ContextMeasure>,
+) -> Option<ContextMeasure> {
+    match (held, measured) {
+        (Some(held), Some(measured)) => Some(held.plus(measured)),
+        (held, measured) => held.or(measured),
+    }
+}
+
+fn counted(reason: String, measured: Option<ContextMeasure>) -> String {
+    match measured {
+        None => reason,
+        Some(measured) => format!(
+            "{reason}; the attempt context counted {} attempts, {} lookups, {} unchanged \
+             lookups, {} withheld bytes and {} exhausted attempts",
+            measured.attempts,
+            measured.lookups,
+            measured.unchanged,
+            measured.withheld_bytes,
+            measured.exhausted
+        ),
+    }
 }
 
 fn demand(lane: &[NodeDescriptor]) -> Result<Pools, FanOutError> {
@@ -2904,6 +2933,49 @@ mod tests {
         fn run(&self, input: String) -> Result<String, StepFailure> {
             Ok(input)
         }
+    }
+
+    #[test]
+    fn context_counts_accumulate_across_developed_nodes_and_are_named_when_development_stops() {
+        let one = ContextMeasure {
+            attempts: 1,
+            packs: 1,
+            estimated_prompt_tokens: 100,
+            omitted_bytes: 0,
+            lookups: 2,
+            unchanged: 1,
+            withheld_bytes: 50,
+            exhausted: 0,
+        };
+        let two = ContextMeasure {
+            lookups: 4,
+            unchanged: 3,
+            withheld_bytes: 150,
+            exhausted: 1,
+            ..one
+        };
+        assert_eq!(accumulated(None, None), None);
+        assert_eq!(accumulated(Some(one), None), Some(one));
+        assert_eq!(accumulated(None, Some(two)), Some(two));
+        assert_eq!(
+            accumulated(Some(one), Some(two)),
+            Some(ContextMeasure {
+                attempts: 2,
+                packs: 2,
+                estimated_prompt_tokens: 200,
+                omitted_bytes: 0,
+                lookups: 6,
+                unchanged: 4,
+                withheld_bytes: 200,
+                exhausted: 1,
+            })
+        );
+        assert_eq!(counted("stopped".to_string(), None), "stopped");
+        assert_eq!(
+            counted("stopped".to_string(), Some(two)),
+            "stopped; the attempt context counted 1 attempts, 4 lookups, 3 unchanged lookups, \
+             150 withheld bytes and 1 exhausted attempts"
+        );
     }
 
     #[test]

@@ -356,7 +356,6 @@ fn measured_json(measured: &ContextMeasure) -> serde_json::Value {
         "lookups": measured.lookups,
         "unchanged": measured.unchanged,
         "withheld_bytes": measured.withheld_bytes,
-        "exhausted": measured.exhausted,
     })
 }
 

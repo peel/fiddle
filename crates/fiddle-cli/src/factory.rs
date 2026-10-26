@@ -3267,6 +3267,27 @@ mod tests {
             Reuse::Reference
         );
         assert!(parsed(&named("sometimes")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fiddle.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[project]\nname = \"icecube\"\n[stub]\nroot = \"stub\"\n[report]\n\
+                 dir = \"report\"\n{}",
+                named("sometimes")
+            ),
+        )
+        .unwrap();
+        let refused = match config::load(&path) {
+            Err(refused) => refused.to_string(),
+            Ok(_) => panic!("an unknown reuse value was admitted"),
+        };
+        assert!(
+            refused.contains(
+                "unknown variant at `factory.context.reuse`, expected `reference` or `resend`"
+            ) && !refused.contains("sometimes"),
+            "the refusal must name the key and not echo the value, got {refused}"
+        );
         let settings = parsed(DOCUMENT).unwrap().context.settings();
         assert_eq!(
             (
