@@ -9,6 +9,15 @@ fi
 
 FAILED=0
 
+if [ -e "$LOG_DIR/runner" ]; then
+  RUNNER=$(cat "$LOG_DIR/runner")
+  if [ "$RUNNER" != "nextest" ]; then
+    echo "REPORT UNRELIABLE: $LOG_DIR/runner names '$RUNNER', which this report cannot read." >&2
+    exit 2
+  fi
+  exec "$(dirname "$0")/gate-report-nextest.sh" "$LOG_DIR"
+fi
+
 TEST_LOG="$LOG_DIR/test.log"
 if [ ! -f "$TEST_LOG" ]; then
   echo "REPORT UNRELIABLE: no test log at $TEST_LOG, so this step measured nothing." >&2
