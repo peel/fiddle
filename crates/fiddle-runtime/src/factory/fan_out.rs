@@ -64,6 +64,12 @@ pub enum FanOutError {
     BeyondGrant(SchedulerError),
 
     #[error(
+        "node `{node}` claims the resource `{resource}`, and a fan-out lane holds only the pools \
+         `model_requests`, `commands` and `provider_requests`"
+    )]
+    UnpooledResource { node: String, resource: String },
+
+    #[error(
         "the fan-out budget of {budget:?} exceeds the allowance of {allowance:?} that the \
          attempt envelope {envelope} holds for its children"
     )]

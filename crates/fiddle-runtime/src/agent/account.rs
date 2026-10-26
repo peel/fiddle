@@ -536,6 +536,10 @@ impl<M> Accounted<M> {
     pub fn account(&self) -> &RequestAccount {
         &self.account
     }
+
+    pub fn model(&self) -> &M {
+        &self.model
+    }
 }
 
 impl<M: Transport> Transport for Accounted<M> {

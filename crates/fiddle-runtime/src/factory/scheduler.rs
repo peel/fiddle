@@ -91,6 +91,15 @@ pub enum Pool {
 }
 
 impl Pool {
+    pub fn named(resource: &str) -> Option<Pool> {
+        match resource {
+            "model_requests" => Some(Pool::Model),
+            "commands" => Some(Pool::Command),
+            "provider_requests" => Some(Pool::Provider),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Pool::Model => "model request",

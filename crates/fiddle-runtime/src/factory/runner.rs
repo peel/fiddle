@@ -15,6 +15,7 @@ use super::artifact::{
 };
 use super::budget::{AccountingError, Reservation};
 use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection};
+use super::context::{AttemptContext, ContextMeasure, ContextSettings};
 use super::effect_delivery::{
     Barrier, ByClaim, ClaimedAdapter, DeliveryDescriptor, DeliveryEffects, DeliveryError,
     DeliveryExecutor, DeliveryProposal, DeliveryRequest, Grant, LinkError, StepAuthority,
@@ -44,7 +45,7 @@ use super::retain::{
     Settling,
 };
 use super::reuse::{assess_settled, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
-use super::scheduler::{exhaustion, Pools};
+use super::scheduler::{exhaustion, Pool, Pools};
 use crate::agent::account::{AccountError, Metering, RequestAccount};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
@@ -170,6 +171,8 @@ pub struct Work<'a> {
     pub acceptance: Option<Acceptance<'a>>,
     pub tail: Option<Tail<'a>>,
     pub budget: Option<Budget<'a>>,
+    pub context: Option<ContextSettings>,
+    pub resources: Pools,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,6 +197,23 @@ pub struct ClaimStage {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FanOutView {
+    pub at: NodeId,
+    pub bound: u32,
+    pub required: u32,
+    pub pools: Pools,
+    pub slots: Vec<SlotView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlotView {
+    pub slot: NodeId,
+    pub outcome: &'static str,
+    pub admitted: bool,
+    pub demand: Pools,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Suspension {
     pub node: NodeId,
     pub reason: &'static str,
@@ -213,6 +233,8 @@ pub struct Ran {
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
     pub lapses: Vec<Lapse>,
+    pub context: Option<ContextMeasure>,
+    pub fan_outs: Vec<FanOutView>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -469,6 +491,8 @@ struct Session<'a, 'b> {
     envelope: Option<(Digest, u64)>,
     whole: bool,
     lapses: Vec<Lapse>,
+    measured: Option<ContextMeasure>,
+    fan_outs: Vec<FanOutView>,
 }
 
 impl Session<'_, '_> {
@@ -982,6 +1006,7 @@ impl Session<'_, '_> {
         repository: &Path,
         nodes: &[NodeDescriptor],
         request: FanOutRequest,
+        pools: Pools,
     ) -> Result<(Vec<Value>, BTreeMap<NodeId, Digest>), RunError> {
         let admission = self.admission.ok_or(RunError::Empty)?;
         let lease = self.admit(admission).await?;
@@ -998,26 +1023,29 @@ impl Session<'_, '_> {
             Parent {
                 capability,
                 claims: vec![],
-                pools: Pools::default(),
+                pools,
                 budget: Spent::default(),
                 envelope: SharedEnvelope::open(head.record(), &lease, envelope)?,
             },
             at.as_str(),
             bound,
         )?;
+        let mut demands = BTreeMap::new();
         for lane in lanes {
+            let demand = demand(lane.plan.nodes())?;
             let mut input = lane.item;
             input.extend(read_facts(lane.plan.nodes(), self.facts));
-            slots.add(
+            let slot = slots.add(
                 lane.plan,
                 &input,
                 Bounds {
                     claims: vec![],
-                    pools: Pools::default(),
+                    pools: demand,
                     budget: Spent::default(),
                 },
                 self.scope.cancel.child_token(),
             )?;
+            demands.insert(slot, demand);
         }
         let fanned = slots
             .run(&Attempt {
@@ -1038,6 +1066,27 @@ impl Session<'_, '_> {
                 .map(|slot| slot.as_str().to_string())
                 .collect()
         };
+        self.fan_outs.push(FanOutView {
+            at: at.clone(),
+            bound,
+            required: policy.required_successes(),
+            pools,
+            slots: fanned
+                .slots
+                .iter()
+                .map(|result| SlotView {
+                    slot: result.slot.clone(),
+                    outcome: match &result.outcome {
+                        SlotOutcome::Accepted(_) => "accepted",
+                        SlotOutcome::Rejected { .. } => "rejected",
+                        SlotOutcome::Cancelled { .. } => "cancelled",
+                        SlotOutcome::Unstarted(_) => "unstarted",
+                    },
+                    admitted: fanned.admitted.contains(&result.slot),
+                    demand: demands.get(&result.slot).copied().unwrap_or_default(),
+                })
+                .collect(),
+        });
         let passed = matches!(policy.join(&fanned.slots), Joined::Passed { .. });
         let settled = settled_lanes(nodes, &at, bound, items, passed, &fanned.slots)?;
         match policy.settle(fanned.slots) {
@@ -1118,6 +1167,8 @@ pub async fn run(
         envelope: None,
         whole: false,
         lapses: Vec::new(),
+        measured: None,
+        fan_outs: Vec::new(),
     };
     let ran = match &work.budget {
         Some(budget) => match session.budgeted(budget).await {
@@ -1256,7 +1307,7 @@ async fn proceed(
         if let Some(request) = advanced.fan_out {
             let at = request.at.clone();
             let (selected, lanes) = session
-                .fanned_out(work.descriptor, repository, nodes, request)
+                .fanned_out(work.descriptor, repository, nodes, request, work.resources)
                 .await?;
             fanned.insert(at, selected);
             slotted.extend(lanes);
@@ -1405,6 +1456,8 @@ async fn finish(
         suspended,
         terminal,
         lapses: std::mem::take(&mut session.lapses),
+        context: session.measured.take(),
+        fan_outs: std::mem::take(&mut session.fan_outs),
     })
 }
 
@@ -1424,6 +1477,8 @@ struct Drafting<'a> {
     review: Option<Spent>,
     drafts: std::sync::Mutex<Vec<Drafted>>,
     stop: std::sync::Mutex<Option<Stop>>,
+    context: Option<ContextSettings>,
+    measured: std::sync::Mutex<Option<ContextMeasure>>,
 }
 
 impl Drafting<'_> {
@@ -1490,7 +1545,8 @@ impl Developer for Drafting<'_> {
             generation: self.generation,
             node: self.node,
         };
-        let value = self
+        let context = self.context.map(AttemptContext::open);
+        let drafted = self
             .developer
             .draft(&Draft {
                 input: self.input,
@@ -1498,9 +1554,17 @@ impl Developer for Drafting<'_> {
                 failure: turn.failure,
                 account: turn.account,
                 sensors: &sensing,
+                context: context.as_ref(),
             })
-            .await
-            .map_err(|reason| self.stopped(Stop::Failed(reason)))?;
+            .await;
+        if let Some(context) = &context {
+            let mut measured = self
+                .measured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *measured = Some(measured.unwrap_or_default().plus(context.measured()));
+        }
+        let value = drafted.map_err(|reason| self.stopped(Stop::Failed(reason)))?;
         drop(withheld);
         let (json, candidate) = written(&self.writer, self.generation, self.node, &value)
             .map_err(|error| self.stopped(Stop::Failed(error.to_string())))?;
@@ -1640,6 +1704,8 @@ async fn developed(
         review,
         drafts: std::sync::Mutex::new(Vec::new()),
         stop: std::sync::Mutex::new(None),
+        context: work.context,
+        measured: std::sync::Mutex::new(None),
     };
     let first = resumed.as_ref().map_or(0, |resumed| resumed.attempt);
     let account = session.account.clone();
@@ -1659,6 +1725,11 @@ async fn developed(
             acceptance.reviewer,
         ))
         .await?;
+    session.measured = drafting
+        .measured
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
     let stage_node = stage(&node.path, ACCEPTANCE)?;
     let (attempts, abandoned) = match developed {
         Ok(developed) => (developed.attempts, None),
@@ -1799,6 +1870,8 @@ async fn unfinished(
         }),
         terminal: Some(kind),
         lapses: std::mem::take(&mut session.lapses),
+        context: session.measured.take(),
+        fan_outs: std::mem::take(&mut session.fan_outs),
     })
 }
 
@@ -2067,6 +2140,27 @@ pub(crate) fn controller(
         context_policy: NOTHING.to_string(),
         feedback: NOTHING.to_string(),
     })
+}
+
+fn demand(lane: &[NodeDescriptor]) -> Result<Pools, FanOutError> {
+    let mut demand = Pools::default();
+    for node in lane {
+        for claim in &node.requirements.resources {
+            let units = match Pool::named(&claim.resource) {
+                Some(Pool::Model) => &mut demand.model,
+                Some(Pool::Command) => &mut demand.command,
+                Some(Pool::Provider) => &mut demand.provider,
+                None => {
+                    return Err(FanOutError::UnpooledResource {
+                        node: node.path.as_str().to_string(),
+                        resource: claim.resource.clone(),
+                    })
+                }
+            };
+            *units = units.saturating_add(claim.units);
+        }
+    }
+    Ok(demand)
 }
 
 fn read_facts(lane: &[NodeDescriptor], facts: &[FactBinding]) -> Vec<u8> {
@@ -2780,6 +2874,63 @@ mod tests {
 
         fn run(&self, input: Vec<String>) -> Result<u32, StepFailure> {
             Ok(input.len() as u32)
+        }
+    }
+
+    struct Claiming(Vec<(&'static str, u32)>);
+
+    impl PureStep for Claiming {
+        type Input = String;
+        type Output = String;
+
+        fn requirements(&self) -> ContractRequirements {
+            ContractRequirements {
+                facts: vec![],
+                authority: vec![],
+                resources: self
+                    .0
+                    .iter()
+                    .map(
+                        |(resource, units)| crate::factory::registry::ResourceClaim {
+                            resource: resource.to_string(),
+                            units: *units,
+                        },
+                    )
+                    .collect(),
+                acceptance: "the variant is echoed".to_string(),
+            }
+        }
+
+        fn run(&self, input: String) -> Result<String, StepFailure> {
+            Ok(input)
+        }
+    }
+
+    #[test]
+    fn a_lane_demands_the_pools_it_names_and_refuses_a_resource_that_names_none() {
+        let lane = |claims: Vec<(&'static str, u32)>| {
+            step("echo", Claiming(claims)).unwrap().nodes().to_vec()
+        };
+        assert_eq!(
+            demand(&lane(vec![
+                ("provider_requests", 1),
+                ("model_requests", 2),
+                ("commands", 3),
+                ("provider_requests", 1),
+            ]))
+            .unwrap(),
+            Pools {
+                model: 2,
+                command: 3,
+                provider: 2,
+            }
+        );
+        assert_eq!(demand(&lane(vec![])).unwrap(), Pools::default());
+        match demand(&lane(vec![("provider_requests", 1), ("fixture.slot", 1)])) {
+            Err(FanOutError::UnpooledResource { node, resource }) => {
+                assert_eq!((node.as_str(), resource.as_str()), ("echo", "fixture.slot"));
+            }
+            other => panic!("a resource that names no pool was not refused: {other:?}"),
         }
     }
 

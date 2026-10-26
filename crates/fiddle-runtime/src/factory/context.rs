@@ -1,10 +1,14 @@
 use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use fiddle_core::Digest;
 use rig_core::completion::{CompletionRequest, Message, ToolDefinition};
 use rig_core::OneOrMany;
 
 use crate::agent::{fence_for, ProjectRules};
+use crate::factory::tool_cache::{
+    unchanged_note, CacheKey, Lookup, NoProgress, NoProgressAllowance, Observed, Reuse, ToolCache,
+};
 use crate::gateway::GatewayModel;
 use crate::workspace::{declared, DeclaredCommand};
 
@@ -331,6 +335,16 @@ pub enum ContextRefused {
 
     #[error("an attempt identifier holds a byte that is not printable ASCII")]
     AttemptUnprintable,
+
+    #[error(
+        "the request with the earlier turns of this attempt needs {required_tokens} tokens, and \
+         the bound is {max_prompt_tokens}. No request is sent. Raise max_prompt_tokens or end \
+         the attempt in fewer turns"
+    )]
+    TurnsOverBound {
+        required_tokens: u64,
+        max_prompt_tokens: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -742,6 +756,40 @@ impl ContextPack {
         }
     }
 
+    pub fn continued(
+        &self,
+        gateway: &GatewayModel,
+        attempt: &str,
+        turns: &[Message],
+    ) -> Result<CompletionRequest, ContextRefused> {
+        if configured_model(gateway) != self.shape.configured_model {
+            return Err(ContextRefused::ModelMismatch);
+        }
+        checked(attempt)?;
+        let mut request = self.built(attempt);
+        for turn in turns {
+            request.chat_history.push(turn.clone());
+        }
+        let tokens = self
+            .estimator
+            .provider_body_tokens(&request, &self.shape.configured_model);
+        match tokens <= self.bound.max_prompt_tokens {
+            true => Ok(request),
+            false => Err(ContextRefused::TurnsOverBound {
+                required_tokens: tokens,
+                max_prompt_tokens: self.bound.max_prompt_tokens,
+            }),
+        }
+    }
+
+    pub fn omitted_bytes(&self) -> u64 {
+        self.excerpts
+            .iter()
+            .flat_map(|excerpt| excerpt.omitted.iter())
+            .map(|omitted| omitted.len())
+            .sum()
+    }
+
     pub fn version(&self) -> &'static str {
         CONTEXT_PACK_VERSION
     }
@@ -780,6 +828,142 @@ impl ContextPack {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContextSettings {
+    pub bound: ContextBound,
+    pub estimator: TokenEstimator,
+    pub allowance: NoProgressAllowance,
+    pub reuse: Reuse,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ContextMeasure {
+    pub attempts: u64,
+    pub packs: u64,
+    pub estimated_prompt_tokens: u64,
+    pub omitted_bytes: u64,
+    pub lookups: u64,
+    pub unchanged: u64,
+    pub withheld_bytes: u64,
+    pub exhausted: u64,
+}
+
+impl ContextMeasure {
+    pub fn plus(self, other: ContextMeasure) -> ContextMeasure {
+        ContextMeasure {
+            attempts: self.attempts.saturating_add(other.attempts),
+            packs: self.packs.saturating_add(other.packs),
+            estimated_prompt_tokens: self
+                .estimated_prompt_tokens
+                .saturating_add(other.estimated_prompt_tokens),
+            omitted_bytes: self.omitted_bytes.saturating_add(other.omitted_bytes),
+            lookups: self.lookups.saturating_add(other.lookups),
+            unchanged: self.unchanged.saturating_add(other.unchanged),
+            withheld_bytes: self.withheld_bytes.saturating_add(other.withheld_bytes),
+            exhausted: self.exhausted.saturating_add(other.exhausted),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AttemptContext {
+    settings: ContextSettings,
+    cache: ToolCache,
+    measure: Arc<Mutex<ContextMeasure>>,
+}
+
+impl std::fmt::Debug for AttemptContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttemptContext")
+            .field("settings", &self.settings)
+            .field("cache", &self.cache)
+            .field("measure", &self.measured())
+            .finish()
+    }
+}
+
+impl AttemptContext {
+    pub fn open(settings: ContextSettings) -> AttemptContext {
+        AttemptContext {
+            settings,
+            cache: ToolCache::reusing(settings.allowance, settings.bound, settings.reuse),
+            measure: Arc::new(Mutex::new(ContextMeasure {
+                attempts: 1,
+                ..ContextMeasure::default()
+            })),
+        }
+    }
+
+    pub fn settings(&self) -> ContextSettings {
+        self.settings
+    }
+
+    pub fn cache(&self) -> &ToolCache {
+        &self.cache
+    }
+
+    pub fn assemble(
+        &self,
+        inputs: ContextInputs<'_>,
+        shape: RequestShape,
+    ) -> Result<ContextPack, ContextRefused> {
+        let pack =
+            ContextPack::assemble(inputs, shape, self.settings.bound, self.settings.estimator)?;
+        let mut measure = self.measure();
+        measure.packs = measure.packs.saturating_add(1);
+        measure.estimated_prompt_tokens = measure
+            .estimated_prompt_tokens
+            .saturating_add(pack.estimated_tokens());
+        measure.omitted_bytes = measure.omitted_bytes.saturating_add(pack.omitted_bytes());
+        Ok(pack)
+    }
+
+    pub fn answered(
+        &self,
+        key: CacheKey,
+        observed: Observed,
+        text: String,
+        found_nothing: bool,
+    ) -> Result<String, NoProgress> {
+        let tool = key.tool;
+        let whole = text.len() as u64;
+        let (shown, unchanged) =
+            match self
+                .cache
+                .answered(key, observed, text.clone(), found_nothing)
+            {
+                Lookup::Fresh(_) => (text, false),
+                Lookup::Unchanged(source) => (unchanged_note(tool, &source), true),
+            };
+        let exhausted = self.cache.exhausted();
+        let mut measure = self.measure();
+        measure.lookups = measure.lookups.saturating_add(1);
+        if unchanged {
+            measure.unchanged = measure.unchanged.saturating_add(1);
+            measure.withheld_bytes = measure
+                .withheld_bytes
+                .saturating_add(whole.saturating_sub(shown.len() as u64));
+        }
+        match exhausted {
+            Some(exhausted) => {
+                measure.exhausted = 1;
+                Err(exhausted)
+            }
+            None => Ok(shown),
+        }
+    }
+
+    pub fn measured(&self) -> ContextMeasure {
+        *self.measure()
+    }
+
+    fn measure(&self) -> MutexGuard<'_, ContextMeasure> {
+        self.measure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 pub(crate) fn ranged<'a>(
     source: &SourceRef,
     text: &'a str,
@@ -804,5 +988,86 @@ pub(crate) fn ranged<'a>(
     match text.is_char_boundary(start) && text.is_char_boundary(end) {
         true => Ok(&text[start..end]),
         false => Err(RetrievalRefused::NotOnCharBoundary { range }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factory::tool_cache::VisibilityGrant;
+
+    fn settings(reuse: Reuse) -> ContextSettings {
+        ContextSettings {
+            bound: ContextBound {
+                max_prompt_tokens: 4096,
+                max_result_bytes: 4096,
+            },
+            estimator: TokenEstimator::ConservativeBytes,
+            allowance: NoProgressAllowance {
+                max_repeated_queries: std::num::NonZeroU32::new(2).unwrap(),
+            },
+            reuse,
+        }
+    }
+
+    fn looked_up(context: &AttemptContext, text: &str) -> Result<String, NoProgress> {
+        context.answered(
+            CacheKey {
+                tool: "read_file",
+                args: "src/lib.rs".to_string(),
+                grant: VisibilityGrant::of("workspace", b"one"),
+            },
+            Observed {
+                revision: source_digest("revision-one"),
+                epoch: context.cache().epoch(),
+            },
+            text.to_string(),
+            false,
+        )
+    }
+
+    #[test]
+    fn an_attempt_counts_what_its_cache_withheld_and_stops_at_the_allowance() {
+        let text = "x".repeat(1000);
+        let referencing = AttemptContext::open(settings(Reuse::Reference));
+        assert_eq!(looked_up(&referencing, &text), Ok(text.clone()));
+        let note = looked_up(&referencing, &text).unwrap();
+        assert!(
+            note.len() < text.len() && note.contains("digest `"),
+            "{note}"
+        );
+        let measured = referencing.measured();
+        assert_eq!(
+            (
+                measured.attempts,
+                measured.lookups,
+                measured.unchanged,
+                measured.withheld_bytes,
+                measured.exhausted
+            ),
+            (1, 2, 1, (text.len() - note.len()) as u64, 0)
+        );
+        assert_eq!(
+            looked_up(&referencing, &text),
+            Err(NoProgress { allowance: 2 })
+        );
+        assert_eq!(referencing.measured().exhausted, 1);
+
+        let resending = AttemptContext::open(settings(Reuse::Resend));
+        assert_eq!(looked_up(&resending, &text), Ok(text.clone()));
+        assert_eq!(looked_up(&resending, &text), Ok(text.clone()));
+        let measured = resending.measured();
+        assert_eq!(
+            (
+                measured.lookups,
+                measured.unchanged,
+                measured.withheld_bytes
+            ),
+            (2, 0, 0)
+        );
+        assert_eq!(
+            looked_up(&resending, &text),
+            Err(NoProgress { allowance: 2 })
+        );
     }
 }

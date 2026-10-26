@@ -53,6 +53,7 @@ use fiddle_runtime::factory::runner::{
     self, Acceptance, Admission, Blocking, Budget, BuildClaimed, BuildEffect, ClaimedDestination,
     Delivered, DeliveryClass, Lapse, Ran, RunError, Tail, TailEffect, TailStep, Work,
 };
+use fiddle_runtime::factory::scheduler::Pools;
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
 use rig_core::completion::{
@@ -2092,6 +2093,8 @@ fn go_with(
                 },
                 metering: Metering::Tokens(contract()),
             }),
+            context: None,
+            resources: Pools::default(),
         },
     );
     match abandoning {

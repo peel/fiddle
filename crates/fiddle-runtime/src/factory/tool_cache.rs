@@ -19,6 +19,22 @@ pub struct NoProgressAllowance {
     pub max_repeated_queries: NonZeroU32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reuse {
+    Reference,
+    Resend,
+}
+
+impl Reuse {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reuse::Reference => "reference",
+            Reuse::Resend => "resend",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error(
     "the no-progress allowance is exhausted: {allowance} read_file and search_files calls in \
@@ -89,6 +105,7 @@ struct State {
 
 struct Shared {
     allowance: NoProgressAllowance,
+    reuse: Reuse,
     max_result_bytes: u64,
     state: Mutex<State>,
 }
@@ -103,6 +120,7 @@ impl std::fmt::Debug for ToolCache {
         let state = self.state();
         f.debug_struct("ToolCache")
             .field("allowance", &self.shared.allowance)
+            .field("reuse", &self.shared.reuse)
             .field("max_result_bytes", &self.shared.max_result_bytes)
             .field(
                 "held",
@@ -130,9 +148,14 @@ pub fn unchanged_note(tool: &str, source: &SourceRef) -> String {
 
 impl ToolCache {
     pub fn for_attempt(allowance: NoProgressAllowance, bound: ContextBound) -> ToolCache {
+        ToolCache::reusing(allowance, bound, Reuse::Reference)
+    }
+
+    pub fn reusing(allowance: NoProgressAllowance, bound: ContextBound, reuse: Reuse) -> ToolCache {
         ToolCache {
             shared: Arc::new(Shared {
                 allowance,
+                reuse,
                 max_result_bytes: bound.max_result_bytes,
                 state: Mutex::new(State {
                     epoch: Epoch(0),
@@ -148,6 +171,10 @@ impl ToolCache {
 
     pub fn allowance(&self) -> NoProgressAllowance {
         self.shared.allowance
+    }
+
+    pub fn reuse(&self) -> Reuse {
+        self.shared.reuse
     }
 
     pub fn exhausted(&self) -> Option<NoProgress> {
@@ -176,7 +203,8 @@ impl ToolCache {
         let held = state.answers.iter().position(|answer| answer.key == key);
         let lookup = match held {
             Some(at)
-                if state.answers[at].observed.revision == observed.revision
+                if self.shared.reuse == Reuse::Reference
+                    && state.answers[at].observed.revision == observed.revision
                     && state.answers[at].source.digest == digest =>
             {
                 let answer = &mut state.answers[at];
@@ -325,6 +353,30 @@ mod tests {
             matches!(moved, Lookup::Fresh(_)),
             "a new content revision is read fresh even when its answer is the same bytes"
         );
+    }
+
+    #[test]
+    fn a_resending_cache_sends_a_repeat_whole_and_still_counts_it_against_the_allowance() {
+        let held = ToolCache::reusing(
+            NoProgressAllowance {
+                max_repeated_queries: NonZeroU32::new(2).unwrap(),
+            },
+            ContextBound {
+                max_prompt_tokens: 1024,
+                max_result_bytes: 64,
+            },
+            Reuse::Resend,
+        );
+        let first = held.answered(key("a"), revision("one"), "answer".to_string(), false);
+        let again = held.answered(key("a"), revision("one"), "answer".to_string(), false);
+        assert!(matches!(first, Lookup::Fresh(_)));
+        assert!(
+            matches!(again, Lookup::Fresh(_)),
+            "a resending cache answers a repeat with the whole result"
+        );
+        assert_eq!(held.exhausted(), None);
+        held.answered(key("a"), revision("one"), "answer".to_string(), false);
+        assert_eq!(held.exhausted(), Some(NoProgress { allowance: 2 }));
     }
 
     #[test]

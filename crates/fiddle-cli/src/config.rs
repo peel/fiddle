@@ -1596,6 +1596,7 @@ const SCHEMA_KEYS: &[&str] = &[
     "repository",
     "required_checks",
     "resources",
+    "reuse",
     "revision",
     "root",
     "scanner",

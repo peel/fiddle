@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,6 +26,9 @@ use fiddle_runtime::factory::budget::{
     EstimatedCost, PriceProfile, Pricing, ProviderContract, Reservation,
 };
 use fiddle_runtime::factory::claim::ClaimError;
+use fiddle_runtime::factory::context::{
+    ContextBound, ContextMeasure, ContextSettings, TokenEstimator,
+};
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
 use fiddle_runtime::factory::evaluation::Drafter;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
@@ -32,6 +36,7 @@ use fiddle_runtime::factory::fan_out::FanOutError;
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::lease::{Clock, LeaseError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
+use fiddle_runtime::factory::record::SlotEntry;
 use fiddle_runtime::factory::record::{Amendment, Basis, OutputBinding, WorkRecord};
 use fiddle_runtime::factory::record_authority::{
     Proceeded, RecordAuthority, RecordScope, RecordUpdateError, RECORD_UPDATED,
@@ -43,9 +48,10 @@ use fiddle_runtime::factory::registry::{
 use fiddle_runtime::factory::reservation::{amend, implementation_room, ReservationError};
 use fiddle_runtime::factory::retain::RetainError;
 use fiddle_runtime::factory::runner::{
-    self, Admission, Blocking, RunError, Stage, Suspension, Tail, TailStep, Work,
+    self, Admission, Blocking, FanOutView, RunError, Stage, Suspension, Tail, TailStep, Work,
 };
-use fiddle_runtime::factory::scheduler::SchedulerError;
+use fiddle_runtime::factory::scheduler::{Pools, SchedulerError};
+use fiddle_runtime::factory::tool_cache::{NoProgressAllowance, Reuse};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 pub use fiddle_runtime::factory::worker::IsolationProfile;
 use fiddle_runtime::factory::worker::{
@@ -391,6 +397,7 @@ impl RecordSettings {
                 | FanOutError::AuthorityBeyondParent { .. }
                 | FanOutError::ProducedLane(_)
                 | FanOutError::BeyondGrant(_)
+                | FanOutError::UnpooledResource { .. }
                 | FanOutError::BudgetBeyondEnvelope { .. }
                 | FanOutError::EnvelopeNotOpen { .. }
                 | FanOutError::ForeignAccount { .. }
@@ -798,12 +805,48 @@ pub struct Resources {
     pub provider_requests: u64,
 }
 
+impl Resources {
+    pub fn pools(&self) -> Pools {
+        let slots = |limit: u64| u32::try_from(limit).unwrap_or(u32::MAX);
+        Pools {
+            model: slots(self.model_requests),
+            command: slots(self.commands),
+            provider: slots(self.provider_requests),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Context {
     pub max_prompt_tokens: u64,
     pub max_result_bytes: u64,
     pub max_repeated_queries: u64,
+    #[serde(default = "referenced")]
+    pub reuse: Reuse,
+}
+
+fn referenced() -> Reuse {
+    Reuse::Reference
+}
+
+pub const CONTEXT_ESTIMATOR: TokenEstimator = TokenEstimator::ConservativeBytes;
+
+impl Context {
+    pub fn settings(&self) -> ContextSettings {
+        let queries = u32::try_from(self.max_repeated_queries).unwrap_or(u32::MAX);
+        ContextSettings {
+            bound: ContextBound {
+                max_prompt_tokens: self.max_prompt_tokens,
+                max_result_bytes: self.max_result_bytes,
+            },
+            estimator: CONTEXT_ESTIMATOR,
+            allowance: NoProgressAllowance {
+                max_repeated_queries: NonZeroU32::new(queries).unwrap_or(NonZeroU32::MAX),
+            },
+            reuse: self.reuse,
+        }
+    }
 }
 
 impl TryFrom<FactoryDocument> for Factory {
@@ -885,6 +928,26 @@ impl TryFrom<FactoryDocument> for Factory {
             if limit == 0 {
                 return Err(Rule::from(format!(
                     "{key} is 0, a bound no work can satisfy: name a positive limit"
+                )));
+            }
+        }
+        for (key, limit) in [
+            ("factory.resources.model_requests", resources.model_requests),
+            ("factory.resources.commands", resources.commands),
+            (
+                "factory.resources.provider_requests",
+                resources.provider_requests,
+            ),
+            (
+                "factory.context.max_repeated_queries",
+                context.max_repeated_queries,
+            ),
+        ] {
+            if limit > u64::from(u32::MAX) {
+                return Err(Rule::from(format!(
+                    "{key} is {limit}, and the scheduler counts at most {} of it: name a \
+                     smaller limit",
+                    u32::MAX
                 )));
             }
         }
@@ -1491,6 +1554,7 @@ pub enum RecordView {
         record_ref: String,
         revision: String,
         outputs: Vec<OutputView>,
+        slots: Vec<SlotEntry>,
         budget: Option<Box<BudgetView>>,
     },
     Unavailable {
@@ -1546,6 +1610,20 @@ pub struct RunReport {
     pub budget: Option<BudgetView>,
     pub producer: Option<ProducerView>,
     pub isolation: IsolationProfile,
+    pub context: ContextView,
+    pub scheduling: SchedulingView,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextView {
+    pub settings: ContextSettings,
+    pub measured: Option<ContextMeasure>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SchedulingView {
+    pub pools: Pools,
+    pub fan_outs: Vec<FanOutView>,
 }
 
 pub const BUDGET_EXHAUSTED: &str = "budget_exhausted";
@@ -2065,6 +2143,14 @@ async fn recorded(
         Ok(Some(peeked)) => RecordView::Present {
             record_ref,
             budget: budget_view(peeked.head.record(), generation).map(Box::new),
+            slots: peeked
+                .head
+                .record()
+                .slots
+                .iter()
+                .filter(|entry| entry.key.generation == generation)
+                .cloned()
+                .collect(),
             revision: peeked.head.revision().to_string(),
             outputs: peeked
                 .outputs
@@ -2186,6 +2272,8 @@ pub async fn run(
             budget: gated
                 .as_ref()
                 .and_then(|gated| gated.budget(factory, opened)),
+            context: Some(factory.context.settings()),
+            resources: factory.resources.pools(),
         },
     )
     .await;
@@ -2215,6 +2303,8 @@ pub async fn run(
     let reference = invocation.clone();
     let capability = descriptor.id.0;
     let isolation = factory.isolation_profile;
+    let settings = factory.context.settings();
+    let pools = factory.resources.pools();
     Ok(match ran {
         Some(ran) => RunReport {
             reference,
@@ -2235,6 +2325,14 @@ pub async fn run(
             budget,
             producer,
             isolation,
+            context: ContextView {
+                settings,
+                measured: ran.context,
+            },
+            scheduling: SchedulingView {
+                pools,
+                fan_outs: ran.fan_outs,
+            },
         },
         None => RunReport {
             reference,
@@ -2257,6 +2355,14 @@ pub async fn run(
             budget,
             producer,
             isolation,
+            context: ContextView {
+                settings,
+                measured: None,
+            },
+            scheduling: SchedulingView {
+                pools,
+                fan_outs: vec![],
+            },
         },
     })
 }
@@ -3055,7 +3161,8 @@ mod tests {
             Context {
                 max_prompt_tokens: 32_000,
                 max_result_bytes: 16_384,
-                max_repeated_queries: 3
+                max_repeated_queries: 3,
+                reuse: Reuse::Reference,
             }
         );
     }
@@ -3111,6 +3218,65 @@ mod tests {
                 "{key}: the refusal must name the key, got {refused}"
             );
         }
+    }
+
+    #[test]
+    fn each_count_past_what_the_scheduler_holds_is_refused_by_its_own_key() {
+        let keys = [
+            ("model_requests = 3", "factory.resources.model_requests"),
+            ("commands = 2", "factory.resources.commands"),
+            (
+                "provider_requests = 3",
+                "factory.resources.provider_requests",
+            ),
+            (
+                "max_repeated_queries = 3",
+                "factory.context.max_repeated_queries",
+            ),
+        ];
+        let widest = u64::from(u32::MAX);
+        for (line, key) in keys {
+            let (name, _) = line.split_once(" = ").unwrap();
+            let held = DOCUMENT.replace(line, &format!("{name} = {widest}"));
+            assert_ne!(held, DOCUMENT, "{line} is not in the document");
+            assert!(parsed(&held).is_ok(), "{key} at {widest} is refused");
+            let past = DOCUMENT.replace(line, &format!("{name} = {}", widest + 1));
+            let refused = parsed(&past).unwrap_err();
+            assert!(
+                refused.contains(&format!("{key} is {}", widest + 1)),
+                "{key}: the refusal must name the key, got {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_context_reuse_is_reference_unless_the_document_names_resend() {
+        let named = |reuse: &str| {
+            DOCUMENT.replace(
+                "max_repeated_queries = 3\n",
+                &format!("max_repeated_queries = 3\nreuse = \"{reuse}\"\n"),
+            )
+        };
+        assert_eq!(parsed(DOCUMENT).unwrap().context.reuse, Reuse::Reference);
+        assert_eq!(
+            parsed(&named("resend")).unwrap().context.settings().reuse,
+            Reuse::Resend
+        );
+        assert_eq!(
+            parsed(&named("reference")).unwrap().context.reuse,
+            Reuse::Reference
+        );
+        assert!(parsed(&named("sometimes")).is_err());
+        let settings = parsed(DOCUMENT).unwrap().context.settings();
+        assert_eq!(
+            (
+                settings.bound.max_prompt_tokens,
+                settings.bound.max_result_bytes,
+                settings.allowance.max_repeated_queries.get(),
+                settings.estimator,
+            ),
+            (32_000, 16_384, 3, TokenEstimator::ConservativeBytes)
+        );
     }
 
     #[test]

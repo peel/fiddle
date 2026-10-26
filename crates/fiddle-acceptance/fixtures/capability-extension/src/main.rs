@@ -46,6 +46,26 @@ static GATES: &[Gate] = &[
         profiles: Some(capability_extension::metered_profiles),
         developer: Some(&capability_extension::MeteredDrafter),
     },
+    Gate {
+        capability: capability_extension::LOOKUP,
+        root: capability_extension::ORACLE_ROOT,
+        validator: capability_extension::validator,
+        reviewer: &capability_extension::MeteredReviewer,
+        tail: capability_extension::tail,
+        transport: Some(Protocol::ChatCompletions),
+        profiles: Some(capability_extension::metered_profiles),
+        developer: Some(&capability_extension::LookupDrafter),
+    },
+    Gate {
+        capability: capability_extension::SURVEY,
+        root: capability_extension::ORACLE_ROOT,
+        validator: capability_extension::validator,
+        reviewer: &capability_extension::MeteredReviewer,
+        tail: capability_extension::no_tail,
+        transport: Some(Protocol::ChatCompletions),
+        profiles: None,
+        developer: None,
+    },
 ];
 
 static APPLICATION: Application = Application {

@@ -196,6 +196,13 @@ impl ProjectRules {
         })
     }
 
+    pub fn without_files(revision: &str) -> Self {
+        ProjectRules {
+            revision: revision.to_string(),
+            files: Vec::new(),
+        }
+    }
+
     pub fn revision(&self) -> &str {
         &self.revision
     }

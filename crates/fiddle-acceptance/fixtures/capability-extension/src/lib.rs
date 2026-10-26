@@ -1,4 +1,5 @@
 use fiddle_cli::factory::Approved;
+use fiddle_runtime::agent::ProjectRules;
 use fiddle_runtime::core::{EffectName, HumanDecisionRequirement, ProducerProfile};
 use fiddle_runtime::effect::{
     AdapterError, AuthorizedEffect, DynEffect, EffectContext, EffectDescriptor, EffectError,
@@ -9,18 +10,22 @@ use fiddle_runtime::factory::agent_profile::{
     AgentProfile, AgentProfileId, Approval, DevelopmentFeedback, Sensor,
 };
 use fiddle_runtime::factory::claim::{Delivery, Inspection};
+use fiddle_runtime::factory::context::{
+    source_digest, ContextInputs, DeclaredCommands, RequestShape, SourceText,
+};
 use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Draft as Drafting, Drafter, Judgment, ReviewRequest, ReviewUnavailable,
     SemanticReview, SemanticReviewer, SensorRefused, Validator,
 };
-use fiddle_runtime::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
+use fiddle_runtime::factory::plan::{fan_out, step, Plan, PlanError, PureStep, StepFailure};
 use fiddle_runtime::factory::registry::{
     Capability, ContractRequirements, EffectAuthority, Registration, ResourceClaim,
 };
 use fiddle_runtime::factory::runner::{
     ClaimedDestination, Delivered, DeliveryClass, TailEffect, TailStep,
 };
+use fiddle_runtime::factory::tool_cache::{CacheKey, Observed, VisibilityGrant};
 
 pub const PUBLISH: &str = "fixture.publish";
 
@@ -94,6 +99,8 @@ pub fn registrations() -> Vec<Registration> {
         Registration::new(|| Ok(Answer)),
         Registration::new(|| Ok(Release)),
         Registration::new(|| Ok(Metered)),
+        Registration::new(|| Ok(Lookup)),
+        Registration::new(|| Ok(Census)),
     ]
 }
 
@@ -877,6 +884,314 @@ impl SemanticReviewer for MeteredReviewer {
             uncertainty: "low".to_string(),
             dispositions: vec![],
         })
+    }
+}
+
+pub const LOOKUP: &str = "fixture.lookup";
+
+pub const LIBRARY_REVISION: &str = "library-v1";
+
+pub const READ_TOOL: &str = "read_file";
+
+const LOOKUP_TURNS: u32 = 8;
+
+const LIBRARY_GRANT: &str = "library";
+
+pub const LIBRARY_PATHS: [&str; 2] = ["src/library.rs", "src/notes.md"];
+
+pub fn library(path: &str) -> Option<String> {
+    match path {
+        "src/library.rs" => Some(
+            (0..160)
+                .map(|n| format!("pub fn value_{n:03}() -> u32 {{ {n} }}\n"))
+                .collect(),
+        ),
+        "src/notes.md" => Some(
+            (0..160)
+                .map(|n| format!("- note {n:03}: each value function returns its own index\n"))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+#[derive(Capability)]
+#[capability(id = "fixture.lookup", version = 1, input = Brief, output = Concluded)]
+pub struct Lookup;
+
+impl Lookup {
+    fn requirements() -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![EffectAuthority {
+                effect: EffectName::shipped(TRACKER_LINK),
+                minimum: HumanDecisionRequirement::Automatic,
+            }],
+            resources: vec![],
+            acceptance: "a finished draft read from the library passes the gate and the tracker \
+                         links the candidate"
+                .to_string(),
+        }
+    }
+
+    fn compose(&self, input: Brief) -> Result<Plan<Concluded>, PlanError> {
+        Ok(Plan::new(input, step("develop", Develop)?))
+    }
+}
+
+pub struct LookupDrafter;
+
+#[async_trait::async_trait]
+impl Drafter for LookupDrafter {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn draft(&self, draft: &Drafting<'_>) -> Result<serde_json::Value, String> {
+        use fiddle_runtime::agent::account::Refused;
+        use rig_core::completion::message::AssistantContent;
+        use rig_core::completion::{CompletionModel, Message};
+        let account = draft.account.ok_or_else(|| {
+            "the lookup developer runs only under an attempt envelope, so it sent no request"
+                .to_string()
+        })?;
+        let context = draft.context.ok_or_else(|| {
+            "the lookup developer runs only with a bounded context, so it sent no request"
+                .to_string()
+        })?;
+        let gateway = gateway_of(MODEL_URL)?;
+        let rules = ProjectRules::without_files(LIBRARY_REVISION);
+        let pack = context
+            .assemble(
+                ContextInputs {
+                    rules: &rules,
+                    request: SourceText {
+                        name: "brief".to_string(),
+                        revision: "input".to_string(),
+                        text: draft.input["text"].as_str().unwrap_or_default().to_string(),
+                    },
+                    commands: DeclaredCommands {
+                        revision: LIBRARY_REVISION,
+                        declared: &[],
+                    },
+                    repository_map: SourceText {
+                        name: "library map".to_string(),
+                        revision: LIBRARY_REVISION.to_string(),
+                        text: LIBRARY_PATHS
+                            .iter()
+                            .map(|path| format!("{path}\n"))
+                            .collect(),
+                    },
+                    diagnostics: vec![],
+                },
+                RequestShape::for_gateway(&gateway.model, vec![], MAX_OUTPUT_TOKENS),
+            )
+            .map_err(|refused| refused.to_string())?;
+        let attempt = format!("attempt-{}", draft.attempt);
+        let mut turns: Vec<Message> = Vec::new();
+        for _ in 0..LOOKUP_TURNS {
+            let model = account.model(gateway.model.clone());
+            let request = pack
+                .continued(model.model(), &attempt, &turns)
+                .map_err(|refused| refused.to_string())?;
+            let answered =
+                model
+                    .completion(request)
+                    .await
+                    .map_err(|error| match Refused::of(&error) {
+                        Some(refused) => refused.to_string(),
+                        None => format!("the model request to {MODEL_URL} failed"),
+                    })?;
+            let answer: String = answered
+                .choice
+                .iter()
+                .filter_map(|block| match block {
+                    AssistantContent::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let Some(path) = answer.strip_prefix("read ").map(str::to_string) else {
+                return serde_json::from_str(&answer)
+                    .map_err(|_| "the model answered no terminal value".to_string());
+            };
+            let text = library(&path).ok_or_else(|| {
+                "the model asked for a file the library does not hold".to_string()
+            })?;
+            let shown = context
+                .answered(
+                    CacheKey {
+                        tool: READ_TOOL,
+                        args: path.clone(),
+                        grant: VisibilityGrant::of(LIBRARY_GRANT, LIBRARY_REVISION.as_bytes()),
+                    },
+                    Observed {
+                        revision: source_digest(LIBRARY_REVISION),
+                        epoch: context.cache().epoch(),
+                    },
+                    text,
+                    false,
+                )
+                .map_err(|exhausted| exhausted.to_string())?;
+            turns.push(Message::assistant(answer));
+            turns.push(Message::user(format!(
+                "RESULT OF {READ_TOOL} `{path}`:\n{shown}"
+            )));
+        }
+        Err(format!(
+            "the model returned no terminal value in {LOOKUP_TURNS} turns"
+        ))
+    }
+}
+
+fn gateway_of(variable: &str) -> Result<fiddle_runtime::gateway::Gateway, String> {
+    let base = std::env::var(variable).map_err(|_| format!("{variable} names no endpoint"))?;
+    let token = std::env::var(TOKEN).map_err(|_| format!("{TOKEN} holds no token"))?;
+    fiddle_runtime::completion_model(
+        fiddle_runtime::Protocol::ChatCompletions,
+        fiddle_runtime::Thinking::Default,
+        &base,
+        token,
+        TOKEN,
+        METERED_MODEL,
+    )
+    .map_err(|_| format!("no model client could be built for {variable}"))
+}
+
+pub const SURVEY: &str = "fixture.survey";
+
+pub const PROVIDER_URL: &str = "CAPABILITY_EXTENSION_PROVIDER";
+
+pub const PROBE_LANES: u32 = 4;
+
+pub const PROVIDER_POOL: &str = "provider_requests";
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Survey {
+    pub items: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Probed {
+    pub item: String,
+    pub answer: String,
+}
+
+struct Split;
+
+impl PureStep for Split {
+    type Input = Survey;
+    type Output = Vec<String>;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "each item of the survey becomes one probe".to_string(),
+        }
+    }
+
+    fn run(&self, input: Survey) -> Result<Vec<String>, StepFailure> {
+        Ok(input.items)
+    }
+}
+
+struct Probe;
+
+impl PureStep for Probe {
+    type Input = String;
+    type Output = Probed;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![ResourceClaim {
+                resource: PROVIDER_POOL.to_string(),
+                units: 1,
+            }],
+            acceptance: "the provider answers the probe".to_string(),
+        }
+    }
+
+    fn run(&self, item: String) -> Result<Probed, StepFailure> {
+        let answer = probe(&item).map_err(StepFailure)?;
+        Ok(Probed { item, answer })
+    }
+}
+
+struct Tally;
+
+impl PureStep for Tally {
+    type Input = Vec<Probed>;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "the draft names every answer the probes received".to_string(),
+        }
+    }
+
+    fn run(&self, probed: Vec<Probed>) -> Result<Draft, StepFailure> {
+        Ok(Draft {
+            answer: probed
+                .iter()
+                .map(|probed| probed.answer.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        })
+    }
+}
+
+#[derive(Capability)]
+#[capability(id = "fixture.survey", version = 1, input = Survey, output = Draft)]
+pub struct Census;
+
+impl Census {
+    fn requirements() -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "every probe answers and the tally passes the gate".to_string(),
+        }
+    }
+
+    fn compose(&self, input: Survey) -> Result<Plan<Draft>, PlanError> {
+        let probes = fan_out("probes", PROBE_LANES, step("probe", Probe)?)?.join("tally", Tally)?;
+        Ok(Plan::new(input, step("split", Split)?.sequence(probes)?))
+    }
+}
+
+pub fn no_tail() -> Vec<TailStep<'static>> {
+    vec![]
+}
+
+fn probe(item: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let base =
+        std::env::var(PROVIDER_URL).map_err(|_| format!("{PROVIDER_URL} names no endpoint"))?;
+    let unreachable = |_| format!("the endpoint {PROVIDER_URL} names did not answer");
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("{PROVIDER_URL} is not an http endpoint"))?;
+    let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut stream = std::net::TcpStream::connect(authority).map_err(unreachable)?;
+    write!(
+        stream,
+        "POST /probe HTTP/1.1\r\nhost: {authority}\r\ncontent-type: text/plain\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{item}",
+        item.len()
+    )
+    .map_err(unreachable)?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).map_err(unreachable)?;
+    match response.split_once("\r\n\r\n") {
+        Some((head, answer)) if head.starts_with("HTTP/1.1 200") => Ok(answer.to_string()),
+        _ => Err(format!("the endpoint {PROVIDER_URL} names gave no answer")),
     }
 }
 

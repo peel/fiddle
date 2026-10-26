@@ -1,8 +1,9 @@
 use crate::config::{Config, WrittenOrNamed};
 use crate::exit::Exit;
 use crate::factory::{
-    minimum, BudgetView, Fact, Factory, Inspection, Observed, OutputView, ProducerView,
-    RaiseReport, RecordView, RunReport, BUDGET_EXHAUSTED, EXECUTION_UNAVAILABLE,
+    minimum, BudgetView, ContextView, Fact, Factory, Inspection, Observed, OutputView,
+    ProducerView, RaiseReport, RecordView, RunReport, SchedulingView, BUDGET_EXHAUSTED,
+    CONTEXT_ESTIMATOR, EXECUTION_UNAVAILABLE,
 };
 use fiddle_core::{
     CapabilityAssessment, CapabilityExecution, InvocationRef, NextAction, Observation,
@@ -11,7 +12,11 @@ use fiddle_core::{
 };
 use fiddle_runtime::agent::transcript;
 use fiddle_runtime::factory::completion::Completion;
+use fiddle_runtime::factory::context::{ContextMeasure, TokenEstimator};
 use fiddle_runtime::factory::plan::{Arm, Construct, MAX_BOUND, MAX_PLAN_NODES};
+use fiddle_runtime::factory::record::{SlotEntry, SlotRecord};
+use fiddle_runtime::factory::runner::FanOutView;
+use fiddle_runtime::factory::scheduler::Pools;
 use fiddle_runtime::factory::validate::EdgeKind;
 use fiddle_runtime::ledger::{ActivationReport, ExportReport, FactoryIdentity};
 use fiddle_runtime::{EvidenceError, Transcripts};
@@ -322,6 +327,85 @@ fn context_json(factory: &Factory) -> serde_json::Value {
         "max_prompt_tokens": factory.context.max_prompt_tokens,
         "max_result_bytes": factory.context.max_result_bytes,
         "max_repeated_queries": factory.context.max_repeated_queries,
+        "reuse": factory.context.reuse.as_str(),
+        "estimator": estimator_name(CONTEXT_ESTIMATOR),
+    })
+}
+
+fn estimator_name(estimator: TokenEstimator) -> &'static str {
+    match estimator {
+        TokenEstimator::ConservativeBytes => "conservative_bytes",
+        TokenEstimator::BytesPerToken { .. } => "bytes_per_token",
+    }
+}
+
+fn pools_json(pools: &Pools) -> serde_json::Value {
+    serde_json::json!({
+        "model_requests": pools.model,
+        "commands": pools.command,
+        "provider_requests": pools.provider,
+    })
+}
+
+fn measured_json(measured: &ContextMeasure) -> serde_json::Value {
+    serde_json::json!({
+        "attempts": measured.attempts,
+        "packs": measured.packs,
+        "estimated_prompt_tokens": measured.estimated_prompt_tokens,
+        "omitted_bytes": measured.omitted_bytes,
+        "lookups": measured.lookups,
+        "unchanged": measured.unchanged,
+        "withheld_bytes": measured.withheld_bytes,
+        "exhausted": measured.exhausted,
+    })
+}
+
+fn run_context_json(context: &ContextView) -> serde_json::Value {
+    let settings = &context.settings;
+    serde_json::json!({
+        "max_prompt_tokens": settings.bound.max_prompt_tokens,
+        "max_result_bytes": settings.bound.max_result_bytes,
+        "max_repeated_queries": settings.allowance.max_repeated_queries.get(),
+        "reuse": settings.reuse.as_str(),
+        "estimator": estimator_name(settings.estimator),
+        "measured": context.measured.as_ref().map(measured_json),
+    })
+}
+
+fn fan_out_json(fan_out: &FanOutView) -> serde_json::Value {
+    serde_json::json!({
+        "at": fan_out.at,
+        "bound": fan_out.bound,
+        "required": fan_out.required,
+        "pools": pools_json(&fan_out.pools),
+        "slots": fan_out.slots.iter().map(|slot| serde_json::json!({
+            "slot": slot.slot,
+            "outcome": slot.outcome,
+            "admitted": slot.admitted,
+            "demand": pools_json(&slot.demand),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn scheduling_json(scheduling: &SchedulingView) -> serde_json::Value {
+    serde_json::json!({
+        "pools": pools_json(&scheduling.pools),
+        "fan_outs": scheduling.fan_outs.iter().map(fan_out_json).collect::<Vec<_>>(),
+    })
+}
+
+fn slot_json(entry: &SlotEntry) -> serde_json::Value {
+    let (outcome, output, reason) = match &entry.outcome {
+        SlotRecord::Accepted { output } => ("accepted", Some(output.to_string()), None),
+        SlotRecord::Rejected { reason } => ("rejected", None, Some(reason.as_str())),
+        SlotRecord::Cancelled { reason } => ("cancelled", None, Some(reason.as_str())),
+    };
+    serde_json::json!({
+        "slot": entry.key.node,
+        "epoch": entry.epoch,
+        "outcome": outcome,
+        "output": output,
+        "reason": reason,
     })
 }
 
@@ -349,10 +433,11 @@ fn factory_rows(factory: &Factory) -> [(&'static str, String); 6] {
         (
             "context",
             format!(
-                "{} prompt tokens, {} result bytes, {} repeated queries",
+                "{} prompt tokens, {} result bytes, {} repeated queries, reuse {}",
                 factory.context.max_prompt_tokens,
                 factory.context.max_result_bytes,
                 factory.context.max_repeated_queries,
+                factory.context.reuse.as_str(),
             ),
         ),
         ("lease", factory.lease.to_string()),
@@ -1045,6 +1130,7 @@ fn record_json(record: &RecordView) -> serde_json::Value {
             record_ref,
             revision,
             outputs,
+            slots,
             budget,
         } => serde_json::json!({
             "state": "present",
@@ -1052,6 +1138,7 @@ fn record_json(record: &RecordView) -> serde_json::Value {
             "revision": revision,
             "reason": null,
             "outputs": outputs.iter().map(output_view_json).collect::<Vec<_>>(),
+            "slots": slots.iter().map(slot_json).collect::<Vec<_>>(),
             "budget": budget.as_deref().map(account_json),
         }),
         RecordView::Unavailable { reason } => failed("unavailable", reason),
@@ -1068,6 +1155,7 @@ fn record_human(record: &RecordView) -> String {
             record_ref,
             revision,
             outputs,
+            slots,
             budget,
         } => {
             let mut text = format!("present at {record_ref} revision {revision}");
@@ -1084,6 +1172,15 @@ fn record_human(record: &RecordView) -> String {
                     view.binding.id(),
                     view.binding.key.node.as_str(),
                     view.binding.key.generation.0
+                ));
+            }
+            for entry in slots {
+                let described = slot_json(entry);
+                text.push_str(&format!(
+                    "\n  slot        = {} {} epoch {}",
+                    entry.key.node.as_str(),
+                    described["outcome"].as_str().unwrap_or_default(),
+                    entry.epoch
                 ));
             }
             text
@@ -1135,6 +1232,8 @@ pub fn factory_run_json(report: &RunReport) -> String {
                 "producer": producer_json(report.producer.as_ref()),
                 "isolation": report.isolation.as_str(),
             },
+            "context": run_context_json(&report.context),
+            "scheduling": scheduling_json(&report.scheduling),
         }),
     )
 }
@@ -1232,6 +1331,27 @@ pub fn factory_run_human(report: &RunReport) -> String {
         ));
     }
     out.push_str(&format!("\n  isolation   = {}", report.isolation.as_str()));
+    if let Some(measured) = &report.context.measured {
+        out.push_str(&format!(
+            "\n  context     = {} lookups, {} unchanged, {} bytes withheld, {} estimated prompt \
+             tokens, reuse {}",
+            measured.lookups,
+            measured.unchanged,
+            measured.withheld_bytes,
+            measured.estimated_prompt_tokens,
+            report.context.settings.reuse.as_str()
+        ));
+    }
+    for fan_out in &report.scheduling.fan_outs {
+        let admitted = fan_out.slots.iter().filter(|slot| slot.admitted).count();
+        out.push_str(&format!(
+            "\n  fan-out     = {} {} slots, {admitted} ran, {} retained, {} provider slots",
+            fan_out.at.as_str(),
+            fan_out.slots.len(),
+            fan_out.slots.len() - admitted,
+            fan_out.pools.provider
+        ));
+    }
     out
 }
 
@@ -1701,6 +1821,7 @@ mod tests {
             record_ref: "refs/heads/fiddle/meta/work".to_string(),
             revision: "0".repeat(40),
             outputs,
+            slots: vec![],
             budget: None,
         });
         let lines: Vec<&str> = text

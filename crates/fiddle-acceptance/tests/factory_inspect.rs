@@ -248,6 +248,8 @@ fn authority_and_bounds_visible(payload: &Value) -> bool {
                 "max_prompt_tokens": MAX_PROMPT_TOKENS,
                 "max_result_bytes": MAX_RESULT_BYTES,
                 "max_repeated_queries": MAX_REPEATED_QUERIES,
+                "reuse": "reference",
+                "estimator": "conservative_bytes",
             })
         && bounds["lease"] == LEASE
         && bounds["plan"]["nodes"].as_u64()

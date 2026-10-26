@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::agent_profile::{ProfileRefusal, Selected, Sensor};
 use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ResolvedArtifact};
+use super::context::AttemptContext;
 use super::docker_worker::{DockerWorker, ExecRefusal, WorkerError};
 use super::worker::{ConfinedSpec, WorkerPort};
 use crate::agent::account::RequestAccount;
@@ -614,6 +615,7 @@ pub struct Draft<'a> {
     pub failure: Option<&'a GateFailure>,
     pub account: Option<&'a RequestAccount>,
     pub sensors: &'a dyn DraftSensors,
+    pub context: Option<&'a AttemptContext>,
 }
 
 #[async_trait]

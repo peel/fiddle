@@ -9,7 +9,7 @@ use fiddle_runtime::factory::context::{
 };
 use fiddle_runtime::workspace::{DeclaredCommand, Extend, Workspace};
 use fiddle_runtime::{completion_model, GatewayModel, Protocol, Thinking};
-use rig_core::completion::{CompletionModel, CompletionRequest, ToolDefinition};
+use rig_core::completion::{CompletionModel, CompletionRequest, Message, ToolDefinition};
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1155,4 +1155,45 @@ fn every_legal_attempt_identifier_fits_a_pack_that_was_admitted() {
         );
     }
     assert!(admitted > 0, "no bound admitted a pack");
+}
+
+#[test]
+fn the_turns_of_an_attempt_count_against_the_bound_and_a_request_past_it_is_not_built() {
+    let project = project();
+    let bound = ContextBound {
+        max_prompt_tokens: required_tokens(&project) + 8192 + 40_000,
+        max_result_bytes: 8192,
+    };
+    let pack = assembled(&project, diagnostic(4096, FAULT), "check-rev-1", bound).unwrap();
+    let gateway = gateway_named(MODEL);
+    let read = Message::assistant("read src/lib.rs");
+    let short = vec![read.clone(), Message::user("pub fn last_index() {}")];
+    let continued = pack
+        .continued(&gateway, "attempt-0001", &short)
+        .expect("a short turn fits the bound");
+    let opening = attempted(&pack, "attempt-0001").unwrap();
+    assert_eq!(
+        continued.chat_history.len(),
+        opening.chat_history.len() + 2,
+        "the turns follow the two messages of the pack"
+    );
+    let long = vec![read, Message::user("x".repeat(60_000))];
+    match pack.continued(&gateway, "attempt-0001", &long) {
+        Err(ContextRefused::TurnsOverBound {
+            required_tokens,
+            max_prompt_tokens,
+        }) => {
+            assert_eq!(max_prompt_tokens, bound.max_prompt_tokens);
+            assert!(required_tokens > bound.max_prompt_tokens);
+        }
+        other => panic!("a turn past the bound was not refused: {other:?}"),
+    }
+    assert!(matches!(
+        pack.continued(
+            &gateway_named("another-configured-model"),
+            "attempt-0001",
+            &short
+        ),
+        Err(ContextRefused::ModelMismatch)
+    ));
 }
