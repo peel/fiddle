@@ -725,6 +725,7 @@ fn leased(work: &WorkKey, owners: &[&str]) -> WorkRecord {
         reservations: vec![],
         claims: vec![],
         accounts: vec![],
+        slots: vec![],
     }
 }
 

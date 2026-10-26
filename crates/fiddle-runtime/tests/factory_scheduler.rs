@@ -20,8 +20,8 @@ use fiddle_runtime::factory::reservation::{
     EnvelopeUse, Settled,
 };
 use fiddle_runtime::factory::scheduler::{
-    Access, Claim, Envelope, Gate, Node, NodeState, Outcome, Pool, Pools, Resource, ResourceGrant,
-    ResourceKind, Scheduler, SchedulerError, Started,
+    Access, Claim, Envelope, Funding, Gate, Node, NodeState, Outcome, Pool, Pools, Resource,
+    ResourceGrant, ResourceKind, Scheduler, SchedulerError, Started,
 };
 use fiddle_runtime::git::GitCli;
 use serde_json::{json, Value};
@@ -633,10 +633,10 @@ fn a_node_cannot_name_an_envelope_of_the_runner() {
         schedule_outcome(
             &lease,
             vec![Node {
-                cost: Some(Envelope {
+                cost: Some(Funding::Envelope(Envelope {
                     label: label.to_string(),
                     allowance: node_cost(),
-                }),
+                })),
                 ..node("a", &[], vec![], Pools::default())
             }],
         )
@@ -877,10 +877,10 @@ fn a_schedule_outside_its_grant_or_with_a_bad_dependency_is_refused_and_no_accou
         refusal(vec![
             node("a", &[], vec![], Pools::default()),
             Node {
-                cost: Some(Envelope {
+                cost: Some(Funding::Envelope(Envelope {
                     label: "a".to_string(),
                     allowance: node_cost(),
-                }),
+                })),
                 ..node("b", &[], vec![], Pools::default())
             },
         ]),
@@ -1364,18 +1364,20 @@ fn node(name: &str, depends_on: &[&str], claims: Vec<Claim>, demand: Pools) -> N
         depends_on: depends_on.iter().map(|name| id(name)).collect(),
         claims,
         demand,
-        cost: Some(Envelope {
+        cost: Some(Funding::Envelope(Envelope {
             label: name.to_string(),
             allowance: node_cost(),
-        }),
+        })),
     }
 }
 
 fn costing(name: &str, depends_on: &[&str], allowance: Option<Spent>) -> Node {
     Node {
-        cost: allowance.map(|allowance| Envelope {
-            label: name.to_string(),
-            allowance,
+        cost: allowance.map(|allowance| {
+            Funding::Envelope(Envelope {
+                label: name.to_string(),
+                allowance,
+            })
         }),
         ..node(name, depends_on, vec![], Pools::default())
     }

@@ -510,6 +510,7 @@ fn record_with(repo: &Repo, artifacts: Vec<ArtifactRef>) -> WorkRecord {
             },
             amendments: vec![],
         }],
+        slots: vec![],
     }
 }
 

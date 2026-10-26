@@ -190,6 +190,12 @@ pub enum SchedulerError {
     #[error("more than one node reserves the envelope `{0}`")]
     DuplicateEnvelope(String),
 
+    #[error(
+        "node `{node}` shares the envelope {envelope}, and the record holds no open reservation \
+         of it at the current epoch, so no node starts"
+    )]
+    ShareClosed { node: String, envelope: Digest },
+
     #[error("more than one node is named `{0}`")]
     DuplicateNode(String),
 
@@ -303,12 +309,33 @@ pub struct Node {
     pub depends_on: Vec<NodeId>,
     pub claims: Vec<Claim>,
     pub demand: Pools,
-    pub cost: Option<Envelope>,
+    pub cost: Option<Funding>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Funding {
+    Envelope(Envelope),
+    Share(Share),
+}
+
+impl Funding {
+    pub fn allowance(&self) -> Spent {
+        match self {
+            Funding::Envelope(envelope) => envelope.allowance,
+            Funding::Share(share) => share.allowance,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Envelope {
     pub label: String,
+    pub allowance: Spent,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Share {
+    pub envelope: Digest,
     pub allowance: Spent,
 }
 
@@ -345,7 +372,7 @@ struct Entry {
     depends_on: Vec<NodeId>,
     claims: BTreeMap<Resource, Access>,
     demand: Pools,
-    cost: Option<Envelope>,
+    cost: Option<Funding>,
     state: NodeState,
 }
 
@@ -353,7 +380,21 @@ impl Entry {
     fn allowance(&self) -> Spent {
         self.cost
             .as_ref()
-            .map_or_else(Spent::default, |envelope| envelope.allowance)
+            .map_or_else(Spent::default, Funding::allowance)
+    }
+
+    fn reserves(&self) -> Option<&Envelope> {
+        match &self.cost {
+            Some(Funding::Envelope(envelope)) => Some(envelope),
+            _ => None,
+        }
+    }
+
+    fn shares(&self) -> Option<Digest> {
+        match &self.cost {
+            Some(Funding::Share(share)) => Some(share.envelope),
+            _ => None,
+        }
     }
 }
 
@@ -368,6 +409,7 @@ struct Batch {
     busy: Pools,
     committed: Spent,
     granted: Spent,
+    shared: BTreeMap<Digest, Spent>,
     chosen: Vec<NodeId>,
 }
 
@@ -376,6 +418,7 @@ struct State {
     held: BTreeMap<Resource, Holding>,
     busy: Pools,
     granted: Spent,
+    shared: BTreeMap<Digest, Spent>,
 }
 
 pub struct Scheduler {
@@ -398,7 +441,7 @@ impl Scheduler {
             let allowance = node
                 .cost
                 .as_ref()
-                .map_or_else(Spent::default, |envelope| envelope.allowance);
+                .map_or_else(Spent::default, Funding::allowance);
             grant.covers(
                 &format!("node `{}`", node.id.as_str()),
                 &claims,
@@ -412,7 +455,7 @@ impl Scheduler {
             if paid && node.cost.is_none() {
                 return Err(SchedulerError::Unbudgeted(node.id.as_str().to_string()));
             }
-            if let Some(envelope) = &node.cost {
+            if let Some(Funding::Envelope(envelope)) = &node.cost {
                 if [RUN_ENVELOPE, VERIFY_ENVELOPE].contains(&envelope.label.as_str()) {
                     return Err(SchedulerError::ReservedEnvelope(envelope.label.clone()));
                 }
@@ -441,15 +484,31 @@ impl Scheduler {
                 held: BTreeMap::new(),
                 busy: Pools::default(),
                 granted: Spent::default(),
+                shared: BTreeMap::new(),
             })),
         })
     }
 
     pub fn admit(&self, gate: &Gate<'_>) -> Result<Vec<Started>, SchedulerError> {
         self.lease.current(gate.record, gate.clock)?;
-        let room = room(gate, &self.lease)?;
-        let epoch = self.lease.epoch();
         let mut state = lock(&self.state);
+        let draws = state.entries.values().any(|entry| entry.shares().is_none());
+        let room = room(gate, &self.lease, draws)?;
+        let caps = open_envelopes(gate.record, &self.lease);
+        if let Some((node, envelope)) = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.state.is_waiting())
+            .find_map(|(id, entry)| {
+                entry
+                    .shares()
+                    .filter(|envelope| !caps.contains_key(envelope))
+                    .map(|envelope| (id.as_str().to_string(), envelope))
+            })
+        {
+            return Err(SchedulerError::ShareClosed { node, envelope });
+        }
+        let epoch = self.lease.epoch();
         state.block();
         let ready: Vec<NodeId> = state
             .entries
@@ -471,17 +530,25 @@ impl Scheduler {
             busy: state.busy,
             committed: state.unreserved(gate.record, &self.lease),
             granted: state.granted,
+            shared: state.shared.clone(),
             chosen: Vec::new(),
+        };
+        let bounds = Bounds {
+            limits: &self.limits,
+            room: &room,
+            budget: &self.budget,
+            caps: &caps,
         };
         for node in ready {
             if let Some(entry) = state.entries.get(&node) {
-                batch.offer(node, entry, &self.limits, &room, &self.budget);
+                batch.offer(node, entry, &bounds);
             }
         }
         let committed = batch.committed;
         state.held = batch.held;
         state.busy = batch.busy;
         state.granted = batch.granted;
+        state.shared = batch.shared;
         for node in &batch.chosen {
             if let Some(entry) = state.entries.get_mut(node) {
                 entry.state = NodeState::Running { epoch };
@@ -494,21 +561,22 @@ impl Scheduler {
                 }
             }
         }
-        state.exhaust(&self.budget);
+        state.exhaust(&self.budget, &caps);
         state.block();
         Ok(batch
             .chosen
             .into_iter()
             .map(|node| {
-                let envelope = state
-                    .entries
-                    .get(&node)
-                    .and_then(|entry| entry.cost.as_ref())
+                let entry = state.entries.get(&node);
+                let envelope = entry
+                    .and_then(Entry::reserves)
                     .map(|envelope| envelope_id(self.lease.generation(), epoch, &envelope.label));
+                let share = entry.and_then(Entry::shares);
                 Started {
                     node,
                     epoch,
                     envelope,
+                    share,
                     state: self.state.clone(),
                     open: true,
                 }
@@ -529,6 +597,7 @@ pub struct Started {
     node: NodeId,
     epoch: u64,
     envelope: Option<Digest>,
+    share: Option<Digest>,
     state: Arc<Mutex<State>>,
     open: bool,
 }
@@ -544,6 +613,10 @@ impl Started {
 
     pub fn envelope(&self) -> Option<Digest> {
         self.envelope
+    }
+
+    pub fn share(&self) -> Option<Digest> {
+        self.share
     }
 
     pub fn finish(mut self, outcome: Outcome) {
@@ -600,16 +673,25 @@ impl State {
         }
     }
 
-    fn exhaust(&mut self, budget: &Spent) {
+    fn exhaust(&mut self, budget: &Spent, caps: &BTreeMap<Digest, Spent>) {
         let granted = self.granted;
         for entry in self.entries.values_mut() {
             let allowance = entry.allowance();
-            let fits = granted
-                .checked_add(&allowance)
-                .is_ok_and(|total| within(&total, budget));
-            if entry.state.is_waiting() && !fits {
+            let fits = |left: &Spent| within(&allowance, left);
+            let grant_left = less(budget, &granted);
+            let envelope_left = entry.shares().map(|envelope| {
+                less(
+                    &caps.get(&envelope).copied().unwrap_or_default(),
+                    &self.shared.get(&envelope).copied().unwrap_or_default(),
+                )
+            });
+            let left = match envelope_left {
+                Some(envelope_left) if fits(&grant_left) => envelope_left,
+                _ => grant_left,
+            };
+            if entry.state.is_waiting() && !fits(&left) {
                 entry.state = NodeState::Exhausted {
-                    left: less(budget, &granted),
+                    left,
                     needs: allowance,
                 };
             }
@@ -621,7 +703,7 @@ impl State {
             .values()
             .filter(|entry| matches!(entry.state, NodeState::Running { .. }))
             .filter(|entry| {
-                entry.cost.as_ref().is_some_and(|envelope| {
+                entry.reserves().is_some_and(|envelope| {
                     let id = envelope_id(lease.generation(), lease.epoch(), &envelope.label);
                     !record.reservations.iter().any(|reserved| reserved.id == id)
                 })
@@ -652,6 +734,9 @@ impl State {
 }
 
 fn waiting(committed: &Spent, entry: &Entry, room: &Spent) -> NodeState {
+    if entry.reserves().is_none() {
+        return NodeState::Waiting;
+    }
     let needs = entry.allowance();
     let fits = committed
         .checked_add(&needs)
@@ -665,12 +750,45 @@ fn waiting(committed: &Spent, entry: &Entry, room: &Spent) -> NodeState {
     }
 }
 
+struct Bounds<'a> {
+    limits: &'a Pools,
+    room: &'a Spent,
+    budget: &'a Spent,
+    caps: &'a BTreeMap<Digest, Spent>,
+}
+
 impl Batch {
-    fn offer(&mut self, node: NodeId, entry: &Entry, limits: &Pools, room: &Spent, budget: &Spent) {
+    fn offer(&mut self, node: NodeId, entry: &Entry, bounds: &Bounds<'_>) {
+        let Bounds {
+            limits,
+            room,
+            budget,
+            caps,
+        } = bounds;
         let allowance = entry.allowance();
         let busy = self.busy.plus(&entry.demand);
-        let committed = self.committed.checked_add(&allowance).ok();
+        let committed = match entry.reserves() {
+            Some(_) => self.committed.checked_add(&allowance).ok(),
+            None => Some(self.committed),
+        };
         let granted = self.granted.checked_add(&allowance).ok();
+        let shared = match entry.shares() {
+            Some(envelope) => {
+                let total = self
+                    .shared
+                    .get(&envelope)
+                    .copied()
+                    .unwrap_or_default()
+                    .checked_add(&allowance)
+                    .ok()
+                    .filter(|total| caps.get(&envelope).is_some_and(|cap| within(total, cap)));
+                match total {
+                    Some(total) => Some((envelope, total)),
+                    None => return,
+                }
+            }
+            None => None,
+        };
         let free =
             entry.claims.iter().all(
                 |(resource, access)| match (self.held.get(resource), access) {
@@ -700,11 +818,27 @@ impl Batch {
         self.busy = busy;
         self.committed = committed;
         self.granted = granted;
+        if let Some((envelope, total)) = shared {
+            self.shared.insert(envelope, total);
+        }
         self.chosen.push(node);
     }
 }
 
-fn room(gate: &Gate<'_>, lease: &AdmissionLease) -> Result<Spent, SchedulerError> {
+fn open_envelopes(record: &WorkRecord, lease: &AdmissionLease) -> BTreeMap<Digest, Spent> {
+    record
+        .reservations
+        .iter()
+        .filter(|entry| {
+            entry.generation == lease.generation()
+                && entry.epoch == lease.epoch()
+                && entry.settlement.is_none()
+        })
+        .map(|entry| (entry.id, entry.allowance.spent()))
+        .collect()
+}
+
+fn room(gate: &Gate<'_>, lease: &AdmissionLease, draws: bool) -> Result<Spent, SchedulerError> {
     let generation = lease.generation();
     let absent = || SchedulerError::NoAccount {
         generation: generation.0,
@@ -727,8 +861,8 @@ fn room(gate: &Gate<'_>, lease: &AdmissionLease) -> Result<Spent, SchedulerError
     }
     let room = implementation_room(gate.record, generation)?.ok_or_else(absent)?;
     match exhaustion(&room, limits) {
-        Some(reason) => Err(SchedulerError::Exhausted { reason }),
-        None => Ok(room),
+        Some(reason) if draws => Err(SchedulerError::Exhausted { reason }),
+        _ => Ok(room),
     }
 }
 

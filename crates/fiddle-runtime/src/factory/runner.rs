@@ -1361,7 +1361,7 @@ impl Developer for Drafting<'_> {
     }
 }
 
-fn written(
+pub(crate) fn written(
     writer: &ObjectWriter,
     generation: GenerationId,
     node: &NodeId,
@@ -1882,7 +1882,9 @@ fn admitted(
     Ok(())
 }
 
-fn controller(descriptor: &CapabilityDescriptor) -> Result<ProducerDigest, IdentityError> {
+pub(crate) fn controller(
+    descriptor: &CapabilityDescriptor,
+) -> Result<ProducerDigest, IdentityError> {
     ProducerDigest::derive(&ProducerProfile {
         model: CONTROLLER.to_string(),
         reasoning: NOTHING.to_string(),

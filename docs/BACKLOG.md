@@ -2841,4 +2841,14 @@ envelope. Then decide whether to split `Option<Envelope>`.
 
 Origin: implementation (bean `fiddle-hhsl`, evaluation 2, read off the source at `a572128`)
 Owner: 8.d
-Tags: #debt #factory #budget
+Tags: #debt #factory #budget #resolved
+Status: Closed 2026-10-26 by 8.d (bean `fiddle-egeg`). Concurrent costed nodes share the one open
+attempt envelope, and `reserve` keeps its one-open-envelope refusal. `Node.cost` is now
+`Option<Funding>`. `Funding::Envelope` is a node that reserves its own envelope, as in 8.c.
+`Funding::Share` is a node that debits locally from an envelope the record already holds open at
+the current epoch. `Scheduler::admit` refuses a share of an envelope that is not open
+(`SchedulerError::ShareClosed`). It also admits shares of one envelope only while their sum stays
+within the allowance of that envelope. `factory::fan_out` runs its children as share nodes. When
+the attempt names its `RequestAccount`, each running child holds its share on it through `withhold`.
+`factory_fan_out::two_costed_children_run_together_on_the_one_attempt_envelope` runs two costed
+children together and finds one open reservation in the record.

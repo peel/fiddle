@@ -1542,6 +1542,7 @@ fn entry_for(repository: &Path, work: &WorkKey, name: &str) -> (WorkRecord, Crea
             bar: None,
         }],
         accounts: vec![],
+        slots: vec![],
     };
     (
         record,

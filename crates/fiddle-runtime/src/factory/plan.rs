@@ -361,6 +361,41 @@ pub fn fan_out<E: Payload, P: Payload>(
 }
 
 impl<E: Payload, P: Payload> FanOut<E, P> {
+    pub fn bound(&self) -> u32 {
+        self.bound
+    }
+
+    pub fn segment(&self) -> &str {
+        &self.segment
+    }
+
+    pub fn slot(&self, index: u32) -> Result<NodeId, PlanError> {
+        self.within(index)?;
+        Ok(NodeId::parse(&joined(&self.segment, &index.to_string()))?)
+    }
+
+    pub fn lane(&self, index: u32, item: E) -> Result<Plan<P>, PlanError> {
+        let at = self.slot(index)?.as_str().to_string();
+        let nodes = self.lane.relocated(&at)?;
+        let run = Arc::clone(&self.lane.run);
+        Ok(Plan::rooted(
+            item,
+            nodes,
+            Arc::new(move |trace, _, input| run(trace, &at, input)),
+        ))
+    }
+
+    fn within(&self, index: u32) -> Result<(), PlanError> {
+        match index < self.bound {
+            true => Ok(()),
+            false => Err(PlanError::FanOutExceeded {
+                path: self.segment.clone(),
+                bound: self.bound,
+                items: (index as usize).saturating_add(1),
+            }),
+        }
+    }
+
     pub fn join<S>(self, segment: &str, step: S) -> Result<Flow<Vec<E>, S::Output>, PlanError>
     where
         S: PureStep<Input = Vec<P>>,
@@ -487,6 +522,33 @@ impl<I: Payload, O: Payload> Flow<I, O> {
             .collect()
     }
 
+    fn relocated(&self, at: &str) -> Result<Vec<NodeDescriptor>, PlanError> {
+        self.nodes
+            .iter()
+            .map(|node| {
+                Ok(NodeDescriptor {
+                    path: under(at, &node.path)?,
+                    depends_on: node
+                        .depends_on
+                        .iter()
+                        .map(|dependency| under(at, dependency))
+                        .collect::<Result<_, _>>()?,
+                    within: node
+                        .within
+                        .iter()
+                        .map(|inner| {
+                            Ok(Enclosure {
+                                path: under(at, &inner.path)?,
+                                construct: inner.construct,
+                            })
+                        })
+                        .collect::<Result<_, PlanError>>()?,
+                    ..node.clone()
+                })
+            })
+            .collect()
+    }
+
     fn exits_under(&self, at: &str) -> Result<Vec<NodeId>, PlanError> {
         self.exits.iter().map(|exit| under(at, exit)).collect()
     }
@@ -494,11 +556,14 @@ impl<I: Payload, O: Payload> Flow<I, O> {
 
 impl<T: Payload> Plan<T> {
     pub fn new<I: Payload>(input: I, flow: Flow<I, T>) -> Plan<T> {
-        let run = flow.run;
+        Plan::rooted(input, flow.nodes, flow.run)
+    }
+
+    fn rooted<I: Payload>(input: I, nodes: Vec<NodeDescriptor>, run: Runner<I, T>) -> Plan<T> {
         let input = serde_json::to_value(input).map_err(|error| error.to_string());
         Plan {
             input_schema: schema_of::<I>(),
-            nodes: flow.nodes,
+            nodes,
             run: Arc::new(move |trace| {
                 let input = input.clone().map_err(PlanError::BoundaryInput)?;
                 let input: I = serde_json::from_value(input)

@@ -13,6 +13,7 @@ pub const RECORD_SCHEMA: &str = "fiddle.record.v1";
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 const OUTPUT_ENTRY: &str = "record.output";
+const SLOT_ENTRY: &str = "record.slot";
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum RecordError {
@@ -161,6 +162,46 @@ pub struct ClaimEntry {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SlotRecord {
+    Accepted { output: Digest },
+    Rejected { reason: String },
+    Cancelled { reason: String },
+}
+
+impl SlotRecord {
+    pub fn is_settled(&self) -> bool {
+        matches!(
+            self,
+            SlotRecord::Accepted { .. } | SlotRecord::Rejected { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotEntry {
+    pub key: NodeKey,
+    pub epoch: u64,
+    pub outcome: SlotRecord,
+}
+
+impl SlotEntry {
+    pub fn id(&self) -> Digest {
+        let key = &self.key;
+        Digest::of_fields(
+            SLOT_ENTRY,
+            &[
+                &key.generation.0 .0,
+                key.node.as_str().as_bytes(),
+                &key.definition.0 .0,
+                &key.input.0,
+            ],
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkRecord {
     pub schema: String,
@@ -172,6 +213,8 @@ pub struct WorkRecord {
     pub claims: Vec<ClaimEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<AccountEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<SlotEntry>,
 }
 
 #[derive(serde::Deserialize)]
@@ -190,6 +233,7 @@ impl WorkRecord {
             reservations: vec![],
             claims: vec![],
             accounts: vec![],
+            slots: vec![],
         }
     }
 
@@ -241,7 +285,8 @@ impl WorkRecord {
         unique(
             "account",
             self.accounts.iter().map(|entry| entry.generation.0),
-        )
+        )?;
+        unique("slot", self.slots.iter().map(SlotEntry::id))
     }
 }
 
@@ -270,6 +315,7 @@ impl RecordHead {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CompareResult {
     Stored(RecordHead),
     Conflict { current: Option<String> },

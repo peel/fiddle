@@ -6,7 +6,7 @@ use fiddle_core::{Digest, WorkKey};
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::{ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader};
-use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, WorkRecord};
+use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, SlotEntry, WorkRecord};
 use crate::git::publish::{rejected_reason, validate_branch};
 use crate::git::GitCli;
 
@@ -1117,6 +1117,7 @@ pub fn merge_disjoint(current: &WorkRecord, ours: &WorkRecord) -> Result<WorkRec
     union(&mut merged.accounts, &ours.accounts, "account", |entry| {
         entry.generation.0
     })?;
+    union(&mut merged.slots, &ours.slots, "slot", SlotEntry::id)?;
     Ok(merged)
 }
 
