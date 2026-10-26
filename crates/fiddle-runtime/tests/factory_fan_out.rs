@@ -1236,9 +1236,9 @@ fn refusal_name(error: &FanOutError) -> String {
         FanOutError::AuthorityBeyondParent {
             granted: Some(_), ..
         } => "authority:broader",
-        FanOutError::Grant(SchedulerError::ClaimBeyondGrant { .. }) => "grant:claim",
-        FanOutError::Grant(SchedulerError::PoolBeyondGrant { .. }) => "grant:pool",
-        FanOutError::Grant(SchedulerError::BudgetBeyondGrant { .. }) => "grant:budget",
+        FanOutError::BeyondGrant(SchedulerError::ClaimBeyondGrant { .. }) => "grant:claim",
+        FanOutError::BeyondGrant(SchedulerError::PoolBeyondGrant { .. }) => "grant:pool",
+        FanOutError::BeyondGrant(SchedulerError::BudgetBeyondGrant { .. }) => "grant:budget",
         FanOutError::BoundExceeded { .. } => "bound",
         FanOutError::BudgetBeyondEnvelope { .. } => "envelope",
         _ => "other",

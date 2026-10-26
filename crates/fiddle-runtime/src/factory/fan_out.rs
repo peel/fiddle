@@ -61,7 +61,7 @@ pub enum FanOutError {
     ProducedLane(String),
 
     #[error("a child of the fan-out asks for more than its parent grants: {0}")]
-    Grant(SchedulerError),
+    BeyondGrant(SchedulerError),
 
     #[error(
         "the fan-out budget of {budget:?} exceeds the allowance of {allowance:?} that the \
@@ -484,7 +484,7 @@ impl<P: Payload> Slots<P> {
             }
         }
         if let Some(pool) = bounds.pools.beyond(&self.pools) {
-            return Err(FanOutError::Grant(SchedulerError::PoolBeyondGrant {
+            return Err(FanOutError::BeyondGrant(SchedulerError::PoolBeyondGrant {
                 holder: "the child grant".to_string(),
                 pool,
                 wanted: bounds.pools.of(pool),
@@ -493,7 +493,7 @@ impl<P: Payload> Slots<P> {
         }
         self.remaining
             .child(&bounds.claims, Pools::default(), bounds.budget)
-            .map_err(FanOutError::Grant)?;
+            .map_err(FanOutError::BeyondGrant)?;
         let definitions: Vec<&[u8]> = plan
             .nodes()
             .iter()

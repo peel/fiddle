@@ -390,7 +390,7 @@ impl RecordSettings {
                 | FanOutError::BoundExceeded { .. }
                 | FanOutError::AuthorityBeyondParent { .. }
                 | FanOutError::ProducedLane(_)
-                | FanOutError::Grant(_)
+                | FanOutError::BeyondGrant(_)
                 | FanOutError::BudgetBeyondEnvelope { .. }
                 | FanOutError::EnvelopeNotOpen { .. }
                 | FanOutError::ForeignAccount { .. }
