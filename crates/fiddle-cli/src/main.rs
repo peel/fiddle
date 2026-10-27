@@ -1938,7 +1938,7 @@ fn routed(path: &Path) -> Result<bool, CliError> {
     match factory::route(path) {
         factory::Route::Factory => Ok(true),
         factory::Route::Legacy => Ok(false),
-        factory::Route::Unparsed => {
+        factory::Route::Unloaded => {
             config::load(path)?;
             Ok(false)
         }

@@ -862,3 +862,40 @@ fn a_node_that_requires_a_stub_fact_runs_from_the_cli() {
         "{measured:#}"
     );
 }
+
+#[test]
+fn budget_raise_over_a_missing_document_reports_the_read_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("absent").join("fiddle.toml");
+    let mut command = std::process::Command::new(fiddle_binary());
+    for name in CREDENTIAL_VARS {
+        command.env_remove(name);
+    }
+    let out = command
+        .args([
+            "budget",
+            "raise",
+            REFERENCE,
+            "--capability",
+            CAPABILITY,
+            "--operator",
+            "ops-on-call",
+            "--reason",
+            "a missing document",
+            "--max-calls",
+            "2",
+            "--config",
+            missing.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let measured = json!({
+        "exit": out.status.code(),
+        "stderr": stderr,
+        "read_error_reported": out.status.code() == Some(2)
+            && stderr.contains("fiddle::config::not_found")
+            && !stderr.contains("budget_unserved"),
+    });
+    assert_eq!(measured["read_error_reported"], json!(true), "{measured:#}");
+}

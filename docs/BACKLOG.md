@@ -2890,6 +2890,8 @@ measures that client at its stub, through the `fiddle` binary.
 Origin: implementation (bean `fiddle-zsrs`, 9.0a evaluation 1)
 Owner: 9.b (bean `fiddle-e4ir`), 9.c (bean `fiddle-8lak`) and 9.d
 Tags: #debt #factory #test
+Status: Path moved 2026-10-27 by 9.0a iteration 3. `Clients` and `Clients::effects` are now in
+`crates/fiddle-cli/src/factory/clients.rs`. The finding is unchanged.
 
 ### 2026-10-27 — The built-in semantic reviewer cannot see the candidate content
 The `fiddle.brief` reviewer (`ModelReviewer` in `crates/fiddle-cli/src/factory.rs`) asks the
@@ -2904,6 +2906,8 @@ the record repository, before a route depends on the semantic review.
 Origin: implementation (bean `fiddle-zsrs`, 9.0a evaluation 1)
 Owner: 9.0b (bean `fiddle-t4vy`) or 9.b (bean `fiddle-e4ir`)
 Tags: #debt #factory #evaluation
+Status: Path moved 2026-10-27 by 9.0a iteration 3. `ModelReviewer` is now in
+`crates/fiddle-cli/src/factory/built_in.rs`. The finding is unchanged.
 
 ### 2026-10-27 — The brief step ignores external cancellation
 `BriefStep::run_accounted` (`crates/fiddle-cli/src/factory.rs`) runs its Jira read, its GitHub
@@ -2917,3 +2921,5 @@ the step's requests on the caller's runtime.
 Origin: implementation (bean `fiddle-zsrs`, 9.0a evaluation 1)
 Owner: 9.b (bean `fiddle-e4ir`)
 Tags: #debt #factory #cancellation
+Status: Path moved 2026-10-27 by 9.0a iteration 3. `BriefStep::run_accounted` is now in
+`crates/fiddle-cli/src/factory/built_in.rs`. The finding is unchanged.

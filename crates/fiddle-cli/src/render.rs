@@ -1843,8 +1843,10 @@ mod tests {
             required_by: vec!["capability".to_string()],
             observed,
         };
-        let bound = fiddle_core::FactBinding::observe("stub:facts/fixture.text", "r1", b"text")
+        let bound = fiddle_core::FactBinding::observe("fixture.text", "r1", b"text")
             .expect("the binding derives");
+        let rendered = fact_json(&fact(Observed::Bound(bound.clone())));
+        assert_eq!(rendered["binding"]["source"], rendered["fact"]);
         let states: Vec<serde_json::Value> = [
             fact(Observed::Bound(bound)),
             fact(Observed::Unavailable("nothing is stored".to_string())),

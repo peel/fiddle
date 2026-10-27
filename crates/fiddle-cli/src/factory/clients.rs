@@ -1,0 +1,248 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use fiddle_runtime::effect::EffectContext;
+use fiddle_runtime::gateway::{completion_model, Gateway, Protocol, Thinking};
+use fiddle_runtime::git::GitCli;
+use fiddle_runtime::github::GhCli;
+use fiddle_runtime::jira::JiraHttp;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{self, Config};
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ClientRefusal {
+    #[error("the document names no {table} table")]
+    Unconfigured { table: &'static str },
+
+    #[error("{table} names its {part} in {variable}, and that variable is unset or empty")]
+    Unresolved {
+        table: &'static str,
+        part: &'static str,
+        variable: String,
+    },
+
+    #[error("the {table} client could not be built from the document")]
+    Unbuilt { table: &'static str },
+}
+
+const AGENT_TABLE: &str = "[agent]";
+
+const JIRA_TABLE: &str = "[jira]";
+
+const GITHUB_TABLE: &str = "[github]";
+
+struct ModelSettings {
+    protocol: Protocol,
+    thinking: Thinking,
+    base_url: String,
+    key: String,
+    variable: String,
+    model: String,
+}
+
+struct JiraSettings {
+    base_url: String,
+    user: String,
+    token: String,
+    timeout: Duration,
+}
+
+struct GitHubSettings {
+    repository: String,
+    program: PathBuf,
+    args: Vec<String>,
+    git: PathBuf,
+    token: String,
+    variable: String,
+    config_dir: PathBuf,
+    timeout: Duration,
+}
+
+type Resolved<T> = Option<Result<T, ClientRefusal>>;
+
+#[derive(Default)]
+pub struct Clients {
+    model: Resolved<ModelSettings>,
+    jira: Resolved<JiraSettings>,
+    github: Resolved<GitHubSettings>,
+}
+
+impl std::fmt::Debug for Clients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = |resolved: Option<Result<(), &ClientRefusal>>| match resolved {
+            None => "unconfigured".to_string(),
+            Some(Ok(())) => "resolved".to_string(),
+            Some(Err(refusal)) => refusal.to_string(),
+        };
+        f.debug_struct("Clients")
+            .field(
+                "model",
+                &state(self.model.as_ref().map(|r| r.as_ref().map(|_| ()))),
+            )
+            .field(
+                "jira",
+                &state(self.jira.as_ref().map(|r| r.as_ref().map(|_| ()))),
+            )
+            .field(
+                "github",
+                &state(self.github.as_ref().map(|r| r.as_ref().map(|_| ()))),
+            )
+            .finish()
+    }
+}
+
+fn environment(
+    table: &'static str,
+    part: &'static str,
+    variable: &str,
+) -> Result<String, ClientRefusal> {
+    std::env::var(variable)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ClientRefusal::Unresolved {
+            table,
+            part,
+            variable: variable.to_string(),
+        })
+}
+
+fn resolved<'a, T>(resolved: &'a Resolved<T>, table: &'static str) -> Result<&'a T, ClientRefusal> {
+    match resolved {
+        None => Err(ClientRefusal::Unconfigured { table }),
+        Some(Err(refusal)) => Err(refusal.clone()),
+        Some(Ok(settings)) => Ok(settings),
+    }
+}
+
+impl Clients {
+    pub fn configured(config: &Config) -> Clients {
+        Clients {
+            model: config.agent.as_ref().map(|agent| {
+                let base_url = match &agent.base_url {
+                    config::WrittenOrNamed::Written(written) => written.clone(),
+                    config::WrittenOrNamed::Named(variable) => {
+                        environment(AGENT_TABLE, "base_url", variable)?
+                    }
+                };
+                Ok(ModelSettings {
+                    protocol: agent.protocol,
+                    thinking: agent.thinking,
+                    base_url,
+                    key: environment(AGENT_TABLE, "api_key", &agent.api_key.env)?,
+                    variable: agent.api_key.env.clone(),
+                    model: agent.model.clone(),
+                })
+            }),
+            jira: config.jira.as_ref().map(|jira| {
+                Ok(JiraSettings {
+                    base_url: jira.base_url.clone().unwrap_or_else(|| jira.site.clone()),
+                    user: environment(JIRA_TABLE, "user", &jira.user.env)?,
+                    token: environment(JIRA_TABLE, "token", &jira.token.env)?,
+                    timeout: jira.timeout.as_duration(),
+                })
+            }),
+            github: config.github.as_ref().map(|github| {
+                Ok(GitHubSettings {
+                    repository: github.repo.to_string(),
+                    program: PathBuf::from(&github.cli.program),
+                    args: github.cli.args.clone(),
+                    git: github.git.clone(),
+                    token: environment(GITHUB_TABLE, "token", &github.token.env)?,
+                    variable: github.token.env.clone(),
+                    config_dir: github.config_dir.clone(),
+                    timeout: github.timeout.as_duration(),
+                })
+            }),
+        }
+    }
+
+    pub fn protocol(&self) -> Option<Protocol> {
+        Some(
+            self.model
+                .as_ref()
+                .and_then(|model| model.as_ref().ok())
+                .map_or_else(Protocol::default, |model| model.protocol),
+        )
+    }
+
+    pub fn model_name(&self) -> Result<&str, ClientRefusal> {
+        resolved(&self.model, AGENT_TABLE).map(|model| model.model.as_str())
+    }
+
+    pub fn model(&self) -> Result<Gateway, ClientRefusal> {
+        let model = resolved(&self.model, AGENT_TABLE)?;
+        completion_model(
+            model.protocol,
+            model.thinking,
+            &model.base_url,
+            model.key.clone(),
+            &model.variable,
+            &model.model,
+        )
+        .map_err(|_| ClientRefusal::Unbuilt { table: AGENT_TABLE })
+    }
+
+    pub fn jira(&self) -> Result<JiraHttp, ClientRefusal> {
+        let jira = resolved(&self.jira, JIRA_TABLE)?;
+        JiraHttp::new(&jira.base_url, &jira.user, &jira.token, jira.timeout)
+            .map_err(|_| ClientRefusal::Unbuilt { table: JIRA_TABLE })
+    }
+
+    pub fn repository(&self) -> Result<&str, ClientRefusal> {
+        resolved(&self.github, GITHUB_TABLE).map(|github| github.repository.as_str())
+    }
+
+    pub fn github(&self) -> Result<GhCli, ClientRefusal> {
+        let github = resolved(&self.github, GITHUB_TABLE)?;
+        std::fs::create_dir_all(&github.config_dir).map_err(|_| ClientRefusal::Unbuilt {
+            table: GITHUB_TABLE,
+        })?;
+        Ok(GhCli::new(
+            github.program.clone(),
+            github.args.clone(),
+            github.token.clone(),
+            &github.variable,
+            github.config_dir.clone(),
+            github.timeout,
+        ))
+    }
+
+    pub fn git(&self) -> Result<GitCli, ClientRefusal> {
+        let github = resolved(&self.github, GITHUB_TABLE)?;
+        Ok(GitCli::new(
+            github.git.clone(),
+            github.token.clone(),
+            &github.variable,
+            github.timeout,
+        ))
+    }
+
+    pub fn unresolved(&self) -> Option<ClientRefusal> {
+        [
+            self.model.as_ref().and_then(|model| model.as_ref().err()),
+            self.jira.as_ref().and_then(|jira| jira.as_ref().err()),
+            self.github
+                .as_ref()
+                .and_then(|github| github.as_ref().err()),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .cloned()
+    }
+
+    pub(super) fn effects(
+        &self,
+        work: PathBuf,
+        cancel: &CancellationToken,
+    ) -> Result<EffectContext, ClientRefusal> {
+        Ok(EffectContext {
+            gh: self.github.is_some().then(|| self.github()).transpose()?,
+            git: self.github.is_some().then(|| self.git()).transpose()?,
+            jira: self.jira.is_some().then(|| self.jira()).transpose()?,
+            work,
+            cancel: cancel.clone(),
+        })
+    }
+}

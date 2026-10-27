@@ -58,13 +58,16 @@ use fiddle_runtime::factory::worker::{
     self as worker, mountable_cache_name, Bounds, Cache, ConfinedDeclaration, Declaration,
     DockerCli, ImageCommand, WorkerPort,
 };
-use fiddle_runtime::gateway::{completion_model, Gateway, Protocol, Thinking};
+use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::git::GitCli;
-use fiddle_runtime::github::GhCli;
-use fiddle_runtime::jira::JiraHttp;
 use fiddle_runtime::workspace::WorkspacePath;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
+
+mod built_in;
+mod clients;
+
+pub use clients::{ClientRefusal, Clients};
 
 use crate::cli;
 use crate::config::{self, Config, ConfigError, HumanDuration, Rule};
@@ -1209,582 +1212,6 @@ pub const BUILT_IN: Application = Application {
     }],
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum ClientRefusal {
-    #[error("the document names no {table} table")]
-    Unconfigured { table: &'static str },
-
-    #[error("{table} names its {part} in {variable}, and that variable is unset or empty")]
-    Unresolved {
-        table: &'static str,
-        part: &'static str,
-        variable: String,
-    },
-
-    #[error("the {table} client could not be built from the document")]
-    Unbuilt { table: &'static str },
-}
-
-const AGENT_TABLE: &str = "[agent]";
-
-const JIRA_TABLE: &str = "[jira]";
-
-const GITHUB_TABLE: &str = "[github]";
-
-struct ModelSettings {
-    protocol: Protocol,
-    thinking: Thinking,
-    base_url: String,
-    key: String,
-    variable: String,
-    model: String,
-}
-
-struct JiraSettings {
-    base_url: String,
-    user: String,
-    token: String,
-    timeout: Duration,
-}
-
-struct GitHubSettings {
-    repository: String,
-    program: PathBuf,
-    args: Vec<String>,
-    git: PathBuf,
-    token: String,
-    variable: String,
-    config_dir: PathBuf,
-    timeout: Duration,
-}
-
-type Resolved<T> = Option<Result<T, ClientRefusal>>;
-
-#[derive(Default)]
-pub struct Clients {
-    model: Resolved<ModelSettings>,
-    jira: Resolved<JiraSettings>,
-    github: Resolved<GitHubSettings>,
-}
-
-impl std::fmt::Debug for Clients {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = |resolved: Option<Result<(), &ClientRefusal>>| match resolved {
-            None => "unconfigured".to_string(),
-            Some(Ok(())) => "resolved".to_string(),
-            Some(Err(refusal)) => refusal.to_string(),
-        };
-        f.debug_struct("Clients")
-            .field(
-                "model",
-                &state(self.model.as_ref().map(|r| r.as_ref().map(|_| ()))),
-            )
-            .field(
-                "jira",
-                &state(self.jira.as_ref().map(|r| r.as_ref().map(|_| ()))),
-            )
-            .field(
-                "github",
-                &state(self.github.as_ref().map(|r| r.as_ref().map(|_| ()))),
-            )
-            .finish()
-    }
-}
-
-fn environment(
-    table: &'static str,
-    part: &'static str,
-    variable: &str,
-) -> Result<String, ClientRefusal> {
-    std::env::var(variable)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| ClientRefusal::Unresolved {
-            table,
-            part,
-            variable: variable.to_string(),
-        })
-}
-
-fn resolved<'a, T>(resolved: &'a Resolved<T>, table: &'static str) -> Result<&'a T, ClientRefusal> {
-    match resolved {
-        None => Err(ClientRefusal::Unconfigured { table }),
-        Some(Err(refusal)) => Err(refusal.clone()),
-        Some(Ok(settings)) => Ok(settings),
-    }
-}
-
-impl Clients {
-    pub fn configured(config: &Config) -> Clients {
-        Clients {
-            model: config.agent.as_ref().map(|agent| {
-                let base_url = match &agent.base_url {
-                    config::WrittenOrNamed::Written(written) => written.clone(),
-                    config::WrittenOrNamed::Named(variable) => {
-                        environment(AGENT_TABLE, "base_url", variable)?
-                    }
-                };
-                Ok(ModelSettings {
-                    protocol: agent.protocol,
-                    thinking: agent.thinking,
-                    base_url,
-                    key: environment(AGENT_TABLE, "api_key", &agent.api_key.env)?,
-                    variable: agent.api_key.env.clone(),
-                    model: agent.model.clone(),
-                })
-            }),
-            jira: config.jira.as_ref().map(|jira| {
-                Ok(JiraSettings {
-                    base_url: jira.base_url.clone().unwrap_or_else(|| jira.site.clone()),
-                    user: environment(JIRA_TABLE, "user", &jira.user.env)?,
-                    token: environment(JIRA_TABLE, "token", &jira.token.env)?,
-                    timeout: jira.timeout.as_duration(),
-                })
-            }),
-            github: config.github.as_ref().map(|github| {
-                Ok(GitHubSettings {
-                    repository: github.repo.to_string(),
-                    program: PathBuf::from(&github.cli.program),
-                    args: github.cli.args.clone(),
-                    git: github.git.clone(),
-                    token: environment(GITHUB_TABLE, "token", &github.token.env)?,
-                    variable: github.token.env.clone(),
-                    config_dir: github.config_dir.clone(),
-                    timeout: github.timeout.as_duration(),
-                })
-            }),
-        }
-    }
-
-    pub fn protocol(&self) -> Option<Protocol> {
-        Some(
-            self.model
-                .as_ref()
-                .and_then(|model| model.as_ref().ok())
-                .map_or_else(Protocol::default, |model| model.protocol),
-        )
-    }
-
-    pub fn model_name(&self) -> Result<&str, ClientRefusal> {
-        resolved(&self.model, AGENT_TABLE).map(|model| model.model.as_str())
-    }
-
-    pub fn model(&self) -> Result<Gateway, ClientRefusal> {
-        let model = resolved(&self.model, AGENT_TABLE)?;
-        completion_model(
-            model.protocol,
-            model.thinking,
-            &model.base_url,
-            model.key.clone(),
-            &model.variable,
-            &model.model,
-        )
-        .map_err(|_| ClientRefusal::Unbuilt { table: AGENT_TABLE })
-    }
-
-    pub fn jira(&self) -> Result<JiraHttp, ClientRefusal> {
-        let jira = resolved(&self.jira, JIRA_TABLE)?;
-        JiraHttp::new(&jira.base_url, &jira.user, &jira.token, jira.timeout)
-            .map_err(|_| ClientRefusal::Unbuilt { table: JIRA_TABLE })
-    }
-
-    pub fn repository(&self) -> Result<&str, ClientRefusal> {
-        resolved(&self.github, GITHUB_TABLE).map(|github| github.repository.as_str())
-    }
-
-    pub fn github(&self) -> Result<GhCli, ClientRefusal> {
-        let github = resolved(&self.github, GITHUB_TABLE)?;
-        std::fs::create_dir_all(&github.config_dir).map_err(|_| ClientRefusal::Unbuilt {
-            table: GITHUB_TABLE,
-        })?;
-        Ok(GhCli::new(
-            github.program.clone(),
-            github.args.clone(),
-            github.token.clone(),
-            &github.variable,
-            github.config_dir.clone(),
-            github.timeout,
-        ))
-    }
-
-    pub fn git(&self) -> Result<GitCli, ClientRefusal> {
-        let github = resolved(&self.github, GITHUB_TABLE)?;
-        Ok(GitCli::new(
-            github.git.clone(),
-            github.token.clone(),
-            &github.variable,
-            github.timeout,
-        ))
-    }
-
-    pub fn unresolved(&self) -> Option<ClientRefusal> {
-        [
-            self.model.as_ref().and_then(|model| model.as_ref().err()),
-            self.jira.as_ref().and_then(|jira| jira.as_ref().err()),
-            self.github
-                .as_ref()
-                .and_then(|github| github.as_ref().err()),
-        ]
-        .into_iter()
-        .flatten()
-        .next()
-        .cloned()
-    }
-
-    fn effects(
-        &self,
-        work: PathBuf,
-        cancel: &CancellationToken,
-    ) -> Result<EffectContext, ClientRefusal> {
-        Ok(EffectContext {
-            gh: self.github.is_some().then(|| self.github()).transpose()?,
-            git: self.github.is_some().then(|| self.git()).transpose()?,
-            jira: self.jira.is_some().then(|| self.jira()).transpose()?,
-            work,
-            cancel: cancel.clone(),
-        })
-    }
-}
-
-mod built_in {
-    use std::sync::Arc;
-
-    use fiddle_core::{CapabilityId, ProducerProfile};
-    use fiddle_runtime::agent::account::{Refused, RequestAccount};
-    use fiddle_runtime::evaluate::{Check, Success};
-    use fiddle_runtime::factory::evaluation::{
-        Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
-        Validator,
-    };
-    use fiddle_runtime::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
-    use fiddle_runtime::factory::registry::{
-        CapabilityDefinition, CapabilityDescriptor, ContractRequirements, Registration,
-    };
-    use rig_core::completion::message::AssistantContent;
-    use rig_core::completion::CompletionModel;
-    use tokio_util::sync::CancellationToken;
-
-    use super::{ClientRefusal, Clients};
-
-    pub const BRIEF: &str = "fiddle.brief";
-
-    pub const ORACLE_ROOT: &str = "fiddle/acceptance";
-
-    const ORACLE_CHECK: &str = "fiddle/acceptance/brief.sh";
-
-    const ACCEPTANCE: &str =
-        "the brief states what the issue and its pull request conversation ask";
-
-    const PROMPT: &str = "Write a brief of one paragraph that states what the issue and the pull \
-         request conversation below ask for.";
-
-    const MAX_OUTPUT_TOKENS: u64 = 512;
-
-    const VERDICT: &str = "Answer with the one word satisfied or unsatisfied.";
-
-    const SATISFIED: &str = "satisfied";
-
-    #[derive(
-        Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-    )]
-    pub struct BriefInput {
-        pub issue: String,
-        pub pull_request: u64,
-    }
-
-    #[derive(
-        Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-    )]
-    pub struct Brief {
-        pub text: String,
-    }
-
-    pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {
-        let clients = Arc::clone(clients);
-        vec![Registration::new(move || Briefing::connected(&clients))]
-    }
-
-    pub fn validator() -> Validator {
-        Validator {
-            checks: vec![Check {
-                program: "sh".to_string(),
-                args: vec![ORACLE_CHECK.to_string()],
-                success: Success::ExitZero,
-            }],
-            review: SemanticReview::Required {
-                clauses: vec![ACCEPTANCE.to_string()],
-            },
-        }
-    }
-
-    pub fn reviewer(clients: &Arc<Clients>) -> Box<dyn SemanticReviewer + Send> {
-        Box::new(ModelReviewer {
-            clients: Arc::clone(clients),
-        })
-    }
-
-    fn requirements() -> ContractRequirements {
-        ContractRequirements {
-            facts: vec![],
-            authority: vec![],
-            resources: vec![],
-            acceptance: ACCEPTANCE.to_string(),
-        }
-    }
-
-    struct Briefing {
-        clients: Arc<Clients>,
-    }
-
-    impl Briefing {
-        fn connected(clients: &Arc<Clients>) -> Result<Briefing, String> {
-            let refused = |refusal: ClientRefusal| refusal.to_string();
-            clients.model_name().map_err(refused)?;
-            clients.repository().map_err(refused)?;
-            clients.jira().map_err(refused)?;
-            Ok(Briefing {
-                clients: Arc::clone(clients),
-            })
-        }
-    }
-
-    impl CapabilityDefinition for Briefing {
-        type Input = BriefInput;
-        type Output = Brief;
-
-        fn compose(&self, input: BriefInput) -> Result<Plan<Brief>, PlanError> {
-            issue_key(&input.issue)?;
-            Ok(Plan::new(
-                input,
-                step(
-                    "brief",
-                    BriefStep {
-                        clients: Arc::clone(&self.clients),
-                    },
-                )?,
-            ))
-        }
-
-        fn descriptor() -> CapabilityDescriptor {
-            CapabilityDescriptor::of::<Briefing>(CapabilityId(BRIEF), 1, requirements())
-        }
-    }
-
-    struct BriefStep {
-        clients: Arc<Clients>,
-    }
-
-    fn issue_key(key: &str) -> Result<(), PlanError> {
-        let (project, number) = key.split_once('-').unwrap_or_default();
-        let named = project.starts_with(|c: char| c.is_ascii_uppercase())
-            && project
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            && !number.is_empty()
-            && number.chars().all(|c| c.is_ascii_digit());
-        match named {
-            true => Ok(()),
-            false => Err(PlanError::BoundaryInput(
-                "the input names no Jira issue key such as PROJ-123".to_string(),
-            )),
-        }
-    }
-
-    async fn completed(
-        clients: &Clients,
-        account: &RequestAccount,
-        prompt: String,
-    ) -> Result<String, String> {
-        let gateway = clients.model().map_err(|refusal| refusal.to_string())?;
-        let request = gateway
-            .model
-            .completion_request(prompt)
-            .max_tokens(MAX_OUTPUT_TOKENS)
-            .build();
-        let answered = account
-            .model(gateway.model)
-            .completion(request)
-            .await
-            .map_err(|error| match Refused::of(&error) {
-                Some(refused) => refused.to_string(),
-                None => "the model request through [agent] failed".to_string(),
-            })?;
-        Ok(answered
-            .choice
-            .iter()
-            .filter_map(|block| match block {
-                AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect())
-    }
-
-    impl BriefStep {
-        async fn brief(
-            &self,
-            input: &BriefInput,
-            account: &RequestAccount,
-        ) -> Result<Brief, StepFailure> {
-            let failed = |reason: &str| StepFailure(reason.to_string());
-            let refused = |refusal: ClientRefusal| StepFailure(refusal.to_string());
-            let key = &input.issue;
-            let cancel = CancellationToken::new();
-            let issue = self
-                .clients
-                .jira()
-                .map_err(refused)?
-                .api(
-                    "GET",
-                    &format!("/rest/api/3/issue/{key}?fields=summary,description"),
-                    None,
-                    &cancel,
-                )
-                .await
-                .map_err(|_| failed("the Jira site did not answer the issue read"))?;
-            if !(200..300).contains(&issue.status) {
-                return Err(StepFailure(format!(
-                    "the Jira site answered HTTP {} to the issue read",
-                    issue.status
-                )));
-            }
-            let repository = self.clients.repository().map_err(refused)?;
-            let conversation = self
-                .clients
-                .github()
-                .map_err(refused)?
-                .api(
-                    "GET",
-                    &format!("/repos/{repository}/issues/{}/comments", input.pull_request),
-                    None,
-                    &cancel,
-                )
-                .await
-                .map_err(|_| failed("GitHub did not answer the conversation read"))?;
-            if !(200..300).contains(&conversation.status) {
-                return Err(StepFailure(format!(
-                    "GitHub answered HTTP {} to the conversation read",
-                    conversation.status
-                )));
-            }
-            let comments: Vec<&str> = conversation
-                .body
-                .as_array()
-                .map(|comments| {
-                    comments
-                        .iter()
-                        .filter_map(|comment| comment["body"].as_str())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let prompt = format!(
-                "{PROMPT}\n\nIssue {key}: {}\n\nPull request #{} conversation:\n{}",
-                issue.body["fields"],
-                input.pull_request,
-                comments.join("\n---\n")
-            );
-            let text = completed(&self.clients, account, prompt)
-                .await
-                .map_err(StepFailure)?;
-            Ok(Brief { text })
-        }
-    }
-
-    impl PureStep for BriefStep {
-        type Input = BriefInput;
-        type Output = Brief;
-
-        fn requirements(&self) -> ContractRequirements {
-            requirements()
-        }
-
-        fn producer(&self) -> Option<ProducerProfile> {
-            Some(ProducerProfile {
-                model: self.clients.model_name().unwrap_or_default().to_string(),
-                reasoning: "none".to_string(),
-                prompt: PROMPT.to_string(),
-                tools: vec![],
-                guides: vec![],
-                context_policy: "bounded".to_string(),
-                feedback: "final_gate".to_string(),
-            })
-        }
-
-        fn run(&self, _input: BriefInput) -> Result<Brief, StepFailure> {
-            Err(StepFailure(
-                "the brief step runs only under an attempt envelope, so it sent no request"
-                    .to_string(),
-            ))
-        }
-
-        fn run_accounted(
-            &self,
-            input: BriefInput,
-            account: &RequestAccount,
-        ) -> Result<Brief, StepFailure> {
-            std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .map_err(|_| {
-                                StepFailure("the brief step could not start a runtime".to_string())
-                            })?
-                            .block_on(self.brief(&input, account))
-                    })
-                    .join()
-                    .unwrap_or_else(|_| {
-                        Err(StepFailure("the brief step did not finish".to_string()))
-                    })
-            })
-        }
-    }
-
-    struct ModelReviewer {
-        clients: Arc<Clients>,
-    }
-
-    #[async_trait::async_trait]
-    impl SemanticReviewer for ModelReviewer {
-        fn debits_account(&self) -> bool {
-            true
-        }
-
-        async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
-            let account = request.account.ok_or_else(|| {
-                ReviewUnavailable(
-                    "the review runs only under an attempt envelope, so it sent no request"
-                        .to_string(),
-                )
-            })?;
-            let checks: Vec<String> = request
-                .facts
-                .checks
-                .iter()
-                .map(|check| serde_json::to_string(check).unwrap_or_default())
-                .collect();
-            let prompt = format!(
-                "Review the candidate {} against each clause.\nClauses:\n{}\nChecks:\n{}\n{VERDICT}",
-                request.binding.candidate.object,
-                request.clauses.join("\n"),
-                checks.join("\n")
-            );
-            let answer = completed(&self.clients, account, prompt)
-                .await
-                .map_err(ReviewUnavailable)?;
-            Ok(Judgment {
-                conclusion: match answer.trim().eq_ignore_ascii_case(SATISFIED) {
-                    true => Conclusion::Satisfied,
-                    false => Conclusion::Unsatisfied,
-                },
-                rationale: answer,
-                uncertainty: "low".to_string(),
-                dispositions: vec![],
-            })
-        }
-    }
-}
-
 struct LinkedGate {
     gate: &'static Gate,
     root: WorkspacePath,
@@ -2326,6 +1753,8 @@ pub struct RaiseReport {
 }
 
 pub struct Raise<'a> {
+    pub capability: Option<&'a str>,
+    pub input: Option<&'a str>,
     pub operator: &'a str,
     pub reason: &'a str,
     pub max_calls: Option<u64>,
@@ -2985,14 +2414,11 @@ pub async fn run(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn raise(
     application: &Application,
     config: &Config,
     path: &Path,
     reference: &InvocationRef,
-    capability: Option<&str>,
-    input: Option<&str>,
     raise: &Raise<'_>,
 ) -> Result<RaiseReport, FactoryError> {
     let factory = selected(config, path)?;
@@ -3002,7 +2428,13 @@ pub async fn raise(
         .ok_or(FactoryError::RecordUnconfigured)?;
     let clients = Arc::new(Clients::configured(config));
     let assembled = application.assemble(&clients)?;
-    let composed = composed(&assembled.registry, config, reference, capability, input)?;
+    let composed = composed(
+        &assembled.registry,
+        config,
+        reference,
+        raise.capability,
+        raise.input,
+    )?;
     let descriptor = composed.entry.descriptor();
     let refused = |reason: &str| FactoryError::AmendmentRefused {
         reason: reason.to_string(),
@@ -3165,17 +2597,17 @@ fn selected<'a>(config: &'a Config, path: &Path) -> Result<&'a Factory, FactoryE
 pub enum Route {
     Factory,
     Legacy,
-    Unparsed,
+    Unloaded,
 }
 
 pub fn route(path: &Path) -> Route {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return Route::Legacy;
+        return Route::Unloaded;
     };
     match text.parse::<toml::Table>() {
         Ok(document) if document.contains_key(FACTORY_TABLE) => Route::Factory,
         Ok(_) => Route::Legacy,
-        Err(_) => Route::Unparsed,
+        Err(_) => Route::Unloaded,
     }
 }
 
@@ -3238,9 +2670,9 @@ pub async fn budget(
         &config,
         path,
         &reference,
-        capability.as_deref(),
-        input.as_deref(),
         &Raise {
+            capability: capability.as_deref(),
+            input: input.as_deref(),
             operator,
             reason,
             max_calls: *max_calls,
@@ -3751,15 +3183,15 @@ mod tests {
     }
 
     #[test]
-    fn a_document_holding_a_factory_table_that_does_not_parse_is_unparsed() {
+    fn a_document_holding_a_factory_table_that_does_not_parse_is_unloaded() {
         let malformed = format!("{DOCUMENT}\n[factory\n");
         assert!(malformed.contains("[factory]\n"));
-        assert_eq!(routed(Some(&malformed)), Route::Unparsed);
+        assert_eq!(routed(Some(&malformed)), Route::Unloaded);
     }
 
     #[test]
-    fn an_unreadable_path_routes_to_legacy_which_reports_it() {
-        assert_eq!(routed(None), Route::Legacy);
+    fn an_unreadable_path_is_unloaded_so_the_load_reports_it() {
+        assert_eq!(routed(None), Route::Unloaded);
     }
 
     #[test]
