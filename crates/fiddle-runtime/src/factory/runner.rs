@@ -102,6 +102,9 @@ impl DeliveryClass {
 pub struct Delivered<'a> {
     pub output: &'a Value,
     pub candidate: &'a ArtifactRef,
+    pub context: &'a EffectContext,
+    pub project: &'a str,
+    pub invocation_ref: &'a str,
 }
 
 pub type BuildEffect =
@@ -2885,7 +2888,13 @@ async fn delivered(
         segment: segment.clone(),
         source,
     };
-    let delivering = Delivered { output, candidate };
+    let delivering = Delivered {
+        output,
+        candidate,
+        context: tail.context,
+        project: session.scope.project,
+        invocation_ref: session.scope.invocation_ref,
+    };
     let built = match step.effect {
         TailEffect::Applied(build) => {
             let effect = build(&delivering).map_err(unbuilt)?;

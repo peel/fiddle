@@ -103,6 +103,7 @@ impl AdapterError for GhError {
     }
 }
 
+#[derive(Clone)]
 pub struct GhCli {
     program: PathBuf,
     args: Vec<String>,

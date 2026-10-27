@@ -50,6 +50,8 @@ struct JiraSettings {
 
 struct GitHubSettings {
     repository: String,
+    account: Option<String>,
+    handle: String,
     program: PathBuf,
     args: Vec<String>,
     git: PathBuf,
@@ -145,6 +147,11 @@ impl Clients {
             github: config.github.as_ref().map(|github| {
                 Ok(GitHubSettings {
                     repository: github.repo.to_string(),
+                    account: github.account.clone(),
+                    handle: github
+                        .handle()
+                        .unwrap_or(fiddle_runtime::github::factory::MENTION)
+                        .to_string(),
                     program: PathBuf::from(&github.cli.program),
                     args: github.cli.args.clone(),
                     git: github.git.clone(),
@@ -191,6 +198,14 @@ impl Clients {
 
     pub fn repository(&self) -> Result<&str, ClientRefusal> {
         resolved(&self.github, GITHUB_TABLE).map(|github| github.repository.as_str())
+    }
+
+    pub fn account(&self) -> Result<Option<&str>, ClientRefusal> {
+        resolved(&self.github, GITHUB_TABLE).map(|github| github.account.as_deref())
+    }
+
+    pub fn handle(&self) -> Result<&str, ClientRefusal> {
+        resolved(&self.github, GITHUB_TABLE).map(|github| github.handle.as_str())
     }
 
     pub fn github(&self) -> Result<GhCli, ClientRefusal> {

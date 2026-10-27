@@ -1233,6 +1233,9 @@ pub fn factory_run_json(report: &RunReport) -> String {
             },
             "context": run_context_json(&report.context),
             "scheduling": scheduling_json(&report.scheduling),
+            "completion": report.completion.as_ref().map(|completion| {
+                serde_json::to_value(completion).unwrap_or(serde_json::Value::Null)
+            }),
         }),
     )
 }
@@ -1302,6 +1305,18 @@ pub fn factory_run_human(report: &RunReport) -> String {
     }
     for effect in &report.effects {
         out.push_str(&stage_line("effect", effect));
+    }
+    if let Some(completion) = &report.completion {
+        out.push_str(&format!(
+            "\n  completion  = declared {} reached {}{}",
+            completion.declared().as_str(),
+            completion
+                .reached()
+                .map_or("nothing", |reached| reached.as_str()),
+            completion
+                .reason()
+                .map_or(String::new(), |reason| format!(": {}", reason.code()))
+        ));
     }
     if let Some(suspension) = &report.suspended {
         out.push_str(&format!(

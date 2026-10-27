@@ -26,6 +26,7 @@ use fiddle_runtime::factory::budget::{
     EstimatedCost, PriceProfile, Pricing, ProviderContract, Reservation,
 };
 use fiddle_runtime::factory::claim::ClaimError;
+use fiddle_runtime::factory::completion::Completion;
 use fiddle_runtime::factory::context::{
     ContextBound, ContextMeasure, ContextSettings, TokenEstimator,
 };
@@ -51,6 +52,7 @@ use fiddle_runtime::factory::runner::{
     self, Admission, Blocking, FanOutView, RunError, Stage, Suspension, Tail, TailStep, Work,
 };
 use fiddle_runtime::factory::scheduler::{Pools, SchedulerError};
+use fiddle_runtime::factory::sources::{Facts, SourceError};
 use fiddle_runtime::factory::tool_cache::{NoProgressAllowance, Reuse};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 pub use fiddle_runtime::factory::worker::IsolationProfile;
@@ -66,6 +68,7 @@ use tokio_util::sync::CancellationToken;
 
 mod built_in;
 mod clients;
+mod pull_request;
 
 pub use clients::{ClientRefusal, Clients};
 
@@ -1201,16 +1204,28 @@ pub const BUILT_IN: Application = Application {
     effects: &[],
     registrations: built_in::registrations,
     facts: &[],
-    gates: &[Gate {
-        capability: built_in::BRIEF,
-        root: built_in::ORACLE_ROOT,
-        validator: built_in::validator,
-        reviewer: built_in::reviewer,
-        tail: Vec::new,
-        transport: Clients::protocol,
-        profiles: None,
-        developer: None,
-    }],
+    gates: &[
+        Gate {
+            capability: built_in::BRIEF,
+            root: built_in::ORACLE_ROOT,
+            validator: built_in::validator,
+            reviewer: built_in::reviewer,
+            tail: Vec::new,
+            transport: Clients::protocol,
+            profiles: None,
+            developer: None,
+        },
+        Gate {
+            capability: pull_request::CAPABILITY,
+            root: built_in::ORACLE_ROOT,
+            validator: pull_request::validator,
+            reviewer: built_in::reviewer,
+            tail: fiddle_runtime::github::factory::tail,
+            transport: Clients::protocol,
+            profiles: None,
+            developer: None,
+        },
+    ],
 };
 
 struct LinkedGate {
@@ -1638,6 +1653,7 @@ pub struct RunReport {
     pub isolation: IsolationProfile,
     pub context: ContextView,
     pub scheduling: SchedulingView,
+    pub completion: Option<Completion>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1668,11 +1684,12 @@ impl RunReport {
                 findings: vec![Published::of(AGENT_REJECTED)],
             };
         }
-        match &self.suspended {
-            None => RunOutcome::Completed,
-            Some(suspension) => RunOutcome::Suspended {
+        match (&self.suspended, &self.completion) {
+            (Some(suspension), _) => RunOutcome::Suspended {
                 reason: Published::of(suspension.reason),
             },
+            (None, Some(completion)) => completion.outcome(),
+            (None, None) => RunOutcome::Completed,
         }
     }
 }
@@ -1826,6 +1843,41 @@ fn composed<'r>(
         request,
         generation,
     })
+}
+
+fn requested(composed: &mut Composed<'_>, sourced: &Facts) -> Result<(), FactoryError> {
+    let request = sourced
+        .request(&composed.work, &composed.input.to_string())
+        .map_err(|refused| match refused {
+            SourceError::Identity(error) => FactoryError::Identity(error),
+            other => FactoryError::FactsUnavailable {
+                reasons: vec![other.to_string()],
+            },
+        })?;
+    composed.request = request;
+    composed.generation = GenerationId::of(&request);
+    Ok(())
+}
+
+fn with_sourced(facts: Vec<Fact>, sourced: Option<&Facts>) -> Vec<Fact> {
+    let Some(sourced) = sourced else {
+        return facts;
+    };
+    facts
+        .into_iter()
+        .map(|fact| {
+            let unavailable = sourced
+                .unavailable()
+                .iter()
+                .find(|unavailable| unavailable.fact == fact.fact);
+            let observed = match (sourced.observed(&fact.fact), unavailable) {
+                (Some(observed), _) => Observed::Bound(observed.binding.clone()),
+                (None, Some(unavailable)) => Observed::Unavailable(unavailable.reason.clone()),
+                (None, None) => fact.observed,
+            };
+            Fact { observed, ..fact }
+        })
+        .collect()
 }
 
 fn bound(facts: &[Fact]) -> BTreeSet<String> {
@@ -2078,14 +2130,33 @@ pub async fn inspect(
     let clients = Arc::new(Clients::configured(config));
     let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
-    let composed = composed(registry, config, reference, capability, input)?;
+    let mut composed = composed(registry, config, reference, capability, input)?;
+    let (sourced, unsourced) = match pull_request::sourced(
+        composed.entry.descriptor().id.0,
+        &clients,
+        &composed.input,
+        &CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(sourced) => (sourced, None),
+        Err(refused) => (None, Some(refused.to_string())),
+    };
+    let unrequested = sourced
+        .as_ref()
+        .and_then(|sourced| requested(&mut composed, sourced).err())
+        .map(|refused| refused.to_string());
     let nodes = composed.plan.nodes();
-    let facts = observed(
-        application.facts,
-        &config.stub.root,
-        &requirements_of(composed.entry.descriptor(), nodes),
-    )?;
-    let reasons = unready(&composed, &bound(&facts));
+    let facts = with_sourced(
+        observed(
+            application.facts,
+            &config.stub.root,
+            &requirements_of(composed.entry.descriptor(), nodes),
+        )?,
+        sourced.as_ref(),
+    );
+    let mut reasons = unready(&composed, &bound(&facts));
+    reasons.extend(unsourced.into_iter().chain(unrequested));
     let record = match &factory.record {
         None => RecordView::Unconfigured,
         Some(store) => {
@@ -2215,16 +2286,30 @@ pub async fn run(
     let clients = Arc::new(Clients::configured(config));
     let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
-    let composed = composed(registry, config, reference, capability, input)?;
+    let mut composed = composed(registry, config, reference, capability, input)?;
     if let Some(refusal) = clients.unresolved() {
         return Err(FactoryError::ClientUnresolved(refusal));
     }
+    let cancel = CancellationToken::new();
+    let sourced = pull_request::sourced(
+        composed.entry.descriptor().id.0,
+        &clients,
+        &composed.input,
+        &cancel,
+    )
+    .await?;
+    if let Some(sourced) = &sourced {
+        requested(&mut composed, sourced)?;
+    }
     let descriptor = composed.entry.descriptor();
-    let facts = observed(
-        application.facts,
-        &config.stub.root,
-        &requirements_of(descriptor, composed.plan.nodes()),
-    )?;
+    let facts = with_sourced(
+        observed(
+            application.facts,
+            &config.stub.root,
+            &requirements_of(descriptor, composed.plan.nodes()),
+        )?,
+        sourced.as_ref(),
+    );
     let reasons = unready(&composed, &bound(&facts));
     if !reasons.is_empty() {
         let structural = validate::structure(composed.plan.input_schema(), composed.plan.nodes());
@@ -2254,7 +2339,6 @@ pub async fn run(
         })
         .collect();
 
-    let cancel = CancellationToken::new();
     let context = match gate {
         Some(_) => Some(
             clients
@@ -2305,32 +2389,63 @@ pub async fn run(
             }),
         false => None,
     };
-    let ran = runner::run(
-        &authority,
-        &scope,
-        &store.repository,
-        Work {
-            descriptor,
-            plan,
-            input: &input,
-            request,
-            facts: &bindings,
-            acceptance: gated.as_ref().map(Gated::acceptance),
-            tail: gated.as_ref().and_then(Gated::tail),
-            budget: gated
-                .as_ref()
-                .and_then(|gated| gated.budget(factory, opened)),
-            context: Some(factory.context.settings()),
-            resources: factory.resources.pools(),
-        },
-    )
-    .await;
+    let work_to_run = Work {
+        descriptor,
+        plan,
+        input: &input,
+        request,
+        facts: &bindings,
+        acceptance: gated.as_ref().map(Gated::acceptance),
+        tail: gated.as_ref().and_then(Gated::tail),
+        budget: gated
+            .as_ref()
+            .and_then(|gated| gated.budget(factory, opened)),
+        context: Some(factory.context.settings()),
+        resources: factory.resources.pools(),
+    };
+    let ran = match &sourced {
+        Some(sourced) => {
+            runner::run_reading(
+                &authority,
+                &scope,
+                &store.repository,
+                work_to_run,
+                sourced.observations(),
+            )
+            .await
+        }
+        None => runner::run(&authority, &scope, &store.repository, work_to_run).await,
+    };
     let (ran, exhausted) = match ran {
         Ok(ran) => (Some(ran), None),
         Err(error) if error.exhausts_the_budget() => {
             (None, Some(store.redacted(&error.to_string())))
         }
         Err(error) => return Err(store.run_refusal(error)),
+    };
+    let completion = match (&ran, descriptor.id.0 == pull_request::CAPABILITY) {
+        (Some(ran), true) => {
+            let head = authority
+                .read(&cancel)
+                .await
+                .map_err(|error| store.store_refusal(error))?;
+            pull_request::completion(
+                &pull_request::Assessing {
+                    clients: &clients,
+                    required: config
+                        .github
+                        .as_ref()
+                        .map_or(&[][..], |github| github.required_checks.as_slice()),
+                    repository: &store.repository,
+                    head: head.as_ref(),
+                    ran,
+                    input: &input,
+                },
+                &cancel,
+            )
+            .await?
+        }
+        _ => None,
     };
     let (revision, budget) = match metered {
         true => {
@@ -2381,6 +2496,7 @@ pub async fn run(
                 pools,
                 fan_outs: ran.fan_outs,
             },
+            completion,
         },
         None => RunReport {
             reference,
@@ -2411,6 +2527,7 @@ pub async fn run(
                 pools,
                 fan_outs: vec![],
             },
+            completion: None,
         },
     })
 }
