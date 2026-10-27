@@ -17,7 +17,9 @@ use fiddle_runtime::effect::{
 };
 use fiddle_runtime::factory::artifact::ArtifactKind;
 use fiddle_runtime::factory::claim::{ClaimPhase, Delivery, Inspection};
-use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, DeliveryError, Fault, Grant};
+use fiddle_runtime::factory::effect_delivery::{
+    Barrier, ByClaim, DeliveryError, Fault, Grant, GrantView,
+};
 use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::legacy::{
     Changed, DestinationFacts, Held, Legacy, LegacyIdentity, Part, ReferenceRefused, Refusal,
@@ -1032,7 +1034,7 @@ impl ClaimedDestination for Opener {
         }
     }
 
-    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
         Inspection::Unresolved {
             reason: "the fixture forge answers no inspection".to_string(),
         }

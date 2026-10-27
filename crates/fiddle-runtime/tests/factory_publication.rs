@@ -57,6 +57,8 @@ const UPDATED: &str = "2026-10-27T10:00:00.000+0000";
 const READY: &str = "Ready";
 const REACHING: &str = "In Review";
 const TICKET_FACT: &str = "jira.issue";
+const FIDDLE_ACCOUNT: &str = "70121:fiddle";
+const STRANGER_ACCOUNT: &str = "70121:stranger";
 const PATIENT: Duration = Duration::from_secs(60);
 const TERM_MS: u64 = 20_000;
 const LAPSE: Duration = Duration::from_millis(20_300);
@@ -125,8 +127,14 @@ fn exercise(input: Value) -> Value {
                     "publish" => published(&mut measured),
                     "retry-after-each-step" => retried(&mut measured),
                     "legacy-present" => adopted(&mut measured, BODY),
-                    "legacy-mismatch" => adopted(&mut measured, "a body the legacy run wrote"),
-                    "fact-revision-only" => revised(&mut measured),
+                    "legacy-mismatch" => {
+                        adopted(&mut measured, "a body the legacy run wrote");
+                        mismatched(&mut measured);
+                    }
+                    "fact-revision-only" => {
+                        revised(&mut measured);
+                        unpublishable_reuse(&mut measured);
+                    }
                     other => panic!("no case is named {other}"),
                 }
                 measured
@@ -344,6 +352,105 @@ fn adopted(measured: &mut serde_json::Map<String, Value>, legacy_body: &str) {
             "stages": stages,
             "suspension": suspension,
         }),
+    );
+}
+
+fn stages_of(ran: &Result<Ran, EditError>) -> Vec<(String, bool)> {
+    ran.as_ref()
+        .map(|ran| {
+            ran.effects
+                .iter()
+                .map(|stage| {
+                    (
+                        stage.node.as_str().to_string(),
+                        stage.claim.as_ref().is_some_and(|claim| claim.dispatched),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn refused_at(ran: &Result<Ran, EditError>, segment: &str) -> bool {
+    ran.as_ref()
+        .ok()
+        .and_then(|ran| ran.suspended.as_ref())
+        .is_some_and(|suspension| {
+            suspension.reason == "unresolved_effect" && suspension.node.as_str().ends_with(segment)
+        })
+}
+
+fn mismatched(measured: &mut serde_json::Map<String, Value>) {
+    let branch = World::new();
+    branch.legacy_branch_at_base();
+    let other_sha = branch.run(&branch.issue_at("r1", b"the ticket"));
+    let branch_refused = refused_at(&other_sha, publication::BRANCH_SEGMENT)
+        && branch.counts()["pushes"] == json!(0)
+        && branch.forge_pull_requests().is_empty();
+
+    let number = World::new();
+    number.legacy_pull_request();
+    number.legacy_link(42, FIDDLE_ACCOUNT);
+    let other_number = number.run(&number.issue_at("r1", b"the ticket"));
+    let number_refused = refused_at(&other_number, publication::LINK_SEGMENT)
+        && number.tracker.comments().is_empty()
+        && number.forge_pull_requests().is_empty();
+
+    let author = World::new();
+    author.legacy_pull_request();
+    author.legacy_link(41, STRANGER_ACCOUNT);
+    let other_author = author.run(&author.issue_at("r1", b"the ticket"));
+    let author_refused = refused_at(&other_author, publication::LINK_SEGMENT)
+        && author.tracker.comments().is_empty()
+        && author.forge_pull_requests().is_empty();
+
+    let wording = World::new();
+    wording.legacy_pull_request();
+    wording.legacy_link_saying(&format!("{} (linked by hand)", link_text(REPO, 41)));
+    let other_text = wording.run(&wording.issue_at("r1", b"the ticket"));
+    let text_refused = refused_at(&other_text, publication::LINK_SEGMENT)
+        && wording.tracker.comments().is_empty()
+        && wording.forge_pull_requests().is_empty();
+
+    let refused = measured
+        .get("legacy_mismatch_refused")
+        .is_some_and(|held| held == &json!(true))
+        && branch_refused
+        && number_refused
+        && author_refused
+        && text_refused;
+    measured.insert("legacy_mismatch_refused".into(), json!(refused));
+    measured.insert(
+        "legacy_mismatches".into(),
+        json!({
+            "branch_other_sha": {"refused": branch_refused, "outcome": outcome(&other_sha), "stages": stages_of(&other_sha), "counts": branch.counts()},
+            "link_other_number": {"refused": number_refused, "outcome": outcome(&other_number), "stages": stages_of(&other_number), "counts": number.counts()},
+            "link_other_author": {"refused": author_refused, "outcome": outcome(&other_author), "stages": stages_of(&other_author), "counts": author.counts()},
+            "link_other_text": {"refused": text_refused, "outcome": outcome(&other_text), "stages": stages_of(&other_text), "counts": wording.counts()},
+        }),
+    );
+}
+
+fn unpublishable_reuse(measured: &mut serde_json::Map<String, Value>) {
+    let world = World::new();
+    let facts = world.issue_at("r1", b"the ticket");
+    let first = world.run(&facts);
+    world.without_forge_origin();
+    let second = world.run(&facts);
+    let reused = second.as_ref().is_ok_and(|ran| {
+        ran.suspended.is_none()
+            && ran.effects.len() == STEPS.len()
+            && ran.effects.iter().all(|stage| stage.reused)
+    });
+    let held = measured
+        .get("revision_only_change_reuses")
+        .is_some_and(|held| held == &json!(true))
+        && first.is_ok()
+        && reused;
+    measured.insert("revision_only_change_reuses".into(), json!(held));
+    measured.insert(
+        "reused_without_origin".into(),
+        json!({"first": outcome(&first), "second": outcome(&second), "reused": reused}),
     );
 }
 
@@ -886,8 +993,45 @@ impl World {
             &format!("{ISSUE}@{updated}"),
         ));
         self.tracker
-            .holds_a_legacy_link(&link_text(REPO, 41), &marker);
+            .holds_a_legacy_link(&link_text(REPO, 41), &marker, FIDDLE_ACCOUNT);
         self.tracker.moves_to(REACHING);
+    }
+
+    fn legacy_pull_request(&self) {
+        std::fs::write(
+            self.stub.join("pulls_seed"),
+            json!([{
+                "number": 41,
+                "head": format!("{OWNER}:{BRANCH}"),
+                "base": BASE_BRANCH,
+                "title": TITLE,
+                "body": BODY,
+                "state": "open",
+            }])
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn legacy_link(&self, number: u64, author: &str) {
+        self.tracker
+            .holds_a_legacy_link(&link_text(REPO, number), &link_marker(), author);
+    }
+
+    fn legacy_link_saying(&self, text: &str) {
+        self.tracker
+            .holds_a_legacy_link(text, &link_marker(), FIDDLE_ACCOUNT);
+    }
+
+    fn legacy_branch_at_base(&self) {
+        git(
+            &self.stub.join("remote.git"),
+            &["update-ref", &format!("refs/heads/{BRANCH}"), &self.base],
+        );
+    }
+
+    fn without_forge_origin(&self) {
+        git(&self.forge_clone, &["remote", "remove", "origin"]);
     }
 }
 
@@ -895,7 +1039,7 @@ impl World {
 struct Held {
     lines: Vec<String>,
     posted: Vec<String>,
-    legacy: Vec<String>,
+    legacy: Vec<(String, String)>,
     status: String,
     transitions: usize,
     comments_refused: bool,
@@ -954,14 +1098,15 @@ impl Tracker {
         self.held().transitions_refused = refused;
     }
 
-    fn holds_a_legacy_link(&self, text: &str, marker: &str) {
-        self.held().legacy.push(
+    fn holds_a_legacy_link(&self, text: &str, marker: &str, author: &str) {
+        self.held().legacy.push((
+            author.to_string(),
             json!({"body": {"type": "doc", "version": 1, "content": [
                 {"type": "paragraph", "content": [{"type": "text", "text": text}]},
                 {"type": "paragraph", "content": [{"type": "text", "text": marker}]},
             ]}})
             .to_string(),
-        );
+        ));
     }
 
     fn moves_to(&self, status: &str) {
@@ -1042,17 +1187,23 @@ fn routed(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
     let refused =
         json!({"errorMessages": ["this caller may not write here"], "errors": {}}).to_string();
     match (method, path) {
+        ("GET", "/rest/api/3/myself") => (200, json!({"accountId": FIDDLE_ACCOUNT}).to_string()),
         ("GET", path) if path == issue => {
             let listed: Vec<Value> = held
                 .legacy
                 .iter()
-                .chain(held.posted.iter())
+                .cloned()
+                .chain(
+                    held.posted
+                        .iter()
+                        .map(|sent| (FIDDLE_ACCOUNT.to_string(), sent.clone())),
+                )
                 .enumerate()
-                .map(|(at, sent)| {
+                .map(|(at, (author, sent))| {
                     json!({
                         "id": format!("40{:03}", at + 1),
-                        "author": {"accountId": "70121:fiddle", "displayName": "fiddle"},
-                        "body": serde_json::from_str::<Value>(sent)
+                        "author": {"accountId": author, "displayName": "someone"},
+                        "body": serde_json::from_str::<Value>(&sent)
                             .ok()
                             .and_then(|sent| sent.get("body").cloned())
                             .unwrap_or(Value::Null),
@@ -1095,6 +1246,16 @@ fn routed(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
         },
         _ => (404, json!({"errorMessages": ["unrouted"]}).to_string()),
     }
+}
+
+fn link_marker() -> String {
+    let updated = canonical_revision(UPDATED).unwrap();
+    marker_for(&effect_id(
+        PROJECT,
+        INVOCATION,
+        JIRA_PULL_REQUEST_LINKED,
+        &format!("{ISSUE}@{updated}"),
+    ))
 }
 
 fn work_key() -> WorkKey {

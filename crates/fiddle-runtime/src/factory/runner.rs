@@ -21,7 +21,8 @@ use super::decision::Approval;
 use super::docker_worker::HarvestBounds;
 use super::effect_delivery::{
     Barrier, ByClaim, ClaimedAdapter, DeliveryDescriptor, DeliveryEffects, DeliveryError,
-    DeliveryExecutor, DeliveryProposal, DeliveryRequest, Grant, LinkError, StepAuthority,
+    DeliveryExecutor, DeliveryProposal, DeliveryRequest, Grant, GrantView, LinkError,
+    StepAuthority,
 };
 use super::evaluation::{
     self, accept, develop_from, AcceptanceError, AcceptanceWorker, Developer, Development, Draft,
@@ -105,7 +106,7 @@ pub struct Delivered<'a> {
     pub context: &'a EffectContext,
     pub project: &'a str,
     pub invocation_ref: &'a str,
-    pub checkout: Option<&'a Path>,
+    pub checkout: Option<&'a CandidateTree>,
     pub receipts: &'a [Receipt],
 }
 
@@ -140,7 +141,7 @@ pub trait ClaimedDestination: Send + Sync {
 
     async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery;
 
-    async fn inspect(&self, grant: &Grant<ByClaim>) -> Inspection;
+    async fn inspect(&self, grant: &GrantView<'_>) -> Inspection;
 
     fn legacy(&self) -> Option<Legacy<'_>> {
         None
@@ -528,9 +529,6 @@ pub enum RunError {
 
     #[error(transparent)]
     Repository(#[from] RepositoryUnavailable),
-
-    #[error("the tail cannot hold the accepted candidate in a work tree: {0}")]
-    Checkout(String),
 
     #[error(transparent)]
     Write(#[from] WriteError),
@@ -1618,7 +1616,8 @@ async fn finish(
     let mut suspended = None;
     if let Some(tail) = &work.tail {
         let declared = declared(work, nodes);
-        let checkout = Checkout::of(&session.repository, &tail.context.work, &reached.candidate)?;
+        let checkout =
+            CandidateTree::new(&session.repository, &tail.context.work, &reached.candidate);
         let mut receipts = Vec::with_capacity(tail.steps.len());
         for step in tail.steps {
             let delivery = Delivering {
@@ -1627,7 +1626,7 @@ async fn finish(
                 reached: &reached,
                 evaluation: accepted.as_ref(),
                 declared: &declared,
-                checkout: checkout.as_ref().map(Checkout::path),
+                checkout: Some(&checkout),
                 receipts: &receipts,
             };
             let (stage, suspension, receipt) = delivered(session, &delivery).await?;
@@ -2907,7 +2906,7 @@ impl ClaimedAdapter for Destined<'_> {
     }
 
     async fn inspect(&self, grant: &Grant<ByClaim>) -> Inspection {
-        self.0.inspect(grant).await
+        self.0.inspect(&grant.view()).await
     }
 }
 
@@ -2918,31 +2917,48 @@ fn retains(bound: &[FactBinding], current: &[FactBinding]) -> bool {
             .all(|fact| bound.iter().any(|held| held.retains(fact).unwrap_or(false)))
 }
 
-struct Checkout {
-    dir: tempfile::TempDir,
+pub struct CandidateTree {
+    repository: std::path::PathBuf,
+    work: std::path::PathBuf,
+    candidate: String,
+    built: std::sync::OnceLock<Result<tempfile::TempDir, String>>,
 }
 
-impl Checkout {
-    fn of(
-        repository: &Path,
-        work: &Path,
-        candidate: &ArtifactRef,
-    ) -> Result<Option<Checkout>, RunError> {
-        let Some(origin) = checkout_git(work, &["remote", "get-url", "origin"]).ok() else {
-            return Ok(None);
-        };
+impl CandidateTree {
+    pub fn new(repository: &Path, work: &Path, candidate: &ArtifactRef) -> CandidateTree {
+        CandidateTree {
+            repository: repository.to_path_buf(),
+            work: work.to_path_buf(),
+            candidate: candidate.object.as_str().to_string(),
+            built: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn path(&self) -> Result<&Path, String> {
+        self.built
+            .get_or_init(|| self.build())
+            .as_ref()
+            .map(tempfile::TempDir::path)
+            .map_err(Clone::clone)
+    }
+
+    fn build(&self) -> Result<tempfile::TempDir, String> {
+        let origin = checkout_git(&self.work, &["remote", "get-url", "origin"]).map_err(|_| {
+            "the tail work directory names no origin remote, so no work tree at the candidate \
+             can publish"
+                .to_string()
+        })?;
         let objects = checkout_git(
-            repository,
+            &self.repository,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )
-        .map(|common| Path::new(&common).join("objects"))
-        .map_err(RunError::Checkout)?;
+        .map(|common| Path::new(&common).join("objects"))?;
         let dir = tempfile::Builder::new()
             .prefix("fiddle-publish-")
             .tempdir()
-            .map_err(|error| RunError::Checkout(format!("no work tree: {}", error.kind())))?;
+            .map_err(|error| format!("no work tree: {}", error.kind()))?;
         let root = dir.path();
-        checkout_git(root, &["init", "-q"]).map_err(RunError::Checkout)?;
+        checkout_git(root, &["init", "-q"])?;
         std::fs::write(
             root.join(".git")
                 .join("objects")
@@ -2950,18 +2966,10 @@ impl Checkout {
                 .join("alternates"),
             format!("{}\n", objects.display()),
         )
-        .map_err(|error| RunError::Checkout(format!("no object link: {}", error.kind())))?;
-        checkout_git(root, &["remote", "add", "origin", &origin]).map_err(RunError::Checkout)?;
-        checkout_git(
-            root,
-            &["checkout", "-q", "--detach", candidate.object.as_str()],
-        )
-        .map_err(RunError::Checkout)?;
-        Ok(Some(Checkout { dir }))
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
+        .map_err(|error| format!("no object link: {}", error.kind()))?;
+        checkout_git(root, &["remote", "add", "origin", &origin])?;
+        checkout_git(root, &["checkout", "-q", "--detach", &self.candidate])?;
+        Ok(dir)
     }
 }
 
@@ -2992,7 +3000,7 @@ struct Delivering<'d> {
     reached: &'d Reached,
     evaluation: Option<&'d Digest>,
     declared: &'d [EffectAuthority],
-    checkout: Option<&'d Path>,
+    checkout: Option<&'d CandidateTree>,
     receipts: &'d [Receipt],
 }
 
@@ -3029,21 +3037,6 @@ async fn delivered(
         invocation_ref: session.scope.invocation_ref,
         checkout,
         receipts,
-    };
-    let built = match step.effect {
-        TailEffect::Applied(build) => {
-            let effect = build(&delivering).map_err(unbuilt)?;
-            let kind = effect.kind();
-            if kind != step.kind {
-                return Err(RunError::Diverged {
-                    segment,
-                    declared: step.kind.clone(),
-                    built: kind,
-                });
-            }
-            Built::Applied(effect)
-        }
-        TailEffect::Claimed(build) => Built::Claimed(build(&delivering).map_err(unbuilt)?),
     };
     let spelled = output.to_string();
     let mut fields: Vec<&[u8]> = vec![
@@ -3085,6 +3078,21 @@ async fn delivered(
             receipt,
         ));
     }
+    let built = match step.effect {
+        TailEffect::Applied(build) => {
+            let effect = build(&delivering).map_err(unbuilt)?;
+            let kind = effect.kind();
+            if kind != step.kind {
+                return Err(RunError::Diverged {
+                    segment,
+                    declared: step.kind.clone(),
+                    built: kind,
+                });
+            }
+            Built::Applied(effect)
+        }
+        TailEffect::Claimed(build) => Built::Claimed(build(&delivering).map_err(unbuilt)?),
+    };
     let (receipt, claim) = match built {
         Built::Applied(effect) => {
             let scope = session.scope;
