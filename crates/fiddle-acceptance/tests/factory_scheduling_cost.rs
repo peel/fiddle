@@ -31,7 +31,7 @@ const HELD_ITEM: &str = "hold";
 const PROBE_HOLD: Duration = Duration::from_millis(300);
 const PATIENCE: Duration = Duration::from_secs(90);
 const POLL: Duration = Duration::from_millis(50);
-const SHORT_LEASE: &str = "4s";
+const SHORT_LEASE: &str = "20s";
 const LONG_LEASE: &str = "5m";
 const MAX_REPEATED_QUERIES: u64 = 3;
 

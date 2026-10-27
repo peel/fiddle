@@ -2646,6 +2646,25 @@ the lone run of the `factory_concurrent_effect` binary of 2026-10-21 (01:47 to 0
 `uk8f/5qw8/it4/race-alone.log`. Those numbers count the implementer rounds of bean `fiddle-5qw8`,
 not the entries of its Evaluation Log.
 
+Status 2026-10-27: the F7 gate at `942d5ca` (load average 14 at its start, 131 at its end) failed
+`factory_scheduling_cost` twice on the same limit. Its tail retry and its partial restart each
+exited 20 because a 4 s lease was found expired, 1.3 s and 3.5 s late. A lease check that exits 20
+is in `reserve` (`crates/fiddle-runtime/src/factory/reservation.rs:170`), which
+`Session::open_envelope` calls right after `admit` (`crates/fiddle-runtime/src/factory/runner.rs:900`),
+or in a retain (`crates/fiddle-runtime/src/factory/retain.rs:362`). One loaded run with a backtrace
+probe caught the expiry in `reserve`, in two of its processes. `renew` sets the new expiry before its git write
+(`crates/fiddle-runtime/src/factory/lease.rs:186`), so a write longer than the term returns a lease
+that has already expired. Argued from the source, not measured: every record write in these runs
+follows `admit`, which renews when half the term or less remains. Work outside the renewal thread
+ends at such an `admit`, and `admit` takes a new epoch for a lease that expired rather than fail
+(`Session::held`, `crates/fiddle-runtime/src/factory/runner.rs:654`). So the exit 20 comes from a
+write that outlasts the term, not from a phase without a renewal. Measured with a probe on each renewal:
+at a load average of 58 to 63 the slowest of 22 renewals took 1.8 s; at 272 to 300, 13 renewals
+took 33 s to 235 s, and every lease expired, 5 m terms included. `SHORT_LEASE` in
+`crates/fiddle-acceptance/tests/factory_scheduling_cost.rs` is now `20s`, up from `4s`: the slowest
+gate case was about 7.5 s from the last expiry set to the check (4 s plus 3.5 s late), and 20 s leaves
+12.5 s above it. No term covers a host where one git write takes minutes; that limit stays open.
+
 ### 2026-10-20 — the CLI cannot run an on_demand or on_failure agent profile
 `supported` in `crates/fiddle-runtime/src/factory/runner.rs` returns `RunError::Cadence` when the
 selected profile's feedback is not `final_gate`. `selected_profile` in
