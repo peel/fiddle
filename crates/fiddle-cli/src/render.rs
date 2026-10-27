@@ -3,7 +3,7 @@ use crate::exit::Exit;
 use crate::factory::{
     minimum, BudgetView, ContextView, Fact, Factory, Inspection, Observed, OutputView,
     ProducerView, RaiseReport, RecordView, RunReport, SchedulingView, BUDGET_EXHAUSTED,
-    CONTEXT_ESTIMATOR, EXECUTION_UNAVAILABLE,
+    CONTEXT_ESTIMATOR, EXECUTION,
 };
 use fiddle_core::{
     CapabilityAssessment, CapabilityExecution, InvocationRef, NextAction, Observation,
@@ -231,7 +231,7 @@ pub fn config_check_json(config: &Config, identity: Option<&FactoryIdentity>) ->
             "budget": budget_json(factory),
             "resources": resources_json(factory),
             "context": context_json(factory),
-            "execution": EXECUTION_UNAVAILABLE,
+            "execution": EXECUTION,
         });
     }
     payload(CONFIG_CHECK_SCHEMA, body)
@@ -806,7 +806,7 @@ pub fn config_check_human(config: &Config, identity: Option<&FactoryIdentity>) -
         for (name, value) in factory_rows(factory) {
             out.push_str(&format!("\n  factory.{name} = {value}"));
         }
-        out.push_str(&format!("\n  factory.execution = {EXECUTION_UNAVAILABLE}"));
+        out.push_str(&format!("\n  factory.execution = {EXECUTION}"));
     }
     out
 }
@@ -1843,8 +1843,10 @@ mod tests {
             required_by: vec!["capability".to_string()],
             observed,
         };
-        let bound = fiddle_core::FactBinding::observe("stub:facts/fixture.text", "r1", b"text")
+        let bound = fiddle_core::FactBinding::observe("fixture.text", "r1", b"text")
             .expect("the binding derives");
+        let rendered = fact_json(&fact(Observed::Bound(bound.clone())));
+        assert_eq!(rendered["binding"]["source"], rendered["fact"]);
         let states: Vec<serde_json::Value> = [
             fact(Observed::Bound(bound)),
             fact(Observed::Unavailable("nothing is stored".to_string())),

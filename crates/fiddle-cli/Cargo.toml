@@ -13,7 +13,10 @@ path = "src/main.rs"
 [dependencies]
 fiddle-core = { path = "../fiddle-core" }
 fiddle-runtime = { path = "../fiddle-runtime" }
+async-trait.workspace = true
 clap.workspace = true
+rig-core.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -25,5 +28,3 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-async-trait.workspace = true
-rig-core.workspace = true

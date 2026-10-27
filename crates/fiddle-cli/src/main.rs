@@ -1938,7 +1938,7 @@ fn routed(path: &Path) -> Result<bool, CliError> {
     match factory::route(path) {
         factory::Route::Factory => Ok(true),
         factory::Route::Legacy => Ok(false),
-        factory::Route::Unparsed => {
+        factory::Route::Unloaded => {
             config::load(path)?;
             Ok(false)
         }
@@ -1983,7 +1983,19 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                 Ok(RunOutcome::Completed)
             }
         },
-        cli::Command::Budget { .. } => Err(factory::FactoryError::BudgetUnserved.into()),
+        cli::Command::Budget { action } => {
+            if !routed(&cli.config)? {
+                return Err(factory::FactoryError::BudgetUnserved {
+                    path: cli.config.display().to_string(),
+                }
+                .into());
+            }
+            println!(
+                "{}",
+                factory::budget(&factory::BUILT_IN, &cli.config, action).await?
+            );
+            Ok(RunOutcome::Completed)
+        }
         cli::Command::Inspect {
             invocation_ref,
             capability,
@@ -2061,8 +2073,21 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
         } => {
             let reference = reference_from(invocation_ref)?;
             if routed(&cli.config)? {
-                config::load(&cli.config)?;
-                return Err(factory::FactoryError::ExecutionUnavailable.into());
+                let config = config::load(&cli.config)?;
+                let report = factory::run(
+                    &factory::BUILT_IN,
+                    &config,
+                    &cli.config,
+                    &reference,
+                    capability.as_deref(),
+                    input.as_deref(),
+                )
+                .await?;
+                match *json {
+                    true => println!("{}", render::factory_run_json(&report)),
+                    false => println!("{}", render::factory_run_human(&report)),
+                }
+                return Ok(report.outcome());
             }
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;

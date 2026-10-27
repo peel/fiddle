@@ -64,6 +64,11 @@ use fiddle_runtime::workspace::WorkspacePath;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
+mod built_in;
+mod clients;
+
+pub use clients::{ClientRefusal, Clients};
+
 use crate::cli;
 use crate::config::{self, Config, ConfigError, HumanDuration, Rule};
 use crate::exit::Exit;
@@ -73,14 +78,12 @@ const CAPABILITY: &str = "capability";
 
 const FACTORY_TABLE: &str = "factory";
 
-const STUB_SOURCE: &str = "stub";
-
 const STUB_REVISION: &str = "stub_fact_revision";
 
-pub const EXECUTION_UNAVAILABLE: &str = "observed execution is unavailable in this application: \
-     it links no factory capability, and an application that links one runs deterministic steps, \
-     and agent steps only through a gate it links, after record and policy preflight; a confined \
-     run stops after its worker preflight";
+pub const EXECUTION: &str = "observed execution runs the capabilities this application links, \
+     deterministic steps directly and agent steps only through a gate it links, after record, \
+     policy and budget preflight, with the [agent], [jira] and [github] clients this document \
+     configures; a confined run stops after its worker preflight";
 
 pub const RECORD_REMOTE: &str = "factory.record.remote";
 
@@ -646,13 +649,13 @@ struct Gated {
     validator: Validator,
     profile: Selected,
     host: TrustedHost,
-    reviewer: &'static dyn SemanticReviewer,
+    reviewer: Box<dyn SemanticReviewer + Send>,
     steps: Vec<TailStep<'static>>,
     context: EffectContext,
     owner: String,
     term_ms: u64,
     metering: Option<Metering>,
-    developer: Option<&'static dyn Drafter>,
+    developer: Option<Box<dyn Drafter + Send>>,
 }
 
 impl Gated {
@@ -661,9 +664,12 @@ impl Gated {
             oracle: &self.oracle,
             validator: &self.validator,
             worker: &self.host,
-            reviewer: self.reviewer,
+            reviewer: &*self.reviewer,
             profile: &self.profile,
-            developer: self.developer,
+            developer: self
+                .developer
+                .as_deref()
+                .map(|developer| developer as &dyn Drafter),
         }
     }
 
@@ -1169,29 +1175,42 @@ pub struct FactSource {
     pub path: &'static str,
 }
 
+pub type Reviewing = fn(&Arc<Clients>) -> Box<dyn SemanticReviewer + Send>;
+
+pub type Developing = fn(&Arc<Clients>) -> Box<dyn Drafter + Send>;
+
 pub struct Gate {
     pub capability: &'static str,
     pub root: &'static str,
     pub validator: fn() -> Validator,
-    pub reviewer: &'static dyn SemanticReviewer,
+    pub reviewer: Reviewing,
     pub tail: fn() -> Vec<TailStep<'static>>,
-    pub transport: Option<Protocol>,
+    pub transport: fn(&Clients) -> Option<Protocol>,
     pub profiles: Option<fn(DefinitionDigest) -> Approved>,
-    pub developer: Option<&'static dyn Drafter>,
+    pub developer: Option<Developing>,
 }
 
 pub struct Application {
     pub effects: &'static [EffectDescriptor],
-    pub registrations: fn() -> Vec<Registration>,
+    pub registrations: fn(&Arc<Clients>) -> Vec<Registration>,
     pub facts: &'static [FactSource],
     pub gates: &'static [Gate],
 }
 
 pub const BUILT_IN: Application = Application {
     effects: &[],
-    registrations: Vec::new,
+    registrations: built_in::registrations,
     facts: &[],
-    gates: &[],
+    gates: &[Gate {
+        capability: built_in::BRIEF,
+        root: built_in::ORACLE_ROOT,
+        validator: built_in::validator,
+        reviewer: built_in::reviewer,
+        tail: Vec::new,
+        transport: Clients::protocol,
+        profiles: None,
+        developer: None,
+    }],
 };
 
 struct LinkedGate {
@@ -1213,11 +1232,11 @@ impl Assembled {
 }
 
 impl Application {
-    fn assemble(&self) -> Result<Assembled, FactoryError> {
+    fn assemble(&self, clients: &Arc<Clients>) -> Result<Assembled, FactoryError> {
         if !self.effects.is_empty() {
             install(self.effects).map_err(FactoryError::Effects)?;
         }
-        let registry = CapabilityRegistry::assemble((self.registrations)(), &registered())
+        let registry = CapabilityRegistry::assemble((self.registrations)(clients), &registered())
             .map_err(FactoryError::Assembly)?;
         let mut gated = BTreeSet::new();
         let mut gates = Vec::with_capacity(self.gates.len());
@@ -1314,12 +1333,12 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::identity))]
     Identity(#[from] IdentityError),
 
-    #[error("{EXECUTION_UNAVAILABLE}")]
+    #[error("a client the document configures cannot be resolved: {0}")]
     #[diagnostic(
-        code(fiddle::factory::execution_unavailable),
-        help("`inspect` reports the plan without running it; remove the [factory] table to run the legacy routes")
+        code(fiddle::factory::client_unresolved),
+        help("set the variable the table names, or remove the table; no request was sent and no record was opened")
     )]
-    ExecutionUnavailable,
+    ClientUnresolved(ClientRefusal),
 
     #[error("this application serves `inspect` and `run`; `config check` belongs to the `fiddle` binary")]
     #[diagnostic(code(fiddle::factory::unserved))]
@@ -1473,9 +1492,15 @@ pub enum FactoryError {
     )]
     BudgetExhausted { reason: String },
 
-    #[error("`budget` amends the account of an observed factory generation, and this binary serves no factory capability")]
-    #[diagnostic(code(fiddle::factory::budget_unserved))]
-    BudgetUnserved,
+    #[error(
+        "`budget` amends the account of an observed factory generation, and {path} has no \
+         [factory] table"
+    )]
+    #[diagnostic(
+        code(fiddle::factory::budget_unserved),
+        help("add a [factory] table with mode = \"observed\" to select factory capabilities")
+    )]
+    BudgetUnserved { path: String },
 }
 
 impl FactoryError {
@@ -1493,7 +1518,7 @@ impl FactoryError {
             | FactoryError::AcceptanceUnconfigured { .. }
             | FactoryError::Dispatch(..)
             | FactoryError::Identity(_)
-            | FactoryError::ExecutionUnavailable
+            | FactoryError::ClientUnresolved(_)
             | FactoryError::WorkerUnavailable { .. }
             | FactoryError::ConfinedUnfinished
             | FactoryError::Unserved
@@ -1503,7 +1528,7 @@ impl FactoryError {
             | FactoryError::MeteringRefused { .. }
             | FactoryError::ProfileRefused { .. }
             | FactoryError::AmendmentRefused { .. }
-            | FactoryError::BudgetUnserved
+            | FactoryError::BudgetUnserved { .. }
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
@@ -1729,6 +1754,8 @@ pub struct RaiseReport {
 }
 
 pub struct Raise<'a> {
+    pub capability: Option<&'a str>,
+    pub input: Option<&'a str>,
     pub operator: &'a str,
     pub reason: &'a str,
     pub max_calls: Option<u64>,
@@ -1914,8 +1941,10 @@ fn approved_base(
 fn gated(
     config: &Config,
     factory: &Factory,
+    clients: &Arc<Clients>,
     linked: &LinkedGate,
     base: ObjectId,
+    context: EffectContext,
     cancel: &CancellationToken,
 ) -> Result<Gated, FactoryError> {
     let gate = linked.gate;
@@ -1925,7 +1954,7 @@ fn gated(
     })?;
     let validator = (gate.validator)();
     let profile = selected_profile(&factory.agent_profile, &validator, Some(gate))?;
-    let metering = metered(factory, gate, &profile)?;
+    let metering = metered(factory, gate, (gate.transport)(clients), &profile)?;
     Ok(Gated {
         oracle: Oracle {
             base,
@@ -1934,28 +1963,23 @@ fn gated(
         validator,
         profile,
         host: TrustedHost::new(&scratch, ACCEPTANCE_TIMEOUT, cancel.clone()),
-        reviewer: gate.reviewer,
+        reviewer: (gate.reviewer)(clients),
         steps: (gate.tail)(),
-        context: EffectContext {
-            gh: None,
-            git: None,
-            jira: None,
-            work: config.stub.root.clone(),
-            cancel: cancel.clone(),
-        },
+        context,
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
         metering,
-        developer: gate.developer,
+        developer: gate.developer.map(|developer| developer(clients)),
     })
 }
 
 fn metered(
     factory: &Factory,
     gate: &Gate,
+    transport: Option<Protocol>,
     profile: &Selected,
 ) -> Result<Option<Metering>, FactoryError> {
-    let Some(transport) = gate.transport else {
+    let Some(transport) = transport else {
         return Ok(None);
     };
     let refused = |reason: String| FactoryError::MeteringRefused {
@@ -2051,7 +2075,8 @@ pub async fn inspect(
     json: bool,
 ) -> Result<String, FactoryError> {
     let factory = selected(config, path)?;
-    let assembled = application.assemble()?;
+    let clients = Arc::new(Clients::configured(config));
+    let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
     let composed = composed(registry, config, reference, capability, input)?;
     let nodes = composed.plan.nodes();
@@ -2089,7 +2114,15 @@ pub async fn inspect(
             selected
                 .as_ref()
                 .zip(gate)
-                .and_then(|(selected, linked)| metered(factory, linked.gate, selected).err())
+                .and_then(|(selected, linked)| {
+                    metered(
+                        factory,
+                        linked.gate,
+                        (linked.gate.transport)(&clients),
+                        selected,
+                    )
+                    .err()
+                })
                 .map(|refusal| refusal.to_string()),
         ),
         Err(refusal) => (None, Some(refusal.to_string())),
@@ -2179,9 +2212,13 @@ pub async fn run(
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let assembled = application.assemble()?;
+    let clients = Arc::new(Clients::configured(config));
+    let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
     let composed = composed(registry, config, reference, capability, input)?;
+    if let Some(refusal) = clients.unresolved() {
+        return Err(FactoryError::ClientUnresolved(refusal));
+    }
     let descriptor = composed.entry.descriptor();
     let facts = observed(
         application.facts,
@@ -2218,12 +2255,22 @@ pub async fn run(
         .collect();
 
     let cancel = CancellationToken::new();
+    let context = match gate {
+        Some(_) => Some(
+            clients
+                .effects(config.stub.root.clone(), &cancel)
+                .map_err(FactoryError::ClientUnresolved)?,
+        ),
+        None => None,
+    };
     let authority = store
         .authority(&factory.record_prefix, work.clone(), &cancel)
         .await
         .map_err(|error| store.store_refusal(error))?;
-    let gated = match (gate, base) {
-        (Some(gate), Some(base)) => Some(gated(config, factory, gate, base, &cancel)?),
+    let gated = match (gate, base, context) {
+        (Some(gate), Some(base), Some(context)) => Some(gated(
+            config, factory, &clients, gate, base, context, &cancel,
+        )?),
         _ => None,
     };
     let steps = gated
@@ -2368,14 +2415,11 @@ pub async fn run(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn raise(
     application: &Application,
     config: &Config,
     path: &Path,
     reference: &InvocationRef,
-    capability: Option<&str>,
-    input: Option<&str>,
     raise: &Raise<'_>,
 ) -> Result<RaiseReport, FactoryError> {
     let factory = selected(config, path)?;
@@ -2383,8 +2427,15 @@ pub async fn raise(
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let assembled = application.assemble()?;
-    let composed = composed(&assembled.registry, config, reference, capability, input)?;
+    let clients = Arc::new(Clients::configured(config));
+    let assembled = application.assemble(&clients)?;
+    let composed = composed(
+        &assembled.registry,
+        config,
+        reference,
+        raise.capability,
+        raise.input,
+    )?;
     let descriptor = composed.entry.descriptor();
     let refused = |reason: &str| FactoryError::AmendmentRefused {
         reason: reason.to_string(),
@@ -2518,9 +2569,10 @@ fn read(source: &FactSource, stub_root: &Path) -> Result<Observed, IdentityError
     match std::fs::read(stub_root.join(source.path)) {
         Ok(content) => {
             let revision = Digest::of_fields(STUB_REVISION, &[&content]).to_string();
-            let origin = format!("{STUB_SOURCE}:{}", source.path);
             Ok(Observed::Bound(FactBinding::observe(
-                &origin, &revision, &content,
+                source.fact,
+                &revision,
+                &content,
             )?))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Observed::Unavailable(
@@ -2546,17 +2598,17 @@ fn selected<'a>(config: &'a Config, path: &Path) -> Result<&'a Factory, FactoryE
 pub enum Route {
     Factory,
     Legacy,
-    Unparsed,
+    Unloaded,
 }
 
 pub fn route(path: &Path) -> Route {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return Route::Legacy;
+        return Route::Unloaded;
     };
     match text.parse::<toml::Table>() {
         Ok(document) if document.contains_key(FACTORY_TABLE) => Route::Factory,
         Ok(_) => Route::Legacy,
-        Err(_) => Route::Unparsed,
+        Err(_) => Route::Unloaded,
     }
 }
 
@@ -2588,6 +2640,53 @@ pub fn main(application: &Application) -> ExitCode {
             ExitCode::from(crate::exit::code(error.exit()))
         }
     }
+}
+
+pub async fn budget(
+    application: &Application,
+    path: &Path,
+    action: &cli::BudgetCommand,
+) -> Result<String, FactoryError> {
+    let cli::BudgetCommand::Raise {
+        invocation_ref,
+        capability,
+        input,
+        operator,
+        reason,
+        max_calls,
+        max_processed_tokens,
+        max_cost_micros,
+        deadline,
+        json,
+    } = action;
+    let reference = reference(invocation_ref)?;
+    let config = config::load(path)?;
+    let deadline = deadline
+        .as_deref()
+        .map(str::parse::<HumanDuration>)
+        .transpose()
+        .map_err(|reason| FactoryError::AmendmentRefused { reason })?;
+    let report = raise(
+        application,
+        &config,
+        path,
+        &reference,
+        &Raise {
+            capability: capability.as_deref(),
+            input: input.as_deref(),
+            operator,
+            reason,
+            max_calls: *max_calls,
+            max_processed_tokens: *max_processed_tokens,
+            max_cost_micros: *max_cost_micros,
+            deadline,
+        },
+    )
+    .await?;
+    Ok(match json {
+        true => render::factory_raise_json(&report),
+        false => render::factory_raise_human(&report),
+    })
 }
 
 async fn serve(
@@ -2639,51 +2738,9 @@ async fn serve(
             };
             Ok((answer, report.outcome()))
         }
-        cli::Command::Budget {
-            action:
-                cli::BudgetCommand::Raise {
-                    invocation_ref,
-                    capability,
-                    input,
-                    operator,
-                    reason,
-                    max_calls,
-                    max_processed_tokens,
-                    max_cost_micros,
-                    deadline,
-                    json,
-                },
-        } => {
-            let reference = reference(invocation_ref)?;
-            let config = config::load(&cli.config)?;
-            let deadline = deadline
-                .as_deref()
-                .map(str::parse::<HumanDuration>)
-                .transpose()
-                .map_err(|reason| FactoryError::AmendmentRefused { reason })?;
-            let report = raise(
-                application,
-                &config,
-                &cli.config,
-                &reference,
-                capability.as_deref(),
-                input.as_deref(),
-                &Raise {
-                    operator,
-                    reason,
-                    max_calls: *max_calls,
-                    max_processed_tokens: *max_processed_tokens,
-                    max_cost_micros: *max_cost_micros,
-                    deadline,
-                },
-            )
-            .await?;
-            let answer = match json {
-                true => render::factory_raise_json(&report),
-                false => render::factory_raise_human(&report),
-            };
-            Ok((answer, RunOutcome::Completed))
-        }
+        cli::Command::Budget { action } => budget(application, &cli.config, action)
+            .await
+            .map(|answer| (answer, RunOutcome::Completed)),
         cli::Command::Config { .. } => Err(FactoryError::Unserved),
     }
 }
@@ -3030,9 +3087,9 @@ mod tests {
             capability,
             root,
             validator: unchecked,
-            reviewer: &Unreviewed,
+            reviewer: unreviewed,
             tail: untailed,
-            transport: None,
+            transport: untransported,
             profiles: None,
             developer: None,
         }
@@ -3041,11 +3098,11 @@ mod tests {
     fn refusal_of(gates: &'static [Gate]) -> String {
         let application = Application {
             effects: &[],
-            registrations: Vec::new,
+            registrations: |_| Vec::new(),
             facts: &[],
             gates,
         };
-        match application.assemble() {
+        match application.assemble(&Arc::new(Clients::default())) {
             Ok(_) => "assembled".to_string(),
             Err(error) => error.to_string(),
         }
@@ -3139,15 +3196,15 @@ mod tests {
     }
 
     #[test]
-    fn a_document_holding_a_factory_table_that_does_not_parse_is_unparsed() {
+    fn a_document_holding_a_factory_table_that_does_not_parse_is_unloaded() {
         let malformed = format!("{DOCUMENT}\n[factory\n");
         assert!(malformed.contains("[factory]\n"));
-        assert_eq!(routed(Some(&malformed)), Route::Unparsed);
+        assert_eq!(routed(Some(&malformed)), Route::Unloaded);
     }
 
     #[test]
-    fn an_unreadable_path_routes_to_legacy_which_reports_it() {
-        assert_eq!(routed(None), Route::Legacy);
+    fn an_unreadable_path_is_unloaded_so_the_load_reports_it() {
+        assert_eq!(routed(None), Route::Unloaded);
     }
 
     #[test]
@@ -3604,14 +3661,22 @@ mod tests {
         }
     }
 
-    fn metered_gate(transport: Option<Protocol>) -> Gate {
+    fn unreviewed(_clients: &Arc<Clients>) -> Box<dyn SemanticReviewer + Send> {
+        Box::new(Unreviewed)
+    }
+
+    fn untransported(_clients: &Clients) -> Option<Protocol> {
+        None
+    }
+
+    fn metered_gate() -> Gate {
         Gate {
             capability: "fixture.metered",
             root: "tests/acceptance",
             validator: unchecked,
-            reviewer: &Unreviewed,
+            reviewer: unreviewed,
             tail: untailed,
-            transport,
+            transport: untransported,
             profiles: None,
             developer: None,
         }
@@ -3629,7 +3694,7 @@ mod tests {
         };
         let profile = selected_profile(&factory.agent_profile, &checked, None)
             .map_err(|error| error.to_string())?;
-        metered(&factory, &metered_gate(transport), &profile)
+        metered(&factory, &metered_gate(), transport, &profile)
             .map(|metering| match metering {
                 None => "unmetered",
                 Some(Metering::Tokens(_)) => "tokens",
@@ -3707,7 +3772,7 @@ mod tests {
         };
         let gate = Gate {
             profiles: Some(demanding),
-            ..metered_gate(None)
+            ..metered_gate()
         };
         let select = |id: &str| {
             selected_profile(

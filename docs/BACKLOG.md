@@ -2875,3 +2875,51 @@ Status: Scope stated 2026-10-26 by 8.d iteration 2. The closure covers `Funding:
 only. `Scheduler::admit` still admits two `Funding::Envelope` nodes in one epoch. Each names its
 own envelope, and when both reserve, the second `reserve` returns `ReservationError::EnvelopeOpen`.
 `factory::fan_out` makes only `Funding::Share` nodes, so its children never reach that refusal.
+
+### 2026-10-27 — No test measures the client handoff to a developer or an effect tail
+`fiddle_cli::factory::Clients` reaches registrations, gate reviewers, gate developers and the
+`EffectContext` of the effect tail (`Gate::developer`, `Gate::reviewer`, `Clients::effects` in
+`crates/fiddle-cli/src/factory.rs`). `factory_production_route` measures the model, Jira and GitHub
+requests of `fiddle.brief` only. That capability links no developer and no tail step. So no test
+shows a developer that uses `Clients::model`, or a tail effect that uses the `gh`, `git` or `jira`
+client of its `EffectContext`.
+
+Action: the first route that links a developer or a tail effect that uses a configured client
+measures that client at its stub, through the `fiddle` binary.
+
+Origin: implementation (bean `fiddle-zsrs`, 9.0a evaluation 1)
+Owner: 9.b (bean `fiddle-e4ir`), 9.c (bean `fiddle-8lak`) and 9.d
+Tags: #debt #factory #test
+Status: Path moved 2026-10-27 by 9.0a iteration 3. `Clients` and `Clients::effects` are now in
+`crates/fiddle-cli/src/factory/clients.rs`. The finding is unchanged.
+
+### 2026-10-27 — The built-in semantic reviewer cannot see the candidate content
+The `fiddle.brief` reviewer (`ModelReviewer` in `crates/fiddle-cli/src/factory.rs`) asks the
+`[agent]` model to judge the candidate. `ReviewRequest`
+(`crates/fiddle-runtime/src/factory/evaluation.rs`) gives it the candidate object id, the clauses
+and the check facts. It does not give the content of the candidate. So the review judges the
+clauses without the brief text.
+
+Action: give the reviewer the candidate content, through `ReviewRequest` or an `ObjectReader` of
+the record repository, before a route depends on the semantic review.
+
+Origin: implementation (bean `fiddle-zsrs`, 9.0a evaluation 1)
+Owner: 9.0b (bean `fiddle-t4vy`) or 9.b (bean `fiddle-e4ir`)
+Tags: #debt #factory #evaluation
+Status: Path moved 2026-10-27 by 9.0a iteration 3. `ModelReviewer` is now in
+`crates/fiddle-cli/src/factory/built_in.rs`. The finding is unchanged.
+
+### 2026-10-27 — The brief step ignores external cancellation
+`BriefStep::run_accounted` (`crates/fiddle-cli/src/factory.rs`) runs its Jira read, its GitHub
+read and its model request on a new runtime in a scoped thread. It makes its own
+`CancellationToken`. An interrupt of `fiddle run` does not reach those requests. Each request
+stops only at its client timeout. The capability-extension fixture uses the same pattern.
+
+Action: pass the run's cancellation to agent steps (`PureStep::run_accounted` takes none), or run
+the step's requests on the caller's runtime.
+
+Origin: implementation (bean `fiddle-zsrs`, 9.0a evaluation 1)
+Owner: 9.b (bean `fiddle-e4ir`)
+Tags: #debt #factory #cancellation
+Status: Path moved 2026-10-27 by 9.0a iteration 3. `BriefStep::run_accounted` is now in
+`crates/fiddle-cli/src/factory/built_in.rs`. The finding is unchanged.
