@@ -23,6 +23,7 @@ pub mod reuse;
 pub mod runner;
 pub mod scheduler;
 pub mod schema;
+pub mod sources;
 pub mod tool_cache;
 pub mod validate;
 pub mod worker;

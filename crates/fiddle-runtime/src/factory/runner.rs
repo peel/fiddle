@@ -3,19 +3,20 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fiddle_core::{
-    BudgetLimits, DefinitionDigest, Digest, EffectName, FactBinding, GenerationId, IdentityError,
-    NodeId, NodeKey, ProducerDigest, ProducerProfile, RequestKey, Spent,
+    AttemptId, BudgetLimits, DefinitionDigest, Digest, EffectName, FactBinding, GenerationId,
+    IdentityError, NodeId, NodeKey, ProducerDigest, ProducerProfile, RequestKey, Spent,
 };
 use serde_json::Value;
 
 use super::agent_profile::{DevelopmentFeedback, ProfileRefusal, Selected, TerminalKind};
 use super::artifact::{
-    artifact_digest, ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter, RepositoryUnavailable,
-    ResolvedArtifact, WriteError,
+    artifact_digest, ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ObjectWriter,
+    RepositoryUnavailable, ResolvedArtifact, WriteError,
 };
 use super::budget::{AccountingError, Reservation};
 use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection};
 use super::context::{AttemptContext, ContextMeasure, ContextSettings};
+use super::docker_worker::HarvestBounds;
 use super::effect_delivery::{
     Barrier, ByClaim, ClaimedAdapter, DeliveryDescriptor, DeliveryEffects, DeliveryError,
     DeliveryExecutor, DeliveryProposal, DeliveryRequest, Grant, LinkError, StepAuthority,
@@ -51,6 +52,7 @@ use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
     StepParams,
 };
+use crate::workspace::Workspace;
 
 const INPUT_DIGEST: &str = "factory.input";
 const ABSENT: &str = "absent";
@@ -72,6 +74,7 @@ const FAILURE: &str = "failure";
 const REJECTED_LANE: &str = "factory.fan_out.rejected";
 const UNUSED_LANE: &str = "factory.fan_out.unused";
 const UNNEEDED_LANE: &str = "factory.fan_out.unneeded";
+const EDIT_WORKSPACE: &str = "edit";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryClass {
@@ -160,6 +163,66 @@ pub struct Acceptance<'a> {
     pub reviewer: &'a dyn SemanticReviewer,
     pub profile: &'a Selected,
     pub developer: Option<&'a dyn Drafter>,
+}
+
+pub struct Edit<'a> {
+    pub input: &'a Value,
+    pub attempt: u32,
+    pub failure: Option<&'a GateFailure>,
+    pub account: Option<&'a RequestAccount>,
+    pub context: Option<&'a AttemptContext>,
+    pub workspace: &'a Workspace,
+}
+
+#[async_trait::async_trait]
+pub trait Editor: Sync {
+    async fn edit(&self, edit: &Edit<'_>) -> Result<Value, String>;
+
+    fn debits_account(&self) -> bool {
+        false
+    }
+}
+
+pub struct Editing<'a> {
+    pub editor: &'a dyn Editor,
+    pub scratch: &'a Path,
+    pub bounds: HarvestBounds,
+}
+
+#[derive(Clone, Copy)]
+enum Producing<'a> {
+    Draft(&'a dyn Drafter),
+    Edit(&'a Editing<'a>),
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum EditRefusal {
+    #[error(
+        "an editor develops a plan of exactly one agent step, and this plan holds {nodes} steps \
+         or a step that no agent produces"
+    )]
+    Shape { nodes: usize },
+
+    #[error(
+        "the run links a drafter and an editor for one agent step, so it cannot say which one \
+         produces the candidate; link one of them"
+    )]
+    Ambiguous,
+
+    #[error(
+        "the agent profile offers development sensors, and an edited workspace offers its \
+         editor none; select a profile without sensors"
+    )]
+    Sensors,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EditError {
+    #[error(transparent)]
+    Refused(#[from] EditRefusal),
+
+    #[error(transparent)]
+    Run(#[from] RunError),
 }
 
 pub struct Work<'a> {
@@ -1130,8 +1193,45 @@ pub async fn run(
     repository: &Path,
     work: Work<'_>,
 ) -> Result<Ran, RunError> {
+    run_with(authority, scope, repository, work, None).await
+}
+
+pub async fn run_edited(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    repository: &Path,
+    work: Work<'_>,
+    editing: Editing<'_>,
+) -> Result<Ran, EditError> {
+    editable(&work, work.plan.nodes())?;
+    Ok(run_with(authority, scope, repository, work, Some(&editing)).await?)
+}
+
+fn editable(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), EditRefusal> {
+    if nodes.len() != 1 || nodes.iter().any(|node| node.producer.is_none()) {
+        return Err(EditRefusal::Shape { nodes: nodes.len() });
+    }
+    let Some(acceptance) = &work.acceptance else {
+        return Ok(());
+    };
+    if acceptance.developer.is_some() {
+        return Err(EditRefusal::Ambiguous);
+    }
+    match acceptance.profile.sensors().is_empty() {
+        true => Ok(()),
+        false => Err(EditRefusal::Sensors),
+    }
+}
+
+async fn run_with(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    repository: &Path,
+    work: Work<'_>,
+    editing: Option<&Editing<'_>>,
+) -> Result<Ran, RunError> {
     let nodes = work.plan.nodes().to_vec();
-    supported(&work, &nodes)?;
+    supported(&work, &nodes, editing.is_some())?;
     unobserved(&work, &nodes)?;
     let head = authority.read(scope.cancel).await?;
     let held = head.as_ref().map(|head| head.revision().to_string());
@@ -1172,10 +1272,10 @@ pub async fn run(
     };
     let ran = match &work.budget {
         Some(budget) => match session.budgeted(budget).await {
-            Ok(()) => proceed(&mut session, repository, &work, &nodes).await,
+            Ok(()) => proceed(&mut session, repository, &work, &nodes, editing).await,
             Err(refused) => Err(refused),
         },
-        None => proceed(&mut session, repository, &work, &nodes).await,
+        None => proceed(&mut session, repository, &work, &nodes, editing).await,
     };
     let ran = ran.map_err(|error| session.exhausted(error));
     let ran = match (ran, session.envelope) {
@@ -1225,14 +1325,20 @@ async fn proceed(
     repository: &Path,
     work: &Work<'_>,
     nodes: &[NodeDescriptor],
+    editing: Option<&Editing<'_>>,
 ) -> Result<Ran, RunError> {
+    if let (Some(acceptance), Some(editing)) = (work.acceptance.as_ref(), editing) {
+        let producing = Producing::Edit(editing);
+        return developed(session, repository, work, nodes, acceptance, producing).await;
+    }
     if let Some((acceptance, developer)) = work.acceptance.as_ref().and_then(|acceptance| {
         (acceptance.profile.feedback() != DevelopmentFeedback::FinalGate)
             .then_some(acceptance.developer)
             .flatten()
             .map(|developer| (acceptance, developer))
     }) {
-        return developed(session, repository, work, nodes, acceptance, developer).await;
+        let producing = Producing::Draft(developer);
+        return developed(session, repository, work, nodes, acceptance, producing).await;
     }
     let generation = session.generation;
     let boundary = work.input.to_string();
@@ -1469,8 +1575,11 @@ enum Stop {
 }
 
 struct Drafting<'a> {
-    developer: &'a dyn Drafter,
+    producing: Producing<'a>,
     input: &'a Value,
+    repository: &'a Path,
+    base: &'a ObjectId,
+    cancel: tokio_util::sync::CancellationToken,
     writer: ObjectWriter,
     generation: GenerationId,
     node: &'a NodeId,
@@ -1497,6 +1606,66 @@ impl Drafting<'_> {
             .iter()
             .find(|(_, _, drafted)| drafted == candidate)
             .cloned()
+    }
+
+    async fn edited(
+        &self,
+        editing: &Editing<'_>,
+        turn: &Turn<'_>,
+        context: Option<&AttemptContext>,
+    ) -> Result<(Value, ArtifactRef), String> {
+        let scratch = tempfile::Builder::new()
+            .prefix("edit-")
+            .tempdir_in(editing.scratch)
+            .map_err(|error| format!("the edit workspace cannot be prepared: {}", error.kind()))?;
+        let mut workspace = Workspace::create_at(
+            self.repository,
+            scratch.path(),
+            &AttemptId(EDIT_WORKSPACE.to_string()),
+            self.base.as_str(),
+            self.cancel.clone(),
+        )
+        .map_err(|_| {
+            format!(
+                "the edit workspace cannot be cut from the declared base {}",
+                self.base
+            )
+        })?;
+        let edited = editing
+            .editor
+            .edit(&Edit {
+                input: self.input,
+                attempt: turn.attempt,
+                failure: turn.failure,
+                account: turn.account,
+                context,
+                workspace: &workspace,
+            })
+            .await;
+        let value = within_allowance(edited, context)?;
+        let candidate = self
+            .writer
+            .harvest(
+                self.base,
+                &workspace,
+                editing.bounds,
+                &candidate_message(self.generation, self.node),
+            )
+            .map_err(|error| format!("the edited workspace was not harvested: {error}"))?;
+        workspace
+            .remove()
+            .map_err(|_| "the edit workspace could not be removed".to_string())?;
+        Ok((value, candidate))
+    }
+
+    fn measure(&self, context: Option<&AttemptContext>) {
+        if let Some(context) = context {
+            let mut measured = self
+                .measured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *measured = Some(measured.unwrap_or_default().plus(context.measured()));
+        }
     }
 }
 
@@ -1527,7 +1696,10 @@ impl DraftSensors for Sensing<'_> {
 #[async_trait::async_trait]
 impl Developer for Drafting<'_> {
     fn debits_account(&self) -> bool {
-        self.developer.debits_account()
+        match self.producing {
+            Producing::Draft(developer) => developer.debits_account(),
+            Producing::Edit(editing) => editing.editor.debits_account(),
+        }
     }
 
     async fn attempt(&self, turn: &Turn<'_>) -> Result<ArtifactRef, NoCandidate> {
@@ -1539,36 +1711,45 @@ impl Developer for Drafting<'_> {
             ),
             _ => None,
         };
-        let sensing = Sensing {
-            turn: turn.sensors,
-            writer: &self.writer,
-            generation: self.generation,
-            node: self.node,
-        };
         let context = self.context.map(AttemptContext::open);
-        let drafted = self
-            .developer
-            .draft(&Draft {
-                input: self.input,
-                attempt: turn.attempt,
-                failure: turn.failure,
-                account: turn.account,
-                sensors: &sensing,
-                context: context.as_ref(),
-            })
-            .await;
-        if let Some(context) = &context {
-            let mut measured = self
-                .measured
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *measured = Some(measured.unwrap_or_default().plus(context.measured()));
-        }
-        let value = within_allowance(drafted, context.as_ref())
-            .map_err(|reason| self.stopped(Stop::Failed(reason)))?;
+        let produced = match self.producing {
+            Producing::Draft(developer) => {
+                let sensing = Sensing {
+                    turn: turn.sensors,
+                    writer: &self.writer,
+                    generation: self.generation,
+                    node: self.node,
+                };
+                let drafted = developer
+                    .draft(&Draft {
+                        input: self.input,
+                        attempt: turn.attempt,
+                        failure: turn.failure,
+                        account: turn.account,
+                        sensors: &sensing,
+                        context: context.as_ref(),
+                    })
+                    .await;
+                self.measure(context.as_ref());
+                within_allowance(drafted, context.as_ref()).and_then(|value| {
+                    written(&self.writer, self.generation, self.node, &value)
+                        .map(|(json, candidate)| (value, json, candidate))
+                        .map_err(|error| error.to_string())
+                })
+            }
+            Producing::Edit(editing) => {
+                let edited = self.edited(editing, turn, context.as_ref()).await;
+                self.measure(context.as_ref());
+                edited.and_then(|(value, candidate)| {
+                    json_of(&self.writer, &value)
+                        .map(|json| (value, json, candidate))
+                        .map_err(|error| error.to_string())
+                })
+            }
+        };
+        let (value, json, candidate) =
+            produced.map_err(|reason| self.stopped(Stop::Failed(reason)))?;
         drop(withheld);
-        let (json, candidate) = written(&self.writer, self.generation, self.node, &value)
-            .map_err(|error| self.stopped(Stop::Failed(error.to_string())))?;
         let drafted = (value, json, candidate.clone());
         if let Some(kind) =
             TerminalKind::of(&drafted.0).filter(|kind| *kind != TerminalKind::Finished)
@@ -1589,14 +1770,22 @@ pub(crate) fn written(
     node: &NodeId,
     value: &Value,
 ) -> Result<(ArtifactRef, ArtifactRef), RunError> {
-    let output = serde_json::to_vec(value)
-        .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
-    let json = writer.blob(ArtifactKind::Json, &output)?;
+    let json = json_of(writer, value)?;
     let candidate = writer.candidate(
         &[(OUTPUT_FILE, &json)],
-        &format!("fiddle candidate {} {}", generation.0, node.as_str()),
+        &candidate_message(generation, node),
     )?;
     Ok((json, candidate))
+}
+
+fn json_of(writer: &ObjectWriter, value: &Value) -> Result<ArtifactRef, RunError> {
+    let output = serde_json::to_vec(value)
+        .map_err(|error| RunError::Unserializable("output", error.to_string()))?;
+    Ok(writer.blob(ArtifactKind::Json, &output)?)
+}
+
+fn candidate_message(generation: GenerationId, node: &NodeId) -> String {
+    format!("fiddle candidate {} {}", generation.0, node.as_str())
 }
 
 async fn developed(
@@ -1605,7 +1794,7 @@ async fn developed(
     work: &Work<'_>,
     nodes: &[NodeDescriptor],
     acceptance: &Acceptance<'_>,
-    developer: &dyn Drafter,
+    producing: Producing<'_>,
 ) -> Result<Ran, RunError> {
     let generation = session.generation;
     let boundary = work.input.to_string();
@@ -1697,8 +1886,11 @@ async fn developed(
         SemanticReview::NotDeclared => None,
     };
     let drafting = Drafting {
-        developer,
+        producing,
         input: work.input,
+        repository,
+        base: &acceptance.oracle.base,
+        cancel: session.scope.cancel.clone(),
         writer: ObjectWriter::new(repository)?,
         generation,
         node: &node.path,
@@ -1972,10 +2164,10 @@ fn candidate_of(binding: &OutputBinding, node: &NodeId) -> Result<ArtifactRef, R
         })
 }
 
-fn supported(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), RunError> {
+fn supported(work: &Work<'_>, nodes: &[NodeDescriptor], editing: bool) -> Result<(), RunError> {
     if let Some(acceptance) = &work.acceptance {
         acceptance.profile.admit(acceptance.validator.digest()?)?;
-        let developed = acceptance.developer.is_some()
+        let developed = (acceptance.developer.is_some() || editing)
             && nodes.len() == 1
             && nodes.iter().all(|node| node.producer.is_some());
         if acceptance.profile.feedback() != DevelopmentFeedback::FinalGate && !developed {

@@ -4,10 +4,12 @@ use std::process::Output;
 use fiddle_core::Digest;
 use serde_json::Value;
 
+use super::docker_worker::HarvestBounds;
 use super::git_record::IDENTITY;
 use super::record::OutputBinding;
 use crate::git::publish::is_object_name;
 use crate::git::repository_command;
+use crate::workspace::{Workspace, WorkspacePath};
 
 pub const ARTIFACT_DOMAIN: &str = "artifact";
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
@@ -341,6 +343,46 @@ pub enum WriteError {
     },
 }
 
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum HarvestError {
+    #[error("the workspace was cut from {cut}, and the declared base is {base}")]
+    Unbased { base: ObjectId, cut: String },
+
+    #[error("the files of the workspace cannot be listed")]
+    Unlisted,
+
+    #[error("`{0}` lies under a link or outside the workspace, so it is not harvested")]
+    UnderLink(String),
+
+    #[error("`{0}` is neither a file nor a link, so a candidate cannot hold it")]
+    UnknownKind(String),
+
+    #[error("`{path}` exceeds the {bound} harvest limit of {limit} bytes")]
+    Oversize {
+        path: String,
+        bound: &'static str,
+        limit: u64,
+    },
+
+    #[error("`{path}` cannot be read: {kind}")]
+    Unread { path: String, kind: String },
+
+    #[error("git {0} could not write the candidate")]
+    Unwritten(&'static str),
+
+    #[error("the harvested tree cannot become a candidate: {0}")]
+    Unbuilt(String),
+}
+
+impl From<WriteError> for HarvestError {
+    fn from(error: WriteError) -> HarvestError {
+        match error {
+            WriteError::Unwritable { operation, .. } => HarvestError::Unwritten(operation),
+            other => HarvestError::Unbuilt(other.to_string()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ObjectWriter {
     repository: PathBuf,
@@ -449,6 +491,42 @@ impl ObjectWriter {
         })
     }
 
+    pub fn harvest(
+        &self,
+        base: &ObjectId,
+        workspace: &Workspace,
+        bounds: HarvestBounds,
+        message: &str,
+    ) -> Result<ArtifactRef, HarvestError> {
+        if workspace.cut_from() != base.as_str() {
+            return Err(HarvestError::Unbased {
+                base: base.clone(),
+                cut: workspace.cut_from().to_string(),
+            });
+        }
+        let root = workspace
+            .root()
+            .canonicalize()
+            .map_err(|_| HarvestError::Unlisted)?;
+        let mut files = Vec::new();
+        let mut total: u64 = 0;
+        for path in workspace.list().map_err(|_| HarvestError::Unlisted)? {
+            let Some(file) = harvested(&root, &path, bounds.file_bytes.get())? else {
+                continue;
+            };
+            total = total.saturating_add(file.content.len() as u64);
+            if total > bounds.total_bytes.get() {
+                return Err(HarvestError::Oversize {
+                    path: path.as_str().to_string(),
+                    bound: "total",
+                    limit: bounds.total_bytes.get(),
+                });
+            }
+            files.push(file);
+        }
+        Ok(self.commit(base, &files, message)?)
+    }
+
     fn tree(&self, directory: &Directory) -> Result<ObjectId, WriteError> {
         let mut listing = Vec::new();
         for (name, entry) in &directory.entries {
@@ -513,6 +591,77 @@ impl ObjectWriter {
 }
 
 const TREE_MODE: &str = "040000";
+
+fn harvested(
+    root: &Path,
+    path: &WorkspacePath,
+    limit: u64,
+) -> Result<Option<TreeFile>, HarvestError> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let named = || path.as_str().to_string();
+    let unread = |error: std::io::Error| HarvestError::Unread {
+        path: named(),
+        kind: error.kind().to_string(),
+    };
+    let oversize = || HarvestError::Oversize {
+        path: named(),
+        bound: "file",
+        limit,
+    };
+    let relative = Path::new(path.as_str());
+    let parent = root.join(relative.parent().unwrap_or(Path::new("")));
+    match parent.canonicalize() {
+        Ok(real) if real == parent => {}
+        Ok(_) => return Err(HarvestError::UnderLink(named())),
+        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(other) => return Err(unread(other)),
+    }
+    let source = root.join(relative);
+    let kind = match source.symlink_metadata() {
+        Ok(kind) => kind,
+        Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(other) => return Err(unread(other)),
+    };
+    let (mode, content) = if kind.is_symlink() {
+        let link = std::fs::read_link(&source).map_err(unread)?;
+        (FileMode::Link, link.into_os_string().into_vec())
+    } else if kind.is_file() {
+        let mut opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&source)
+            .map_err(unread)?;
+        let opened_kind = opened.metadata().map_err(unread)?;
+        if !opened_kind.is_file() {
+            return Err(HarvestError::UnknownKind(named()));
+        }
+        if opened_kind.len() > limit {
+            return Err(oversize());
+        }
+        let mut content = Vec::new();
+        (&mut opened)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut content)
+            .map_err(unread)?;
+        let mode = match opened_kind.permissions().mode() & 0o100 {
+            0 => FileMode::Regular,
+            _ => FileMode::Executable,
+        };
+        (mode, content)
+    } else {
+        return Err(HarvestError::UnknownKind(named()));
+    };
+    if content.len() as u64 > limit {
+        return Err(oversize());
+    }
+    Ok(Some(TreeFile {
+        path: path.as_str().to_string(),
+        mode,
+        content,
+    }))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileMode {
