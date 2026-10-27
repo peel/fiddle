@@ -13,7 +13,7 @@ use fiddle_runtime::factory::claim::{Delivery, Inspection};
 use fiddle_runtime::factory::context::{
     source_digest, ContextInputs, DeclaredCommands, RequestShape, SourceText,
 };
-use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
+use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant, GrantView};
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Draft as Drafting, Drafter, Judgment, ReviewRequest, ReviewUnavailable,
     SemanticReview, SemanticReviewer, SensorRefused, Validator,
@@ -556,7 +556,7 @@ impl ClaimedDestination for SinkPublish {
         }
     }
 
-    async fn inspect(&self, grant: &Grant<ByClaim>) -> Inspection {
+    async fn inspect(&self, grant: &GrantView<'_>) -> Inspection {
         match exchange("/inspect", grant.payload()) {
             Exchanged::Answered(answer) => match answer.strip_prefix("received ") {
                 Some(receipt) => Inspection::Committed {

@@ -20,7 +20,7 @@ use crate::factory::completion::{
     assess, CheckRun, CheckRuns, Completion, DeclarationError, Declared, Evaluation, Evidence,
     Milestone, Publication, Verification,
 };
-use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant};
+use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use crate::factory::evaluation::{EvaluationBinding, SemanticReview, Validator, Verdict};
 use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use crate::factory::plan::{step, Given, Plan, PlanError, PureStep, StepFailure};
@@ -521,7 +521,7 @@ impl ClaimedDestination for Answer {
         }
     }
 
-    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
         match self.answering_comments().await {
             Ok(found) => match found.first() {
                 Some((comment, _)) => Inspection::Committed {

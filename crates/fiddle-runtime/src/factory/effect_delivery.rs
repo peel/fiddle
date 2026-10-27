@@ -13,7 +13,7 @@ use super::legacy::Changed;
 use super::record::RecordHead;
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RECORD_UPDATED};
 use super::registry::ContractRequirements;
-use crate::effect::ResolvedDecision;
+use crate::effect::{AuthorizedEffect, EffectError, IntegrationOperation, ResolvedDecision};
 use crate::ledger::RECORDS_APPENDED;
 
 pub use super::runner::DeliveryClass;
@@ -164,6 +164,84 @@ impl Grant<ByClaim> {
 
     pub fn bar(&self) -> Option<&DispatchBar> {
         self.class.bar.as_ref()
+    }
+
+    pub fn view(&self) -> GrantView<'_> {
+        GrantView { grant: self }
+    }
+
+    pub fn authorize<T: IntegrationOperation>(
+        &self,
+        operation: T,
+    ) -> Result<AuthorizedEffect<T>, EffectError> {
+        let kind = operation.kind();
+        let refused = |reason: &str| EffectError::Unbuildable {
+            kind: kind.clone(),
+            reason: reason.to_string(),
+        };
+        if let Some(bar) = self.bar() {
+            return Err(refused(&format!(
+                "the claim is barred by a {} bar, and a barred claim dispatches only through                  its bar",
+                bar.kind()
+            )));
+        }
+        if self.effect != kind {
+            return Err(refused(
+                "the claim grants another effect than this operation",
+            ));
+        }
+        if self.resource != operation.target() {
+            return Err(refused(
+                "the claim grants another resource than this operation names",
+            ));
+        }
+        let payload = operation.payload();
+        if self.payload != payload {
+            return Err(EffectError::PayloadDiverged {
+                kind,
+                approved: payload_hash(&self.payload),
+                applying: payload_hash(&payload),
+            });
+        }
+        Ok(AuthorizedEffect::granted(
+            self.effect_id.clone(),
+            payload_hash(&payload),
+            operation,
+        ))
+    }
+}
+
+pub struct GrantView<'g> {
+    grant: &'g Grant<ByClaim>,
+}
+
+impl GrantView<'_> {
+    pub fn effect(&self) -> &EffectName {
+        self.grant.effect()
+    }
+
+    pub fn effect_id(&self) -> &EffectId {
+        self.grant.effect_id()
+    }
+
+    pub fn resource(&self) -> &str {
+        self.grant.resource()
+    }
+
+    pub fn payload(&self) -> &str {
+        self.grant.payload()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.grant.epoch()
+    }
+
+    pub fn claim(&self) -> Digest {
+        self.grant.claim()
+    }
+
+    pub fn bar(&self) -> Option<&DispatchBar> {
+        self.grant.bar()
     }
 }
 
@@ -707,5 +785,148 @@ fn stricter(
             HumanDecisionRequirement::Automatic
         }
         _ => HumanDecisionRequirement::Human,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effect::{EffectContext, ObservedState};
+
+    const KIND: &str = "fixture.granted";
+
+    #[derive(Clone)]
+    struct Write {
+        target: &'static str,
+        payload: &'static str,
+        kind: &'static str,
+    }
+
+    struct Seen;
+
+    impl ObservedState for Seen {
+        type Value = ();
+
+        fn describe(&self) -> String {
+            "seen".to_string()
+        }
+
+        fn reference(&self) -> Option<String> {
+            None
+        }
+
+        fn into_value(self) {}
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("never")]
+    struct Never;
+
+    impl crate::effect::AdapterError for Never {
+        fn outcome(&self, _phase: crate::effect::EffectPhase) -> crate::effect::EffectOutcome {
+            crate::effect::EffectOutcome::NotCommitted
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IntegrationOperation for Write {
+        type State = Seen;
+        type Error = Never;
+
+        fn kind(&self) -> EffectName {
+            EffectName::shipped(self.kind)
+        }
+
+        fn target(&self) -> String {
+            self.target.to_string()
+        }
+
+        fn minimum(&self) -> HumanDecisionRequirement {
+            HumanDecisionRequirement::Automatic
+        }
+
+        fn payload(&self) -> String {
+            self.payload.to_string()
+        }
+
+        async fn inspect(&self, _ctx: &EffectContext) -> Result<Option<Seen>, Never> {
+            Ok(None)
+        }
+
+        async fn apply(
+            &self,
+            _ctx: &EffectContext,
+            _authorized: &AuthorizedEffect<Self>,
+        ) -> Result<(), Never> {
+            Ok(())
+        }
+    }
+
+    fn grant(bar: Option<DispatchBar>) -> Grant<ByClaim> {
+        Grant {
+            effect: EffectName::shipped(KIND),
+            effect_id: EffectId("0123456789abcdef".to_string()),
+            resource: "refs/heads/fiddle/one".to_string(),
+            payload: "{\"sha\":\"a\"}".to_string(),
+            epoch: 1,
+            class: ByClaim {
+                claim: Digest([7; 32]),
+                bar,
+            },
+        }
+    }
+
+    fn write() -> Write {
+        Write {
+            target: "refs/heads/fiddle/one",
+            payload: "{\"sha\":\"a\"}",
+            kind: KIND,
+        }
+    }
+
+    fn refused(grant: &Grant<ByClaim>, operation: Write) -> Option<String> {
+        grant
+            .authorize(operation)
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_claim_authorizes_only_the_exact_operation_it_grants() {
+        let granted = grant(None);
+        let exact = granted
+            .authorize(write())
+            .map(|authorized| authorized.effect_id().clone());
+        assert_eq!(exact.ok(), Some(EffectId("0123456789abcdef".to_string())));
+        let effect = refused(
+            &granted,
+            Write {
+                kind: "fixture.other",
+                ..write()
+            },
+        );
+        let resource = refused(
+            &granted,
+            Write {
+                target: "refs/heads/fiddle/two",
+                ..write()
+            },
+        );
+        let payload = refused(
+            &granted,
+            Write {
+                payload: "{\"sha\":\"b\"}",
+                ..write()
+            },
+        );
+        assert!(effect.is_some_and(|reason| reason.contains("another effect")));
+        assert!(resource.is_some_and(|reason| reason.contains("another resource")));
+        assert!(payload.is_some_and(|reason| reason.contains("would apply")));
+    }
+
+    #[test]
+    fn a_barred_claim_authorizes_no_operation() {
+        let barred = grant(Some(DispatchBar::Fence { token: 3 }));
+        assert!(refused(&barred, write()).is_some_and(|reason| reason.contains("fence bar")));
     }
 }

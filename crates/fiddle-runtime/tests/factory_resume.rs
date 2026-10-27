@@ -24,7 +24,7 @@ use fiddle_runtime::factory::budget::{
     CacheReport, ProviderContract, ReasoningReport, Reservation, UsageShape,
 };
 use fiddle_runtime::factory::claim::{ClaimPhase, Delivery, Inspection};
-use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant};
+use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, Grant, GrantView};
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Draft as Drafted, Drafter, Judgment, Oracle, ReviewRequest, ReviewUnavailable,
     SemanticReview, SemanticReviewer, TrustedHost, Validator,
@@ -2188,7 +2188,7 @@ impl ClaimedDestination for Accepting {
         }
     }
 
-    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
         Inspection::Unresolved {
             reason: "the fixture keeps no log".to_string(),
         }
@@ -2328,7 +2328,7 @@ impl ClaimedDestination for PacedClaim {
         }
     }
 
-    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
         Inspection::Unresolved {
             reason: "the fixture keeps no log".to_string(),
         }

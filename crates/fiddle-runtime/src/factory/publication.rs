@@ -5,12 +5,12 @@ use fiddle_core::{
 use serde_json::Value;
 
 use super::claim::{Delivery, Inspection};
-use super::effect_delivery::{Barrier, ByClaim, Fault, Grant};
+use super::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use super::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use super::runner::{ClaimedDestination, Delivered, DeliveryClass, TailEffect, TailStep};
 use crate::effect::{
-    AdapterError, AuthorizedEffect, EffectContext, EffectError, EffectOutcome, EffectPhase,
-    IntegrationOperation, ObservedState,
+    AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, IntegrationOperation,
+    ObservedState,
 };
 use crate::github::pulls::EnsurePullRequest;
 use crate::github::refs::EnsureBranchPublished;
@@ -25,11 +25,11 @@ pub const LINK_SEGMENT: &str = "tracker-link";
 
 pub const TRANSITION_SEGMENT: &str = "transition";
 
-const PUBLISHED: &str = "published";
-
 const OPEN: &str = "open";
 
-const LINKED: &str = "linked";
+const LINKED_BY_THIS_ACCOUNT: &str = "linked by the account this deployment configures";
+
+const UNMOVED: &str = "new";
 
 const PULL_PREFIX: &str = "pull/";
 
@@ -120,13 +120,14 @@ fn ticket_of(publication: &Publication, kind: &'static str) -> Result<TicketTarg
 
 fn branch<P: Publishes>(delivered: &Delivered<'_>) -> Built {
     let publication = planned::<P>(delivered, ENSURE_BRANCH_PUBLISHED)?;
-    let checkout = delivered.checkout.ok_or_else(|| {
-        unbuilt(
-            ENSURE_BRANCH_PUBLISHED,
+    let checkout = delivered
+        .checkout
+        .ok_or_else(|| {
             "the tail holds no work tree at the accepted candidate, so no branch can carry it"
-                .to_string(),
-        )
-    })?;
+                .to_string()
+        })
+        .and_then(|tree| tree.path())
+        .map_err(|reason| unbuilt(ENSURE_BRANCH_PUBLISHED, reason))?;
     let operation = EnsureBranchPublished::new(
         publication.repo.clone(),
         publication.branch.clone(),
@@ -134,11 +135,12 @@ fn branch<P: Publishes>(delivered: &Delivered<'_>) -> Built {
     );
     let mut context = delivered.context.clone();
     context.work = checkout.to_path_buf();
+    let at = branch_at(&publication.branch, delivered.candidate.object.as_str());
     Ok(Box::new(Destination::new(
         operation,
         context,
         delivered,
-        PUBLISHED,
+        &at,
         Holding::Branch {
             repo: publication.repo,
             branch: publication.branch,
@@ -158,11 +160,16 @@ fn pull_request<P: Publishes>(delivered: &Delivered<'_>) -> Built {
         publication.body.clone(),
         publication.draft,
     );
+    let opened = opened_as(
+        OPEN,
+        &format!("{}:{}", publication.head_owner, publication.branch),
+        &publication.base,
+    );
     Ok(Box::new(Destination::new(
         operation,
         delivered.context.clone(),
         delivered,
-        OPEN,
+        &opened,
         Holding::PullRequest {
             repo: publication.repo,
             head_owner: publication.head_owner,
@@ -208,7 +215,7 @@ fn link<P: Publishes>(delivered: &Delivered<'_>) -> Built {
         operation,
         delivered.context.clone(),
         delivered,
-        LINKED,
+        LINKED_BY_THIS_ACCOUNT,
         Holding::Link {
             repo: publication.repo,
             issue: ticket.key,
@@ -320,7 +327,7 @@ impl<O: IntegrationOperation + Clone + 'static> ClaimedDestination for Destinati
     }
 
     async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
-        let authorized = match AuthorizedEffect::claimed(grant, self.operation.clone()) {
+        let authorized = match grant.authorize(self.operation.clone()) {
             Ok(authorized) => authorized,
             Err(refused) => {
                 return Delivery::NotSent {
@@ -352,7 +359,7 @@ impl<O: IntegrationOperation + Clone + 'static> ClaimedDestination for Destinati
         }
     }
 
-    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
         match self.operation.inspect(&self.context).await {
             Ok(Some(state)) => Inspection::Committed {
                 receipt: self.receipt(&state),
@@ -417,7 +424,7 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                             sha.to_string(),
                         )
                         .payload();
-                        Ok(vec![held(payload, &self.postcondition, sha)?])
+                        Ok(vec![held(payload, &branch_at(branch, sha), sha)?])
                     }
                     Err(GhError::Http { status: 404, .. }) => Ok(vec![]),
                     Err(error) => Err(unread(&error)),
@@ -457,11 +464,12 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                             open["draft"].as_bool().unwrap_or(*draft),
                         )
                         .payload();
-                        held(
-                            payload,
-                            &self.postcondition,
-                            &format!("{PULL_PREFIX}{number}"),
-                        )
+                        let state = opened_as(
+                            open["state"].as_str().unwrap_or_default(),
+                            open["head"]["label"].as_str().unwrap_or_default(),
+                            open["base"]["ref"].as_str().unwrap_or_default(),
+                        );
+                        held(payload, &state, &format!("{PULL_PREFIX}{number}"))
                     })
                     .collect()
             }
@@ -474,6 +482,7 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                 invocation_ref,
             } => {
                 let jira = context.jira_client().map_err(|_| Fault::Unreachable)?;
+                let account = myself(jira, &context.cancel).await?;
                 let path = format!("/rest/api/3/issue/{issue}?fields=comment");
                 let answered = jira
                     .api("GET", &path, None, &context.cancel)
@@ -492,24 +501,31 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                     .filter(|comment| comment["body"].to_string().contains(marker.as_str()))
                     .map(|comment| {
                         let id = comment["id"].as_str().ok_or(Fault::Unreadable)?;
-                        let payload = linked_number(&comment["body"], repo)
-                            .and_then(|number| {
-                                LinkPullRequest::new(
-                                    issue.clone(),
-                                    updated,
-                                    repo.clone(),
-                                    number,
-                                    project,
-                                    invocation_ref,
-                                )
-                                .ok()
-                            })
-                            .map_or_else(|| comment["body"].to_string(), |link| link.payload());
-                        held(
-                            payload,
-                            &self.postcondition,
-                            &format!("{COMMENT_PREFIX}{id}"),
-                        )
+                        let said = paragraphs(&comment["body"]);
+                        let payload = match said.as_slice() {
+                            [text, carried] if carried == marker => linked_number(text, repo)
+                                .and_then(|number| {
+                                    LinkPullRequest::new(
+                                        issue.clone(),
+                                        updated,
+                                        repo.clone(),
+                                        number,
+                                        project,
+                                        invocation_ref,
+                                    )
+                                    .ok()
+                                })
+                                .filter(|link| link.text() == *text)
+                                .map(|link| link.payload()),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| said.join("\n"));
+                        let author = comment["author"]["accountId"].as_str().unwrap_or_default();
+                        let state = match author == account {
+                            true => LINKED_BY_THIS_ACCOUNT.to_string(),
+                            false => format!("linked by another account ({author})"),
+                        };
+                        held(payload, &state, &format!("{COMMENT_PREFIX}{id}"))
                     })
                     .collect()
             }
@@ -530,14 +546,16 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                     });
                 }
                 let status = &answered.body["fields"]["status"];
-                match status["name"].as_str() == Some(reaching.as_str()) {
-                    false => Ok(vec![]),
-                    true => {
-                        let payload = TransitionIssue::new(issue, updated, reaching)
+                let unmoved = status["statusCategory"]["key"].as_str() == Some(UNMOVED);
+                let name = status["name"].as_str().ok_or(Fault::Unreadable)?;
+                match unmoved && name != reaching {
+                    true => Ok(vec![]),
+                    false => {
+                        let payload = TransitionIssue::new(issue, updated, name)
                             .map_err(|_| Fault::Unreadable)?
                             .payload();
                         let id = status["id"].as_str().unwrap_or_default();
-                        Ok(vec![held(payload, reaching, &format!("status/{id}"))?])
+                        Ok(vec![held(payload, name, &format!("status/{id}"))?])
                     }
                 }
             }
@@ -545,10 +563,53 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
     }
 }
 
-fn linked_number(body: &Value, repo: &str) -> Option<u64> {
-    let text = body.to_string();
-    let after = text.split(&format!("pull request {repo}#")).nth(1)?;
-    after
+fn branch_at(branch: &str, sha: &str) -> String {
+    format!("refs/heads/{branch} at {sha}")
+}
+
+fn opened_as(state: &str, head: &str, base: &str) -> String {
+    format!("{state} from {head} into {base}")
+}
+
+async fn myself(
+    jira: &crate::jira::JiraHttp,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, Fault> {
+    let answered = jira
+        .api("GET", "/rest/api/3/myself", None, cancel)
+        .await
+        .map_err(|_| Fault::Unreachable)?;
+    if !(200..300).contains(&answered.status) {
+        return Err(Fault::Rejected {
+            status: answered.status,
+        });
+    }
+    answered.body["accountId"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or(Fault::Unreadable)
+}
+
+fn paragraphs(body: &Value) -> Vec<String> {
+    body["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|paragraph| {
+            paragraph["content"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|node| node["text"].as_str())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn linked_number(text: &str, repo: &str) -> Option<u64> {
+    text.strip_prefix(&format!("pull request {repo}#"))?
         .chars()
         .take_while(char::is_ascii_digit)
         .collect::<String>()

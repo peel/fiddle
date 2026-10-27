@@ -607,36 +607,15 @@ pub struct AuthorizedEffect<T> {
     operation: T,
 }
 
-impl<T: IntegrationOperation> AuthorizedEffect<T> {
-    pub fn claimed(
-        grant: &crate::factory::effect_delivery::Grant<crate::factory::effect_delivery::ByClaim>,
-        operation: T,
-    ) -> Result<AuthorizedEffect<T>, EffectError> {
-        let kind = operation.kind();
-        let payload = operation.payload();
-        if grant.effect() != &kind || grant.resource() != operation.target() {
-            return Err(EffectError::Unbuildable {
-                kind,
-                reason: "the claim grants another effect or resource than this operation names"
-                    .to_string(),
-            });
-        }
-        if grant.payload() != payload {
-            return Err(EffectError::PayloadDiverged {
-                kind,
-                approved: fiddle_core::payload_hash(grant.payload()),
-                applying: fiddle_core::payload_hash(&payload),
-            });
-        }
-        Ok(AuthorizedEffect {
-            effect_id: grant.effect_id().clone(),
-            payload_hash: fiddle_core::payload_hash(&payload),
-            operation,
-        })
-    }
-}
-
 impl<T> AuthorizedEffect<T> {
+    pub(crate) fn granted(effect_id: EffectId, payload_hash: PayloadHash, operation: T) -> Self {
+        AuthorizedEffect {
+            effect_id,
+            payload_hash,
+            operation,
+        }
+    }
+
     pub fn effect_id(&self) -> &EffectId {
         &self.effect_id
     }
