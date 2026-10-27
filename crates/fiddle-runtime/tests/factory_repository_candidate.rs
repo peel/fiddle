@@ -103,10 +103,14 @@ fn a_workspace_that_cannot_be_cleaned_up_is_reported_without_a_local_path() {
             reason: secret.to_string(),
         },
     ];
-    let said: Vec<String> = errors.iter().map(left_on_disk).collect();
+    let said: Vec<String> = errors
+        .iter()
+        .map(|error| left_on_disk(error, "a-1"))
+        .collect();
     assert!(
         said.iter().all(|line| !line.contains(secret)
-            && line.starts_with("fiddle could not clean up the workspace of this attempt")),
+            && line.starts_with("fiddle could not clean up the workspace of the attempt `a-1`")
+            && line.contains("`a-1`, `a-1.home` and `a-1.ignore`")),
         "{said:#?}"
     );
     assert!(

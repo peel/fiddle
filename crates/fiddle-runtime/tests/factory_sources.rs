@@ -10,7 +10,7 @@ use fiddle_runtime::core::{
 };
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::artifact::ArtifactKind;
-use fiddle_runtime::factory::plan::{step, Declared, Plan, PlanError, PureStep, StepFailure};
+use fiddle_runtime::factory::plan::{step, Given, Plan, PlanError, PureStep, StepFailure};
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{CapabilityDescriptor, ContractRequirements};
 use fiddle_runtime::factory::runner::{self, Blocking, Ran, RunError, Work};
@@ -979,7 +979,7 @@ impl PureStep for DescribeIssue {
         Err(StepFailure("this step reads its fact".to_string()))
     }
 
-    fn run_reading(&self, _input: String, facts: &Declared<'_>) -> Result<String, StepFailure> {
+    fn run_given(&self, _input: String, facts: &Given<'_>) -> Result<String, StepFailure> {
         let issue: Value = facts.typed(JIRA_ISSUE)?;
         issue["description"]
             .as_str()
@@ -1007,7 +1007,7 @@ impl PureStep for Peek {
         Ok(input)
     }
 
-    fn run_reading(&self, _input: String, facts: &Declared<'_>) -> Result<String, StepFailure> {
+    fn run_given(&self, _input: String, facts: &Given<'_>) -> Result<String, StepFailure> {
         facts.content(JIRA_ISSUE).map(|issue| issue.to_string())
     }
 }

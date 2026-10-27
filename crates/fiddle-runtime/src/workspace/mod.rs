@@ -52,6 +52,7 @@ pub struct Workspace {
     cut_from: String,
     cancel: CancellationToken,
     removed: bool,
+    attempt: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -112,6 +113,7 @@ impl Workspace {
             cut_from,
             cancel,
             removed: false,
+            attempt: attempt.0.clone(),
         };
         workspace.snapshot_baseline_ignore()?;
         Ok(workspace)
@@ -151,6 +153,10 @@ impl Workspace {
 
     pub fn cancel(&self) -> &CancellationToken {
         &self.cancel
+    }
+
+    pub fn attempt(&self) -> &str {
+        &self.attempt
     }
 
     pub fn cut_from(&self) -> &str {
@@ -357,12 +363,12 @@ impl Workspace {
 impl Drop for Workspace {
     fn drop(&mut self) {
         if let Err(error) = self.remove() {
-            eprintln!("{}", left_on_disk(&error));
+            eprintln!("{}", left_on_disk(&error, &self.attempt));
         }
     }
 }
 
-pub fn left_on_disk(error: &WorkspaceError) -> String {
+pub fn left_on_disk(error: &WorkspaceError, attempt: &str) -> String {
     let cause = match error {
         WorkspaceError::Io { source, .. } => {
             format!("a file could not be removed ({})", source.kind())
@@ -375,8 +381,9 @@ pub fn left_on_disk(error: &WorkspaceError) -> String {
         | WorkspaceError::Unstartable { .. } => "the removal was refused".to_string(),
     };
     format!(
-        "fiddle could not clean up the workspace of this attempt: {cause}. It is left on disk; \
-         remove it by hand"
+        "fiddle could not clean up the workspace of the attempt `{attempt}`: {cause}. The \
+         entries `{attempt}`, `{attempt}.home` and `{attempt}.ignore` are left in the workspace \
+         directory; remove them by hand, then run `git worktree prune` in the repository"
     )
 }
 

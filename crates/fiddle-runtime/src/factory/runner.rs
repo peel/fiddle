@@ -1071,6 +1071,7 @@ impl Session<'_, '_> {
         nodes: &[NodeDescriptor],
         request: FanOutRequest,
         pools: Pools,
+        contents: &FactContents,
     ) -> Result<(Vec<Value>, BTreeMap<NodeId, Digest>), RunError> {
         let admission = self.admission.ok_or(RunError::Empty)?;
         let lease = self.admit(admission).await?;
@@ -1120,6 +1121,7 @@ impl Session<'_, '_> {
                 lease: &lease,
                 account: self.account.as_ref(),
                 term_ms: admission.term_ms,
+                contents,
             })
             .await?;
         self.lease = Some(fanned.lease.clone());
@@ -1449,7 +1451,14 @@ async fn proceed(
         if let Some(request) = advanced.fan_out {
             let at = request.at.clone();
             let (selected, lanes) = session
-                .fanned_out(work.descriptor, repository, nodes, request, work.resources)
+                .fanned_out(
+                    work.descriptor,
+                    repository,
+                    nodes,
+                    request,
+                    work.resources,
+                    contents,
+                )
                 .await?;
             fanned.insert(at, selected);
             slotted.extend(lanes);
@@ -1690,7 +1699,7 @@ impl Drafting<'_> {
             .map_err(|error| format!("the edited workspace was not harvested: {error}"))?;
         workspace
             .remove()
-            .map_err(|error| crate::workspace::left_on_disk(&error))?;
+            .map_err(|error| crate::workspace::left_on_disk(&error, workspace.attempt()))?;
         Ok((value, candidate))
     }
 

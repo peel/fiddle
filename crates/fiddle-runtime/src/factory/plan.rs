@@ -42,37 +42,34 @@ pub trait PureStep: Send + Sync + 'static {
 
     fn run(&self, input: Self::Input) -> Result<Self::Output, StepFailure>;
 
-    fn run_reading(
+    fn run_given(
         &self,
         input: Self::Input,
-        _facts: &Declared<'_>,
+        given: &Given<'_>,
     ) -> Result<Self::Output, StepFailure> {
-        self.run(input)
-    }
-
-    fn run_accounted(
-        &self,
-        input: Self::Input,
-        account: &RequestAccount,
-    ) -> Result<Self::Output, StepFailure> {
-        match self.producer() {
-            Some(_) => Err(StepFailure(format!(
+        match (self.producer(), given.account()) {
+            (Some(_), Some(account)) => Err(StepFailure(format!(
                 "the agent step declares a producer and does not debit its model requests, so \
                  it does not run under the attempt envelope {}",
                 account.envelope()
             ))),
-            None => self.run(input),
+            _ => self.run(input),
         }
     }
 }
 
-pub struct Declared<'a> {
+pub struct Given<'a> {
     node: &'a str,
     declared: &'a [String],
     contents: Option<&'a FactContents>,
+    account: Option<&'a RequestAccount>,
 }
 
-impl Declared<'_> {
+impl Given<'_> {
+    pub fn account(&self) -> Option<&RequestAccount> {
+        self.account
+    }
+
     pub fn content(&self, fact: &str) -> Result<&Value, StepFailure> {
         if !self.declared.iter().any(|held| held == fact) {
             return Err(StepFailure(format!(
@@ -349,19 +346,18 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
         }
         trace.visited.push(path.clone());
         trace.executed.push(path.clone());
-        let declared = Declared {
+        let given = Given {
             node: path.as_str(),
             declared: &facts,
             contents: trace.contents,
+            account: trace.account,
         };
-        let ran = match trace.account {
-            Some(account) if produced || facts.is_empty() => step.run_accounted(input, account),
-            _ => step.run_reading(input, &declared),
-        };
-        let output = ran.map_err(|failure| PlanError::Step {
-            path: path.as_str().to_string(),
-            failure,
-        })?;
+        let output = step
+            .run_given(input, &given)
+            .map_err(|failure| PlanError::Step {
+                path: path.as_str().to_string(),
+                failure,
+            })?;
         let value =
             serde_json::to_value(&output).map_err(|error| PlanError::Output(error.to_string()))?;
         trace.fresh.push((path, value));
@@ -781,6 +777,18 @@ impl<T: Payload> Plan<T> {
     pub fn run(&self) -> Result<Ran<T>, PlanError> {
         let retained = BTreeMap::new();
         let advanced = self.execute(&retained, None, None, None, None)?;
+        match advanced.output {
+            Some(output) => Ok(Ran {
+                output,
+                executed: advanced.executed,
+            }),
+            None => unreachable!("a plan that never pauses always finishes or fails"),
+        }
+    }
+
+    pub fn run_reading(&self, contents: &FactContents) -> Result<Ran<T>, PlanError> {
+        let retained = BTreeMap::new();
+        let advanced = self.execute(&retained, None, None, None, Some(contents))?;
         match advanced.output {
             Some(output) => Ok(Ran {
                 output,

@@ -33,7 +33,7 @@ use fiddle_runtime::factory::fan_out::{FanOutError, JoinPolicy, Partial, Selecti
 use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::lease::{acquire, renew, Admitted, LeaseError};
 use fiddle_runtime::factory::plan::{
-    branch, fan_out, step, Plan, PlanError, PureStep, StepFailure,
+    branch, fan_out, step, Given, Plan, PlanError, PureStep, StepFailure,
 };
 use fiddle_runtime::factory::record::Purpose;
 use fiddle_runtime::factory::record::{
@@ -54,6 +54,7 @@ use fiddle_runtime::factory::runner::{
     Delivered, DeliveryClass, Lapse, Ran, RunError, Tail, TailEffect, TailStep, Work,
 };
 use fiddle_runtime::factory::scheduler::Pools;
+use fiddle_runtime::factory::sources::Observed;
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::workspace::WorkspacePath;
 use rig_core::completion::{
@@ -1857,6 +1858,15 @@ fn go_with(
     chosen: Chosen,
     developer: Option<&dyn Drafter>,
 ) -> Result<Ran, RunError> {
+    go_observing(order, chosen, developer, &[])
+}
+
+fn go_observing(
+    order: Order<'_>,
+    chosen: Chosen,
+    developer: Option<&dyn Drafter>,
+    contents: &[Observed],
+) -> Result<Ran, RunError> {
     registered();
     let Order {
         world,
@@ -2044,7 +2054,7 @@ fn go_with(
         Some(budgeted) => (budgeted.clock.clone(), budgeted.term_ms),
         None => (Arc::new(Unread), 60_000),
     };
-    let ran = runner::run(
+    let ran = runner::run_reading(
         &authority,
         &scope,
         &attempt.clone,
@@ -2096,6 +2106,7 @@ fn go_with(
             context: None,
             resources: Pools::default(),
         },
+        contents,
     );
     match abandoning {
         None => block(ran),
@@ -3411,7 +3422,10 @@ impl PureStep for Metered {
         ))
     }
 
-    fn run_accounted(&self, input: Brief, account: &RequestAccount) -> Result<Draft, StepFailure> {
+    fn run_given(&self, input: Brief, given: &Given<'_>) -> Result<Draft, StepFailure> {
+        let Some(account) = given.account() else {
+            return self.run(input);
+        };
         for turn in 0..self.turns {
             if let Some(within) = self.within.as_ref().filter(|_| turn == 1) {
                 within.outlast(account)?;
@@ -4931,7 +4945,10 @@ impl PureStep for Lapsing {
         ))
     }
 
-    fn run_accounted(&self, input: Brief, account: &RequestAccount) -> Result<Draft, StepFailure> {
+    fn run_given(&self, input: Brief, given: &Given<'_>) -> Result<Draft, StepFailure> {
+        let Some(account) = given.account() else {
+            return self.run(input);
+        };
         blocking_paid(account, &self.gateway, 0)?;
         self.clock.advance(2 * SHORT_TERM_MS);
         Ok(Draft { answer: input.text })
@@ -4968,7 +4985,10 @@ impl PureStep for Following {
         ))
     }
 
-    fn run_accounted(&self, input: Draft, account: &RequestAccount) -> Result<Draft, StepFailure> {
+    fn run_given(&self, input: Draft, given: &Given<'_>) -> Result<Draft, StepFailure> {
+        let Some(account) = given.account() else {
+            return self.run(input);
+        };
         self.clock.advance(SHORT_TERM_MS * 3 / 5);
         let started = std::time::Instant::now();
         while started.elapsed() < RENEWAL_PATIENCE && !account.is_cancelled() {
@@ -5758,11 +5778,10 @@ impl PureStep for Remark {
         ))
     }
 
-    fn run_accounted(
-        &self,
-        input: Derived,
-        account: &RequestAccount,
-    ) -> Result<Derived, StepFailure> {
+    fn run_given(&self, input: Derived, given: &Given<'_>) -> Result<Derived, StepFailure> {
+        let Some(account) = given.account() else {
+            return self.run(input);
+        };
         let model = account.model(self.gateway.clone());
         let request = MockCompletionModel::new([])
             .completion_request(format!("{IMPLEMENT} {}", input.from))
@@ -6009,4 +6028,276 @@ impl PureStep for ReadingIssue {
         }
         .run(variant)
     }
+}
+
+const STUDIED: &str = "answer the brief from the content of the issue";
+
+#[test]
+fn an_agent_step_under_an_account_reads_the_issue_content_it_declares() {
+    let world = World::new();
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let read = world.logs.join("studied.log");
+    let run = |attempt| Run {
+        world: &world,
+        attempt,
+        requirement: STUDIED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let studied = |run: &Run<'_>, observed: &Observed| {
+        let mut order = run.paced(Pace::Steady, TERM_MS, studying(&read, true));
+        order.facts = vec![observed.binding.clone()];
+        go_observing(
+            order,
+            AgentProfile::current,
+            None,
+            std::slice::from_ref(observed),
+        )
+    };
+    let first = world.attempt("studied-first");
+    let ran = studied(&run(&first), &issue_content("r1", "the issue asks for 42"));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        read_lines(&read),
+        ["accounted: the issue asks for 42"],
+        "the agent step reads the issue under its account"
+    );
+    let second = world.attempt("studied-second");
+    let ran = studied(&run(&second), &issue_content("r1", "the issue asks for 42"));
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        read_lines(&read).len(),
+        1,
+        "an unchanged issue reuses the agent step"
+    );
+    let third = world.attempt("studied-third");
+    let ran = studied(
+        &run(&third),
+        &issue_content("r2", "the issue asks for 42 in words"),
+    );
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        read_lines(&read),
+        [
+            "accounted: the issue asks for 42",
+            "accounted: the issue asks for 42 in words"
+        ],
+        "a changed issue runs the agent step again, and it reads the new content"
+    );
+}
+
+const REFUSED_READ: &str = "answer the brief from content the agent step may not read";
+
+#[test]
+fn an_agent_step_under_an_account_reads_no_undeclared_or_unbound_content() {
+    let refused = |declares: bool, tampered: bool| {
+        let world = World::new();
+        let gateway = Gateway::new();
+        let clock = StepClock::now();
+        let read = world.logs.join("studied.log");
+        let attempt = world.attempt("refused");
+        let run = Run {
+            world: &world,
+            attempt: &attempt,
+            requirement: REFUSED_READ,
+            gateway: &gateway,
+            clock: &clock,
+            turns: 1,
+            calls: 10,
+            review: 1,
+            max_calls: 100,
+        };
+        let observed = issue_content("r1", "the issue asks for 42");
+        let mut given = observed.clone();
+        if tampered {
+            given.content["description"] = json!("the issue asks for 99");
+        }
+        let mut order = run.paced(Pace::Steady, TERM_MS, studying(&read, declares));
+        order.facts = vec![observed.binding.clone()];
+        let ran = go_observing(order, AgentProfile::current, None, &[given]);
+        (
+            outcome(&ran),
+            ran.err().map(|error| error.to_string()).unwrap_or_default(),
+            read_lines(&read),
+        )
+    };
+    let (undeclared, reason, read) = refused(false, false);
+    assert_eq!(undeclared, "step", "{reason}");
+    assert!(
+        reason.contains("does not declare the fact `tracker/issue`"),
+        "{reason}"
+    );
+    assert!(read.is_empty(), "{read:?}");
+    let (tampered, reason, read) = refused(true, true);
+    assert_eq!(tampered, "blocked:facts", "{reason}");
+    assert!(read.is_empty(), "{read:?}");
+}
+
+const QUOTED: &str = "answer the brief from variants that quote the issue";
+
+#[test]
+fn a_fan_out_lane_reads_the_content_of_a_declared_fact() {
+    let world = World::new();
+    let attempt = world.attempt("quoted");
+    let gateway = Gateway::new();
+    let clock = StepClock::now();
+    let run = Run {
+        world: &world,
+        attempt: &attempt,
+        requirement: QUOTED,
+        gateway: &gateway,
+        clock: &clock,
+        turns: 1,
+        calls: 10,
+        review: 1,
+        max_calls: 100,
+    };
+    let observed = issue_content("r1", "the issue asks for 42");
+    let mut order = run.paced(Pace::Steady, TERM_MS, quoting_lanes());
+    order.facts = vec![observed.binding.clone()];
+    let ran = go_observing(order, AgentProfile::current, None, &[observed]);
+    assert_eq!(outcome(&ran), "ran", "{:?}", ran.as_ref().err());
+    assert_eq!(
+        output_of(&ran, &attempt, "join"),
+        json!({
+            "answer": ANSWER,
+            "from": "good on the issue asks for 42 | fine on the issue asks for 42",
+        }),
+        "each lane reads the bound content of the issue it declares"
+    );
+}
+
+fn issue_content(revision: &str, description: &str) -> Observed {
+    let content = json!({"description": description});
+    Observed {
+        binding: FactBinding::observe(ISSUE, revision, &serde_json::to_vec(&content).unwrap())
+            .unwrap(),
+        content,
+        directions: vec![],
+    }
+}
+
+fn read_lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn studying(log: &Path, declares: bool) -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(
+        brief(),
+        step(
+            "study",
+            Studied {
+                log: log.to_path_buf(),
+                declares,
+            },
+        )?,
+    )
+    .erase())
+}
+
+struct Studied {
+    log: PathBuf,
+    declares: bool,
+}
+
+impl PureStep for Studied {
+    type Input = Brief;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: match self.declares {
+                true => vec![ISSUE.to_string()],
+                false => vec![],
+            },
+            ..requirements("the draft answers the brief from the issue")
+        }
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Some(ProducerProfile {
+            model: "model".into(),
+            reasoning: "medium".into(),
+            prompt: "implement from the issue".into(),
+            tools: vec![],
+            guides: vec![],
+            context_policy: "bounded".into(),
+            feedback: "final_gate".into(),
+        })
+    }
+
+    fn run(&self, _input: Brief) -> Result<Draft, StepFailure> {
+        Err(StepFailure(
+            "the agent step ran without an account".to_string(),
+        ))
+    }
+
+    fn run_given(&self, input: Brief, given: &Given<'_>) -> Result<Draft, StepFailure> {
+        if given.account().is_none() {
+            return self.run(input);
+        }
+        let issue: Value = given.typed(ISSUE)?;
+        let description = issue["description"]
+            .as_str()
+            .ok_or_else(|| StepFailure("the issue has no description".to_string()))?;
+        appended(&self.log, &format!("accounted: {description}"))?;
+        Ok(Draft { answer: input.text })
+    }
+}
+
+fn quoting_lanes() -> Result<Plan<Value>, PlanError> {
+    let lanes = fan_out("variants", 2, step("quote", QuotingIssue)?)?.join("join", Gather)?;
+    let flow = step(
+        "spread",
+        Spread {
+            variants: vec!["good".to_string(), "fine".to_string()],
+        },
+    )?
+    .sequence(lanes)?;
+    Ok(Plan::new(brief(), flow).erase())
+}
+
+struct QuotingIssue;
+
+impl PureStep for QuotingIssue {
+    type Input = String;
+    type Output = Draft;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![ISSUE.to_string()],
+            ..requirements("the variant quotes the issue")
+        }
+    }
+
+    fn run(&self, _variant: String) -> Result<Draft, StepFailure> {
+        Err(StepFailure("this lane reads its fact".to_string()))
+    }
+
+    fn run_given(&self, variant: String, given: &Given<'_>) -> Result<Draft, StepFailure> {
+        let issue: Value = given.typed(ISSUE)?;
+        let description = issue["description"]
+            .as_str()
+            .ok_or_else(|| StepFailure("the issue has no description".to_string()))?;
+        Ok(Draft {
+            answer: format!("{variant} on {description}"),
+        })
+    }
+}
+
+fn appended(log: &Path, line: &str) -> Result<(), StepFailure> {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(|error| StepFailure(error.to_string()))?;
+    writeln!(log, "{line}").map_err(|error| StepFailure(error.to_string()))
 }

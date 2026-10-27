@@ -24,6 +24,7 @@ use super::scheduler::{
     Claim, Funding, Gate, Node, NodeState, Outcome, Pools, ResourceGrant, Scheduler,
     SchedulerError, Share, Started,
 };
+use super::sources::FactContents;
 use crate::agent::account::{Refused, RequestAccount};
 
 const LANE_DEFINITION: &str = "fan_out.lane";
@@ -219,6 +220,7 @@ pub struct Attempt<'a> {
     pub lease: &'a AdmissionLease,
     pub account: Option<&'a RequestAccount>,
     pub term_ms: u64,
+    pub contents: &'a FactContents,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -391,6 +393,7 @@ struct Running<P> {
     running: BTreeMap<NodeId, Started>,
     outcomes: BTreeMap<NodeId, SlotOutcome<P>>,
     admitted: Vec<NodeId>,
+    contents: Arc<FactContents>,
 }
 
 pub(crate) struct Slots<P> {
@@ -570,6 +573,7 @@ impl<P: Payload> Slots<P> {
             running: BTreeMap::new(),
             outcomes,
             admitted: Vec::new(),
+            contents: Arc::new(attempt.contents.clone()),
         };
         if let Err(error) = self.drive(attempt, &mut run).await {
             self.drain(attempt, &mut run).await;
@@ -637,11 +641,12 @@ impl<P: Payload> Slots<P> {
         let token = child.cancel.clone();
         let slot = child.slot.clone();
         let report = run.sender.clone();
+        let contents = Arc::clone(&run.contents);
         std::thread::spawn(move || {
             let ran = match token.is_cancelled() {
                 true => None,
                 false => Some(
-                    catch_unwind(AssertUnwindSafe(|| plan.run()))
+                    catch_unwind(AssertUnwindSafe(|| plan.run_reading(&contents)))
                         .map_err(|_| PANICKED.to_string())
                         .and_then(|ran| {
                             ran.map(|ran| ran.output).map_err(|error| error.to_string())
