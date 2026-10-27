@@ -51,6 +51,8 @@ pub struct Publication {
     pub title: String,
     pub body: String,
     pub draft: bool,
+    pub labels: Vec<String>,
+    pub extends: Option<String>,
     pub ticket: Option<TicketTarget>,
 }
 
@@ -142,6 +144,7 @@ fn branch<P: Publishes>(delivered: &Delivered<'_>) -> Built {
         Holding::Branch {
             repo: publication.repo,
             branch: publication.branch,
+            extends: publication.extends,
         },
         "",
     )))
@@ -157,7 +160,8 @@ fn pull_request<P: Publishes>(delivered: &Delivered<'_>) -> Built {
         publication.title.clone(),
         publication.body.clone(),
         publication.draft,
-    );
+    )
+    .labelled(publication.labels.clone());
     Ok(Box::new(Destination::new(
         operation,
         delivered.context.clone(),
@@ -169,6 +173,7 @@ fn pull_request<P: Publishes>(delivered: &Delivered<'_>) -> Built {
             branch: publication.branch,
             base: publication.base,
             draft: publication.draft,
+            labels: publication.labels,
         },
         PULL_PREFIX,
     )))
@@ -244,6 +249,7 @@ enum Holding {
     Branch {
         repo: String,
         branch: String,
+        extends: Option<String>,
     },
     PullRequest {
         repo: String,
@@ -251,6 +257,7 @@ enum Holding {
         branch: String,
         base: String,
         draft: bool,
+        labels: Vec<String>,
     },
     Link {
         repo: String,
@@ -403,7 +410,11 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
         };
         let context = &self.context;
         match &self.holding {
-            Holding::Branch { repo, branch } => {
+            Holding::Branch {
+                repo,
+                branch,
+                extends,
+            } => {
                 let gh = context.gh_client().map_err(|_| Fault::Unreachable)?;
                 let path = format!("/repos/{repo}/git/ref/heads/{branch}");
                 match gh.api("GET", &path, None, &context.cancel).await {
@@ -411,6 +422,9 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                         let sha = answered.body["object"]["sha"]
                             .as_str()
                             .ok_or(Fault::Unreadable)?;
+                        if extends.as_deref() == Some(sha) {
+                            return Ok(vec![]);
+                        }
                         let payload = EnsureBranchPublished::new(
                             repo.clone(),
                             branch.clone(),
@@ -429,6 +443,7 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                 branch,
                 base,
                 draft,
+                labels,
             } => {
                 let gh = context.gh_client().map_err(|_| Fault::Unreachable)?;
                 let path = format!(
@@ -447,6 +462,15 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                         let number = open["number"].as_u64().ok_or(Fault::Unreadable)?;
                         let text =
                             |field: &str| open[field].as_str().unwrap_or_default().to_string();
+                        let carried: Vec<String> = labels
+                            .iter()
+                            .filter(|wanted| {
+                                open["labels"].as_array().is_some_and(|held| {
+                                    held.iter().any(|label| label["name"] == wanted.as_str())
+                                })
+                            })
+                            .cloned()
+                            .collect();
                         let payload = EnsurePullRequest::new(
                             repo.clone(),
                             head_owner.clone(),
@@ -456,6 +480,7 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                             text("body"),
                             open["draft"].as_bool().unwrap_or(*draft),
                         )
+                        .labelled(carried)
                         .payload();
                         held(
                             payload,

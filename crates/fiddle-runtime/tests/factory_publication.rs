@@ -404,6 +404,8 @@ impl Publishes for Publishing {
             title: TITLE.to_string(),
             body: BODY.to_string(),
             draft: false,
+            labels: vec![],
+            extends: None,
             ticket: Some(TicketTarget {
                 key: ISSUE.to_string(),
                 updated: UPDATED.to_string(),

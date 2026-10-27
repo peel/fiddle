@@ -209,6 +209,10 @@ pub trait Editor: Sync {
     fn debits_account(&self) -> bool {
         false
     }
+
+    fn extends(&self) -> Option<&ObjectId> {
+        None
+    }
 }
 
 pub struct Editing<'a> {
@@ -1716,19 +1720,15 @@ impl Drafting<'_> {
             .prefix("edit-")
             .tempdir_in(editing.scratch)
             .map_err(|error| format!("the edit workspace cannot be prepared: {}", error.kind()))?;
+        let base = editing.editor.extends().unwrap_or(self.base);
         let mut workspace = Workspace::create_at(
             self.repository,
             scratch.path(),
             &AttemptId(EDIT_WORKSPACE.to_string()),
-            self.base.as_str(),
+            base.as_str(),
             self.cancel.clone(),
         )
-        .map_err(|_| {
-            format!(
-                "the edit workspace cannot be cut from the declared base {}",
-                self.base
-            )
-        })?;
+        .map_err(|_| format!("the edit workspace cannot be cut from the declared base {base}"))?;
         let edited = editing
             .editor
             .edit(&Edit {
@@ -1744,7 +1744,7 @@ impl Drafting<'_> {
         let candidate = self
             .writer
             .harvest(
-                self.base,
+                base,
                 &workspace,
                 editing.bounds,
                 &candidate_message(self.generation, self.node),

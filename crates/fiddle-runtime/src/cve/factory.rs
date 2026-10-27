@@ -2,32 +2,52 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fiddle_core::{
-    AdvisoryId, AttemptId, EffectName, HumanDecisionRequirement, Observation, ProducerProfile,
-    ProjectedFinding, Severities, Severity, JIRA_ISSUE_FILED,
+    AdvisoryId, AttemptId, Digest, Direction as Directed, EffectName, FactBinding,
+    HumanDecisionRequirement, Observation, ProducerProfile, ProjectedFinding, ProposedEffect,
+    Severities, Severity, JIRA_ISSUE_FILED,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBudget, Offer};
-use crate::capability::cve::{plan, today_utc, Approved, Followed, GroupMigration, CVE_LABEL};
+use crate::capability::cve::{
+    plan, today_utc, ChangesRequested, Followed, GroupMigration, HumanSaid, Refusal, CVE_LABEL,
+    PUSHABLE_PREFIX,
+};
 use crate::capability::{CapabilityError, Direction, MigrationConfig};
 use crate::cve::project::project;
-use crate::cve::verdict::{ticket_proposals, Disposed, Judgement, Row, TicketFiling, Verdict};
-use crate::effect::{DynEffect, EffectError};
+use crate::cve::verdict::{
+    ticket_proposals, Disposed, Judgement, Row, TicketFiling, TicketProposal, Verdict,
+};
+use crate::effect::{
+    AdapterError, AuthorizedEffect, EffectContext, EffectError, EffectOutcome, EffectPhase,
+    EffectReceipt, Executor, IntegrationOperation,
+};
 use crate::evaluate::{Baseline, Check, Success};
+use crate::factory::artifact::ObjectId;
+use crate::factory::claim::{Delivery, Inspection};
+use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant};
 use crate::factory::evaluation::{SemanticReview, Validator};
+use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
+use crate::factory::publication::{self, Publication, Publishes};
 use crate::factory::registry::{Capability, ContractRequirements, EffectAuthority};
-use crate::factory::runner::{Delivered, DeliveryClass, Edit, TailEffect, TailStep};
+use crate::factory::runner::{
+    ClaimedDestination, Delivered, DeliveryClass, Edit, Editor, TailEffect, TailStep,
+};
+use crate::factory::sources::{FactSource, Observed, Unavailable};
 use crate::gateway::Gateway;
-use crate::github::{find_labelled_pull_request, observe_genuine_failure, GenuineFailure, GhCli};
-use crate::jira::file_verdict::FileVerdict;
+use crate::git::GitCli;
+use crate::github::{
+    find_labelled_pull_request, observe_genuine_failure, BlamedCheck, GenuineFailure, GhCli,
+};
+use crate::jira::file_verdict::{FileVerdict, FiledIssue};
 use crate::scanner::ScanReport;
 use crate::workspace::{Content, DeclaredCommand, Workspace, WorkspaceCommand, WorkspacePath};
 
 pub const MITIGATE: &str = "fiddle.cve";
 
-pub const LEGACY_REFERENCE: &str = "cve";
+pub const SHARED: &str = "cve.shared";
 
 pub const ORACLE_ROOT: &str = "fiddle/acceptance";
 
@@ -40,12 +60,20 @@ pub const REPAIR: &str = "repair";
 pub const ACCEPTANCE: &str = "the change clears the selected advisory and changes nothing the \
      advisory does not need";
 
-const FILED: &str = "the accepted candidate is filed on the tracker under the legacy marker of \
-     its advisory";
+const PUBLISHED: &str = "the accepted candidate is filed on the tracker under the legacy marker \
+     of its advisory, and published on the shared pull request of the label security/cve";
 
 const PRODUCER_PROMPT: &str = "cve.migration";
 
 const REPAIR_ATTEMPT: &str = "repair";
+
+const FILED: &str = "filed";
+
+const NO_SHARED_WORK: &str = "none";
+
+const DIRECTION: &str = "cve.direction";
+
+const PULL_REQUEST_PAGES: u32 = 10;
 
 const GRADES: [Severity; 5] = [
     Severity::Critical,
@@ -87,10 +115,22 @@ impl Finding {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Tracker {
-    pub project: String,
     pub project_key: String,
     pub issue_type: String,
     pub ledger_issue: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Publishing {
+    pub repo: String,
+    pub head_owner: String,
+    pub branch: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+    pub extends: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -103,6 +143,7 @@ pub struct Mitigation {
     pub shared_pull_request: Option<u64>,
     pub followed: Option<String>,
     pub tracker: Tracker,
+    pub publishing: Publishing,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -110,18 +151,124 @@ pub struct Mitigation {
 pub struct Declined {
     pub finding: Finding,
     pub note: String,
+    pub tracker: Tracker,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "terminal", content = "payload", rename_all = "snake_case")]
 pub enum Repaired {
-    Finished(Mitigation),
-    NeedsInput(Declined),
+    Finished(Box<Mitigation>),
+    NeedsInput(Box<Declined>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedHead {
+    pub number: u64,
+    pub branch: String,
+    pub head_sha: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Asked {
+    pub author: String,
+    pub body: String,
+    pub blocking: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Said {
+    pub author: String,
+    pub body: String,
+    pub entitled: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blamed {
+    pub name: String,
+    pub details_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedWork {
+    pub pull_request: Option<SharedHead>,
+    pub asked: Vec<Asked>,
+    pub said: Vec<Said>,
+    pub blamed: Vec<Blamed>,
+}
+
+impl SharedWork {
+    pub fn read(content: &Value) -> Result<SharedWork, String> {
+        serde_json::from_value(content.clone())
+            .map_err(|_| format!("the fact `{SHARED}` does not hold shared work"))
+    }
+
+    pub fn admitted(&self) -> Result<(), String> {
+        match &self.pull_request {
+            Some(head) if !head.branch.starts_with(PUSHABLE_PREFIX) => {
+                Err(Refusal::HeadOutsideThePushablePrefix {
+                    number: head.number,
+                    head: head.branch.clone(),
+                    prefix: PUSHABLE_PREFIX,
+                }
+                .to_string())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn feedback(&self) -> Option<GenuineFailure> {
+        let head = self.pull_request.as_ref()?;
+        (!self.blamed.is_empty()).then(|| GenuineFailure {
+            head_sha: head.head_sha.clone(),
+            blamed: self
+                .blamed
+                .iter()
+                .map(|blamed| BlamedCheck {
+                    name: blamed.name.clone(),
+                    details_url: blamed.details_url.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    fn said(&self) -> Vec<HumanSaid> {
+        self.said
+            .iter()
+            .map(|said| HumanSaid {
+                author: said.author.clone(),
+                body: said.body.clone(),
+                entitled: said.entitled,
+            })
+            .collect()
+    }
+
+    fn asked(&self) -> Vec<ChangesRequested> {
+        self.asked
+            .iter()
+            .map(|asked| ChangesRequested {
+                author: asked.author.clone(),
+                body: asked.body.clone(),
+                blocking: asked.blocking,
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Deployment {
     pub project: String,
+    pub repo: String,
+    pub head_owner: String,
+    pub title: String,
     pub severities: Severities,
     pub base: String,
     pub filing: TicketFiling,
@@ -129,6 +276,16 @@ pub struct Deployment {
     pub commands: Arc<Vec<DeclaredCommand>>,
     pub command_timeout: Duration,
     pub budget: AgentBudget,
+}
+
+impl Deployment {
+    fn tracker(&self) -> Tracker {
+        Tracker {
+            project_key: self.filing.project_key.clone(),
+            issue_type: self.filing.issue_type.clone(),
+            ledger_issue: self.filing.ledger_issue.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -156,10 +313,7 @@ pub enum Unqualified {
     },
 }
 
-pub fn qualify(
-    request: &CveRequest,
-    acted_on: &Severities,
-) -> Result<ProjectedFinding, Unqualified> {
+pub fn locate(request: &CveRequest) -> Result<ProjectedFinding, Unqualified> {
     let wanted = AdvisoryId::parse(&request.advisory)
         .map_err(|_| Unqualified::Unnamed(request.advisory.clone()))?;
     let report = ScanReport {
@@ -167,58 +321,77 @@ pub fn qualify(
         scanner_version: String::new(),
         image_digest: String::new(),
     };
-    let projected = |grades: &Severities| {
-        project(&report, grades).map_err(|refused| Unqualified::Unreadable(refused.to_string()))
-    };
-    let selected = projected(acted_on)?;
-    if !selected.succeeded() {
-        return Err(Unqualified::Unfinished);
-    }
-    if let Some(found) = selected.all().find(|finding| finding.cve == wanted) {
-        return Ok(found.clone());
-    }
     let every =
         Severities::of(&GRADES).map_err(|refused| Unqualified::Unreadable(refused.to_string()))?;
-    match projected(&every)?
+    let projected =
+        project(&report, &every).map_err(|refused| Unqualified::Unreadable(refused.to_string()))?;
+    if !projected.succeeded() {
+        return Err(Unqualified::Unfinished);
+    }
+    let found = projected
         .all()
         .find(|finding| finding.cve == wanted)
-    {
-        Some(unselected) => Err(Unqualified::Unselected {
-            cve: wanted.as_str().to_string(),
-            severity: unselected.severity.as_str(),
-            acted: acted_on
-                .grades()
-                .map(Severity::as_str)
-                .collect::<Vec<_>>()
-                .join(", "),
-        }),
-        None => Err(Unqualified::Unreported(wanted.as_str().to_string())),
+        .cloned();
+    found.ok_or_else(|| Unqualified::Unreported(wanted.as_str().to_string()))
+}
+
+pub fn qualify(
+    request: &CveRequest,
+    acted_on: &Severities,
+) -> Result<ProjectedFinding, Unqualified> {
+    let found = locate(request)?;
+    let report = ScanReport {
+        document: request.scan.clone(),
+        scanner_version: String::new(),
+        image_digest: String::new(),
+    };
+    let selected = project(&report, acted_on)
+        .map_err(|refused| Unqualified::Unreadable(refused.to_string()))?;
+    if selected.all().any(|finding| finding.cve == found.cve) {
+        return Ok(found);
     }
+    Err(Unqualified::Unselected {
+        cve: found.cve.as_str().to_string(),
+        severity: found.severity.as_str(),
+        acted: acted_on
+            .grades()
+            .map(Severity::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+    })
 }
 
 fn requirements() -> ContractRequirements {
     ContractRequirements {
-        facts: vec![],
-        authority: vec![EffectAuthority {
-            effect: EffectName::shipped(JIRA_ISSUE_FILED),
-            minimum: HumanDecisionRequirement::Automatic,
-        }],
+        facts: vec![SHARED.to_string()],
+        authority: vec![
+            EffectAuthority {
+                effect: EffectName::shipped(JIRA_ISSUE_FILED),
+                minimum: HumanDecisionRequirement::Automatic,
+            },
+            EffectAuthority {
+                effect: EffectName::shipped(fiddle_core::ENSURE_BRANCH_PUBLISHED),
+                minimum: HumanDecisionRequirement::Automatic,
+            },
+            EffectAuthority {
+                effect: EffectName::shipped(fiddle_core::ENSURE_PULL_REQUEST),
+                minimum: HumanDecisionRequirement::Automatic,
+            },
+        ],
         resources: vec![],
-        acceptance: format!("{ACCEPTANCE}; {FILED}"),
+        acceptance: format!("{ACCEPTANCE}; {PUBLISHED}"),
     }
 }
 
 #[derive(Capability)]
 #[capability(id = "fiddle.cve", version = 1, input = CveRequest, output = Repaired)]
 pub struct Mitigate {
-    severities: Severities,
     model: String,
 }
 
 impl Mitigate {
-    pub fn new(severities: Severities, model: &str) -> Mitigate {
+    pub fn new(model: &str) -> Mitigate {
         Mitigate {
-            severities,
             model: model.to_string(),
         }
     }
@@ -228,8 +401,8 @@ impl Mitigate {
     }
 
     fn compose(&self, input: CveRequest) -> Result<Plan<Repaired>, PlanError> {
-        let finding = qualify(&input, &self.severities)
-            .map_err(|refused| PlanError::BoundaryInput(refused.to_string()))?;
+        let finding =
+            locate(&input).map_err(|refused| PlanError::BoundaryInput(refused.to_string()))?;
         Ok(Plan::new(
             Finding::of(&finding),
             step(
@@ -252,7 +425,7 @@ impl PureStep for Repair {
 
     fn requirements(&self) -> ContractRequirements {
         ContractRequirements {
-            facts: vec![],
+            facts: vec![SHARED.to_string()],
             authority: vec![],
             resources: vec![],
             acceptance: ACCEPTANCE.to_string(),
@@ -277,8 +450,8 @@ impl PureStep for Repair {
 
     fn run(&self, _input: Finding) -> Result<Repaired, StepFailure> {
         Err(StepFailure(
-            "the repair edits a workspace cut from the approved base, so it runs only through \
-             its editor and sent no request"
+            "the repair edits a workspace cut from the approved base or the shared head, so it \
+             runs only through its editor and sent no request"
                 .to_string(),
         ))
     }
@@ -297,262 +470,410 @@ pub fn validator() -> Validator {
     }
 }
 
-pub fn tail() -> Vec<TailStep<'static>> {
-    vec![TailStep {
-        segment: FILING_SEGMENT,
-        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-        delivery: DeliveryClass::Convergent,
-        effect: TailEffect::Applied(&filed),
-    }]
+pub struct SharedSource {
+    pub gh: GhCli,
+    pub repo: String,
 }
 
-fn filed(delivered: &Delivered<'_>) -> Result<Box<dyn DynEffect>, EffectError> {
-    Ok(Box::new(filing(delivered)?))
-}
-
-fn filing(delivered: &Delivered<'_>) -> Result<FileVerdict, EffectError> {
-    let unbuilt = |reason: &str| EffectError::Unbuildable {
-        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-        reason: reason.to_string(),
-    };
-    let mitigation = match serde_json::from_value::<Repaired>(delivered.output.clone()) {
-        Ok(Repaired::Finished(mitigation)) => mitigation,
-        Ok(Repaired::NeedsInput(_)) | Err(_) => {
-            return Err(unbuilt(
-                "the accepted output is not a finished mitigation, so it names nothing to file",
-            ))
-        }
-    };
-    let finding = &mitigation.finding;
-    let cve = AdvisoryId::parse(&finding.advisory)
-        .map_err(|_| unbuilt("the accepted output names no advisory"))?;
-    let severity = serde_json::from_value::<Severity>(Value::String(finding.severity.clone()))
-        .map_err(|_| unbuilt("the accepted output names a grade this build cannot rank"))?;
-    let rationale = format!(
-        "fiddle retained the candidate {} for {} in {} ({} to {}); it passed the approved \
-         acceptance check and the semantic review, and a person publishes it. {}",
-        delivered.candidate.object,
-        finding.advisory,
-        finding.package,
-        finding.current,
-        finding
-            .fixed_version
-            .as_deref()
-            .unwrap_or("no published fix"),
-        mitigation.summary
+fn direction(kind: &str, author: &str, body: &str, authorized: bool) -> Directed {
+    let digest = Digest::of_fields(
+        DIRECTION,
+        &[kind.as_bytes(), author.as_bytes(), body.as_bytes()],
     );
-    let verdict = Verdict {
-        cve,
-        package: finding.package.clone(),
-        rationale,
-        severity,
-        verdict: Judgement::NeedsWork,
-        legacy_label: Row::PullRequest.legacy_label(),
-        disposed: Some(Disposed {
-            attempted: true,
-            note: mitigation.note.clone(),
-        }),
-    };
-    let tracker = &mitigation.tracker;
-    let filing = TicketFiling {
-        project_key: tracker.project_key.clone(),
-        issue_type: tracker.issue_type.clone(),
-        ledger_issue: tracker.ledger_issue.clone(),
-    };
-    let proposal = ticket_proposals(
-        std::slice::from_ref(&verdict),
-        &filing.over(&tracker.project, LEGACY_REFERENCE),
-    )
-    .into_iter()
-    .next()
-    .ok_or_else(|| unbuilt("the accepted output proposes no ticket"))?;
-    Ok(proposal.operation())
-}
-
-pub struct Repairing<'a> {
-    pub deployment: &'a Deployment,
-    pub gateway: Gateway,
-    pub gh: &'a GhCli,
-    pub repository: &'a str,
-}
-
-struct Context {
-    shared: Option<u64>,
-    direction: Direction,
-    feedback: Option<GenuineFailure>,
-}
-
-pub async fn repaired(edit: &Edit<'_>, repairing: Repairing<'_>) -> Result<Value, String> {
-    let deployment = repairing.deployment;
-    let request: CveRequest = serde_json::from_value(edit.input.clone())
-        .map_err(|_| "the boundary input is not a CVE request".to_string())?;
-    let finding =
-        qualify(&request, &deployment.severities).map_err(|refused| refused.to_string())?;
-    let account = edit.account.ok_or_else(|| {
-        "the repair runs only under an attempt envelope, so it sent no request".to_string()
-    })?;
-    let cancel = edit.workspace.cancel().clone();
-    let context = shared_context(&repairing, &cancel).await?;
-    let attempt_root = edit.workspace.root().parent().ok_or_else(|| {
-        "the edit workspace has no parent to hold the repair workspace".to_string()
-    })?;
-    let inner = Arc::new(
-        Workspace::create_at(
-            edit.workspace.root(),
-            attempt_root,
-            &AttemptId(REPAIR_ATTEMPT.to_string()),
-            edit.workspace.cut_from(),
-            cancel.clone(),
-        )
-        .map_err(|_| "the repair workspace cannot be cut from the approved base".to_string())?,
-    );
-    let migration = GroupMigration::new(
-        account.model(repairing.gateway.model),
-        MigrationConfig {
-            check: deployment.check.clone(),
-            commands: Arc::clone(&deployment.commands),
-            command_timeout: deployment.command_timeout,
-            budget: deployment.budget.clone(),
-            redaction: repairing.gateway.redaction,
-            transcripts: None,
-            cancel,
-        },
-    );
-    let attempt = migration
-        .migrate(
-            &inner,
-            std::slice::from_ref(&finding),
-            context.feedback.as_ref(),
-            &Baseline::default(),
-            &context.direction.said,
-            &context.direction.asked,
-        )
-        .await
-        .map_err(|failed| unattempted(&failed))?;
-    if let Some(breach) = &attempt.undeclared {
-        return Err(format!(
-            "the repair attempt {breach}, and an undeclared change refuses the whole attempt"
-        ));
+    Directed {
+        id: format!("{SHARED}:{kind}/{digest}"),
+        authorized,
     }
-    let disposed = attempt
-        .report
-        .findings
-        .iter()
-        .find(|disposed| disposed.cve.as_str() == finding.cve.as_str())
-        .ok_or_else(|| {
-            format!(
-                "the repair attempt did not account for {}",
-                finding.cve.as_str()
+}
+
+impl SharedSource {
+    fn unavailable(&self, reason: String) -> Unavailable {
+        Unavailable {
+            fact: SHARED.to_string(),
+            reason,
+            directs: true,
+        }
+    }
+
+    async fn head(
+        &self,
+        number: u64,
+        cancel: &CancellationToken,
+    ) -> Result<SharedHead, Unavailable> {
+        let unread = || self.unavailable(format!("pull request #{number} could not be read"));
+        let answered = self
+            .gh
+            .api(
+                "GET",
+                &format!("/repos/{}/pulls/{number}", self.repo),
+                None,
+                cancel,
             )
-        })?;
-    let found = Finding::of(&finding);
-    if !disposed.attempted {
-        return serialized(&Repaired::NeedsInput(Declined {
-            finding: found,
-            note: disposed.note.clone(),
-        }));
-    }
-    carried(&inner, edit.workspace)?;
-    let followed = attempt
-        .report
-        .quoted_from_a_comment
-        .as_deref()
-        .and_then(|sentence| Followed::quoted(&context.direction.said, sentence))
-        .map(|followed| followed.to_string());
-    serialized(&Repaired::Finished(Mitigation {
-        finding: found,
-        note: disposed.note.clone(),
-        summary: attempt.report.summary.clone(),
-        changed_files: attempt
-            .changed
-            .iter()
-            .map(|path| path.as_str().to_string())
-            .collect(),
-        shared_pull_request: context.shared,
-        followed,
-        tracker: Tracker {
-            project: deployment.project.clone(),
-            project_key: deployment.filing.project_key.clone(),
-            issue_type: deployment.filing.issue_type.clone(),
-            ledger_issue: deployment.filing.ledger_issue.clone(),
-        },
-    }))
-}
-
-fn serialized(repaired: &Repaired) -> Result<Value, String> {
-    serde_json::to_value(repaired).map_err(|_| "the repair output does not serialize".to_string())
-}
-
-fn unattempted(failed: &CapabilityError) -> String {
-    match failed {
-        CapabilityError::Agent(agent) => format!("the repair attempt produced no report: {agent}"),
-        CapabilityError::Workspace(_) => "the repair workspace could not be used".to_string(),
-        _ => "the repair attempt failed before it reported".to_string(),
-    }
-}
-
-async fn shared_context(
-    repairing: &Repairing<'_>,
-    cancel: &CancellationToken,
-) -> Result<Context, String> {
-    let gh = repairing.gh;
-    let repo = repairing.repository;
-    let found = find_labelled_pull_request(gh, repo, CVE_LABEL, cancel)
-        .await
-        .map_err(|_| {
-            format!("the open pull request labelled `{CVE_LABEL}` could not be looked up")
-        })?;
-    let approved = plan(found, &repairing.deployment.base, &today_utc())
-        .map_err(|refused| refused.to_string())?;
-    let Approved::Reuse {
-        number, head_sha, ..
-    } = approved
-    else {
-        return Ok(Context {
-            shared: None,
-            direction: Direction::default(),
-            feedback: None,
-        });
-    };
-    let unread = |what: &str| format!("the {what} of pull request #{number} could not be read");
-    let reviews =
-        crate::github::read_reviews(gh, repo, number, crate::human::CONVERSATION_PAGES, cancel)
             .await
-            .map_err(|_| unread("reviews"))?;
-    let conversation = crate::github::read_conversation(
-        gh,
-        repo,
-        number,
-        crate::human::CONVERSATION_PAGES,
-        cancel,
-    )
-    .await
-    .map_err(|_| unread("conversation"))?;
-    let settlement = match observe_genuine_failure(gh, repo, &head_sha, cancel).await {
-        Observation::Available { value, .. } => value,
-        Observation::Unavailable { .. } | Observation::NotApplicable { .. } => {
-            return Err(unread("checks on the head"))
-        }
-    };
-    if !settlement.has_settled() {
-        return Err(format!(
-            "{} of {} checks on the head of pull request #{number} have not settled, so the \
-             repair sent no request; run again when they settle",
-            settlement.pending(),
-            settlement.read
-        ));
+            .map_err(|_| unread())?;
+        let text = |value: &Value| value.as_str().map(str::to_string).ok_or_else(unread);
+        let pull = &answered.body;
+        Ok(SharedHead {
+            number,
+            branch: text(&pull["head"]["ref"])?,
+            head_sha: text(&pull["head"]["sha"])?,
+            base: text(&pull["base"]["ref"])?,
+            title: text(&pull["title"])?,
+            body: pull["body"].as_str().unwrap_or_default().to_string(),
+            draft: pull["draft"].as_bool().unwrap_or(false),
+        })
     }
-    Ok(Context {
-        shared: Some(number),
-        direction: Direction::read_from(reviews, conversation, &head_sha),
-        feedback: settlement.failure,
+}
+
+#[async_trait::async_trait]
+impl FactSource for SharedSource {
+    fn fact(&self) -> &str {
+        SHARED
+    }
+
+    fn directs(&self) -> bool {
+        true
+    }
+
+    async fn observe(&self, cancel: &CancellationToken) -> Result<Observed, Unavailable> {
+        let found = find_labelled_pull_request(&self.gh, &self.repo, CVE_LABEL, cancel)
+            .await
+            .map_err(|_| {
+                self.unavailable(format!(
+                    "the open pull request labelled `{CVE_LABEL}` could not be looked up"
+                ))
+            })?;
+        let Some(found) = found else {
+            return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
+                .map_err(|reason| self.unavailable(reason));
+        };
+        let number = found.number;
+        let head = self.head(number, cancel).await?;
+        let unread = |what: &str| {
+            self.unavailable(format!(
+                "the {what} of pull request #{number} could not be read"
+            ))
+        };
+        let reviews =
+            crate::github::read_reviews(&self.gh, &self.repo, number, PULL_REQUEST_PAGES, cancel)
+                .await
+                .map_err(|_| unread("reviews"))?;
+        let conversation = crate::github::read_conversation(
+            &self.gh,
+            &self.repo,
+            number,
+            PULL_REQUEST_PAGES,
+            cancel,
+        )
+        .await
+        .map_err(|_| unread("conversation"))?;
+        let settlement =
+            match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
+                Observation::Available { value, .. } => value,
+                Observation::Unavailable { .. } | Observation::NotApplicable { .. } => {
+                    return Err(unread("checks on the head"))
+                }
+            };
+        if !settlement.has_settled() {
+            return Err(self.unavailable(format!(
+                "{} of {} checks on the head of pull request #{number} have not settled; run \
+                 again when they settle",
+                settlement.pending(),
+                settlement.read
+            )));
+        }
+        let latest = reviews
+            .iter()
+            .filter_map(|review| review.submitted_at.clone())
+            .chain(
+                conversation
+                    .iter()
+                    .map(|comment| comment.updated_at.clone()),
+            )
+            .max()
+            .unwrap_or_default();
+        let read = Direction::read_from(reviews, conversation, &head.head_sha);
+        let work = SharedWork {
+            asked: read
+                .asked
+                .iter()
+                .map(|asked| Asked {
+                    author: asked.author.clone(),
+                    body: asked.body.clone(),
+                    blocking: asked.blocking,
+                })
+                .collect(),
+            said: read
+                .said
+                .iter()
+                .map(|said| Said {
+                    author: said.author.clone(),
+                    body: said.body.clone(),
+                    entitled: said.entitled,
+                })
+                .collect(),
+            blamed: settlement
+                .failure
+                .map(|failure| {
+                    failure
+                        .blamed
+                        .into_iter()
+                        .map(|blamed| Blamed {
+                            name: blamed.name,
+                            details_url: blamed.details_url,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            pull_request: Some(head),
+        };
+        let directions = work
+            .asked
+            .iter()
+            .map(|asked| direction("review", &asked.author, &asked.body, true))
+            .chain(
+                work.said
+                    .iter()
+                    .map(|said| direction("comment", &said.author, &said.body, said.entitled)),
+            )
+            .collect();
+        let sha = work
+            .pull_request
+            .as_ref()
+            .map(|head| head.head_sha.clone())
+            .unwrap_or_default();
+        bound(&format!("{sha}@{latest}"), &work, directions)
+            .map_err(|reason| self.unavailable(reason))
+    }
+}
+
+fn bound(revision: &str, work: &SharedWork, directions: Vec<Directed>) -> Result<Observed, String> {
+    let content =
+        serde_json::to_value(work).map_err(|_| "the shared work does not serialize".to_string())?;
+    let bytes = serde_json::to_vec(&content)
+        .map_err(|_| "the shared work does not serialize".to_string())?;
+    let binding = FactBinding::observe(SHARED, revision, &bytes)
+        .map_err(|error| format!("the shared work cannot be bound: {error}"))?;
+    Ok(Observed {
+        binding,
+        content,
+        directions,
     })
 }
 
-fn carried(from: &Workspace, into: &Workspace) -> Result<(), String> {
-    let unread = |_| "the repair workspace could not be read".to_string();
-    for edit in from.edits().map_err(unread)? {
-        let refused = |reason: &str| format!("the repair left `{}` {reason}", edit.path.as_str());
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum RepairError {
+    #[error("the boundary input is not a CVE request")]
+    Request,
+
+    #[error("{0}")]
+    Unqualified(#[from] Unqualified),
+
+    #[error("the repair runs only under an attempt envelope, so it sent no request")]
+    Unenveloped,
+
+    #[error("the repair workspace cannot be cut from the edit workspace")]
+    Uncut,
+
+    #[error("the repair attempt produced no report: {0}")]
+    Unreported(String),
+
+    #[error("the repair workspace could not be used")]
+    Workspace,
+
+    #[error("the repair attempt failed before it reported")]
+    Failed,
+
+    #[error("the repair attempt {0}, and an undeclared change refuses the whole attempt")]
+    Undeclared(String),
+
+    #[error("the repair attempt did not account for {0}")]
+    Unaccounted(String),
+
+    #[error("the repair left `{path}` {reason}")]
+    Uncarried { path: String, reason: &'static str },
+
+    #[error("the repair output does not serialize")]
+    Unserializable,
+}
+
+pub struct CveEditor {
+    deployment: Deployment,
+    gateway: Gateway,
+    shared: SharedWork,
+    extends: Option<ObjectId>,
+}
+
+impl CveEditor {
+    pub fn new(
+        deployment: Deployment,
+        gateway: Gateway,
+        shared: SharedWork,
+    ) -> Result<CveEditor, String> {
+        let extends = shared
+            .pull_request
+            .as_ref()
+            .map(|head| {
+                ObjectId::parse(&head.head_sha).map_err(|_| {
+                    format!(
+                        "the head of pull request #{} is not a commit name",
+                        head.number
+                    )
+                })
+            })
+            .transpose()?;
+        Ok(CveEditor {
+            deployment,
+            gateway,
+            shared,
+            extends,
+        })
+    }
+
+    fn publishing(&self, summary: &str, finding: &Finding) -> Publishing {
+        let deployment = &self.deployment;
+        match &self.shared.pull_request {
+            Some(head) => Publishing {
+                repo: deployment.repo.clone(),
+                head_owner: deployment.head_owner.clone(),
+                branch: head.branch.clone(),
+                base: head.base.clone(),
+                title: head.title.clone(),
+                body: head.body.clone(),
+                draft: head.draft,
+                extends: Some(head.head_sha.clone()),
+            },
+            None => Publishing {
+                repo: deployment.repo.clone(),
+                head_owner: deployment.head_owner.clone(),
+                branch: plan(None, &deployment.base, &today_utc())
+                    .map(|approved| approved.branch().to_string())
+                    .unwrap_or_default(),
+                base: deployment.base.clone(),
+                title: deployment
+                    .title
+                    .replace("{project}", &deployment.project)
+                    .replace("{advisories}", "1"),
+                body: format!("{summary}\n\nFixes: {}", finding.advisory),
+                draft: false,
+                extends: None,
+            },
+        }
+    }
+
+    async fn repaired(&self, edit: &Edit<'_>) -> Result<Value, RepairError> {
+        let deployment = &self.deployment;
+        let request: CveRequest =
+            serde_json::from_value(edit.input.clone()).map_err(|_| RepairError::Request)?;
+        let finding = qualify(&request, &deployment.severities)?;
+        let account = edit.account.ok_or(RepairError::Unenveloped)?;
+        let cancel = edit.workspace.cancel().clone();
+        let attempt_root = edit.workspace.root().parent().ok_or(RepairError::Uncut)?;
+        let inner = Arc::new(
+            Workspace::create_at(
+                edit.workspace.root(),
+                attempt_root,
+                &AttemptId(REPAIR_ATTEMPT.to_string()),
+                edit.workspace.cut_from(),
+                cancel.clone(),
+            )
+            .map_err(|_| RepairError::Uncut)?,
+        );
+        let migration = GroupMigration::new(
+            account.model(self.gateway.model.clone()),
+            MigrationConfig {
+                check: deployment.check.clone(),
+                commands: Arc::clone(&deployment.commands),
+                command_timeout: deployment.command_timeout,
+                budget: deployment.budget.clone(),
+                redaction: self.gateway.redaction.clone(),
+                transcripts: None,
+                cancel,
+            },
+        );
+        let said = self.shared.said();
+        let attempt = migration
+            .migrate(
+                &inner,
+                std::slice::from_ref(&finding),
+                self.shared.feedback().as_ref(),
+                &Baseline::default(),
+                &said,
+                &self.shared.asked(),
+            )
+            .await
+            .map_err(|failed| match failed {
+                CapabilityError::Agent(agent) => RepairError::Unreported(agent.to_string()),
+                CapabilityError::Workspace(_) => RepairError::Workspace,
+                _ => RepairError::Failed,
+            })?;
+        if let Some(breach) = &attempt.undeclared {
+            return Err(RepairError::Undeclared(breach.to_string()));
+        }
+        let disposed = attempt
+            .report
+            .findings
+            .iter()
+            .find(|disposed| disposed.cve.as_str() == finding.cve.as_str())
+            .ok_or_else(|| RepairError::Unaccounted(finding.cve.as_str().to_string()))?;
+        let found = Finding::of(&finding);
+        let repaired = match disposed.attempted {
+            false => Repaired::NeedsInput(Box::new(Declined {
+                finding: found,
+                note: disposed.note.clone(),
+                tracker: deployment.tracker(),
+            })),
+            true => {
+                carried(&inner, edit.workspace)?;
+                Repaired::Finished(Box::new(Mitigation {
+                    publishing: self.publishing(&attempt.report.summary, &found),
+                    finding: found,
+                    note: disposed.note.clone(),
+                    summary: attempt.report.summary.clone(),
+                    changed_files: attempt
+                        .changed
+                        .iter()
+                        .map(|path| path.as_str().to_string())
+                        .collect(),
+                    shared_pull_request: self.shared.pull_request.as_ref().map(|head| head.number),
+                    followed: attempt
+                        .report
+                        .quoted_from_a_comment
+                        .as_deref()
+                        .and_then(|sentence| Followed::quoted(&said, sentence))
+                        .map(|followed| followed.to_string()),
+                    tracker: deployment.tracker(),
+                }))
+            }
+        };
+        serde_json::to_value(&repaired).map_err(|_| RepairError::Unserializable)
+    }
+}
+
+#[async_trait::async_trait]
+impl Editor for CveEditor {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    fn extends(&self) -> Option<&ObjectId> {
+        self.extends.as_ref()
+    }
+
+    async fn edit(&self, edit: &Edit<'_>) -> Result<Value, String> {
+        self.repaired(edit)
+            .await
+            .map_err(|refused| refused.to_string())
+    }
+}
+
+fn carried(from: &Workspace, into: &Workspace) -> Result<(), RepairError> {
+    let edits = from.edits().map_err(|_| RepairError::Workspace)?;
+    for edit in edits {
+        let refused = |reason: &'static str| RepairError::Uncarried {
+            path: edit.path.as_str().to_string(),
+            reason,
+        };
         match &edit.after {
             Content::Text(text) => into
                 .write(&edit.path, text)
@@ -579,15 +900,379 @@ fn removed(into: &Workspace, path: &WorkspacePath) -> Result<(), std::io::Error>
     }
 }
 
+pub fn tail() -> Vec<TailStep<'static>> {
+    let mut steps = vec![TailStep {
+        segment: FILING_SEGMENT,
+        kind: EffectName::shipped(JIRA_ISSUE_FILED),
+        delivery: DeliveryClass::Claimed,
+        effect: TailEffect::Claimed(&filed),
+    }];
+    steps.extend(publication::forge_tail::<Published>());
+    steps
+}
+
+struct Published;
+
+impl Publishes for Published {
+    fn publication(delivered: &Delivered<'_>) -> Result<Publication, String> {
+        let mitigation = finished(delivered.output)?;
+        let publishing = mitigation.publishing;
+        Ok(Publication {
+            repo: publishing.repo,
+            head_owner: publishing.head_owner,
+            branch: publishing.branch,
+            base: publishing.base,
+            title: publishing.title,
+            body: publishing.body,
+            draft: publishing.draft,
+            labels: vec![CVE_LABEL.to_string()],
+            extends: publishing.extends,
+            ticket: None,
+        })
+    }
+}
+
+fn finished(output: &Value) -> Result<Mitigation, String> {
+    match serde_json::from_value::<Repaired>(output.clone()) {
+        Ok(Repaired::Finished(mitigation)) => Ok(*mitigation),
+        Ok(Repaired::NeedsInput(_)) | Err(_) => Err(
+            "the accepted output is not a finished mitigation, so it names nothing to publish"
+                .to_string(),
+        ),
+    }
+}
+
+fn severity(finding: &Finding) -> Result<Severity, String> {
+    serde_json::from_value::<Severity>(Value::String(finding.severity.clone()))
+        .map_err(|_| "the output names a grade this build cannot rank".to_string())
+}
+
+fn ticket(
+    finding: &Finding,
+    note: &str,
+    attempted: bool,
+    row: Row,
+    tracker: &Tracker,
+    project: &str,
+    invocation_ref: &str,
+) -> Result<TicketProposal, String> {
+    let verdict = Verdict {
+        cve: AdvisoryId::parse(&finding.advisory)
+            .map_err(|_| "the output names no advisory".to_string())?,
+        package: finding.package.clone(),
+        rationale: format!(
+            "{} in {}, {} to {}: {note}",
+            finding.advisory,
+            finding.package,
+            finding.current,
+            finding
+                .fixed_version
+                .as_deref()
+                .unwrap_or("no published fix"),
+        ),
+        severity: severity(finding)?,
+        verdict: Judgement::NeedsWork,
+        legacy_label: row.legacy_label(),
+        disposed: Some(Disposed {
+            attempted,
+            note: note.to_string(),
+        }),
+    };
+    let filing = TicketFiling {
+        project_key: tracker.project_key.clone(),
+        issue_type: tracker.issue_type.clone(),
+        ledger_issue: tracker.ledger_issue.clone(),
+    };
+    ticket_proposals(
+        std::slice::from_ref(&verdict),
+        &filing.over(project, invocation_ref),
+    )
+    .into_iter()
+    .next()
+    .ok_or_else(|| "the output proposes no ticket".to_string())
+}
+
+pub fn accepted_ticket(delivered: &Delivered<'_>) -> Result<TicketProposal, String> {
+    let mitigation = finished(delivered.output)?;
+    ticket(
+        &mitigation.finding,
+        &mitigation.note,
+        true,
+        Row::PullRequest,
+        &mitigation.tracker,
+        delivered.project,
+        delivered.invocation_ref,
+    )
+}
+
+pub fn declined_ticket(
+    declined: &Declined,
+    project: &str,
+    invocation_ref: &str,
+) -> Result<TicketProposal, String> {
+    ticket(
+        &declined.finding,
+        &declined.note,
+        false,
+        Row::UnsafeWithoutDirection,
+        &declined.tracker,
+        project,
+        invocation_ref,
+    )
+}
+
+pub async fn file_declined(
+    executor: &Executor<'_>,
+    declined: &Declined,
+) -> Result<EffectReceipt<FiledIssue>, EffectError> {
+    let proposal = declined_ticket(declined, executor.project(), executor.invocation_ref())
+        .map_err(|reason| EffectError::Unbuildable {
+            kind: EffectName::shipped(JIRA_ISSUE_FILED),
+            reason,
+        })?;
+    let operation = proposal.operation();
+    executor
+        .execute(
+            ProposedEffect {
+                capability: fiddle_core::CapabilityId(MITIGATE),
+                kind: EffectName::shipped(JIRA_ISSUE_FILED),
+                target: operation.target(),
+                payload: operation.payload(),
+            },
+            operation,
+        )
+        .await
+}
+
+fn filed(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    let proposal = accepted_ticket(delivered).map_err(|reason| EffectError::Unbuildable {
+        kind: EffectName::shipped(JIRA_ISSUE_FILED),
+        reason,
+    })?;
+    Ok(Box::new(Filing::new(
+        proposal,
+        delivered.context.clone(),
+        delivered.project,
+        delivered.invocation_ref,
+    )))
+}
+
+pub struct Filing {
+    proposal: TicketProposal,
+    context: EffectContext,
+    identity: LegacyIdentity,
+}
+
+impl Filing {
+    pub fn new(
+        proposal: TicketProposal,
+        context: EffectContext,
+        project: &str,
+        invocation_ref: &str,
+    ) -> Filing {
+        let operation = proposal.operation();
+        Filing {
+            identity: LegacyIdentity {
+                project: project.to_string(),
+                invocation_ref: invocation_ref.to_string(),
+                effect: operation.kind(),
+                target: operation.target(),
+            },
+            proposal,
+            context,
+        }
+    }
+
+    fn receipt(issue: &FiledIssue) -> String {
+        issue.key.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ClaimedDestination for Filing {
+    fn barrier(&self) -> Barrier {
+        Barrier::Unbarred
+    }
+
+    fn resource(&self) -> String {
+        self.proposal.operation().target()
+    }
+
+    fn payload(&self) -> String {
+        self.proposal.operation().payload()
+    }
+
+    async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
+        let operation = self.proposal.operation();
+        let authorized = match AuthorizedEffect::claimed(grant, self.proposal.operation()) {
+            Ok(authorized) => authorized,
+            Err(refused) => {
+                return Delivery::NotSent {
+                    proof: refused.to_string(),
+                }
+            }
+        };
+        if let Err(error) = operation.apply(&self.context, &authorized).await {
+            return match error.outcome(EffectPhase::Apply) {
+                EffectOutcome::NotCommitted => Delivery::NotSent {
+                    proof: error.to_string(),
+                },
+                EffectOutcome::Committed | EffectOutcome::Unknown => Delivery::Unknown {
+                    reason: error.to_string(),
+                },
+            };
+        }
+        match operation.inspect(&self.context).await {
+            Ok(Some(issue)) => Delivery::Delivered {
+                receipt: Filing::receipt(&issue),
+            },
+            Ok(None) => Delivery::Unknown {
+                reason: "the tracker took the filing and does not show its issue yet".to_string(),
+            },
+            Err(error) => Delivery::Unknown {
+                reason: format!("the tracker took the filing and could not be read: {error}"),
+            },
+        }
+    }
+
+    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+        match self.proposal.operation().inspect(&self.context).await {
+            Ok(Some(issue)) => Inspection::Committed {
+                receipt: Filing::receipt(&issue),
+            },
+            Ok(None) => Inspection::Unresolved {
+                reason: "the tracker does not show the filing, and that does not prove it never \
+                         landed"
+                    .to_string(),
+            },
+            Err(error) => Inspection::Unresolved {
+                reason: format!("the tracker could not be read: {error}"),
+            },
+        }
+    }
+
+    fn legacy(&self) -> Option<Legacy<'_>> {
+        Some(Legacy {
+            identity: self.identity.clone(),
+            postcondition: FILED.to_string(),
+            head: String::new(),
+            approval: None,
+            facts: self,
+        })
+    }
+}
+
+fn described(description: &Value) -> String {
+    description["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|block| block["content"].as_array().into_iter().flatten())
+        .filter_map(|inline| inline["text"].as_str())
+        .collect()
+}
+
+fn encoded(raw: &str) -> String {
+    raw.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            byte => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+#[async_trait::async_trait]
+impl DestinationFacts for Filing {
+    async fn held(&self, identity: &LegacyIdentity) -> Result<Vec<Held>, Fault> {
+        let operation = self.proposal.operation();
+        let marker = operation.marker().to_string();
+        let jira = self.context.jira_client().map_err(|_| Fault::Unreachable)?;
+        let jql = format!(
+            "project = {} AND labels = {marker}",
+            self.proposal.project_key()
+        );
+        let answered = jira
+            .api(
+                "GET",
+                &format!(
+                    "/rest/api/3/search/jql?jql={}&fields=summary,labels,description",
+                    encoded(&jql)
+                ),
+                None,
+                &self.context.cancel,
+            )
+            .await
+            .map_err(|_| Fault::Unreachable)?;
+        if !(200..300).contains(&answered.status) {
+            return Err(Fault::Rejected {
+                status: answered.status,
+            });
+        }
+        let issues = answered.body["issues"]
+            .as_array()
+            .ok_or(Fault::Unreadable)?;
+        issues
+            .iter()
+            .map(|issue| {
+                let key = issue["key"].as_str().ok_or(Fault::Unreadable)?;
+                let fields = &issue["fields"];
+                let summary = fields["summary"].as_str().unwrap_or_default();
+                let (severity, rest) = summary.split_once(": ").unwrap_or_default();
+                let (cve, package) = rest.split_once(" in ").unwrap_or_default();
+                let label = fields["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .find(|label| *label != marker)
+                    .unwrap_or_default();
+                let held = FileVerdict::new(
+                    cve.to_string(),
+                    severity.to_string(),
+                    package.to_string(),
+                    described(&fields["description"]),
+                    label.to_string(),
+                    self.proposal.project_key().to_string(),
+                    String::new(),
+                    self.proposal.ledger_issue().to_string(),
+                    marker.clone(),
+                );
+                Ok(Held {
+                    resource: identity.target.clone(),
+                    payload: held.payload(),
+                    state: FILED.to_string(),
+                    reference: ShortRef::parse(key).map_err(|_| Fault::Unreadable)?,
+                })
+            })
+            .collect()
+    }
+}
+
+pub async fn fetched_head(
+    git: &GitCli,
+    repository: &std::path::Path,
+    shared: &SharedWork,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let Some(head) = &shared.pull_request else {
+        return Ok(());
+    };
+    git.fetch(repository, &head.branch, cancel)
+        .await
+        .map_err(|_| {
+            format!(
+                "the head of pull request #{} could not be fetched into the record repository",
+                head.number
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effect::IntegrationOperation;
-    use crate::factory::artifact::{ArtifactKind, ArtifactRef, ObjectId};
-    use fiddle_core::Digest;
     use serde_json::json;
-
-    const CANDIDATE: &str = "0123456789abcdef0123456789abcdef01234567";
 
     fn scan(state: &str) -> Value {
         json!({
@@ -649,95 +1334,83 @@ mod tests {
         );
     }
 
-    fn mitigation() -> Mitigation {
-        Mitigation {
-            finding: Finding {
-                advisory: "CVE-2026-1111".to_string(),
-                package: "example.com/lib".to_string(),
-                current: "v1.2.3".to_string(),
-                fixed_version: Some("v1.2.4".to_string()),
-                severity: "HIGH".to_string(),
-            },
-            note: "moved the library".to_string(),
-            summary: "moved the requirement".to_string(),
-            changed_files: vec!["go.mod".to_string()],
-            shared_pull_request: None,
-            followed: None,
-            tracker: Tracker {
-                project: "icecube".to_string(),
-                project_key: "SEC".to_string(),
-                issue_type: "Task".to_string(),
-                ledger_issue: "SEC-1".to_string(),
-            },
+    fn finding() -> Finding {
+        Finding {
+            advisory: "CVE-2026-1111".to_string(),
+            package: "example.com/lib".to_string(),
+            current: "v1.2.3".to_string(),
+            fixed_version: Some("v1.2.4".to_string()),
+            severity: "HIGH".to_string(),
         }
     }
 
-    fn delivered(output: &Value) -> Result<FileVerdict, EffectError> {
-        let candidate = ArtifactRef {
-            object: ObjectId::parse(CANDIDATE).unwrap(),
-            digest: Digest([7; 32]),
-            kind: ArtifactKind::Candidate,
-        };
-        let context = crate::effect::EffectContext {
-            gh: None,
-            git: None,
-            jira: None,
-            work: std::path::PathBuf::from("unused"),
-            cancel: CancellationToken::new(),
-        };
-        filing(&Delivered {
-            output,
-            candidate: &candidate,
-            context: &context,
-            project: "icecube",
-            invocation_ref: LEGACY_REFERENCE,
-            checkout: None,
-            receipts: &[],
-        })
+    fn tracker() -> Tracker {
+        Tracker {
+            project_key: "SEC".to_string(),
+            issue_type: "Task".to_string(),
+            ledger_issue: "SEC-1".to_string(),
+        }
+    }
+
+    fn marker() -> String {
+        format!(
+            "fiddle-cve-{}",
+            fiddle_core::effect_id("icecube", "cve", JIRA_ISSUE_FILED, "SEC/CVE-2026-1111").0
+        )
     }
 
     #[test]
-    fn a_finished_mitigation_files_under_the_legacy_marker_of_its_advisory() {
-        let output = serde_json::to_value(Repaired::Finished(mitigation())).unwrap();
-        let filed = delivered(&output).unwrap();
-        let marker = format!(
-            "fiddle-cve-{}",
-            fiddle_core::effect_id(
-                "icecube",
-                LEGACY_REFERENCE,
-                JIRA_ISSUE_FILED,
-                "SEC/CVE-2026-1111"
-            )
-            .0
-        );
-        assert_eq!(filed.marker(), marker);
+    fn a_declined_advisory_files_as_upstream_blocked_under_the_legacy_marker() {
+        let declined = Declined {
+            finding: finding(),
+            note: "no release carries the fix".to_string(),
+            tracker: tracker(),
+        };
+        let filed = declined_ticket(&declined, "icecube", "cve")
+            .unwrap()
+            .operation();
+        assert_eq!(filed.marker(), marker());
         assert_eq!(
             IntegrationOperation::target(&filed),
-            format!("SEC/{marker}")
+            format!("SEC/{}", marker())
         );
         let payload: Value = serde_json::from_str(&IntegrationOperation::payload(&filed)).unwrap();
-        assert_eq!(payload["label"], json!("cve-needs-work"));
+        assert_eq!(payload["label"], json!("cve-upstream-blocked"));
         assert_eq!(payload["cve"], json!("CVE-2026-1111"));
-        assert!(
-            payload["rationale"]
-                .as_str()
-                .is_some_and(|rationale| rationale.contains(CANDIDATE)),
-            "the filing names the retained candidate: {payload}"
-        );
     }
 
     #[test]
-    fn a_declined_or_unreadable_output_files_nothing() {
-        let declined = serde_json::to_value(Repaired::NeedsInput(Declined {
-            finding: mitigation().finding,
-            note: "no release carries the fix".to_string(),
-        }))
-        .unwrap();
-        for output in [declined, json!({"terminal": "finished", "payload": {}})] {
-            assert!(matches!(
-                delivered(&output),
-                Err(EffectError::Unbuildable { .. })
-            ));
-        }
+    fn a_shared_head_outside_the_pushable_prefix_is_refused() {
+        let head = |branch: &str| SharedWork {
+            pull_request: Some(SharedHead {
+                number: 41,
+                branch: branch.to_string(),
+                head_sha: "4d1c0a5b6e7f8091a2b3c4d5e6f708192a3b4c5d".to_string(),
+                base: "main".to_string(),
+                title: "Mitigate advisories".to_string(),
+                body: String::new(),
+                draft: false,
+            }),
+            ..SharedWork::default()
+        };
+        assert_eq!(
+            head("security/cve-remediation-2026-10-01").admitted(),
+            Ok(())
+        );
+        assert_eq!(SharedWork::default().admitted(), Ok(()));
+        assert!(head("feature/cve")
+            .admitted()
+            .is_err_and(|refused| refused.contains("security/")));
+    }
+
+    #[test]
+    fn an_unrouted_described_issue_reads_back_as_its_rationale() {
+        let description = json!({
+            "type": "doc",
+            "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "the reason"}]}],
+        });
+        assert_eq!(described(&description), "the reason");
+        assert_eq!(encoded("labels = a b"), "labels%20%3D%20a%20b");
     }
 }

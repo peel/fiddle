@@ -153,6 +153,9 @@ fn deployment(
     let command_timeout = workspace.command_timeout.as_duration();
     Ok(Deployment {
         project: config.project.name.clone(),
+        repo: github.repo.to_string(),
+        head_owner: github.repo.owner.clone(),
+        title: sweep.title.clone(),
         severities: sweep.severities.clone(),
         base: github.base.clone(),
         filing: filing.resolved(),

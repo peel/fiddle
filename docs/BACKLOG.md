@@ -3124,6 +3124,24 @@ and plan each one.
 
 Origin: implementation (bean `fiddle-slsp`, 9.d)
 Tags: #debt #factory #cve
+Status: Partly resolved 2026-10-27 by 9.d iteration 2 (bean `fiddle-slsp`). The tail now files the
+accepted candidate as a claimed effect with `ClaimedDestination::legacy`, and publishes the branch
+and the pull request labelled `security/cve` through `factory::publication::forge_tail`. The repair
+workspace is cut from the head of the shared pull request (`Editor::extends`). The direction and the
+checks of that pull request are the fact `cve.shared`, so an authorized direction enters the request
+key. Checks that have not settled, and reads that fail, exit 11 with `facts_unavailable`. A
+declined advisory is filed as `cve-upstream-blocked`. These differences remain:
+
+- One generation mitigates one advisory.
+- On a shared pull request, the route adopts the pull request with its title and body. It does not
+  rewrite the body as the legacy `ensure_pull_request_body` does, and it does not count attempts.
+- No rescan compares the candidate with the scan.
+- The agent tools and the `[workspace] check` run on the host, under `trusted-host`.
+- The declined filing runs through the legacy effect executor in the completion of the route
+  (`crates/fiddle-cli/src/factory/cve.rs`), and not as a claimed tail step, because the runner runs
+  no tail after a `needs_input` terminal. The record holds no receipt of it. Its convergence is the
+  marker search of the legacy effect, which does not compare the label of an issue it finds.
+- `inspect` reads the shared pull request on the forge to bind `cve.shared`.
 Status: Partly unblocked 2026-10-27 by 9.0c (bean `fiddle-1hmy`). A claimed destination now
 reaches the configured clients through `Delivered::context`, and `factory::publication::forge_tail`
 publishes a branch and a pull request from the accepted candidate. `fiddle.cve` links neither yet;

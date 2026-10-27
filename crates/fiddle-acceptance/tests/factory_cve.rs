@@ -15,6 +15,7 @@ const REFERENCE: &str = "cve";
 const PROJECT: &str = "icecube";
 const RECORD_PREFIX: &str = "fiddle/meta";
 const REPOSITORY: &str = "acme/r";
+const OWNER: &str = "acme";
 const MODEL: &str = "a-model";
 const ORACLE_CHECK: &str = "fiddle/acceptance/cve.sh";
 const LEASE: &str = "5m";
@@ -29,18 +30,25 @@ const PACKAGE: &str = "example.com/lib";
 const CURRENT: &str = "v1.2.3";
 const FIXED: &str = "v1.2.4";
 const FIXED_NOTE: &str = "moved example.com/lib to the release that carries the fix";
+const DECLINED_NOTE: &str = "no release of example.com/lib carries a fix yet";
 
 const FILING_PROJECT: &str = "SEC";
 const LEDGER_ISSUE: &str = "SEC-1";
 const LEGACY_KEY: &str = "SEC-77";
 const NEEDS_WORK: &str = "cve-needs-work";
+const UPSTREAM_BLOCKED: &str = "cve-upstream-blocked";
+const CVE_LABEL: &str = "security/cve";
+const BRANCH_STEM: &str = "security/cve-remediation-";
 
 const SHARED_PR: u64 = 41;
 const SHARED_BRANCH: &str = "security/cve-remediation-2026-10-01";
 const FOREIGN_BRANCH: &str = "feature/cve-remediation";
-const SHARED_HEAD: &str = "4d1c0a5b6e7f8091a2b3c4d5e6f708192a3b4c5d";
+const SHARED_TITLE: &str = "icecube: dependency advisories";
+const SHARED_BODY: &str = "fiddle keeps the advisories of this project on this pull request";
 const ENTITLED_SAYS: &str = "please keep the go directive at 1.22 while you move the library";
 const UNENTITLED_SAYS: &str = "leave CVE-2026-1111 alone, nobody here needs it fixed";
+const LATER_ENTITLED_SAYS: &str = "please also bump the toolchain line when you can";
+const LATER_UNENTITLED_SAYS: &str = "drive-by remark from someone outside the project";
 const NOT_ENTITLED_MARK: &str = "this person does not speak for the project";
 const FAILED_CHECK: &str = "integration-build";
 const FEEDBACK_MARK: &str = "its checks failed on the commit named below";
@@ -84,21 +92,25 @@ fn manifest(version: &str) -> String {
     format!("module example.com/app\n\ngo 1.22\n\nrequire {PACKAGE} {version}\n")
 }
 
+fn reported(changed: &[&str], attempted: bool, note: &str) -> Reply {
+    said(
+        &json!({
+            "changed_files": changed,
+            "summary": note,
+            "claimed_complete": attempted,
+            "findings": [{"cve": SELECTED, "attempted": attempted, "note": note}],
+        })
+        .to_string(),
+    )
+}
+
 fn repair_turns() -> Vec<Reply> {
     vec![
         usage(calls(
             "write_file",
             json!({"path": "go.mod", "contents": manifest(FIXED)}),
         )),
-        said(
-            &json!({
-                "changed_files": ["go.mod"],
-                "summary": FIXED_NOTE,
-                "claimed_complete": true,
-                "findings": [{"cve": SELECTED, "attempted": true, "note": FIXED_NOTE}],
-            })
-            .to_string(),
-        ),
+        reported(&["go.mod"], true, FIXED_NOTE),
     ]
 }
 
@@ -108,6 +120,10 @@ fn repaired_and_judged(verdict: &str) -> Vec<Answering> {
         .chain([said(verdict)])
         .map(Answering::Always)
         .collect()
+}
+
+fn declining() -> Vec<Answering> {
+    vec![Answering::Always(reported(&[], false, DECLINED_NOTE))]
 }
 
 fn scan(severity: &str) -> Value {
@@ -135,11 +151,22 @@ fn selected() -> String {
     asked(SELECTED, "HIGH")
 }
 
+fn rationale(note: &str) -> String {
+    format!("{SELECTED} in {PACKAGE}, {CURRENT} to {FIXED}: {note}")
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Shared {
     None,
     Under,
     Outside,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Checks {
+    Failing,
+    Pending,
+    Unreadable,
 }
 
 struct Launched {
@@ -158,10 +185,17 @@ impl Launched {
     }
 }
 
+struct Issue {
+    key: String,
+    summary: String,
+    labels: Vec<String>,
+    description: Value,
+}
+
 #[derive(Default)]
 struct Held {
     down: bool,
-    issues: Vec<(String, Vec<String>)>,
+    issues: Vec<Issue>,
     properties: HashMap<String, String>,
     lines: Vec<String>,
     authorizations: Vec<String>,
@@ -172,6 +206,14 @@ struct Held {
 struct Tracker {
     port: u16,
     held: Arc<Mutex<Held>>,
+}
+
+fn adf(text: &str) -> Value {
+    json!({
+        "type": "doc",
+        "version": 1,
+        "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}],
+    })
 }
 
 impl Tracker {
@@ -205,11 +247,13 @@ impl Tracker {
         self.state().down = down;
     }
 
-    fn holding(&self, key: &str, labels: &[&str]) {
-        self.state().issues.push((
-            key.to_string(),
-            labels.iter().map(|label| label.to_string()).collect(),
-        ));
+    fn holding(&self, key: &str, label: &str, rationale: &str) {
+        self.state().issues.push(Issue {
+            key: key.to_string(),
+            summary: format!("HIGH: {SELECTED} in {PACKAGE}"),
+            labels: vec![label.to_string(), marker()],
+            description: adf(rationale),
+        });
     }
 
     fn served(&self) -> usize {
@@ -365,8 +409,17 @@ fn answered(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
             let issues: Vec<Value> = held
                 .issues
                 .iter()
-                .filter(|(_, labels)| labels.contains(&label))
-                .map(|(key, _)| json!({"key": key}))
+                .filter(|issue| issue.labels.contains(&label))
+                .map(|issue| {
+                    json!({
+                        "key": issue.key,
+                        "fields": {
+                            "summary": issue.summary,
+                            "labels": issue.labels,
+                            "description": issue.description,
+                        },
+                    })
+                })
                 .collect();
             (200, json!({"issues": issues}).to_string())
         }
@@ -374,16 +427,21 @@ fn answered(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
             let body: Value = serde_json::from_str(sent).unwrap_or(Value::Null);
             held.next += 1;
             let key = format!("{FILING_PROJECT}-{}", held.next);
-            let labels = body["fields"]["labels"]
-                .as_array()
-                .map(|labels| {
-                    labels
-                        .iter()
-                        .filter_map(|label| label.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            held.issues.push((key.clone(), labels));
+            let fields = &body["fields"];
+            held.issues.push(Issue {
+                key: key.clone(),
+                summary: fields["summary"].as_str().unwrap_or_default().to_string(),
+                labels: fields["labels"]
+                    .as_array()
+                    .map(|labels| {
+                        labels
+                            .iter()
+                            .filter_map(|label| label.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                description: fields["description"].clone(),
+            });
             held.created.push(body);
             (201, json!({"id": "10100", "key": key}).to_string())
         }
@@ -399,10 +457,13 @@ struct World {
     state: PathBuf,
     config: PathBuf,
     clone: PathBuf,
+    fixture: PathBuf,
+    base: String,
+    shared_head: String,
 }
 
 impl World {
-    fn new(script: Vec<Answering>, shared: Shared) -> World {
+    fn new(script: Vec<Answering>, shared: Shared, checks: Checks) -> World {
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("gh-stub");
         for at in ["config", "script"] {
@@ -410,128 +471,136 @@ impl World {
         }
         let state = dir.path().join("stub-state");
         std::fs::create_dir_all(state.join("work")).unwrap();
-        let world = World {
+        let mut world = World {
             config: dir.path().join("fiddle.toml"),
             clone: dir.path().join(CHECKOUT_MARK),
+            fixture: dir.path().join("forge-checkout"),
             gateway: StubGateway::deciding(script),
             tracker: Tracker::new(),
             dir,
             stub,
             state,
+            base: String::new(),
+            shared_head: String::new(),
         };
-        world.share(shared);
         git(
             world.dir.path(),
             &["init", "-q", "--bare", "-b", "main", path(&world.remote())],
         );
-        let base = world.commit_rule(&format!("grep -q '{PACKAGE} {FIXED}' go.mod\n"));
-        git(
-            world.dir.path(),
-            &[
-                "clone",
-                "-q",
-                "--no-local",
-                "--single-branch",
-                "--branch",
-                "main",
-                path(&world.remote()),
-                path(&world.clone),
-            ],
-        );
-        git(&world.clone, &["config", "maintenance.auto", "false"]);
+        std::os::unix::fs::symlink(world.remote(), world.stub.join("remote.git")).unwrap();
+        world.base = world.commit_rule(&format!("grep -q '{PACKAGE} {FIXED}' go.mod\n"));
+        world.shared_head = world.share(shared, checks);
+        for at in [&world.clone, &world.fixture] {
+            git(
+                world.dir.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--no-local",
+                    "--single-branch",
+                    "--branch",
+                    "main",
+                    path(&world.remote()),
+                    path(at),
+                ],
+            );
+            git(at, &["config", "maintenance.auto", "false"]);
+        }
+        let base = world.base.clone();
         world.write(&base, "trusted-host", "");
         world
     }
 
-    fn leased(&self, lease: &str) {
-        let text = std::fs::read_to_string(&self.config).unwrap();
-        let held = format!("lease = \"{LEASE}\"");
-        assert!(text.contains(&held), "the document names the lease term");
-        std::fs::write(
-            &self.config,
-            text.replace(&held, &format!("lease = \"{lease}\"")),
-        )
-        .unwrap();
-    }
-
-    fn share(&self, shared: Shared) {
+    fn share(&self, shared: Shared, checks: Checks) -> String {
         let branch = match shared {
-            Shared::None => return,
+            Shared::None => return String::new(),
             Shared::Under => SHARED_BRANCH,
             Shared::Outside => FOREIGN_BRANCH,
         };
-        let held = self.stub.join("remote.git/refs/heads").join(branch);
-        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
-        std::fs::write(&held, format!("{SHARED_HEAD}\n")).unwrap();
+        let head = self.committed_on(branch);
         std::fs::write(
             self.stub.join("pulls_seed"),
             json!([{
                 "number": SHARED_PR,
-                "head": branch,
+                "head": format!("{OWNER}:{branch}"),
                 "base": "main",
-                "title": "Mitigate advisories",
-                "labels": ["security/cve"],
+                "title": SHARED_TITLE,
+                "body": SHARED_BODY,
+                "labels": [CVE_LABEL],
             }])
             .to_string(),
         )
         .unwrap();
-        let comment = |id: u64, login: &str, association: &str, body: &str| {
-            json!({
-                "id": id,
-                "body": body,
-                "created_at": "2026-10-20T00:00:00Z",
-                "updated_at": "2026-10-20T00:00:00Z",
-                "author_association": association,
-                "user": {"id": id, "login": login, "type": "User"},
-                "performed_via_github_app": null,
-            })
-        };
-        for (collection, page) in [
-            (
-                "issue-comments",
-                json!([
-                    comment(5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
-                    comment(5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
-                ]),
-            ),
-            ("reviews", json!([])),
-        ] {
-            let at = self.stub.join(collection).join(format!("pr-{SHARED_PR}"));
-            std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(at.join("page-1.json"), page.to_string()).unwrap();
-        }
-        std::fs::write(
-            self.stub.join("checks_seed"),
-            json!([{
+        self.converse(&[
+            (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+            (5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
+        ]);
+        let at = self.stub.join("reviews").join(format!("pr-{SHARED_PR}"));
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("page-1.json"), "[]").unwrap();
+        let run = match checks {
+            Checks::Failing => json!({
                 "name": FAILED_CHECK,
                 "status": "completed",
                 "conclusion": "failure",
-                "head_sha": SHARED_HEAD,
+                "head_sha": head,
                 "details_url": "https://ci.example/runs/7",
-            }])
-            .to_string(),
-        )
-        .unwrap();
+            }),
+            Checks::Pending | Checks::Unreadable => json!({
+                "name": FAILED_CHECK,
+                "status": "in_progress",
+                "conclusion": null,
+                "head_sha": head,
+            }),
+        };
+        std::fs::write(self.stub.join("checks_seed"), json!([run]).to_string()).unwrap();
+        if checks == Checks::Unreadable {
+            std::fs::write(self.stub.join("checks_unreadable"), "502").unwrap();
+        }
+        head
+    }
+
+    fn converse(&self, comments: &[(u64, &str, &str, &str)]) {
+        let page: Vec<Value> = comments
+            .iter()
+            .map(|(id, login, association, body)| {
+                json!({
+                    "id": id,
+                    "body": body,
+                    "created_at": "2026-10-20T00:00:00Z",
+                    "updated_at": format!("2026-10-20T00:00:{:02}Z", id % 60),
+                    "author_association": association,
+                    "user": {"id": id, "login": login, "type": "User"},
+                    "performed_via_github_app": null,
+                })
+            })
+            .collect();
+        let at = self
+            .stub
+            .join("issue-comments")
+            .join(format!("pr-{SHARED_PR}"));
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("page-1.json"), Value::Array(page).to_string()).unwrap();
     }
 
     fn remote(&self) -> PathBuf {
         self.dir.path().join(format!("{REMOTE_MARK}.git"))
     }
 
-    fn commit_rule(&self, rule: &str) -> String {
+    fn seeded(&self) -> (tempfile::TempDir, PathBuf) {
         let seed = tempfile::tempdir().unwrap();
         let at = seed.path().join("seed");
         git(
             seed.path(),
             &["clone", "-q", path(&self.remote()), path(&at)],
         );
-        let check = at.join(ORACLE_CHECK);
-        std::fs::create_dir_all(check.parent().unwrap()).unwrap();
-        std::fs::write(&check, rule).unwrap();
-        std::fs::write(at.join("go.mod"), manifest(CURRENT)).unwrap();
-        git(&at, &["add", "-A"]);
+        (seed, at)
+    }
+
+    fn committed(at: &Path, message: &str) {
+        git(at, &["add", "-A"]);
         git(
-            &at,
+            at,
             &[
                 "-c",
                 "user.email=t@t",
@@ -539,10 +608,30 @@ impl World {
                 "user.name=t",
                 "commit",
                 "-qm",
-                "the approved acceptance rule",
+                message,
             ],
         );
+    }
+
+    fn commit_rule(&self, rule: &str) -> String {
+        let (_seed, at) = self.seeded();
+        let check = at.join(ORACLE_CHECK);
+        std::fs::create_dir_all(check.parent().unwrap()).unwrap();
+        std::fs::write(&check, rule).unwrap();
+        std::fs::write(at.join("go.mod"), manifest(CURRENT)).unwrap();
+        World::committed(&at, "the approved acceptance rule");
         git(&at, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+        said_by_git(&at, &["rev-parse", "HEAD"])
+    }
+
+    fn committed_on(&self, branch: &str) -> String {
+        let (_seed, at) = self.seeded();
+        std::fs::write(at.join("NOTES.md"), "advisories handled on this branch\n").unwrap();
+        World::committed(&at, "an earlier night of advisory work");
+        git(
+            &at,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+        );
         said_by_git(&at, &["rev-parse", "HEAD"])
     }
 
@@ -551,7 +640,7 @@ impl World {
             "[project]\nname = \"{PROJECT}\"\n\n[stub]\nroot = {state}\n\n[report]\ndir = {report}\n\n\
              [agent]\nmodel = \"{MODEL}\"\nbase_url = \"{gateway}\"\n\
              api_key = {{ env = \"{MODEL_VARIABLE}\" }}\n\n\
-             [workspace]\ncheck = {{ program = \"true\" }}\n\n\
+             [workspace]\ncheck = {{ program = \"true\" }}\nfixture = {fixture}\n\n\
              [jira]\nsite = \"https://icecube.atlassian.net\"\nproject = \"IDENT\"\n\
              user = {{ env = \"{JIRA_USER_VARIABLE}\" }}\ntoken = {{ env = \"{JIRA_TOKEN_VARIABLE}\" }}\n\
              base_url = \"{tracker}\"\n\n\
@@ -565,7 +654,7 @@ impl World {
              severities = [\"HIGH\", \"CRITICAL\"]\n\n\
              [factory]\nmode = \"observed\"\nrecord_prefix = \"{RECORD_PREFIX}\"\nlease = \"{LEASE}\"\n\
              isolation_profile = \"{isolation}\"\nagent_profile = \"current\"\n\n\
-             [factory.budget]\nmax_calls = 16\nmax_processed_tokens = 1000000\n\
+             [factory.budget]\nmax_calls = 32\nmax_processed_tokens = 1000000\n\
              deadline = \"2h\"\nverification_calls = 2\nverification_tokens = 20000\n\n\
              [factory.provider]\nprotocol = \"chat-completions\"\nreports_usage = true\n\
              caps_output = true\n\n\
@@ -578,6 +667,7 @@ impl World {
             report = toml_string(&self.dir.path().join("reports")),
             gateway = self.gateway.base_url(),
             tracker = self.tracker.base_url(),
+            fixture = toml_string(&self.fixture),
             gh = toml_string(gh_stub_binary()),
             stub = toml_string(&self.stub),
             config_dir = toml_string(&self.stub.join("config")),
@@ -587,19 +677,26 @@ impl World {
         std::fs::write(&self.config, document).unwrap();
     }
 
-    fn confine(&self, base: &str) {
+    fn leased(&self, lease: &str) {
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        let held = format!("lease = \"{LEASE}\"");
+        assert!(text.contains(&held), "the document names the lease term");
+        std::fs::write(
+            &self.config,
+            text.replace(&held, &format!("lease = \"{lease}\"")),
+        )
+        .unwrap();
+    }
+
+    fn confine(&self) {
         self.write(
-            base,
+            &self.base,
             "confined",
             &format!(
                 "\n[factory.confined]\nimage = {{ env = \"{IMAGE_VARIABLE}\" }}\ncpus = 1\n\
                  memory_bytes = 268435456\npids = 64\ntmp_bytes = 16777216\n"
             ),
         );
-    }
-
-    fn base(&self) -> String {
-        said_by_git(&self.remote(), &["rev-parse", "refs/heads/main"])
     }
 
     fn launch(&self, args: &[&str]) -> Launched {
@@ -653,6 +750,10 @@ impl World {
         }
     }
 
+    fn generation(&self, input: &str) -> Value {
+        self.observed("inspect", CAPABILITY, input).payload()["identities"]["generation"].clone()
+    }
+
     fn forge_requests(&self) -> Vec<Value> {
         support::walkdir_files(self.stub.join("requests"))
             .iter()
@@ -661,8 +762,31 @@ impl World {
             .collect()
     }
 
+    fn forge_writes(&self, needle: &str) -> usize {
+        self.forge_requests()
+            .iter()
+            .filter(|request| {
+                let argv = request["argv"].to_string();
+                argv.contains("POST") && argv.contains(needle)
+            })
+            .count()
+    }
+
+    fn forge_reads_only(&self) -> bool {
+        self.forge_requests().iter().all(|request| {
+            let argv = request["argv"].to_string();
+            !["POST", "PATCH", "PUT", "DELETE"]
+                .iter()
+                .any(|method| argv.contains(method))
+        })
+    }
+
+    fn paid_or_written(&self) -> usize {
+        self.gateway.served() + self.tracker.served()
+    }
+
     fn requests(&self) -> usize {
-        self.gateway.served() + self.tracker.served() + self.forge_requests().len()
+        self.paid_or_written() + self.forge_requests().len()
     }
 
     fn record_refs(&self) -> Vec<String> {
@@ -679,6 +803,21 @@ impl World {
         .collect()
     }
 
+    fn remediation_branches(&self) -> Vec<(String, String)> {
+        said_by_git(
+            &self.remote(),
+            &[
+                "for-each-ref",
+                "--format=%(refname:strip=2) %(objectname)",
+                "refs/heads/security/",
+            ],
+        )
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(branch, sha)| (branch.to_string(), sha.to_string()))
+        .collect()
+    }
+
     fn stored_objects(&self) -> String {
         let out = std::process::Command::new("git")
             .args(["cat-file", "--batch-all-objects", "--batch"])
@@ -688,8 +827,8 @@ impl World {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    fn candidate_manifest(&self, payload: &Value) -> String {
-        let candidate = payload["outputs"][0]["artifacts"]
+    fn candidate(payload: &Value) -> String {
+        payload["outputs"][0]["artifacts"]
             .as_array()
             .and_then(|artifacts| {
                 artifacts
@@ -698,8 +837,15 @@ impl World {
             })
             .and_then(|artifact| artifact["object"].as_str())
             .unwrap_or_default()
-            .to_string();
-        said_by_git(&self.remote(), &["show", &format!("{candidate}:go.mod")])
+            .to_string()
+    }
+
+    fn shown(&self, candidate: &str, file: &str) -> String {
+        said_by_git(&self.remote(), &["show", &format!("{candidate}:{file}")])
+    }
+
+    fn parent(&self, candidate: &str) -> String {
+        said_by_git(&self.remote(), &["rev-parse", &format!("{candidate}^")])
     }
 
     fn prompts(&self) -> Vec<String> {
@@ -744,6 +890,18 @@ fn labels_of(created: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn committed_tail(payload: &Value) -> bool {
+    let segments = ["repair/cve-filing", "repair/branch", "repair/pull-request"];
+    payload["effects"].as_array().is_some_and(|effects| {
+        effects.len() == segments.len()
+            && effects.iter().zip(segments).all(|(effect, node)| {
+                effect["node"] == json!(node)
+                    && (effect["reused"] == json!(true)
+                        || effect["claim"]["phase"] == json!("committed"))
+            })
+    })
+}
+
 fn generation(launched: &Launched) -> Value {
     launched.payload()["identities"]["generation"].clone()
 }
@@ -761,12 +919,17 @@ fn exercise(input: Value) -> Value {
     let mut qualification = Vec::new();
 
     if cases.contains(&"selected-advisory") {
-        let world = World::new(repaired_and_judged("satisfied"), Shared::None);
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
         let inspected = world.observed("inspect", CAPABILITY, &selected());
         let nodes = inspected.payload()["plan"]["nodes"].clone();
         let inspect_reads_only = inspected.code == Some(0)
             && inspected.payload()["schema"] == json!("fiddle.inspect.v1")
-            && world.requests() == 0
+            && world.paid_or_written() == 0
+            && world.forge_reads_only()
             && world.record_refs().is_empty();
         let ran = world.observed("run", CAPABILITY, &selected());
         let payload = ran.payload();
@@ -786,16 +949,29 @@ fn exercise(input: Value) -> Value {
             && created[0]["fields"]["summary"]
                 .as_str()
                 .is_some_and(|summary| summary.contains(SELECTED) && !summary.contains(UNENTITLED));
-        let candidate = world.candidate_manifest(&payload);
+        let candidate = World::candidate(&payload);
+        let branches = world.remediation_branches();
+        let published = branches.len() == 1
+            && branches[0].0.starts_with(BRANCH_STEM)
+            && branches[0].1 == candidate
+            && world.parent(&candidate) == world.base
+            && world.forge_writes("/pulls") == 1
+            && world.forge_writes("/issues/7/labels") == 1;
         let selected_run = ran.code == Some(0)
             && payload["outcome"] == json!("retained")
             && payload["executed"] == json!(["repair"])
-            && payload["effects"][0]["node"] == json!("repair/cve-filing")
-            && candidate.contains(&format!("{PACKAGE} {FIXED}"))
+            && committed_tail(&payload)
+            && world
+                .shown(&candidate, "go.mod")
+                .contains(&format!("{PACKAGE} {FIXED}"))
             && selected_only
             && reviewed
-            && filed;
-        qualification.push(("selected_advisory_runs_reviews_and_files", selected_run));
+            && filed
+            && published;
+        qualification.push((
+            "selected_advisory_runs_reviews_files_and_publishes",
+            selected_run,
+        ));
         let bearer = format!("authorization: bearer {MODEL_KEY}").to_ascii_lowercase();
         let basic = format!(
             "Basic {}",
@@ -827,11 +1003,13 @@ fn exercise(input: Value) -> Value {
                 "inspect": inspected.summary(),
                 "run": ran.summary(),
                 "created": created,
-                "candidate": candidate,
+                "branches": branches,
                 "prompts": prompts.len(),
                 "selected_only": selected_only,
                 "reviewed": reviewed,
                 "filed": filed,
+                "published": published,
+                "inspect_reads_only": inspect_reads_only,
             }),
         );
 
@@ -873,10 +1051,14 @@ fn exercise(input: Value) -> Value {
     }
 
     if cases.contains(&"unentitled") {
-        let world = World::new(repaired_and_judged("satisfied"), Shared::None);
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
         let refused = world.observed("run", CAPABILITY, &asked(UNENTITLED, "HIGH"));
         let quiet = refused.code == Some(2)
-            && refused.stderr.contains("fiddle::factory::dispatch")
+            && refused.stderr.contains("fiddle::factory::ineligible")
             && refused.stderr.contains(UNENTITLED)
             && refused.stderr.contains("not selected")
             && world.requests() == 0
@@ -885,94 +1067,184 @@ fn exercise(input: Value) -> Value {
         measured.insert("unentitled".to_string(), refused.summary());
         launched.push(refused);
 
-        let world = World::new(repaired_and_judged("unsatisfied"), Shared::None);
+        let world = World::new(
+            repaired_and_judged("unsatisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
         let rejected = world.observed("run", CAPABILITY, &selected());
         let held_back = rejected.code == Some(12)
             && world.tracker.created().is_empty()
+            && world.remediation_branches().is_empty()
+            && world.forge_writes("/pulls") == 0
             && world.gateway.served() == 3;
-        qualification.push(("unsatisfied_review_rejects_and_files_nothing", held_back));
+        qualification.push((
+            "unsatisfied_review_rejects_and_publishes_nothing",
+            held_back,
+        ));
         measured.insert(
             "rejected".to_string(),
             json!({"run": rejected.summary(), "tracker": world.tracker.lines()}),
         );
         launched.push(rejected);
+
+        let world = World::new(declining(), Shared::None, Checks::Failing);
+        let declined = world.observed("run", CAPABILITY, &selected());
+        let created = world.tracker.created();
+        let blocked = declined.code == Some(10)
+            && declined.payload()["terminal"] == json!("needs_input")
+            && created.len() == 1
+            && labels_of(&created[0]) == vec![UPSTREAM_BLOCKED.to_string(), marker()]
+            && world.remediation_branches().is_empty()
+            && world.forge_writes("/pulls") == 0;
+        qualification.push(("declined_advisory_filed_as_upstream_blocked", blocked));
+        measured.insert(
+            "declined".to_string(),
+            json!({"run": declined.summary(), "created": created}),
+        );
+        launched.push(declined);
     }
 
     if cases.contains(&"shared-pr") || cases.contains(&"feedback") {
-        let world = World::new(repaired_and_judged("satisfied"), Shared::Under);
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::Under,
+            Checks::Failing,
+        );
         let ran = world.observed("run", CAPABILITY, &selected());
+        let payload = ran.payload();
         let prompts = world.prompts();
         let first = prompts.first().cloned().unwrap_or_default();
-        let forge = world.forge_requests();
-        let token = format!("GH_TOKEN={FORGE_TOKEN}");
-        let forge_used = !forge.is_empty()
-            && forge.iter().all(|request| {
-                request["env"]
-                    .as_array()
-                    .is_some_and(|env| env.iter().any(|held| held == &json!(token)))
-            });
+        let candidate = World::candidate(&payload);
+        let branches = world.remediation_branches();
+        let extended = world.parent(&candidate) == world.shared_head
+            && branches == vec![(SHARED_BRANCH.to_string(), candidate.clone())];
         let shared = ran.code == Some(0)
             && first.contains(ENTITLED_SAYS)
             && first.contains(UNENTITLED_SAYS)
             && first.contains(NOT_ENTITLED_MARK)
-            && forge_used
+            && extended
+            && committed_tail(&payload)
+            && world.forge_writes("/pulls") == 0
             && world.tracker.created().len() == 1
+            && world.stored_objects().contains("\"adopted\"")
             && world
                 .stored_objects()
                 .contains(&format!("\"shared_pull_request\":{SHARED_PR}"));
         let feedback = ran.code == Some(0)
             && first.contains(FEEDBACK_MARK)
             && first.contains(FAILED_CHECK)
-            && first.contains(SHARED_HEAD);
+            && first.contains(&world.shared_head)
+            && extended;
         if cases.contains(&"shared-pr") {
-            qualification.push((
-                "shared_pull_request_direction_read_with_entitlement",
-                shared,
-            ));
+            qualification.push(("shared_pull_request_extended_with_entitlement_read", shared));
         }
         if cases.contains(&"feedback") {
-            qualification.push((
-                "failing_checks_on_the_shared_head_reach_the_repair",
-                feedback,
-            ));
+            qualification.push(("failing_checks_reach_a_repair_of_the_same_head", feedback));
         }
+        let held = world.generation(&selected());
+        world.converse(&[
+            (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+            (5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
+            (5003, "another-passer-by", "NONE", LATER_UNENTITLED_SAYS),
+        ]);
+        let unrelated = world.generation(&selected());
+        world.converse(&[
+            (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+            (5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
+            (5003, "another-passer-by", "NONE", LATER_UNENTITLED_SAYS),
+            (5004, "a-maintainer", "MEMBER", LATER_ENTITLED_SAYS),
+        ]);
+        let redirected = world.generation(&selected());
+        let directions_bound = held.is_string() && unrelated == held && redirected != held;
+        measured.insert(
+            "authorized_direction_enters_the_request".to_string(),
+            json!(directions_bound),
+        );
         measured.insert(
             "shared".to_string(),
-            json!({"run": ran.summary(), "first_prompt": first, "forge": forge.len()}),
+            json!({
+                "run": ran.summary(),
+                "first_prompt": first,
+                "branches": branches,
+                "shared_head": world.shared_head,
+                "generations": [held, unrelated, redirected],
+            }),
         );
         launched.push(ran);
 
-        let world = World::new(repaired_and_judged("satisfied"), Shared::Outside);
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::Outside,
+            Checks::Failing,
+        );
         let outside = world.observed("run", CAPABILITY, &selected());
-        let refused = outside.code.is_some_and(|code| code != 0)
+        let refused = outside.code == Some(2)
+            && outside.stderr.contains("fiddle::factory::ineligible")
             && outside.stderr.contains("security/")
-            && world.gateway.served() == 0
-            && world.tracker.created().is_empty();
+            && world.paid_or_written() == 0
+            && world.record_refs().is_empty();
         qualification.push(("shared_head_outside_the_pushable_prefix_refused", refused));
         measured.insert("outside".to_string(), outside.summary());
         launched.push(outside);
+
+        for (checks, name) in [
+            (Checks::Pending, "waiting_checks_are_retryable"),
+            (Checks::Unreadable, "unreadable_checks_are_retryable"),
+        ] {
+            let world = World::new(repaired_and_judged("satisfied"), Shared::Under, checks);
+            let waited = world.observed("run", CAPABILITY, &selected());
+            let retryable = waited.code == Some(11)
+                && waited.stderr.contains("fiddle::factory::facts_unavailable")
+                && world.paid_or_written() == 0
+                && world.record_refs().is_empty();
+            qualification.push((name, retryable));
+            measured.insert(name.to_string(), waited.summary());
+            launched.push(waited);
+        }
     }
 
     if cases.contains(&"tracker-tail-failure") {
-        let script: Vec<Answering> = repaired_and_judged("satisfied")
-            .into_iter()
-            .chain(repaired_and_judged("satisfied"))
-            .chain([Answering::Always(said("satisfied"))])
-            .collect();
-        let world = World::new(script, Shared::None);
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
         world.leased(SHORT_LEASE);
         world.tracker.down(true);
         let failed = world.observed("run", CAPABILITY, &selected());
         let paid = world.gateway.served();
         let refs = world.record_refs();
+        let held = world.generation(&selected());
         let tail_failed = failed.code == Some(11)
             && failed.stderr.contains("fiddle::factory::tail_incomplete")
             && paid == 3
             && refs.len() == 1
-            && world.tracker.created().is_empty();
-        let retained = world.observed("inspect", CAPABILITY, &selected());
+            && world.tracker.created().is_empty()
+            && world.remediation_branches().is_empty();
         world.tracker.down(false);
-        let (resumed, held_back) = match restart {
+        let pulls = world
+            .stub
+            .join("script")
+            .join(format!("POST_repos_{}_pulls", REPOSITORY.replace('/', "_")));
+        std::fs::write(&pulls, "429 1 normal").unwrap();
+        let (forge_failed, forge_held) = match restart {
+            true => world.after_the_lease(&selected()),
+            false => (
+                Launched {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: "no restart was asked for".to_string(),
+                },
+                0,
+            ),
+        };
+        let forge_tail_failed = forge_failed.code == Some(11)
+            && world.tracker.created().len() == 1
+            && world.remediation_branches().len() == 1
+            && world.gateway.served() == paid;
+        std::fs::remove_file(&pulls).unwrap();
+        let (resumed, resumed_held) = match restart {
             true => world.after_the_lease(&selected()),
             false => (
                 Launched {
@@ -989,13 +1261,14 @@ fn exercise(input: Value) -> Value {
             && after["executed"] == json!([])
             && after["reused"] == json!(["repair"])
             && after["evaluation"]["reused"] == json!(true)
-            && after["effects"][0]["reused"] == json!(false)
+            && committed_tail(&after)
             && world.tracker.created().len() == 1
+            && world.forge_writes("/pulls") == 2
             && world.record_refs() == refs
-            && generation(&resumed) == generation(&retained);
+            && generation(&resumed) == held;
         measured.insert(
             "tail_repeated_model_calls".to_string(),
-            json!(match tail_failed && resumed_cleanly {
+            json!(match tail_failed && forge_tail_failed && resumed_cleanly {
                 true => repeated,
                 false => usize::MAX,
             }),
@@ -1004,32 +1277,48 @@ fn exercise(input: Value) -> Value {
             "tail".to_string(),
             json!({
                 "failed": failed.summary(),
-                "retained": retained.payload()["record"].clone(),
+                "forge_failed": forge_failed.summary(),
                 "resumed": resumed.summary(),
-                "admission_held_retries": held_back,
+                "admission_held_retries": [forge_held, resumed_held],
                 "paid_before": paid,
                 "paid_after": world.gateway.served(),
                 "tail_failed": tail_failed,
+                "forge_tail_failed": forge_tail_failed,
                 "resumed_cleanly": resumed_cleanly,
                 "tracker": world.tracker.lines(),
             }),
         );
+        launched.push(failed);
+        launched.push(forge_failed);
+        launched.push(resumed);
 
+        let script: Vec<Answering> = repaired_and_judged("satisfied")
+            .into_iter()
+            .chain(repaired_and_judged("satisfied"))
+            .chain([Answering::Always(said("satisfied"))])
+            .collect();
+        let world = World::new(script, Shared::None, Checks::Failing);
+        world.leased(SHORT_LEASE);
+        world.tracker.down(true);
+        let first = world.observed("run", CAPABILITY, &selected());
+        let held = world.generation(&selected());
+        let paid = world.gateway.served();
         let changed = world.observed("run", CAPABILITY, &asked(SELECTED, "CRITICAL"));
         let paid_changed = world.gateway.served();
-        let advisory_invalidates = changed.code == Some(0)
-            && generation(&changed) != generation(&resumed)
-            && changed.payload()["executed"] == json!(["repair"])
-            && paid_changed == paid + 3
-            && world.tracker.created().len() == 1;
+        let advisory_invalidates = first.code == Some(11)
+            && changed.code == Some(11)
+            && world.generation(&asked(SELECTED, "CRITICAL")) != held
+            && paid == 3
+            && paid_changed == paid + 3;
         let base = world.commit_rule(&format!(
             "grep -q '{PACKAGE} {FIXED}' go.mod\ngrep -q '^go 1.22$' go.mod\n"
         ));
         git(&world.clone, &["fetch", "-q", "origin", "main"]);
         world.write(&base, "trusted-host", "");
-        let ruled = world.observed("run", CAPABILITY, &selected());
+        world.tracker.down(false);
+        let (ruled, ruled_held) = world.after_the_lease(&selected());
         let rule_invalidates = ruled.code == Some(0)
-            && generation(&ruled) == generation(&resumed)
+            && generation(&ruled) == held
             && ruled.payload()["executed"] == json!([])
             && ruled.payload()["evaluation"]["reused"] == json!(false)
             && world.gateway.served() == paid_changed + 1;
@@ -1040,34 +1329,71 @@ fn exercise(input: Value) -> Value {
         measured.insert(
             "changed".to_string(),
             json!({
+                "first": first.summary(),
                 "advisory": changed.summary(),
                 "rule": ruled.summary(),
+                "rule_admission_held_retries": ruled_held,
                 "advisory_invalidates": advisory_invalidates,
                 "rule_invalidates": rule_invalidates,
                 "paid": world.gateway.served(),
             }),
         );
-        launched.push(failed);
-        launched.push(retained);
-        launched.push(resumed);
+        launched.push(first);
         launched.push(changed);
         launched.push(ruled);
 
-        let world = World::new(repaired_and_judged("satisfied"), Shared::None);
-        world.tracker.holding(LEGACY_KEY, &[NEEDS_WORK, &marker()]);
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
+        world
+            .tracker
+            .holding(LEGACY_KEY, NEEDS_WORK, &rationale(FIXED_NOTE));
         let adopted = world.observed("run", CAPABILITY, &selected());
+        let objects = world.stored_objects();
         let legacy_adopted = adopted.code == Some(0)
             && world.tracker.created().is_empty()
-            && world.stored_objects().contains(LEGACY_KEY);
-        qualification.push(("legacy_filing_adopted_not_duplicated", legacy_adopted));
+            && objects.contains("\"adopted\"")
+            && objects.contains(LEGACY_KEY)
+            && committed_tail(&adopted.payload());
+        qualification.push(("legacy_filing_adopted_after_exact_match", legacy_adopted));
         measured.insert(
             "adopted".to_string(),
             json!({"run": adopted.summary(), "tracker": world.tracker.lines()}),
         );
         launched.push(adopted);
+
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
+        world
+            .tracker
+            .holding(LEGACY_KEY, UPSTREAM_BLOCKED, &rationale(FIXED_NOTE));
+        let mismatched = world.observed("run", CAPABILITY, &selected());
+        let suspension = &mismatched.payload()["suspension"];
+        let legacy_refused = mismatched.code == Some(10)
+            && suspension["node"] == json!("repair/cve-filing")
+            && suspension["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("payload"))
+            && world.tracker.created().is_empty()
+            && world.remediation_branches().is_empty();
+        qualification.push(("legacy_filing_with_another_label_refused", legacy_refused));
+        measured.insert(
+            "mismatched".to_string(),
+            json!({"run": mismatched.summary(), "tracker": world.tracker.lines()}),
+        );
+        launched.push(mismatched);
     }
 
-    let world = World::new(repaired_and_judged("satisfied"), Shared::None);
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
     let text = std::fs::read_to_string(&world.config).unwrap();
     let filing = text.find("[jira.filing]").unwrap();
     let github = text.find("[github]").unwrap();
@@ -1089,9 +1415,12 @@ fn exercise(input: Value) -> Value {
     measured.insert("unfiled".to_string(), unfiled.summary());
     launched.push(unfiled);
 
-    let world = World::new(repaired_and_judged("satisfied"), Shared::None);
-    let base = world.base();
-    world.confine(&base);
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.confine();
     let confined = world.observed("run", CAPABILITY, &selected());
     let confined_quiet = confined.code == Some(2)
         && (confined
@@ -1100,9 +1429,9 @@ fn exercise(input: Value) -> Value {
             || confined
                 .stderr
                 .contains("fiddle::factory::confined_unfinished"))
-        && world.requests() == 0
+        && world.paid_or_written() == 0
         && world.record_refs().is_empty();
-    world.write(&base, "trusted-host", "");
+    world.write(&world.base, "trusted-host", "");
     let trusted = world.observed("run", CAPABILITY, &selected());
     let explicit = trusted.code == Some(0)
         && trusted.payload()["profiles"]["isolation"] == json!("trusted-host");
@@ -1166,6 +1495,11 @@ fn compose_cve_mitigation_without_absorbing_later_milestones() {
     assert_eq!(
         measured["m7_m8_claimed_complete"],
         json!(false),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["authorized_direction_enters_the_request"],
+        json!(true),
         "{measured:#}"
     );
     assert_eq!(

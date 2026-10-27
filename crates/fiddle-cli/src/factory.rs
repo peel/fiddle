@@ -12,7 +12,6 @@ use fiddle_core::{
     RequestKey, RunOutcome, Spent, TokenRates, WorkKey,
 };
 use fiddle_runtime::agent::account::Metering;
-use fiddle_runtime::cve::factory as cve;
 use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
     ExecutionStep, Recurrence, RegistryError,
@@ -73,6 +72,7 @@ use tokio_util::sync::CancellationToken;
 
 mod built_in;
 mod clients;
+mod cve;
 mod pull_request;
 mod toil;
 
@@ -1252,19 +1252,6 @@ pub struct Observing {
     pub completion: Option<Completing>,
 }
 
-fn no_sources(
-    _observation: &Observation<'_>,
-) -> Result<Vec<Box<dyn ObservedSource>>, FactoryError> {
-    Ok(Vec::new())
-}
-
-fn cve_editor(
-    observation: &Observation<'_>,
-    _facts: &Facts,
-) -> Result<Box<dyn Editor + Send>, FactoryError> {
-    Ok(built_in::cve_editor(observation.clients))
-}
-
 pub const BUILT_IN: Application = Application {
     effects: &[],
     registrations: built_in::registrations,
@@ -1290,30 +1277,10 @@ pub const BUILT_IN: Application = Application {
             profiles: None,
             developer: None,
         },
-        Gate {
-            capability: cve::MITIGATE,
-            root: cve::ORACLE_ROOT,
-            validator: cve::validator,
-            reviewer: built_in::reviewer,
-            tail: cve::tail,
-            transport: Clients::protocol,
-            profiles: None,
-            developer: None,
-        },
+        cve::GATE,
         toil::GATE,
     ],
-    observing: &[
-        toil::OBSERVING,
-        pull_request::OBSERVING,
-        Observing {
-            capability: cve::MITIGATE,
-            sources: no_sources,
-            admit: None,
-            editor: Some(cve_editor),
-            reviewer: None,
-            completion: None,
-        },
-    ],
+    observing: &[toil::OBSERVING, pull_request::OBSERVING, cve::OBSERVING],
 };
 
 struct LinkedGate {
