@@ -9,20 +9,22 @@ use fiddle_runtime::core::{
     WorkKey,
 };
 use fiddle_runtime::effect::DeploymentPolicy;
-use fiddle_runtime::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
+use fiddle_runtime::factory::artifact::ArtifactKind;
+use fiddle_runtime::factory::plan::{step, Declared, Plan, PlanError, PureStep, StepFailure};
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{CapabilityDescriptor, ContractRequirements};
-use fiddle_runtime::factory::runner::{self, Ran, Work};
+use fiddle_runtime::factory::runner::{self, Blocking, Ran, RunError, Work};
 use fiddle_runtime::factory::scheduler::Pools;
 use fiddle_runtime::factory::sources::{
-    self, FactSource, Facts, JiraIssue, PullRequestConversation, RequiredChecks, SourceError,
-    GITHUB_CHECKS, GITHUB_CONVERSATION, JIRA_ISSUE,
+    self, FactSource, Facts, JiraIssue, Observed, PullRequestConversation, RequiredChecks,
+    SourceError, GITHUB_CHECKS, GITHUB_CONVERSATION, JIRA_ISSUE,
 };
 use fiddle_runtime::git::GitCli;
+use fiddle_runtime::human::validate::Decider;
 use fiddle_runtime::jira::ConfiguredNames;
 use fiddle_runtime::GhCli;
 use serde_json::{json, Value};
-use support::stub_jira::{client_for, said, StubJira, ENCODED, TOKEN};
+use support::stub_jira::{account, client_for, said, StubJira, ENCODED, TOKEN};
 use tokio_util::sync::CancellationToken;
 
 const REPO: &str = "peel/r";
@@ -40,6 +42,8 @@ const FIRST_UPDATE: &str = "2026-08-26T07:00:00.000+0000";
 const FIRST_REVISION: &str = "2026-08-26T07:00:00Z";
 const SECOND_UPDATE: &str = "2026-08-26T08:30:00.000+0000";
 const SECOND_REVISION: &str = "2026-08-26T08:30:00Z";
+const DECIDER: &str = "5b10-decider";
+const STRANGER: &str = "5b10-stranger";
 const ASKED: &str = "2026-08-26T09:00:00Z";
 const COMMENTS: &str = "/repos/peel/r/issues/41/comments";
 const REVIEWS: &str = "/repos/peel/r/pulls/41/reviews";
@@ -76,6 +80,39 @@ fn read_jira_and_github_facts_as_bound_sources() {
         "{measured:#}"
     );
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+}
+
+#[test]
+fn a_step_reads_only_the_fact_content_it_declares_and_only_as_bound() {
+    let measured = exercise(json!({"cases":["reads","undeclared","mismatched"]}));
+    assert_eq!(
+        measured["reading"],
+        json!({
+            "first_read": "bump alpine to 3.20",
+            "first_executed": ["conversation", "issue"],
+            "second_read": "bump alpine to 3.20.3, the patch release",
+            "second_executed": ["issue"],
+            "second_reused": ["conversation"],
+            "undeclared": "step:undeclared",
+            "mismatched": "blocked:facts",
+        }),
+        "{measured:#}"
+    );
+}
+
+#[test]
+fn an_authorized_jira_comment_directs_the_request_and_an_unauthorized_one_does_not() {
+    let measured = exercise(json!({"cases":["jira-unauthorized","jira-authorized"]}));
+    assert_eq!(
+        measured["jira_unauthorized_keeps_generation"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["jira_authorized_changes_generation"],
+        json!(true),
+        "{measured:#}"
+    );
 }
 
 #[test]
@@ -168,6 +205,54 @@ fn exercise(input: Value) -> Value {
                 printed.extend(said);
                 measured.insert("unreadable_detail".into(), detail);
                 measured.insert("unreadable_is_unavailable".into(), json!(unavailable));
+            }
+            if named("reads") {
+                measured.insert("reading".into(), world.reading(&cases).await);
+            }
+            if named("jira-unauthorized") {
+                let before = world.observe_directed().await;
+                world
+                    .commented(&[(STRANGER, "please also bump busybox")])
+                    .await;
+                let after = world.observe_directed().await;
+                printed.push(format!("{after:?}"));
+                measured.insert(
+                    "jira_unauthorized_detail".into(),
+                    json!({"before": generation(&before), "after": generation(&after),
+                           "directions": directions_of(&after, JIRA_ISSUE)}),
+                );
+                measured.insert(
+                    "jira_unauthorized_keeps_generation".into(),
+                    json!(
+                        generation(&before).is_some()
+                            && generation(&before) == generation(&after)
+                            && digest_of(&before, JIRA_ISSUE) != digest_of(&after, JIRA_ISSUE)
+                    ),
+                );
+            }
+            if named("jira-authorized") {
+                let before = world.observe_directed().await;
+                world
+                    .commented(&[
+                        (STRANGER, "please also bump busybox"),
+                        (DECIDER, "also bump busybox to 1.36"),
+                    ])
+                    .await;
+                let after = world.observe_directed().await;
+                printed.push(format!("{after:?}"));
+                measured.insert(
+                    "jira_authorized_detail".into(),
+                    json!({"before": generation(&before), "after": generation(&after),
+                           "directions": directions_of(&after, JIRA_ISSUE)}),
+                );
+                measured.insert(
+                    "jira_authorized_changes_generation".into(),
+                    json!(
+                        generation(&before).is_some()
+                            && generation(&after).is_some()
+                            && generation(&before) != generation(&after)
+                    ),
+                );
             }
             let mut refused = serde_json::Map::new();
             if named("duplicate") {
@@ -268,6 +353,104 @@ impl World {
             self.jira.site(),
             KEY,
         )
+    }
+
+    fn issue_directed(&self) -> JiraIssue {
+        self.issue()
+            .directed_by(vec![Decider::JiraAccount(DECIDER.to_string())])
+    }
+
+    async fn commented(&self, comments: &[(&str, &str)]) {
+        let listed: Vec<Value> = comments
+            .iter()
+            .enumerate()
+            .map(|(index, (author, text))| {
+                json!({
+                    "id": format!("{}", 30001 + index),
+                    "body": said(text),
+                    "author": account(author, "a person"),
+                    "created": SECOND_UPDATE,
+                    "updated": SECOND_UPDATE,
+                })
+            })
+            .collect();
+        let total = listed.len();
+        self.jira
+            .holds_issue_carrying(
+                KEY,
+                json!({
+                    "summary": REQUIREMENT,
+                    "description": said("bump alpine to 3.20"),
+                    "updated": SECOND_UPDATE,
+                    "comment": {"comments": listed, "maxResults": total, "total": total, "startAt": 0},
+                }),
+            )
+            .await;
+    }
+
+    async fn observe_directed(&self) -> Facts {
+        let issue = self.issue_directed();
+        let conversation = PullRequestConversation {
+            fact: GITHUB_CONVERSATION,
+            gh: &self.gh,
+            repo: REPO,
+            pr: PR,
+            handle: HANDLE,
+        };
+        let listed: [&dyn FactSource; 2] = [&issue, &conversation];
+        sources::observe(&listed, &CancellationToken::new())
+            .await
+            .expect("each fact has one source")
+    }
+
+    async fn reading(&self, cases: &[String]) -> Value {
+        let named = |case: &str| cases.iter().any(|held| held == case);
+        let mut measured = serde_json::Map::new();
+        let first = self.observe().await;
+        let records = Records::new(&self.dir.path().join("reading"));
+        let ran = records
+            .run_plan(&first, reading_plan(), Some(first.observations()))
+            .await;
+        measured.insert("first_read".into(), records.output(&ran, "issue"));
+        measured.insert("first_executed".into(), executed(&ran, true));
+        self.jira
+            .holds_issue_carrying(
+                KEY,
+                json!({
+                    "summary": REQUIREMENT,
+                    "description": said("bump alpine to 3.20.3, the patch release"),
+                    "updated": SECOND_UPDATE,
+                }),
+            )
+            .await;
+        let second = self.observe().await;
+        let ran = records
+            .run_plan(&second, reading_plan(), Some(second.observations()))
+            .await;
+        measured.insert("second_read".into(), records.output(&ran, "issue"));
+        measured.insert("second_executed".into(), executed(&ran, true));
+        measured.insert("second_reused".into(), executed(&ran, false));
+        if named("undeclared") {
+            let records = Records::new(&self.dir.path().join("undeclared"));
+            let ran = records
+                .run_plan(&second, peeking_plan(), Some(second.observations()))
+                .await;
+            measured.insert("undeclared".into(), json!(classified(&ran)));
+        }
+        if named("mismatched") {
+            let records = Records::new(&self.dir.path().join("mismatched"));
+            let mut tampered = second.observations().to_vec();
+            for observed in tampered.iter_mut() {
+                if observed.binding.source == JIRA_ISSUE {
+                    observed.content["description"] = json!("bump alpine to 9.99");
+                }
+            }
+            let ran = records
+                .run_plan(&second, reading_plan(), Some(&tampered))
+                .await;
+            measured.insert("mismatched".into(), json!(classified(&ran)));
+        }
+        Value::Object(measured)
     }
 
     async fn observe(&self) -> Facts {
@@ -648,6 +831,7 @@ struct Records {
 
 impl Records {
     fn new(dir: &Path) -> Records {
+        std::fs::create_dir_all(dir).unwrap();
         let remote = dir.join("remote.git");
         git(dir, &["init", "-q", "--bare", "-b", "main", path(&remote)]);
         let clone = dir.join("clone");
@@ -656,6 +840,41 @@ impl Records {
     }
 
     async fn run(&self, facts: &Facts) -> Result<Ran, String> {
+        self.run_plan(facts, dependent_plan(), None)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    fn output(&self, ran: &Result<Ran, RunError>, node: &str) -> Value {
+        let Ok(ran) = ran else {
+            return json!(classified(ran));
+        };
+        let Some(json) = ran
+            .outputs
+            .iter()
+            .find(|output| output.key.node.as_str() == node)
+            .and_then(|output| {
+                output
+                    .artifacts
+                    .iter()
+                    .find(|artifact| artifact.kind == ArtifactKind::Json)
+            })
+        else {
+            return json!("no output");
+        };
+        serde_json::from_str(&git(
+            &self.clone,
+            &["cat-file", "blob", json.object.as_str()],
+        ))
+        .unwrap()
+    }
+
+    async fn run_plan(
+        &self,
+        facts: &Facts,
+        plan: Result<Plan<Value>, PlanError>,
+        contents: Option<&[Observed]>,
+    ) -> Result<Ran, RunError> {
         let cancel = CancellationToken::new();
         let authority = RecordAuthority::open(
             &self.clone,
@@ -666,7 +885,7 @@ impl Records {
             &cancel,
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .expect("the record authority opens");
         let scope = RecordScope {
             capability: CapabilityId(CAPABILITY),
             project: "fiddle",
@@ -674,35 +893,135 @@ impl Records {
             deployment: &Allowed,
             cancel: &cancel,
         };
-        let plan = dependent_plan().map_err(|error| error.to_string())?;
+        let plan = plan.expect("the plan composes");
         let bindings = facts
             .required(plan.nodes())
-            .map_err(|error| error.to_string())?;
+            .expect("the facts the plan needs are bound");
         let request = facts
             .request(&work_key(), REQUIREMENT)
-            .map_err(|error| error.to_string())?;
+            .expect("the request is derived");
         let input = json!(REQUIREMENT);
         let descriptor = descriptor();
-        runner::run(
-            &authority,
-            &scope,
-            &self.clone,
-            Work {
-                descriptor: &descriptor,
-                plan,
-                input: &input,
-                request,
-                facts: &bindings,
-                acceptance: None,
-                tail: None,
-                budget: None,
-                context: None,
-                resources: Pools::default(),
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())
+        let work = Work {
+            descriptor: &descriptor,
+            plan,
+            input: &input,
+            request,
+            facts: &bindings,
+            acceptance: None,
+            tail: None,
+            budget: None,
+            context: None,
+            resources: Pools::default(),
+        };
+        match contents {
+            None => runner::run(&authority, &scope, &self.clone, work).await,
+            Some(contents) => {
+                runner::run_reading(&authority, &scope, &self.clone, work, contents).await
+            }
+        }
     }
+}
+
+fn classified(ran: &Result<Ran, RunError>) -> String {
+    match ran {
+        Ok(_) => "ran".to_string(),
+        Err(RunError::Step(PlanError::Step { failure, .. }))
+            if failure.0.contains("does not declare") =>
+        {
+            "step:undeclared".to_string()
+        }
+        Err(RunError::Blocked {
+            cause: Blocking::Facts,
+            ..
+        }) => "blocked:facts".to_string(),
+        Err(other) => format!("error: {other}"),
+    }
+}
+
+fn executed(ran: &Result<Ran, RunError>, executed: bool) -> Value {
+    match ran {
+        Ok(ran) => json!(match executed {
+            true => &ran.executed,
+            false => &ran.reused,
+        }
+        .iter()
+        .map(|node| node.as_str().to_string())
+        .collect::<Vec<_>>()),
+        Err(_) => json!(classified(ran)),
+    }
+}
+
+fn directions_of(facts: &Facts, fact: &str) -> Value {
+    json!(facts.observed(fact).map(|observed| observed
+        .directions
+        .iter()
+        .map(|direction| json!({"id": direction.id, "authorized": direction.authorized}))
+        .collect::<Vec<_>>()))
+}
+
+struct DescribeIssue;
+
+impl PureStep for DescribeIssue {
+    type Input = String;
+    type Output = String;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![JIRA_ISSUE.to_string()],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "the issue description is read".to_string(),
+        }
+    }
+
+    fn run(&self, _input: String) -> Result<String, StepFailure> {
+        Err(StepFailure("this step reads its fact".to_string()))
+    }
+
+    fn run_reading(&self, _input: String, facts: &Declared<'_>) -> Result<String, StepFailure> {
+        let issue: Value = facts.typed(JIRA_ISSUE)?;
+        issue["description"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| StepFailure("the issue has no description".to_string()))
+    }
+}
+
+struct Peek;
+
+impl PureStep for Peek {
+    type Input = String;
+    type Output = String;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "nothing is read".to_string(),
+        }
+    }
+
+    fn run(&self, input: String) -> Result<String, StepFailure> {
+        Ok(input)
+    }
+
+    fn run_reading(&self, _input: String, facts: &Declared<'_>) -> Result<String, StepFailure> {
+        facts.content(JIRA_ISSUE).map(|issue| issue.to_string())
+    }
+}
+
+fn reading_plan() -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(
+        REQUIREMENT.to_string(),
+        step("conversation", ReadConversation)?.then("issue", DescribeIssue)?,
+    )
+    .erase())
+}
+
+fn peeking_plan() -> Result<Plan<Value>, PlanError> {
+    Ok(Plan::new(REQUIREMENT.to_string(), step("peek", Peek)?).erase())
 }
 
 fn path(path: &Path) -> &str {

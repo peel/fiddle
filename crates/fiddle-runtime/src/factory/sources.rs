@@ -1,13 +1,15 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fiddle_core::{
-    Digest, Direction, FactBinding, IdentityError, Observation, RequestKey, WorkItemState, WorkKey,
+    Digest, Direction, FactBinding, IdentityError, Observation, RequestKey, WorkItemComment,
+    WorkItemState, WorkKey,
 };
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::plan::NodeDescriptor;
 use crate::github::{GhCli, HumanResponse, Reviewed};
+use crate::human::validate::Decider;
 use crate::jira::{ConfiguredNames, JiraHttp, JiraWorkItemPort};
 use crate::ports::WorkItemPort;
 
@@ -65,6 +67,7 @@ pub struct JiraIssue {
     port: JiraWorkItemPort,
     site: String,
     key: String,
+    authorized: Vec<Decider>,
 }
 
 impl JiraIssue {
@@ -74,7 +77,12 @@ impl JiraIssue {
             port: JiraWorkItemPort::new(http, names, site),
             site: site.to_string(),
             key: key.to_string(),
+            authorized: Vec::new(),
         }
+    }
+
+    pub fn directed_by(self, authorized: Vec<Decider>) -> Self {
+        JiraIssue { authorized, ..self }
     }
 
     fn unavailable(&self, reason: &str) -> Unavailable {
@@ -83,7 +91,7 @@ impl JiraIssue {
         Unavailable {
             fact: self.fact.clone(),
             reason: format!("the issue {} could not be read: {reason}", self.key),
-            directs: false,
+            directs: self.directs(),
         }
     }
 }
@@ -92,6 +100,10 @@ impl JiraIssue {
 impl FactSource for JiraIssue {
     fn fact(&self) -> &str {
         &self.fact
+    }
+
+    fn directs(&self) -> bool {
+        !self.authorized.is_empty()
     }
 
     async fn observe(&self, cancel: &CancellationToken) -> Result<Observed, Unavailable> {
@@ -108,9 +120,37 @@ impl FactSource for JiraIssue {
                 return Err(self.unavailable(&reason))
             }
         };
+        let directions = jira_directions(
+            &self.fact,
+            state.comments.as_deref().unwrap_or_default(),
+            &self.authorized,
+        );
         let content = issue_content(state);
-        bound(&self.fact, &revision, content, Vec::new(), false)
+        bound(&self.fact, &revision, content, directions, self.directs())
     }
+}
+
+fn jira_directions(
+    fact: &str,
+    comments: &[WorkItemComment],
+    authorized: &[Decider],
+) -> Vec<Direction> {
+    let mut directions: Vec<Direction> = comments
+        .iter()
+        .filter(|comment| !crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
+        .filter(|comment| !comment.text.trim().is_empty())
+        .map(|comment| Direction {
+            id: reference(fact, "comment", &comment.author, comment.text.trim()),
+            authorized: !crate::toil::authorized_comments(
+                Some(std::slice::from_ref(comment)),
+                authorized,
+            )
+            .is_empty(),
+        })
+        .collect();
+    directions.sort_by(|left, right| left.id.cmp(&right.id));
+    directions.dedup();
+    directions
 }
 
 fn issue_content(state: WorkItemState) -> Value {
@@ -200,7 +240,7 @@ impl FactSource for PullRequestConversation<'_> {
         let mut said: Vec<Said> = mentioning_reviews
             .into_iter()
             .map(|review| Said {
-                reference: reference(self.fact, "review", review.id, &review.body),
+                reference: reference(self.fact, "review", &review.id.to_string(), &review.body),
                 author: review.author.login,
                 body: review.body,
                 authorized: crate::capability::speaks(
@@ -209,7 +249,12 @@ impl FactSource for PullRequestConversation<'_> {
                 ),
             })
             .chain(mentioning_conversation.into_iter().map(|comment| Said {
-                reference: reference(self.fact, "comment", comment.comment, &comment.body),
+                reference: reference(
+                    self.fact,
+                    "comment",
+                    &comment.comment.to_string(),
+                    &comment.body,
+                ),
                 authorized: crate::capability::speaks(
                     comment.author_kind,
                     &comment.author_association,
@@ -244,7 +289,7 @@ struct Said {
     authorized: bool,
 }
 
-fn reference(fact: &str, kind: &str, id: u64, body: &str) -> String {
+fn reference(fact: &str, kind: &str, id: &str, body: &str) -> String {
     let digest = Digest::of_fields(DIRECTION, &[kind.as_bytes(), body.as_bytes()]);
     format!("{fact}:{kind}/{id}/{digest}")
 }
@@ -356,6 +401,10 @@ pub async fn observe(
 }
 
 impl Facts {
+    pub fn observations(&self) -> &[Observed] {
+        &self.observed
+    }
+
     pub fn observed(&self, fact: &str) -> Option<&Observed> {
         self.observed
             .iter()
@@ -416,5 +465,51 @@ impl Facts {
             &observed,
             &selected,
         )?)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FactContents(BTreeMap<String, Value>);
+
+impl FactContents {
+    pub fn bound(bindings: &[FactBinding], observed: &[Observed]) -> Result<Self, Vec<String>> {
+        let mut contents = BTreeMap::new();
+        let mut reasons = Vec::new();
+        for observed in observed {
+            let source = observed.binding.source.as_str();
+            let recomputed = serde_json::to_vec(&observed.content)
+                .ok()
+                .and_then(|bytes| {
+                    FactBinding::observe(source, &observed.binding.revision, &bytes).ok()
+                });
+            let keyed = bindings.iter().find(|binding| binding.source == source);
+            match (keyed, recomputed) {
+                (None, _) => reasons.push(format!(
+                    "the content of the fact `{source}` has no binding in this run"
+                )),
+                (Some(keyed), Some(recomputed)) if *keyed == recomputed => {
+                    if contents
+                        .insert(source.to_string(), observed.content.clone())
+                        .is_some()
+                    {
+                        reasons.push(format!(
+                            "the content of the fact `{source}` is given more than once"
+                        ));
+                    }
+                }
+                (Some(_), _) => reasons.push(format!(
+                    "the content of the fact `{source}` does not match the binding the run is \
+                     keyed on"
+                )),
+            }
+        }
+        match reasons.is_empty() {
+            true => Ok(FactContents(contents)),
+            false => Err(reasons),
+        }
+    }
+
+    pub fn content(&self, fact: &str) -> Option<&Value> {
+        self.0.get(fact)
     }
 }

@@ -28,7 +28,7 @@ use fiddle_runtime::factory::runner::{
 };
 use fiddle_runtime::factory::scheduler::Pools;
 use fiddle_runtime::git::GitCli;
-use fiddle_runtime::workspace::{Workspace, WorkspacePath};
+use fiddle_runtime::workspace::{left_on_disk, Workspace, WorkspaceError, WorkspacePath};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -79,6 +79,41 @@ fn a_harvest_refuses_a_workspace_it_cannot_hold_as_a_candidate() {
             "total-over": "oversize_total",
         }),
         "{measured:#}"
+    );
+}
+
+#[test]
+fn a_workspace_that_cannot_be_cleaned_up_is_reported_without_a_local_path() {
+    let secret = "/private/secret/attempt";
+    let errors = [
+        WorkspaceError::Io {
+            path: PathBuf::from(secret),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, secret),
+        },
+        WorkspaceError::Git {
+            command: format!("worktree remove --force {secret}"),
+            stderr: format!("fatal: '{secret}' is not a working tree"),
+        },
+        WorkspaceError::Timeout {
+            program: format!("{secret}/git"),
+            timeout: Duration::from_secs(1),
+        },
+        WorkspaceError::Escape {
+            path: secret.to_string(),
+            reason: secret.to_string(),
+        },
+    ];
+    let said: Vec<String> = errors.iter().map(left_on_disk).collect();
+    assert!(
+        said.iter().all(|line| !line.contains(secret)
+            && line.starts_with("fiddle could not clean up the workspace of this attempt")),
+        "{said:#?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.to_string().contains(secret)),
+        "every case carries the path it must not print"
     );
 }
 

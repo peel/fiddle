@@ -357,12 +357,27 @@ impl Workspace {
 impl Drop for Workspace {
     fn drop(&mut self) {
         if let Err(error) = self.remove() {
-            eprintln!(
-                "fiddle could not clean up the workspace of this attempt: {error}. It is \
-                 left on disk; remove it by hand"
-            );
+            eprintln!("{}", left_on_disk(&error));
         }
     }
+}
+
+pub fn left_on_disk(error: &WorkspaceError) -> String {
+    let cause = match error {
+        WorkspaceError::Io { source, .. } => {
+            format!("a file could not be removed ({})", source.kind())
+        }
+        WorkspaceError::Git { .. } => "git could not remove the worktree".to_string(),
+        WorkspaceError::Timeout { .. } => "the removal did not finish in time".to_string(),
+        WorkspaceError::Cancelled => "the removal was cancelled".to_string(),
+        WorkspaceError::Escape { .. }
+        | WorkspaceError::NotProject { .. }
+        | WorkspaceError::Unstartable { .. } => "the removal was refused".to_string(),
+    };
+    format!(
+        "fiddle could not clean up the workspace of this attempt: {cause}. It is left on disk; \
+         remove it by hand"
+    )
 }
 
 pub(crate) fn removed_even_if_read_only(path: &Path) -> std::io::Result<()> {

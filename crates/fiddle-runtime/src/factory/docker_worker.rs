@@ -11,7 +11,7 @@ use fiddle_core::Digest;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact::{ArtifactRef, FileMode, ObjectId, ObjectWriter, TreeFile};
+use super::artifact::{harvested, ArtifactRef, HarvestError, ObjectId, ObjectWriter, TreeFile};
 use super::evaluation::{install, unchanged, AcceptanceError, OracleFile};
 use super::worker::{
     current_gid, current_uid, exposes_host, Bounds, ConfinedSpec, PortFault, Stat, WorkerGrant,
@@ -1281,61 +1281,18 @@ impl Tree {
     }
 
     fn harvested(&self, path: &WorkspacePath, limit: u64) -> Result<Option<TreeFile>, WorkerError> {
-        let oversize = || WorkerError::Oversize {
-            path: path.as_str().to_string(),
-            bound: "file",
-            limit,
-        };
-        use std::os::unix::ffi::OsStringExt;
-        use std::os::unix::fs::PermissionsExt;
-        let unread = |_| WorkerError::Unharvested(UNHARVESTED);
-        let relative = Path::new(path.as_str());
-        let parent = self.root.join(relative.parent().unwrap_or(Path::new("")));
-        match parent.canonicalize() {
-            Ok(real) if real == parent => {}
-            Ok(_) => return Err(WorkerError::Unharvested(UNDER_LINK)),
-            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(other) => return Err(unread(other)),
-        }
-        let source = self.root.join(relative);
-        let kind = match source.symlink_metadata() {
-            Ok(kind) => kind,
-            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(other) => return Err(unread(other)),
-        };
-        let (mode, content) = if kind.is_symlink() {
-            let link = std::fs::read_link(&source).map_err(unread)?;
-            (FileMode::Link, link.into_os_string().into_vec())
-        } else if kind.is_file() {
-            let mut opened = unfollowed(&source).map_err(unread)?;
-            let opened_kind = opened.metadata().map_err(unread)?;
-            if !opened_kind.is_file() {
-                return Err(WorkerError::Unharvested(UNKNOWN_KIND));
+        harvested(&self.root, path, limit).map_err(|refused| match refused {
+            HarvestError::Oversize { path, bound, limit } => {
+                WorkerError::Oversize { path, bound, limit }
             }
-            if opened_kind.len() > limit {
-                return Err(oversize());
-            }
-            let mut content = Vec::new();
-            (&mut opened)
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut content)
-                .map_err(unread)?;
-            let mode = match opened_kind.permissions().mode() & 0o100 {
-                0 => FileMode::Regular,
-                _ => FileMode::Executable,
-            };
-            (mode, content)
-        } else {
-            return Err(WorkerError::Unharvested(UNKNOWN_KIND));
-        };
-        if content.len() as u64 > limit {
-            return Err(oversize());
-        }
-        Ok(Some(TreeFile {
-            path: path.as_str().to_string(),
-            mode,
-            content,
-        }))
+            HarvestError::UnderLink(_) => WorkerError::Unharvested(UNDER_LINK),
+            HarvestError::UnknownKind(_) => WorkerError::Unharvested(UNKNOWN_KIND),
+            HarvestError::Unread { .. }
+            | HarvestError::Unbased { .. }
+            | HarvestError::Unlisted
+            | HarvestError::Unwritten(_)
+            | HarvestError::Unbuilt(_) => WorkerError::Unharvested(UNHARVESTED),
+        })
     }
 
     fn committed(&self, host: &Path) -> Result<(), WorkerError> {

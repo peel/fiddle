@@ -47,6 +47,7 @@ use super::retain::{
 };
 use super::reuse::{assess_settled, ArtifactChecks, Assessment, Current, Reuse, ReuseError};
 use super::scheduler::{exhaustion, Pool, Pools};
+use super::sources::{FactContents, Observed};
 use crate::agent::account::{AccountError, Metering, RequestAccount};
 use crate::effect::{
     DynEffect, EffectContext, EffectError, EffectTrace, ErasedReceipt, Executor, ReadRetry,
@@ -1193,7 +1194,30 @@ pub async fn run(
     repository: &Path,
     work: Work<'_>,
 ) -> Result<Ran, RunError> {
-    run_with(authority, scope, repository, work, None).await
+    run_with(
+        authority,
+        scope,
+        repository,
+        work,
+        None,
+        &FactContents::default(),
+    )
+    .await
+}
+
+pub async fn run_reading(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    repository: &Path,
+    work: Work<'_>,
+    observed: &[Observed],
+) -> Result<Ran, RunError> {
+    let contents =
+        FactContents::bound(work.facts, observed).map_err(|reasons| RunError::Blocked {
+            cause: Blocking::Facts,
+            reasons,
+        })?;
+    run_with(authority, scope, repository, work, None, &contents).await
 }
 
 pub async fn run_edited(
@@ -1204,7 +1228,16 @@ pub async fn run_edited(
     editing: Editing<'_>,
 ) -> Result<Ran, EditError> {
     editable(&work, work.plan.nodes())?;
-    Ok(run_with(authority, scope, repository, work, Some(&editing)).await?)
+    let contents = FactContents::default();
+    Ok(run_with(
+        authority,
+        scope,
+        repository,
+        work,
+        Some(&editing),
+        &contents,
+    )
+    .await?)
 }
 
 fn editable(work: &Work<'_>, nodes: &[NodeDescriptor]) -> Result<(), EditRefusal> {
@@ -1229,6 +1262,7 @@ async fn run_with(
     repository: &Path,
     work: Work<'_>,
     editing: Option<&Editing<'_>>,
+    contents: &FactContents,
 ) -> Result<Ran, RunError> {
     let nodes = work.plan.nodes().to_vec();
     supported(&work, &nodes, editing.is_some())?;
@@ -1272,10 +1306,10 @@ async fn run_with(
     };
     let ran = match &work.budget {
         Some(budget) => match session.budgeted(budget).await {
-            Ok(()) => proceed(&mut session, repository, &work, &nodes, editing).await,
+            Ok(()) => proceed(&mut session, repository, &work, &nodes, editing, contents).await,
             Err(refused) => Err(refused),
         },
-        None => proceed(&mut session, repository, &work, &nodes, editing).await,
+        None => proceed(&mut session, repository, &work, &nodes, editing, contents).await,
     };
     let ran = ran.map_err(|error| session.exhausted(error));
     let ran = match (ran, session.envelope) {
@@ -1326,6 +1360,7 @@ async fn proceed(
     work: &Work<'_>,
     nodes: &[NodeDescriptor],
     editing: Option<&Editing<'_>>,
+    contents: &FactContents,
 ) -> Result<Ran, RunError> {
     if let (Some(acceptance), Some(editing)) = (work.acceptance.as_ref(), editing) {
         let producing = Producing::Edit(editing);
@@ -1372,13 +1407,14 @@ async fn proceed(
         let account = session.account.clone();
         let delegating = session.envelope.is_some();
         let advanced = session
-            .working_blocking(|| match delegating {
-                true => work
-                    .plan
-                    .advance_fanning(&retained, &changes, account.as_ref(), &fanned),
-                false => work
-                    .plan
-                    .advance_within(&retained, &changes, account.as_ref()),
+            .working_blocking(|| {
+                work.plan.advance_reading(
+                    &retained,
+                    &changes,
+                    account.as_ref(),
+                    delegating.then_some(&fanned),
+                    contents,
+                )
             })
             .await?
             .map_err(RunError::Step)?;
@@ -1654,7 +1690,7 @@ impl Drafting<'_> {
             .map_err(|error| format!("the edited workspace was not harvested: {error}"))?;
         workspace
             .remove()
-            .map_err(|_| "the edit workspace could not be removed".to_string())?;
+            .map_err(|error| crate::workspace::left_on_disk(&error))?;
         Ok((value, candidate))
     }
 

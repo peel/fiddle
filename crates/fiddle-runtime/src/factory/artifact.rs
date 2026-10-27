@@ -592,7 +592,7 @@ impl ObjectWriter {
 
 const TREE_MODE: &str = "040000";
 
-fn harvested(
+pub(crate) fn harvested(
     root: &Path,
     path: &WorkspacePath,
     limit: u64,
