@@ -1,11 +1,15 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use fiddle_runtime::agent::AgentBudget;
+use fiddle_runtime::cve::factory::Deployment;
 use fiddle_runtime::effect::EffectContext;
 use fiddle_runtime::gateway::{completion_model, Gateway, Protocol, Thinking};
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::github::GhCli;
 use fiddle_runtime::jira::JiraHttp;
+use fiddle_runtime::workspace::{DeclaredCommand, Extend, WorkspaceCommand};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, Config};
@@ -24,6 +28,12 @@ pub enum ClientRefusal {
 
     #[error("the {table} client could not be built from the document")]
     Unbuilt { table: &'static str },
+
+    #[error("{table} names no {key}")]
+    Unnamed {
+        table: &'static str,
+        key: &'static str,
+    },
 }
 
 const AGENT_TABLE: &str = "[agent]";
@@ -31,6 +41,12 @@ const AGENT_TABLE: &str = "[agent]";
 const JIRA_TABLE: &str = "[jira]";
 
 const GITHUB_TABLE: &str = "[github]";
+
+const CVE_TABLE: &str = "[orchestration.cve]";
+
+const FILING_TABLE: &str = "[jira.filing]";
+
+const WORKSPACE_TABLE: &str = "[workspace]";
 
 struct ModelSettings {
     protocol: Protocol,
@@ -68,6 +84,7 @@ pub struct Clients {
     model: Resolved<ModelSettings>,
     jira: Resolved<JiraSettings>,
     github: Resolved<GitHubSettings>,
+    cve: Resolved<Deployment>,
 }
 
 impl std::fmt::Debug for Clients {
@@ -90,6 +107,10 @@ impl std::fmt::Debug for Clients {
                 "github",
                 &state(self.github.as_ref().map(|r| r.as_ref().map(|_| ()))),
             )
+            .field(
+                "cve",
+                &state(self.cve.as_ref().map(|r| r.as_ref().map(|_| ()))),
+            )
             .finish()
     }
 }
@@ -107,6 +128,63 @@ fn environment(
             part,
             variable: variable.to_string(),
         })
+}
+
+fn deployment(
+    config: &Config,
+    sweep: &config::OrchestrationCve,
+) -> Result<Deployment, ClientRefusal> {
+    let unconfigured = |table| ClientRefusal::Unconfigured { table };
+    let filing = config
+        .jira
+        .as_ref()
+        .and_then(|jira| jira.filing.as_ref())
+        .ok_or(unconfigured(FILING_TABLE))?;
+    let workspace = config
+        .workspace
+        .as_ref()
+        .ok_or(unconfigured(WORKSPACE_TABLE))?;
+    let check = workspace.check.as_ref().ok_or(ClientRefusal::Unnamed {
+        table: WORKSPACE_TABLE,
+        key: "check",
+    })?;
+    let agent = config.agent.as_ref().ok_or(unconfigured(AGENT_TABLE))?;
+    let github = config.github.as_ref().ok_or(unconfigured(GITHUB_TABLE))?;
+    let command_timeout = workspace.command_timeout.as_duration();
+    Ok(Deployment {
+        project: config.project.name.clone(),
+        severities: sweep.severities.clone(),
+        base: github.base.clone(),
+        filing: filing.resolved(),
+        check: WorkspaceCommand {
+            program: check.program.clone(),
+            args: check.args.clone(),
+            timeout: command_timeout,
+        },
+        commands: Arc::new(
+            workspace
+                .commands
+                .iter()
+                .map(|command| DeclaredCommand {
+                    program: command.program.clone(),
+                    args: command.args.clone(),
+                    extend: match command.extend {
+                        config::Extend::None => Extend::None,
+                        config::Extend::Arguments => Extend::Arguments,
+                    },
+                })
+                .collect(),
+        ),
+        command_timeout,
+        budget: AgentBudget {
+            max_turns: agent.max_turns,
+            max_tokens: agent.max_tokens,
+            max_tokens_total: agent.max_tokens_total,
+            deadline: agent.deadline.as_duration(),
+            max_changed_files: agent.max_changed_files,
+            tool_timeout: agent.tool_timeout.as_duration(),
+        },
+    })
 }
 
 fn resolved<'a, T>(resolved: &'a Resolved<T>, table: &'static str) -> Result<&'a T, ClientRefusal> {
@@ -161,7 +239,16 @@ impl Clients {
                     timeout: github.timeout.as_duration(),
                 })
             }),
+            cve: config
+                .orchestration
+                .as_ref()
+                .and_then(|orchestration| orchestration.cve.as_ref())
+                .map(|sweep| deployment(config, sweep)),
         }
+    }
+
+    pub fn cve(&self) -> Result<&Deployment, ClientRefusal> {
+        resolved(&self.cve, CVE_TABLE)
     }
 
     pub fn protocol(&self) -> Option<Protocol> {

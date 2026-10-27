@@ -2904,6 +2904,14 @@ capability through the `fiddle` binary. Its toil editor and its toil reviewer se
 request to the `[agent]` stub, and each request carries the `[agent]` key. Its tail step
 `jira.comment_added` posts to the `[jira]` stub through the `jira` client of its `EffectContext`.
 No toil step uses the `gh` or `git` client, so that half stays with 9.c and 9.d.
+Status: Partly resolved 2026-10-27 by 9.d (bean `fiddle-slsp`). `fiddle.cve` links an editor
+(`Gate::editor`) and a tail effect that use the configured clients.
+`compose_cve_mitigation_without_absorbing_later_milestones` in
+`crates/fiddle-acceptance/tests/factory_cve.rs` runs it through the `fiddle` binary and measures
+`deployment_clients_reach_the_developer_and_the_tail`: each of the 3 model requests carries the
+`[agent]` bearer, each request at the Jira stub carries the `[jira]` basic credential, and each
+`gh` call carries the `[github]` token. A `Gate::developer` (a `Drafter`) that uses `Clients` is
+still not measured, because no built-in route links one.
 
 ### 2026-10-27 — The built-in semantic reviewer cannot see the candidate content
 The `fiddle.brief` reviewer (`ModelReviewer` in `crates/fiddle-cli/src/factory.rs`) asks the
@@ -3047,3 +3055,54 @@ does.
 Origin: implementation (bean `fiddle-e4ir`, 9.b, measured in `factory_toil`)
 Owner: unassigned
 Tags: #observation #toil
+
+### 2026-10-27 — A correctable tail failure in a budgeted run holds the admission lease for its term
+A budgeted run takes the admission lease when it starts. `run_with` in
+`crates/fiddle-runtime/src/factory/runner.rs` releases that lease only when the run ends with an
+exhausted budget, `RunError::Development` or `RunError::Rejected`. A correctable failure of the
+effect tail (`fiddle::factory::tail_incomplete`, exit 11) does not release it. So a retry inside
+the term of `[factory] lease` exits 11 with `fiddle::factory::admission_held` and sends no
+request. With the usual `lease = "5m"`, the operator waits up to five minutes before the tail can
+run again. A shorter lease is not a fix: with `lease = "2s"` the first run outlived its lease, the
+retry settled its envelope as unknown at the full allowance, and the retry suspended with
+`budget_exhausted`. `factory_cve` uses `lease = "10s"` and retries until the lease ends.
+
+Action: release the lease after a correctable tail failure once the envelope is settled, or name
+the wait in `docs/technical/RUNBOOKS.md`.
+
+Origin: implementation (bean `fiddle-slsp`, 9.d)
+Tags: #debt #factory #lease
+
+### 2026-10-27 — The observed CVE route files its candidate and does not publish it
+`fiddle.cve` (`crates/fiddle-runtime/src/cve/factory.rs`) is a bounded part of the legacy
+`cve_mitigate` route. These differences are known:
+
+- One generation mitigates one advisory. The legacy route groups the selected advisories of one
+  scan into one attempt.
+- The tail files the accepted candidate as a `cve-needs-work` issue that names the candidate
+  commit. It does not push a branch or open or update the shared pull request
+  (`ensure_branch_published`, `ensure_pull_request` and `ensure_pull_request_body` in the legacy
+  route). The candidate stays in the record.
+- The repair workspace is cut from the `[factory.acceptance]` base. The legacy route builds on the
+  head of the shared pull request.
+- The route reads the direction and the checks of the shared pull request when the repair runs.
+  They are not facts of the run, so a later authorized direction does not change the generation.
+  The CLI does not link the fact sources of `crates/fiddle-runtime/src/factory/sources.rs`.
+- A declined advisory ends `needs_input` and files nothing. The legacy route files it as
+  `cve-upstream-blocked`.
+- Checks on the shared head that have not settled, or that cannot be read, stop the attempt with
+  exit 20 (`RunError::Development`). The legacy route reports `checks_unreadable` with exit 11.
+- No rescan compares the candidate with the scan. The approved acceptance check and the semantic
+  review decide. The review has the limit of the 2026-10-27 entry on the built-in semantic
+  reviewer.
+- The agent tools and the `[workspace] check` run on the host, under `trusted-host`. A run with
+  `isolation_profile = "confined"` is refused before any request.
+- The legacy filing is adopted by the marker search of the convergent `jira.issue_filed` effect,
+  and not by `ClaimedDestination::legacy`. A claimed destination gets no `EffectContext`, so it
+  cannot use the configured Jira client.
+
+Action: decide which of these the observed route must carry before it replaces the legacy route,
+and plan each one.
+
+Origin: implementation (bean `fiddle-slsp`, 9.d)
+Tags: #debt #factory #cve

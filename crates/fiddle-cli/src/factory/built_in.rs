@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use fiddle_core::{CapabilityId, ProducerProfile};
 use fiddle_runtime::agent::account::{Refused, RequestAccount};
+use fiddle_runtime::cve::factory::{repaired, Mitigate, Repairing};
 use fiddle_runtime::evaluate::{Check, Success};
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
@@ -11,6 +12,7 @@ use fiddle_runtime::factory::plan::{step, Given, Plan, PlanError, PureStep, Step
 use fiddle_runtime::factory::registry::{
     CapabilityDefinition, CapabilityDescriptor, ContractRequirements, Registration,
 };
+use fiddle_runtime::factory::runner::{Edit, Editor};
 use rig_core::completion::message::AssistantContent;
 use rig_core::completion::CompletionModel;
 use tokio_util::sync::CancellationToken;
@@ -46,13 +48,59 @@ pub struct Brief {
 }
 
 pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {
-    let briefing = Arc::clone(clients);
+    let briefed = Arc::clone(clients);
+    let mitigated = Arc::clone(clients);
     let mut registrations = vec![
-        Registration::new(move || Briefing::connected(&briefing)),
+        Registration::new(move || Briefing::connected(&briefed)),
         super::pull_request::registration(clients),
+        Registration::new(move || mitigation(&mitigated)),
     ];
     registrations.extend(super::toil::registrations(clients));
     registrations
+}
+
+fn mitigation(clients: &Clients) -> Result<Mitigate, String> {
+    let refused = |refusal: ClientRefusal| refusal.to_string();
+    let model = clients.model_name().map_err(refused)?;
+    clients.repository().map_err(refused)?;
+    clients.jira().map_err(refused)?;
+    let deployment = clients.cve().map_err(refused)?;
+    Ok(Mitigate::new(deployment.severities.clone(), model))
+}
+
+pub fn cve_editor(clients: &Arc<Clients>) -> Box<dyn Editor + Send> {
+    Box::new(CveEditor {
+        clients: Arc::clone(clients),
+    })
+}
+
+struct CveEditor {
+    clients: Arc<Clients>,
+}
+
+#[async_trait::async_trait]
+impl Editor for CveEditor {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn edit(&self, edit: &Edit<'_>) -> Result<serde_json::Value, String> {
+        let refused = |refusal: ClientRefusal| refusal.to_string();
+        let deployment = self.clients.cve().map_err(refused)?;
+        let gateway = self.clients.model().map_err(refused)?;
+        let gh = self.clients.github().map_err(refused)?;
+        let repository = self.clients.repository().map_err(refused)?;
+        repaired(
+            edit,
+            Repairing {
+                deployment,
+                gateway,
+                gh: &gh,
+                repository,
+            },
+        )
+        .await
+    }
 }
 
 pub fn validator() -> Validator {

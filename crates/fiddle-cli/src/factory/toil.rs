@@ -26,6 +26,7 @@ pub const GATE: Gate = Gate {
     transport: Clients::protocol,
     profiles: None,
     developer: None,
+    editor: None,
 };
 
 pub const OBSERVING: Observing = Observing {
