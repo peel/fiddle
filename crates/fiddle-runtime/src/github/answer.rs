@@ -131,7 +131,7 @@ fn written_by(comment: &HumanResponse, account: Option<&str>) -> bool {
     is_account(&comment.author.login, account)
 }
 
-fn trusted(comment: &HumanResponse, account: Option<&str>) -> bool {
+pub(crate) fn trusted(comment: &HumanResponse, account: Option<&str>) -> bool {
     entitled(&comment.author_association) || written_by(comment, account)
 }
 

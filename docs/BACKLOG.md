@@ -2892,6 +2892,13 @@ Owner: 9.b (bean `fiddle-e4ir`), 9.c (bean `fiddle-8lak`) and 9.d
 Tags: #debt #factory #test
 Status: Path moved 2026-10-27 by 9.0a iteration 3. `Clients` and `Clients::effects` are now in
 `crates/fiddle-cli/src/factory/clients.rs`. The finding is unchanged.
+Status: Partly closed 2026-10-27 by 9.c (bean `fiddle-8lak`). The `github.pull_request` tail
+builds its `answer` destination from the `gh` client of the tail `EffectContext`
+(`Delivered::context` in `crates/fiddle-runtime/src/factory/runner.rs`). The case
+`forge_writes_through_configured_client` in `crates/fiddle-acceptance/tests/factory_pr_checks.rs`
+measures, at the gh stub, that each comment post of a `fiddle run` carries the token of the
+variable that `[github] token` names. The route links no developer, so the developer handoff is
+still not measured.
 
 ### 2026-10-27 — The built-in semantic reviewer cannot see the candidate content
 The `fiddle.brief` reviewer (`ModelReviewer` in `crates/fiddle-cli/src/factory.rs`) asks the
@@ -2923,3 +2930,44 @@ Owner: 9.b (bean `fiddle-e4ir`)
 Tags: #debt #factory #cancellation
 Status: Path moved 2026-10-27 by 9.0a iteration 3. `BriefStep::run_accounted` is now in
 `crates/fiddle-cli/src/factory/built_in.rs`. The finding is unchanged.
+
+### 2026-10-27 — The observed pull request route answers no direction with a change
+User decision 2026-10-27: 9.c composes around the pull request answer agent. The observed
+capability `github.pull_request` (`crates/fiddle-runtime/src/github/factory.rs`) reads the
+authorized directions, asks the `[agent]` model one question about them, accepts the answer
+through the gate, posts it under the legacy marker of effect `pull_request_answered`, and
+assesses completion at the head of the pull request. It makes no commit. The legacy
+`pull_request` route keeps the answer agent that edits, commits and pushes. The legacy `checks`
+route, which repairs a failing check, has no observed composition.
+
+Action: compose the answer agent (an editor through `runner::run_edited`) and the checks repair
+into observed capabilities, then retire the legacy routes.
+
+Origin: implementation (bean `fiddle-8lak`, 9.c)
+Tags: #debt #factory #github
+
+### 2026-10-27 — The observed checks evidence names the check app, not the workflow file
+`github::factory::check_runs` reads `/repos/{repo}/commits/{head}/check-runs`. That answer names
+the app that ran each check (`app.slug`) and no workflow file. So `Verification::workflow` on the
+`github.pull_request` route is `github-actions`, the app, and a required check that another app
+reports does not verify the head. `Verification::config` and `CheckRuns::config` are the same
+digest of the app and the `[github] required_checks` names, both read from the document, so
+`checks_config_changed` cannot occur on this route. The reader asks for the first page of check
+runs only.
+
+Action: read the workflow runs and jobs of the head (`checks::read_workflow_jobs`), bind the
+workflow path and the content digest of the workflow file at the head, and follow the pages.
+
+Origin: implementation (bean `fiddle-8lak`, 9.c)
+Tags: #debt #factory #github #ci
+
+### 2026-10-27 — The pull request answer destination names no head for a legacy approval
+`Answer::legacy` in `crates/fiddle-runtime/src/github/factory.rs` gives `Legacy::head` an empty
+string. The effect `pull_request_answered` has the minimum `automatic`, and the destination gives
+no approval, so `legacy::carried` returns before it reads the head. A route that carries a legacy
+approval for this effect must name the head that the approval binds.
+
+Action: put the published head in the accepted output when an approval is carried.
+
+Origin: implementation (bean `fiddle-8lak`, 9.c)
+Tags: #debt #factory #legacy

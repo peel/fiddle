@@ -246,7 +246,7 @@ pub trait AcceptanceWorker: Sync {
     async fn run(&self, job: &Job<'_>) -> Result<WorkerRun, AcceptanceError>;
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Accepted,
