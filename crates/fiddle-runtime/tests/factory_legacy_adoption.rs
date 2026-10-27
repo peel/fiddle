@@ -19,7 +19,10 @@ use fiddle_runtime::factory::artifact::ArtifactKind;
 use fiddle_runtime::factory::claim::{ClaimPhase, Delivery, Inspection};
 use fiddle_runtime::factory::effect_delivery::{Barrier, ByClaim, DeliveryError, Fault, Grant};
 use fiddle_runtime::factory::lease::Clock;
-use fiddle_runtime::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity};
+use fiddle_runtime::factory::legacy::{
+    Changed, DestinationFacts, Held, Legacy, LegacyIdentity, Part, ReferenceRefused, Refusal,
+    ShortRef,
+};
 use fiddle_runtime::factory::plan::{step, Plan, PureStep, StepFailure};
 use fiddle_runtime::factory::record::{ClaimEntry, LeaseEntry, WorkRecord, RECORD_SCHEMA};
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
@@ -43,8 +46,8 @@ const SEGMENT: &str = "pull-request";
 const ANSWER: &str = "the answer the legacy route published";
 const OLDER_ANSWER: &str = "an older answer";
 const BASE: &str = "main";
-const UNRESOLVED: &str = "unresolved_effect";
-const FOREIGN: &str = "legacy_identity_foreign";
+const SUSPENDED: &str = "suspended:unresolved_effect";
+const FAILED: &str = "failed:legacy";
 const PATIENT: Duration = Duration::from_secs(60);
 const LEASE_TERM_MS: u64 = 60_000;
 const CLAIM_ID: &str = "delivery.claim";
@@ -100,6 +103,40 @@ fn write_once_where_no_legacy_result_exists_and_carry_only_an_unchanged_legacy_a
     assert_eq!(measured["duplicate_effects"], json!(0));
 }
 
+#[test]
+fn a_destination_reference_refuses_a_url_or_credentials() {
+    let parsed = |text: &str| ShortRef::parse(text).map(|reference| reference.as_str().to_string());
+    assert_eq!(
+        [
+            parsed("pull/7"),
+            parsed("https://forge.example/o/r/pull/7"),
+            parsed("git://forge.example/o/r"),
+            parsed("token@forge.example"),
+            parsed("pull/7@other"),
+            parsed("pull 7"),
+            parsed("pull/7\n"),
+            parsed(""),
+        ],
+        [
+            Ok("pull/7".to_string()),
+            Err(ReferenceRefused::Holds("a URL scheme")),
+            Err(ReferenceRefused::Holds("a URL scheme")),
+            Err(ReferenceRefused::Holds("an `@`")),
+            Err(ReferenceRefused::Holds("an `@`")),
+            Err(ReferenceRefused::Holds("whitespace")),
+            Err(ReferenceRefused::Holds("whitespace")),
+            Err(ReferenceRefused::Empty),
+        ]
+    );
+    let shown = ShortRef::parse("https://user:secret@forge.example/pull/7")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !shown.contains("secret") && !shown.contains("forge.example"),
+        "{shown}"
+    );
+}
+
 fn exercise(input: Value) -> Value {
     registered();
     let cases: Vec<String> = input["legacy_cases"]
@@ -121,27 +158,27 @@ fn exercise(input: Value) -> Value {
             ),
             "ambiguous" => (
                 "ambiguous_refused",
-                observed.refused_without_write(UNRESOLVED, Value::Null),
+                observed.refused_without_write(SUSPENDED, "ambiguous", &[]),
             ),
             "payload-mismatch" => (
                 "mismatched_not_adopted",
-                observed.refused_without_write(UNRESOLVED, json!(["payload"])),
+                observed.refused_without_write(SUSPENDED, "mismatched", &[Part::Payload]),
             ),
             "resource-mismatch" => (
                 "resource_mismatch_not_adopted",
-                observed.refused_without_write(UNRESOLVED, json!(["resource"])),
+                observed.refused_without_write(SUSPENDED, "mismatched", &[Part::Resource]),
             ),
             "postcondition-unmet" => (
                 "postcondition_unmet_not_adopted",
-                observed.refused_without_write(UNRESOLVED, json!(["postcondition"])),
+                observed.refused_without_write(SUSPENDED, "mismatched", &[Part::Postcondition]),
             ),
             "stale-approval" => (
                 "old_approval_does_not_authorize_changed_v1",
-                observed.awaiting_without_write(&["head"]),
+                observed.awaiting_without_write(&[Changed::Head]),
             ),
             "changed-payload-approval" => (
                 "changed_payload_approval_not_carried",
-                observed.awaiting_without_write(&["payload"]),
+                observed.awaiting_without_write(&[Changed::Payload]),
             ),
             "claimed-before" => (
                 "a_held_claim_is_settled_by_its_claim",
@@ -149,15 +186,15 @@ fn exercise(input: Value) -> Value {
             ),
             "foreign-identity" => (
                 "foreign_legacy_identity_not_adopted",
-                observed.refused_without_write(FOREIGN, Value::Null),
+                observed.refused_without_write(FAILED, "foreign", &[]),
             ),
             "foreign-identity-empty" => (
                 "foreign_identity_never_adopts_or_writes",
-                observed.refused_without_write(FOREIGN, Value::Null),
+                observed.refused_without_write(FAILED, "foreign", &[]),
             ),
             "foreign-approval" => (
                 "approval_of_another_effect_not_carried",
-                observed.awaiting_without_write(&["effect"]),
+                observed.awaiting_without_write(&[Changed::Effect]),
             ),
             "unreadable-destination" => (
                 "unreadable_destination_not_written",
@@ -199,7 +236,7 @@ impl Observed {
             && self.view["adopted"]["payload"] == self.view["payload_hash"]
     }
 
-    fn refused_without_write(&self, reason: &str, mismatched: Value) -> bool {
+    fn refused_without_write(&self, outcome: &str, refusal: &str, parts: &[Part]) -> bool {
         let legacy = json!(format!(
             "legacy:{}",
             self.view["legacy_effect_id"].as_str().unwrap()
@@ -209,8 +246,9 @@ impl Observed {
                 let Some(inspection) = run["inspection"].as_array() else {
                     return false;
                 };
-                run["outcome"] == json!(format!("suspended:{reason}"))
-                    && run["token"] == mismatched
+                run["outcome"] == json!(outcome)
+                    && run["refusal"] == json!(refusal)
+                    && run["parts"] == json!(parts)
                     && run["claim"].is_null()
                     && inspection.contains(&legacy)
                     && self.view["held_lines"]
@@ -223,7 +261,7 @@ impl Observed {
             && self.view["claims"] == json!(0)
     }
 
-    fn awaiting_without_write(&self, changed: &[&str]) -> bool {
+    fn awaiting_without_write(&self, changed: &[Changed]) -> bool {
         self.writes() == 0
             && self.view["runs"].as_array().unwrap().iter().all(|run| {
                 run["outcome"] == json!("awaiting_decision") && run["changed"] == json!(changed)
@@ -749,7 +787,8 @@ fn outcome(ran: &Result<Ran, RunError>) -> Value {
                 Some(suspension) => json!({
                     "outcome": format!("suspended:{}", suspension.reason),
                     "detail": suspension.detail,
-                    "token": token(&suspension.detail, "mismatched="),
+                    "refusal": suspension.refusal.as_ref().map(kind),
+                    "parts": suspension.refusal.as_ref().map(|refusal| refusal.parts()),
                     "inspection": suspension.inspection,
                     "claim": stage
                         .and_then(|stage| stage.claim.as_ref())
@@ -767,23 +806,31 @@ fn outcome(ran: &Result<Ran, RunError>) -> Value {
                 fault: Fault::Unreadable,
                 ..
             } => json!({"outcome": "destination:unreadable"}),
-            DeliveryError::AwaitingDecision { reason, .. } => json!({
+            DeliveryError::AwaitingDecision {
+                reason, changed, ..
+            } => json!({
                 "outcome": "awaiting_decision",
-                "changed": token(reason, "changed="),
+                "changed": changed,
                 "reason": reason,
             }),
             other => json!({"outcome": format!("claim:{other}")}),
         },
+        Err(RunError::Legacy { refusal, .. }) => json!({
+            "outcome": "failed:legacy",
+            "refusal": kind(refusal),
+            "parts": refusal.parts(),
+            "inspection": refusal.inspection(),
+        }),
         Err(other) => json!({"outcome": format!("error:{other}")}),
     }
 }
 
-fn token(text: &str, key: &str) -> Value {
-    text.split_once(&format!("({key}"))
-        .and_then(|(_, rest)| rest.split_once(')'))
-        .map_or(Value::Null, |(listed, _)| {
-            json!(listed.split(',').collect::<Vec<_>>())
-        })
+fn kind(refusal: &Refusal) -> &'static str {
+    match refusal {
+        Refusal::Foreign { .. } => "foreign",
+        Refusal::Ambiguous { .. } => "ambiguous",
+        Refusal::Mismatched { .. } => "mismatched",
+    }
 }
 
 #[derive(Clone)]
@@ -1016,25 +1063,28 @@ impl DestinationFacts for Opener {
             return Err(Fault::Unreadable);
         }
         let forge = &self.opening.forge;
-        Ok(forge
+        forge
             .pulls_on(self.opening.branch)
             .into_iter()
-            .map(|(number, pull)| Held {
-                resource: format!(
-                    "pull:{}->{}",
-                    pull["head"].as_str().unwrap(),
-                    pull["base"].as_str().unwrap()
-                ),
-                payload: pull["payload"].as_str().unwrap().to_string(),
-                state: forge.state(
-                    self.opening.branch,
-                    self.opening.issue,
-                    number,
-                    pull["head_sha"].as_str().unwrap(),
-                ),
-                reference: format!("pull/{number}"),
+            .map(|(number, pull)| {
+                Ok(Held {
+                    resource: format!(
+                        "pull:{}->{}",
+                        pull["head"].as_str().unwrap(),
+                        pull["base"].as_str().unwrap()
+                    ),
+                    payload: pull["payload"].as_str().unwrap().to_string(),
+                    state: forge.state(
+                        self.opening.branch,
+                        self.opening.issue,
+                        number,
+                        pull["head_sha"].as_str().unwrap(),
+                    ),
+                    reference: ShortRef::parse(&format!("pull/{number}"))
+                        .map_err(|_| Fault::Unreadable)?,
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

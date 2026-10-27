@@ -451,7 +451,8 @@ impl RecordSettings {
             | RunError::Unfinished(_)
             | RunError::Write(_)
             | RunError::Identity(_)
-            | RunError::Renewal(_) => FactoryError::Failed { reason },
+            | RunError::Renewal(_)
+            | RunError::Legacy { .. } => FactoryError::Failed { reason },
         }
     }
 
@@ -2690,7 +2691,9 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fiddle_runtime::core::EffectId;
     use fiddle_runtime::effect::EffectError;
+    use fiddle_runtime::factory::legacy::Refusal;
 
     const DOCUMENT: &str = "[factory]\n\
         mode = \"observed\"\n\
@@ -2856,6 +2859,7 @@ mod tests {
                 mapped(claim(DeliveryError::AwaitingDecision {
                     effect: kind(),
                     reason: "a reason".to_string(),
+                    changed: vec![],
                 })),
                 mapped(claim(DeliveryError::Destination {
                     effect: kind(),
@@ -2873,6 +2877,14 @@ mod tests {
                     segment: "tracker-link".to_string(),
                     effect: kind(),
                     phase: fiddle_runtime::factory::claim::ClaimPhase::Applying,
+                }),
+                mapped(RunError::Legacy {
+                    segment: "sink-publish".to_string(),
+                    refusal: Box::new(Refusal::Foreign {
+                        legacy: EffectId("0000000000000001".to_string()),
+                        observed: EffectId("0000000000000002".to_string()),
+                        held: vec![],
+                    }),
                 }),
                 mapped(RunError::SettlementFailed {
                     envelope: generation,
@@ -2892,6 +2904,7 @@ mod tests {
                 ("tail_incomplete", 11),
                 ("failed", 20),
                 ("tail_incomplete", 11),
+                ("failed", 20),
                 ("failed", 20),
                 ("record_unavailable", 11),
             ]

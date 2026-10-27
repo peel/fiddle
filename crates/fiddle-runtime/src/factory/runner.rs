@@ -14,7 +14,7 @@ use super::artifact::{
     ResolvedArtifact, WriteError,
 };
 use super::budget::{AccountingError, Reservation};
-use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection};
+use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection, UNRESOLVED_EFFECT};
 use super::context::{AttemptContext, ContextMeasure, ContextSettings};
 use super::decision::Approval;
 use super::effect_delivery::{
@@ -225,6 +225,7 @@ pub struct Suspension {
     pub reason: &'static str,
     pub detail: String,
     pub inspection: Vec<String>,
+    pub refusal: Option<Refusal>,
 }
 
 #[derive(Debug)]
@@ -301,6 +302,12 @@ pub enum RunError {
         segment: String,
         effect: EffectName,
         phase: ClaimPhase,
+    },
+
+    #[error("the tail step `{segment}` never adopts a legacy result and never writes: {refusal}")]
+    Legacy {
+        segment: String,
+        refusal: Box<Refusal>,
     },
 
     #[error("the tail step `{segment}` was not delivered: {source}")]
@@ -1878,6 +1885,7 @@ async fn unfinished(
             reason: NEEDS_INPUT,
             detail: "the agent step asks for input before it can finish".to_string(),
             inspection: vec![],
+            refusal: None,
         }),
         terminal: Some(kind),
         lapses: std::mem::take(&mut session.lapses),
@@ -2748,10 +2756,11 @@ async fn delivered(
                             reason,
                             detail,
                             inspection,
+                            refusal: None,
                         }),
                     ))
                 }
-                Concluded::Refused((reason, detail, inspection)) => {
+                Concluded::Refused(refusal, inspection) => {
                     return Ok((
                         Stage {
                             node: node.clone(),
@@ -2760,9 +2769,10 @@ async fn delivered(
                         },
                         Some(Suspension {
                             node,
-                            reason,
-                            detail,
+                            reason: UNRESOLVED_EFFECT,
+                            detail: refusal.to_string(),
                             inspection,
+                            refusal: Some(*refusal),
                         }),
                     ))
                 }
@@ -2794,7 +2804,7 @@ enum Concluded {
     Delivered(ClaimStage),
     Adopted(ClaimStage, Box<Adopted>),
     Suspended(ClaimStage, Suspended),
-    Refused(Suspended),
+    Refused(Box<Refusal>, Vec<String>),
 }
 
 enum Inherited {
@@ -2844,6 +2854,7 @@ async fn inherited(
                          changed observed proposal needs a fresh exact approval",
                         legacy::changed(&changed)
                     ),
+                    changed,
                 })
             }),
     }
@@ -2912,11 +2923,17 @@ async fn claimed(
                     return Ok(Concluded::Adopted(
                         ClaimStage {
                             phase: ClaimPhase::Committed,
-                            receipt: Some(adopted.reference.clone()),
+                            receipt: Some(adopted.reference.as_str().to_string()),
                             dispatched: false,
                         },
                         Box::new(adopted),
                     ))
+                }
+                Inherited::Refused(refusal @ Refusal::Foreign { .. }) => {
+                    return Err(RunError::Legacy {
+                        segment,
+                        refusal: Box::new(refusal),
+                    })
                 }
                 Inherited::Refused(refusal) => {
                     let revision = session
@@ -2927,11 +2944,7 @@ async fn claimed(
                         std::iter::once(format!("{}@{revision}", session.authority.record_ref()))
                             .chain(refusal.inspection())
                             .collect();
-                    return Ok(Concluded::Refused((
-                        refusal.reason(),
-                        refusal.to_string(),
-                        inspection,
-                    )));
+                    return Ok(Concluded::Refused(Box::new(refusal), inspection));
                 }
                 Inherited::Write(decision) => decision,
             }

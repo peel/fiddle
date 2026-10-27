@@ -9,6 +9,7 @@ use super::claim::{self, ClaimError, Claimed, ClaimedEffect, Delivery, DispatchB
 use super::decision::{redirect_node, Approval};
 use super::git_record::StoreError;
 use super::lease::{AdmissionLease, ClaimRequest, Clock, LeaseError};
+use super::legacy::Changed;
 use super::record::RecordHead;
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RECORD_UPDATED};
 use super::registry::ContractRequirements;
@@ -268,7 +269,11 @@ pub enum DeliveryError {
     Denied { effect: EffectName, reason: String },
 
     #[error("`{effect}` waits for a human decision: {reason}")]
-    AwaitingDecision { effect: EffectName, reason: String },
+    AwaitingDecision {
+        effect: EffectName,
+        reason: String,
+        changed: Vec<Changed>,
+    },
 
     #[error(
         "`{effect}` was approved for payload {} and the proposal carries {}; nothing was sent",
@@ -598,7 +603,11 @@ impl<'a> DeliveryExecutor<'a> {
             }
             PolicyDecision::RequireHumanDecision { reason } => {
                 if request.decision.is_none() {
-                    return Err(DeliveryError::AwaitingDecision { effect, reason });
+                    return Err(DeliveryError::AwaitingDecision {
+                        effect,
+                        reason,
+                        changed: vec![],
+                    });
                 }
             }
         }
@@ -615,6 +624,7 @@ impl<'a> DeliveryExecutor<'a> {
                         "the decision in hand answers effect {} and this is {}",
                         binding.effect.0, effect_id.0
                     ),
+                    changed: vec![],
                 });
             }
             Some(binding) if binding.payload != proposed => {
@@ -656,6 +666,7 @@ impl<'a> DeliveryExecutor<'a> {
                         "the proposal {} that this approval answers has been redirected",
                         approval.proposal()
                     ),
+                    changed: vec![],
                 });
             }
         }

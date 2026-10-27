@@ -1,14 +1,11 @@
 use fiddle_core::decision::InterpretedHumanDecision;
 use fiddle_core::{effect_id, payload_hash, Digest, EffectId, EffectName, PayloadHash};
 
-use super::claim::UNRESOLVED_EFFECT;
 use super::decision::Approval;
 use super::effect_delivery::Fault;
 use crate::effect::ResolvedDecision;
 
 const CARRIED: &str = "legacy.approval";
-
-pub const LEGACY_IDENTITY_FOREIGN: &str = "legacy_identity_foreign";
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct LegacyIdentity {
@@ -29,12 +26,50 @@ impl LegacyIdentity {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ShortRef(String);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ReferenceRefused {
+    #[error("a destination reference is empty; give a short reference such as pull/7")]
+    Empty,
+
+    #[error(
+        "a destination reference holds {0}; give a short reference such as pull/7, never a URL \
+         or credentials"
+    )]
+    Holds(&'static str),
+}
+
+impl ShortRef {
+    pub fn parse(text: &str) -> Result<ShortRef, ReferenceRefused> {
+        if text.is_empty() {
+            return Err(ReferenceRefused::Empty);
+        }
+        if text.contains("://") {
+            return Err(ReferenceRefused::Holds("a URL scheme"));
+        }
+        if text.contains('@') {
+            return Err(ReferenceRefused::Holds("an `@`"));
+        }
+        if text.chars().any(char::is_whitespace) {
+            return Err(ReferenceRefused::Holds("whitespace"));
+        }
+        Ok(ShortRef(text.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Held {
     pub resource: String,
     pub payload: String,
     pub state: String,
-    pub reference: String,
+    pub reference: ShortRef,
 }
 
 #[async_trait::async_trait]
@@ -63,7 +98,7 @@ pub struct Adopted {
     pub resource: String,
     pub payload: PayloadHash,
     pub postcondition: String,
-    pub reference: String,
+    pub reference: ShortRef,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -86,7 +121,7 @@ impl Part {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HeldRef {
-    pub reference: String,
+    pub reference: ShortRef,
     pub payload: PayloadHash,
 }
 
@@ -99,7 +134,7 @@ impl HeldRef {
     }
 
     fn inspection(&self) -> String {
-        format!("held:{}@{}", self.reference, self.payload.0)
+        format!("held:{}@{}", self.reference.as_str(), self.payload.0)
     }
 }
 
@@ -131,10 +166,9 @@ pub enum Refusal {
 
     #[error(
         "the destination holds one legacy result of effect {}, and it differs from the \
-         observed proposal (mismatched={}); it is not adopted and the effect is not written \
-         again",
+         observed proposal {}; it is not adopted and the effect is not written again",
         .effect.0,
-        .parts.iter().map(|part| part.as_str()).collect::<Vec<_>>().join(",")
+        token("mismatched", .parts.iter().map(|part| part.as_str()))
     )]
     Mismatched {
         effect: EffectId,
@@ -144,10 +178,10 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    pub fn reason(&self) -> &'static str {
+    pub fn parts(&self) -> &[Part] {
         match self {
-            Refusal::Foreign { .. } => LEGACY_IDENTITY_FOREIGN,
-            Refusal::Ambiguous { .. } | Refusal::Mismatched { .. } => UNRESOLVED_EFFECT,
+            Refusal::Mismatched { parts, .. } => parts,
+            Refusal::Foreign { .. } | Refusal::Ambiguous { .. } => &[],
         }
     }
 
@@ -227,15 +261,15 @@ pub enum Changed {
     Head,
 }
 
-pub fn changed(parts: &[Changed]) -> String {
+pub fn token<'n>(key: &str, names: impl IntoIterator<Item = &'n str>) -> String {
     format!(
-        "(changed={})",
-        parts
-            .iter()
-            .map(|part| part.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
+        "({key}={})",
+        names.into_iter().collect::<Vec<_>>().join(",")
     )
+}
+
+pub fn changed(parts: &[Changed]) -> String {
+    token("changed", parts.iter().map(|part| part.as_str()))
 }
 
 impl Changed {
