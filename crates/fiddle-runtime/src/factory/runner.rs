@@ -1867,8 +1867,15 @@ async fn developed(
         &BTreeMap::new(),
     )?;
     let key = keys[&node.path].clone();
+    let read: Vec<FactBinding> = work
+        .facts
+        .iter()
+        .filter(|fact| node.requirements.facts.contains(&fact.source))
+        .cloned()
+        .collect();
+    let current = |binding: &&OutputBinding| binding.facts == read;
     let mut resumed = None;
-    if let Some(binding) = session.intact(&key).cloned() {
+    if let Some(binding) = session.intact(&key).filter(current).cloned() {
         let json = json_under(session.outputs(), &key)
             .cloned()
             .ok_or_else(|| RunError::Hydrate {
@@ -1905,7 +1912,7 @@ async fn developed(
         };
         resumed = repairable(session, repository, &reached, &work.request, acceptance)?;
     }
-    if let (Some(binding), None) = (session.intact(&key).cloned(), &resumed) {
+    if let (Some(binding), None) = (session.intact(&key).filter(current).cloned(), &resumed) {
         let candidate = candidate_of(&binding, &node.path)?;
         let output = hydrated_json(session, &key, &node.path)?;
         let reached = Reached {
