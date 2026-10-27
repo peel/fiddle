@@ -2061,8 +2061,21 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
         } => {
             let reference = reference_from(invocation_ref)?;
             if routed(&cli.config)? {
-                config::load(&cli.config)?;
-                return Err(factory::FactoryError::ExecutionUnavailable.into());
+                let config = config::load(&cli.config)?;
+                let report = factory::run(
+                    &factory::BUILT_IN,
+                    &config,
+                    &cli.config,
+                    &reference,
+                    capability.as_deref(),
+                    input.as_deref(),
+                )
+                .await?;
+                match *json {
+                    true => println!("{}", render::factory_run_json(&report)),
+                    false => println!("{}", render::factory_run_human(&report)),
+                }
+                return Ok(report.outcome());
             }
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;

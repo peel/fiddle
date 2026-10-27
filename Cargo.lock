@@ -603,6 +603,7 @@ dependencies = [
  "fiddle-runtime",
  "miette",
  "rig-core",
+ "schemars",
  "serde",
  "serde_json",
  "tempfile",

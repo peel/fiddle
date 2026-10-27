@@ -58,8 +58,10 @@ use fiddle_runtime::factory::worker::{
     self as worker, mountable_cache_name, Bounds, Cache, ConfinedDeclaration, Declaration,
     DockerCli, ImageCommand, WorkerPort,
 };
-use fiddle_runtime::gateway::Protocol;
+use fiddle_runtime::gateway::{completion_model, Gateway, Protocol, Thinking};
 use fiddle_runtime::git::GitCli;
+use fiddle_runtime::github::GhCli;
+use fiddle_runtime::jira::JiraHttp;
 use fiddle_runtime::workspace::WorkspacePath;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -77,10 +79,10 @@ const STUB_SOURCE: &str = "stub";
 
 const STUB_REVISION: &str = "stub_fact_revision";
 
-pub const EXECUTION_UNAVAILABLE: &str = "observed execution is unavailable in this application: \
-     it links no factory capability, and an application that links one runs deterministic steps, \
-     and agent steps only through a gate it links, after record and policy preflight; a confined \
-     run stops after its worker preflight";
+pub const EXECUTION: &str = "observed execution runs the capabilities this application links, \
+     deterministic steps directly and agent steps only through a gate it links, after record, \
+     policy and budget preflight, with the [agent], [jira] and [github] clients this document \
+     configures; a confined run stops after its worker preflight";
 
 pub const RECORD_REMOTE: &str = "factory.record.remote";
 
@@ -645,13 +647,13 @@ struct Gated {
     validator: Validator,
     profile: Selected,
     host: TrustedHost,
-    reviewer: &'static dyn SemanticReviewer,
+    reviewer: Box<dyn SemanticReviewer + Send>,
     steps: Vec<TailStep<'static>>,
     context: EffectContext,
     owner: String,
     term_ms: u64,
     metering: Option<Metering>,
-    developer: Option<&'static dyn Drafter>,
+    developer: Option<Box<dyn Drafter + Send>>,
 }
 
 impl Gated {
@@ -660,9 +662,12 @@ impl Gated {
             oracle: &self.oracle,
             validator: &self.validator,
             worker: &self.host,
-            reviewer: self.reviewer,
+            reviewer: &*self.reviewer,
             profile: &self.profile,
-            developer: self.developer,
+            developer: self
+                .developer
+                .as_deref()
+                .map(|developer| developer as &dyn Drafter),
         }
     }
 
@@ -1168,30 +1173,615 @@ pub struct FactSource {
     pub path: &'static str,
 }
 
+pub type Reviewing = fn(&Arc<Clients>) -> Box<dyn SemanticReviewer + Send>;
+
+pub type Developing = fn(&Arc<Clients>) -> Box<dyn Drafter + Send>;
+
 pub struct Gate {
     pub capability: &'static str,
     pub root: &'static str,
     pub validator: fn() -> Validator,
-    pub reviewer: &'static dyn SemanticReviewer,
+    pub reviewer: Reviewing,
     pub tail: fn() -> Vec<TailStep<'static>>,
-    pub transport: Option<Protocol>,
+    pub transport: fn(&Clients) -> Option<Protocol>,
     pub profiles: Option<fn(DefinitionDigest) -> Approved>,
-    pub developer: Option<&'static dyn Drafter>,
+    pub developer: Option<Developing>,
 }
 
 pub struct Application {
     pub effects: &'static [EffectDescriptor],
-    pub registrations: fn() -> Vec<Registration>,
+    pub registrations: fn(&Arc<Clients>) -> Vec<Registration>,
     pub facts: &'static [FactSource],
     pub gates: &'static [Gate],
 }
 
 pub const BUILT_IN: Application = Application {
     effects: &[],
-    registrations: Vec::new,
+    registrations: built_in::registrations,
     facts: &[],
-    gates: &[],
+    gates: &[Gate {
+        capability: built_in::BRIEF,
+        root: built_in::ORACLE_ROOT,
+        validator: built_in::validator,
+        reviewer: built_in::reviewer,
+        tail: Vec::new,
+        transport: Clients::protocol,
+        profiles: None,
+        developer: None,
+    }],
 };
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ClientRefusal {
+    #[error("the document names no {table} table")]
+    Unconfigured { table: &'static str },
+
+    #[error("{table} names its {part} in {variable}, and that variable is unset or empty")]
+    Unresolved {
+        table: &'static str,
+        part: &'static str,
+        variable: String,
+    },
+
+    #[error("the {table} client could not be built from the document")]
+    Unbuilt { table: &'static str },
+}
+
+const AGENT_TABLE: &str = "[agent]";
+
+const JIRA_TABLE: &str = "[jira]";
+
+const GITHUB_TABLE: &str = "[github]";
+
+struct ModelSettings {
+    protocol: Protocol,
+    thinking: Thinking,
+    base_url: String,
+    key: String,
+    variable: String,
+    model: String,
+}
+
+struct JiraSettings {
+    base_url: String,
+    user: String,
+    token: String,
+    timeout: Duration,
+}
+
+struct GitHubSettings {
+    repository: String,
+    program: PathBuf,
+    args: Vec<String>,
+    git: PathBuf,
+    token: String,
+    variable: String,
+    config_dir: PathBuf,
+    timeout: Duration,
+}
+
+type Resolved<T> = Option<Result<T, ClientRefusal>>;
+
+#[derive(Default)]
+pub struct Clients {
+    model: Resolved<ModelSettings>,
+    jira: Resolved<JiraSettings>,
+    github: Resolved<GitHubSettings>,
+}
+
+impl std::fmt::Debug for Clients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = |resolved: Option<Result<(), &ClientRefusal>>| match resolved {
+            None => "unconfigured".to_string(),
+            Some(Ok(())) => "resolved".to_string(),
+            Some(Err(refusal)) => refusal.to_string(),
+        };
+        f.debug_struct("Clients")
+            .field(
+                "model",
+                &state(self.model.as_ref().map(|r| r.as_ref().map(|_| ()))),
+            )
+            .field(
+                "jira",
+                &state(self.jira.as_ref().map(|r| r.as_ref().map(|_| ()))),
+            )
+            .field(
+                "github",
+                &state(self.github.as_ref().map(|r| r.as_ref().map(|_| ()))),
+            )
+            .finish()
+    }
+}
+
+fn environment(
+    table: &'static str,
+    part: &'static str,
+    variable: &str,
+) -> Result<String, ClientRefusal> {
+    std::env::var(variable)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| ClientRefusal::Unresolved {
+            table,
+            part,
+            variable: variable.to_string(),
+        })
+}
+
+fn resolved<'a, T>(resolved: &'a Resolved<T>, table: &'static str) -> Result<&'a T, ClientRefusal> {
+    match resolved {
+        None => Err(ClientRefusal::Unconfigured { table }),
+        Some(Err(refusal)) => Err(refusal.clone()),
+        Some(Ok(settings)) => Ok(settings),
+    }
+}
+
+impl Clients {
+    pub fn configured(config: &Config) -> Clients {
+        Clients {
+            model: config.agent.as_ref().map(|agent| {
+                let base_url = match &agent.base_url {
+                    config::WrittenOrNamed::Written(written) => written.clone(),
+                    config::WrittenOrNamed::Named(variable) => {
+                        environment(AGENT_TABLE, "base_url", variable)?
+                    }
+                };
+                Ok(ModelSettings {
+                    protocol: agent.protocol,
+                    thinking: agent.thinking,
+                    base_url,
+                    key: environment(AGENT_TABLE, "api_key", &agent.api_key.env)?,
+                    variable: agent.api_key.env.clone(),
+                    model: agent.model.clone(),
+                })
+            }),
+            jira: config.jira.as_ref().map(|jira| {
+                Ok(JiraSettings {
+                    base_url: jira.base_url.clone().unwrap_or_else(|| jira.site.clone()),
+                    user: environment(JIRA_TABLE, "user", &jira.user.env)?,
+                    token: environment(JIRA_TABLE, "token", &jira.token.env)?,
+                    timeout: jira.timeout.as_duration(),
+                })
+            }),
+            github: config.github.as_ref().map(|github| {
+                Ok(GitHubSettings {
+                    repository: github.repo.to_string(),
+                    program: PathBuf::from(&github.cli.program),
+                    args: github.cli.args.clone(),
+                    git: github.git.clone(),
+                    token: environment(GITHUB_TABLE, "token", &github.token.env)?,
+                    variable: github.token.env.clone(),
+                    config_dir: github.config_dir.clone(),
+                    timeout: github.timeout.as_duration(),
+                })
+            }),
+        }
+    }
+
+    pub fn protocol(&self) -> Option<Protocol> {
+        Some(
+            self.model
+                .as_ref()
+                .and_then(|model| model.as_ref().ok())
+                .map_or_else(Protocol::default, |model| model.protocol),
+        )
+    }
+
+    pub fn model_name(&self) -> Result<&str, ClientRefusal> {
+        resolved(&self.model, AGENT_TABLE).map(|model| model.model.as_str())
+    }
+
+    pub fn model(&self) -> Result<Gateway, ClientRefusal> {
+        let model = resolved(&self.model, AGENT_TABLE)?;
+        completion_model(
+            model.protocol,
+            model.thinking,
+            &model.base_url,
+            model.key.clone(),
+            &model.variable,
+            &model.model,
+        )
+        .map_err(|_| ClientRefusal::Unbuilt { table: AGENT_TABLE })
+    }
+
+    pub fn jira(&self) -> Result<JiraHttp, ClientRefusal> {
+        let jira = resolved(&self.jira, JIRA_TABLE)?;
+        JiraHttp::new(&jira.base_url, &jira.user, &jira.token, jira.timeout)
+            .map_err(|_| ClientRefusal::Unbuilt { table: JIRA_TABLE })
+    }
+
+    pub fn repository(&self) -> Result<&str, ClientRefusal> {
+        resolved(&self.github, GITHUB_TABLE).map(|github| github.repository.as_str())
+    }
+
+    pub fn github(&self) -> Result<GhCli, ClientRefusal> {
+        let github = resolved(&self.github, GITHUB_TABLE)?;
+        std::fs::create_dir_all(&github.config_dir).map_err(|_| ClientRefusal::Unbuilt {
+            table: GITHUB_TABLE,
+        })?;
+        Ok(GhCli::new(
+            github.program.clone(),
+            github.args.clone(),
+            github.token.clone(),
+            &github.variable,
+            github.config_dir.clone(),
+            github.timeout,
+        ))
+    }
+
+    pub fn git(&self) -> Result<GitCli, ClientRefusal> {
+        let github = resolved(&self.github, GITHUB_TABLE)?;
+        Ok(GitCli::new(
+            github.git.clone(),
+            github.token.clone(),
+            &github.variable,
+            github.timeout,
+        ))
+    }
+
+    pub fn unresolved(&self) -> Option<ClientRefusal> {
+        [
+            self.model.as_ref().and_then(|model| model.as_ref().err()),
+            self.jira.as_ref().and_then(|jira| jira.as_ref().err()),
+            self.github
+                .as_ref()
+                .and_then(|github| github.as_ref().err()),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .cloned()
+    }
+
+    fn effects(&self, work: PathBuf, cancel: &CancellationToken) -> EffectContext {
+        EffectContext {
+            gh: self.github().ok(),
+            git: self.git().ok(),
+            jira: self.jira().ok(),
+            work,
+            cancel: cancel.clone(),
+        }
+    }
+}
+
+mod built_in {
+    use std::sync::Arc;
+
+    use fiddle_core::{CapabilityId, ProducerProfile};
+    use fiddle_runtime::agent::account::{Refused, RequestAccount};
+    use fiddle_runtime::evaluate::{Check, Success};
+    use fiddle_runtime::factory::evaluation::{
+        Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
+        Validator,
+    };
+    use fiddle_runtime::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
+    use fiddle_runtime::factory::registry::{
+        CapabilityDefinition, CapabilityDescriptor, ContractRequirements, Registration,
+    };
+    use rig_core::completion::message::AssistantContent;
+    use rig_core::completion::CompletionModel;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{ClientRefusal, Clients};
+
+    pub const BRIEF: &str = "fiddle.brief";
+
+    pub const ORACLE_ROOT: &str = "fiddle/acceptance";
+
+    const ORACLE_CHECK: &str = "fiddle/acceptance/brief.sh";
+
+    const ACCEPTANCE: &str =
+        "the brief states what the issue and its pull request conversation ask";
+
+    const PROMPT: &str = "Write a brief of one paragraph that states what the issue and the pull \
+         request conversation below ask for.";
+
+    const MAX_OUTPUT_TOKENS: u64 = 512;
+
+    const VERDICT: &str = "Answer with the one word satisfied or unsatisfied.";
+
+    const SATISFIED: &str = "satisfied";
+
+    #[derive(
+        Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+    )]
+    pub struct BriefInput {
+        pub issue: String,
+        pub pull_request: u64,
+    }
+
+    #[derive(
+        Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+    )]
+    pub struct Brief {
+        pub text: String,
+    }
+
+    pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {
+        let clients = Arc::clone(clients);
+        vec![Registration::new(move || Briefing::connected(&clients))]
+    }
+
+    pub fn validator() -> Validator {
+        Validator {
+            checks: vec![Check {
+                program: "sh".to_string(),
+                args: vec![ORACLE_CHECK.to_string()],
+                success: Success::ExitZero,
+            }],
+            review: SemanticReview::Required {
+                clauses: vec![ACCEPTANCE.to_string()],
+            },
+        }
+    }
+
+    pub fn reviewer(clients: &Arc<Clients>) -> Box<dyn SemanticReviewer + Send> {
+        Box::new(ModelReviewer {
+            clients: Arc::clone(clients),
+        })
+    }
+
+    fn requirements() -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![],
+            acceptance: ACCEPTANCE.to_string(),
+        }
+    }
+
+    struct Briefing {
+        clients: Arc<Clients>,
+    }
+
+    impl Briefing {
+        fn connected(clients: &Arc<Clients>) -> Result<Briefing, String> {
+            let refused = |refusal: ClientRefusal| refusal.to_string();
+            clients.model_name().map_err(refused)?;
+            clients.repository().map_err(refused)?;
+            clients.jira().map_err(refused)?;
+            Ok(Briefing {
+                clients: Arc::clone(clients),
+            })
+        }
+    }
+
+    impl CapabilityDefinition for Briefing {
+        type Input = BriefInput;
+        type Output = Brief;
+
+        fn compose(&self, input: BriefInput) -> Result<Plan<Brief>, PlanError> {
+            issue_key(&input.issue)?;
+            Ok(Plan::new(
+                input,
+                step(
+                    "brief",
+                    BriefStep {
+                        clients: Arc::clone(&self.clients),
+                    },
+                )?,
+            ))
+        }
+
+        fn descriptor() -> CapabilityDescriptor {
+            CapabilityDescriptor::of::<Briefing>(CapabilityId(BRIEF), 1, requirements())
+        }
+    }
+
+    struct BriefStep {
+        clients: Arc<Clients>,
+    }
+
+    fn issue_key(key: &str) -> Result<(), PlanError> {
+        let (project, number) = key.split_once('-').unwrap_or_default();
+        let named = project.starts_with(|c: char| c.is_ascii_uppercase())
+            && project
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && !number.is_empty()
+            && number.chars().all(|c| c.is_ascii_digit());
+        match named {
+            true => Ok(()),
+            false => Err(PlanError::BoundaryInput(
+                "the input names no Jira issue key such as PROJ-123".to_string(),
+            )),
+        }
+    }
+
+    async fn completed(
+        clients: &Clients,
+        account: &RequestAccount,
+        prompt: String,
+    ) -> Result<String, String> {
+        let gateway = clients.model().map_err(|refusal| refusal.to_string())?;
+        let request = gateway
+            .model
+            .completion_request(prompt)
+            .max_tokens(MAX_OUTPUT_TOKENS)
+            .build();
+        let answered = account
+            .model(gateway.model)
+            .completion(request)
+            .await
+            .map_err(|error| match Refused::of(&error) {
+                Some(refused) => refused.to_string(),
+                None => "the model request through [agent] failed".to_string(),
+            })?;
+        Ok(answered
+            .choice
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    impl BriefStep {
+        async fn brief(
+            &self,
+            input: &BriefInput,
+            account: &RequestAccount,
+        ) -> Result<Brief, StepFailure> {
+            let failed = |reason: &str| StepFailure(reason.to_string());
+            let refused = |refusal: ClientRefusal| StepFailure(refusal.to_string());
+            let key = &input.issue;
+            let cancel = CancellationToken::new();
+            let issue = self
+                .clients
+                .jira()
+                .map_err(refused)?
+                .api(
+                    "GET",
+                    &format!("/rest/api/3/issue/{key}?fields=summary,description"),
+                    None,
+                    &cancel,
+                )
+                .await
+                .map_err(|_| failed("the Jira site did not answer the issue read"))?;
+            if !(200..300).contains(&issue.status) {
+                return Err(StepFailure(format!(
+                    "the Jira site answered HTTP {} to the issue read",
+                    issue.status
+                )));
+            }
+            let repository = self.clients.repository().map_err(refused)?;
+            let conversation = self
+                .clients
+                .github()
+                .map_err(refused)?
+                .api(
+                    "GET",
+                    &format!("/repos/{repository}/issues/{}/comments", input.pull_request),
+                    None,
+                    &cancel,
+                )
+                .await
+                .map_err(|_| failed("GitHub did not answer the conversation read"))?;
+            if !(200..300).contains(&conversation.status) {
+                return Err(StepFailure(format!(
+                    "GitHub answered HTTP {} to the conversation read",
+                    conversation.status
+                )));
+            }
+            let comments: Vec<&str> = conversation
+                .body
+                .as_array()
+                .map(|comments| {
+                    comments
+                        .iter()
+                        .filter_map(|comment| comment["body"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let prompt = format!(
+                "{PROMPT}\n\nIssue {key}: {}\n\nPull request #{} conversation:\n{}",
+                issue.body["fields"],
+                input.pull_request,
+                comments.join("\n---\n")
+            );
+            let text = completed(&self.clients, account, prompt)
+                .await
+                .map_err(StepFailure)?;
+            Ok(Brief { text })
+        }
+    }
+
+    impl PureStep for BriefStep {
+        type Input = BriefInput;
+        type Output = Brief;
+
+        fn requirements(&self) -> ContractRequirements {
+            requirements()
+        }
+
+        fn producer(&self) -> Option<ProducerProfile> {
+            Some(ProducerProfile {
+                model: self.clients.model_name().unwrap_or_default().to_string(),
+                reasoning: "none".to_string(),
+                prompt: PROMPT.to_string(),
+                tools: vec![],
+                guides: vec![],
+                context_policy: "bounded".to_string(),
+                feedback: "final_gate".to_string(),
+            })
+        }
+
+        fn run(&self, _input: BriefInput) -> Result<Brief, StepFailure> {
+            Err(StepFailure(
+                "the brief step runs only under an attempt envelope, so it sent no request"
+                    .to_string(),
+            ))
+        }
+
+        fn run_accounted(
+            &self,
+            input: BriefInput,
+            account: &RequestAccount,
+        ) -> Result<Brief, StepFailure> {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|_| {
+                                StepFailure("the brief step could not start a runtime".to_string())
+                            })?
+                            .block_on(self.brief(&input, account))
+                    })
+                    .join()
+                    .unwrap_or_else(|_| {
+                        Err(StepFailure("the brief step did not finish".to_string()))
+                    })
+            })
+        }
+    }
+
+    struct ModelReviewer {
+        clients: Arc<Clients>,
+    }
+
+    #[async_trait::async_trait]
+    impl SemanticReviewer for ModelReviewer {
+        fn debits_account(&self) -> bool {
+            true
+        }
+
+        async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+            let account = request.account.ok_or_else(|| {
+                ReviewUnavailable(
+                    "the review runs only under an attempt envelope, so it sent no request"
+                        .to_string(),
+                )
+            })?;
+            let checks: Vec<String> = request
+                .facts
+                .checks
+                .iter()
+                .map(|check| serde_json::to_string(check).unwrap_or_default())
+                .collect();
+            let prompt = format!(
+                "Review the candidate {} against each clause.\nClauses:\n{}\nChecks:\n{}\n{VERDICT}",
+                request.binding.candidate.object,
+                request.clauses.join("\n"),
+                checks.join("\n")
+            );
+            let answer = completed(&self.clients, account, prompt)
+                .await
+                .map_err(ReviewUnavailable)?;
+            Ok(Judgment {
+                conclusion: match answer.trim().eq_ignore_ascii_case(SATISFIED) {
+                    true => Conclusion::Satisfied,
+                    false => Conclusion::Unsatisfied,
+                },
+                rationale: answer,
+                uncertainty: "low".to_string(),
+                dispositions: vec![],
+            })
+        }
+    }
+}
 
 struct LinkedGate {
     gate: &'static Gate,
@@ -1212,11 +1802,11 @@ impl Assembled {
 }
 
 impl Application {
-    fn assemble(&self) -> Result<Assembled, FactoryError> {
+    fn assemble(&self, clients: &Arc<Clients>) -> Result<Assembled, FactoryError> {
         if !self.effects.is_empty() {
             install(self.effects).map_err(FactoryError::Effects)?;
         }
-        let registry = CapabilityRegistry::assemble((self.registrations)(), &registered())
+        let registry = CapabilityRegistry::assemble((self.registrations)(clients), &registered())
             .map_err(FactoryError::Assembly)?;
         let mut gated = BTreeSet::new();
         let mut gates = Vec::with_capacity(self.gates.len());
@@ -1313,12 +1903,12 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::identity))]
     Identity(#[from] IdentityError),
 
-    #[error("{EXECUTION_UNAVAILABLE}")]
+    #[error("a client the document configures cannot be resolved: {0}")]
     #[diagnostic(
-        code(fiddle::factory::execution_unavailable),
-        help("`inspect` reports the plan without running it; remove the [factory] table to run the legacy routes")
+        code(fiddle::factory::client_unresolved),
+        help("set the variable the table names, or remove the table; no request was sent and no record was opened")
     )]
-    ExecutionUnavailable,
+    ClientUnresolved(ClientRefusal),
 
     #[error("this application serves `inspect` and `run`; `config check` belongs to the `fiddle` binary")]
     #[diagnostic(code(fiddle::factory::unserved))]
@@ -1492,7 +2082,7 @@ impl FactoryError {
             | FactoryError::AcceptanceUnconfigured { .. }
             | FactoryError::Dispatch(..)
             | FactoryError::Identity(_)
-            | FactoryError::ExecutionUnavailable
+            | FactoryError::ClientUnresolved(_)
             | FactoryError::WorkerUnavailable { .. }
             | FactoryError::ConfinedUnfinished
             | FactoryError::Unserved
@@ -1913,6 +2503,7 @@ fn approved_base(
 fn gated(
     config: &Config,
     factory: &Factory,
+    clients: &Arc<Clients>,
     linked: &LinkedGate,
     base: ObjectId,
     cancel: &CancellationToken,
@@ -1924,7 +2515,7 @@ fn gated(
     })?;
     let validator = (gate.validator)();
     let profile = selected_profile(&factory.agent_profile, &validator, Some(gate))?;
-    let metering = metered(factory, gate, &profile)?;
+    let metering = metered(factory, gate, (gate.transport)(clients), &profile)?;
     Ok(Gated {
         oracle: Oracle {
             base,
@@ -1933,28 +2524,23 @@ fn gated(
         validator,
         profile,
         host: TrustedHost::new(&scratch, ACCEPTANCE_TIMEOUT, cancel.clone()),
-        reviewer: gate.reviewer,
+        reviewer: (gate.reviewer)(clients),
         steps: (gate.tail)(),
-        context: EffectContext {
-            gh: None,
-            git: None,
-            jira: None,
-            work: config.stub.root.clone(),
-            cancel: cancel.clone(),
-        },
+        context: clients.effects(config.stub.root.clone(), cancel),
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
         metering,
-        developer: gate.developer,
+        developer: gate.developer.map(|developer| developer(clients)),
     })
 }
 
 fn metered(
     factory: &Factory,
     gate: &Gate,
+    transport: Option<Protocol>,
     profile: &Selected,
 ) -> Result<Option<Metering>, FactoryError> {
-    let Some(transport) = gate.transport else {
+    let Some(transport) = transport else {
         return Ok(None);
     };
     let refused = |reason: String| FactoryError::MeteringRefused {
@@ -2050,7 +2636,8 @@ pub async fn inspect(
     json: bool,
 ) -> Result<String, FactoryError> {
     let factory = selected(config, path)?;
-    let assembled = application.assemble()?;
+    let clients = Arc::new(Clients::configured(config));
+    let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
     let composed = composed(registry, config, reference, capability, input)?;
     let nodes = composed.plan.nodes();
@@ -2088,7 +2675,15 @@ pub async fn inspect(
             selected
                 .as_ref()
                 .zip(gate)
-                .and_then(|(selected, linked)| metered(factory, linked.gate, selected).err())
+                .and_then(|(selected, linked)| {
+                    metered(
+                        factory,
+                        linked.gate,
+                        (linked.gate.transport)(&clients),
+                        selected,
+                    )
+                    .err()
+                })
                 .map(|refusal| refusal.to_string()),
         ),
         Err(refusal) => (None, Some(refusal.to_string())),
@@ -2178,9 +2773,13 @@ pub async fn run(
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let assembled = application.assemble()?;
+    let clients = Arc::new(Clients::configured(config));
+    let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
     let composed = composed(registry, config, reference, capability, input)?;
+    if let Some(refusal) = clients.unresolved() {
+        return Err(FactoryError::ClientUnresolved(refusal));
+    }
     let descriptor = composed.entry.descriptor();
     let facts = observed(
         application.facts,
@@ -2222,7 +2821,7 @@ pub async fn run(
         .await
         .map_err(|error| store.store_refusal(error))?;
     let gated = match (gate, base) {
-        (Some(gate), Some(base)) => Some(gated(config, factory, gate, base, &cancel)?),
+        (Some(gate), Some(base)) => Some(gated(config, factory, &clients, gate, base, &cancel)?),
         _ => None,
     };
     let steps = gated
@@ -2382,7 +2981,8 @@ pub async fn raise(
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let assembled = application.assemble()?;
+    let clients = Arc::new(Clients::configured(config));
+    let assembled = application.assemble(&clients)?;
     let composed = composed(&assembled.registry, config, reference, capability, input)?;
     let descriptor = composed.entry.descriptor();
     let refused = |reason: &str| FactoryError::AmendmentRefused {
@@ -3017,9 +3617,9 @@ mod tests {
             capability,
             root,
             validator: unchecked,
-            reviewer: &Unreviewed,
+            reviewer: unreviewed,
             tail: untailed,
-            transport: None,
+            transport: untransported,
             profiles: None,
             developer: None,
         }
@@ -3028,11 +3628,11 @@ mod tests {
     fn refusal_of(gates: &'static [Gate]) -> String {
         let application = Application {
             effects: &[],
-            registrations: Vec::new,
+            registrations: |_| Vec::new(),
             facts: &[],
             gates,
         };
-        match application.assemble() {
+        match application.assemble(&Arc::new(Clients::default())) {
             Ok(_) => "assembled".to_string(),
             Err(error) => error.to_string(),
         }
@@ -3591,14 +4191,22 @@ mod tests {
         }
     }
 
-    fn metered_gate(transport: Option<Protocol>) -> Gate {
+    fn unreviewed(_clients: &Arc<Clients>) -> Box<dyn SemanticReviewer + Send> {
+        Box::new(Unreviewed)
+    }
+
+    fn untransported(_clients: &Clients) -> Option<Protocol> {
+        None
+    }
+
+    fn metered_gate() -> Gate {
         Gate {
             capability: "fixture.metered",
             root: "tests/acceptance",
             validator: unchecked,
-            reviewer: &Unreviewed,
+            reviewer: unreviewed,
             tail: untailed,
-            transport,
+            transport: untransported,
             profiles: None,
             developer: None,
         }
@@ -3616,7 +4224,7 @@ mod tests {
         };
         let profile = selected_profile(&factory.agent_profile, &checked, None)
             .map_err(|error| error.to_string())?;
-        metered(&factory, &metered_gate(transport), &profile)
+        metered(&factory, &metered_gate(), transport, &profile)
             .map(|metering| match metering {
                 None => "unmetered",
                 Some(Metering::Tokens(_)) => "tokens",
@@ -3694,7 +4302,7 @@ mod tests {
         };
         let gate = Gate {
             profiles: Some(demanding),
-            ..metered_gate(None)
+            ..metered_gate()
         };
         let select = |id: &str| {
             selected_profile(

@@ -451,11 +451,11 @@ fn the_core_binary_does_not_link_the_extension() {
     assert!(
         refusal.contains("fiddle::factory::dispatch")
             && refusal.contains(&format!(
-                "no linked capability is named `{EXTENSION}`, and this application links no \
-                 factory capability"
+                "no linked capability is named `{EXTENSION}`, and this application links \
+                 fiddle.brief"
             )),
-        "the fiddle binary must refuse the id in factory dispatch, saying it links no factory \
-         capability, got {refusal}"
+        "the fiddle binary must refuse the id in factory dispatch, naming the one capability \
+         it links, got {refusal}"
     );
     assert!(
         !refusal.contains("unknown capability"),
