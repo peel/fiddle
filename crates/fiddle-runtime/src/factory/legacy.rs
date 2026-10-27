@@ -1,11 +1,14 @@
 use fiddle_core::decision::InterpretedHumanDecision;
 use fiddle_core::{effect_id, payload_hash, Digest, EffectId, EffectName, PayloadHash};
 
+use super::claim::UNRESOLVED_EFFECT;
 use super::decision::Approval;
 use super::effect_delivery::Fault;
 use crate::effect::ResolvedDecision;
 
 const CARRIED: &str = "legacy.approval";
+
+pub const LEGACY_IDENTITY_FOREIGN: &str = "legacy_identity_foreign";
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct LegacyIdentity {
@@ -81,17 +84,38 @@ impl Part {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldRef {
+    pub reference: String,
+    pub payload: PayloadHash,
+}
+
+impl HeldRef {
+    fn of(held: &Held) -> HeldRef {
+        HeldRef {
+            reference: held.reference.clone(),
+            payload: payload_hash(&held.payload),
+        }
+    }
+
+    fn inspection(&self) -> String {
+        format!("held:{}@{}", self.reference, self.payload.0)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Refusal {
     #[error(
-        "the legacy identity names effect {}, and the observed proposal is effect {}; no \
-         legacy result of another effect is adopted",
+        "the legacy identity names effect {}, and the observed proposal is effect {}; this \
+         route never adopts a legacy result and never writes this effect until it names the \
+         effect's own legacy identity",
         .legacy.0,
         .observed.0
     )]
     Foreign {
         legacy: EffectId,
         observed: EffectId,
+        held: Vec<HeldRef>,
     },
 
     #[error(
@@ -102,38 +126,45 @@ pub enum Refusal {
     )]
     Ambiguous {
         effect: EffectId,
-        held: Vec<PayloadHash>,
+        held: Vec<HeldRef>,
     },
 
     #[error(
-        "the destination holds one legacy result of effect {}, and its {} differs from the \
-         observed proposal; it is not adopted and the effect is not written again",
+        "the destination holds one legacy result of effect {}, and it differs from the \
+         observed proposal (mismatched={}); it is not adopted and the effect is not written \
+         again",
         .effect.0,
-        .parts.iter().map(|part| part.as_str()).collect::<Vec<_>>().join(" and ")
+        .parts.iter().map(|part| part.as_str()).collect::<Vec<_>>().join(",")
     )]
     Mismatched {
         effect: EffectId,
         parts: Vec<Part>,
-        held: PayloadHash,
+        held: HeldRef,
     },
 }
 
 impl Refusal {
-    pub fn inspection(&self) -> Vec<String> {
+    pub fn reason(&self) -> &'static str {
         match self {
-            Refusal::Foreign { legacy, observed } => {
-                vec![
-                    format!("legacy:{}", legacy.0),
-                    format!("effect:{}", observed.0),
-                ]
-            }
-            Refusal::Ambiguous { effect, held } => std::iter::once(format!("legacy:{}", effect.0))
-                .chain(held.iter().map(|payload| format!("held:{}", payload.0)))
-                .collect(),
-            Refusal::Mismatched { effect, held, .. } => {
-                vec![format!("legacy:{}", effect.0), format!("held:{}", held.0)]
-            }
+            Refusal::Foreign { .. } => LEGACY_IDENTITY_FOREIGN,
+            Refusal::Ambiguous { .. } | Refusal::Mismatched { .. } => UNRESOLVED_EFFECT,
         }
+    }
+
+    pub fn inspection(&self) -> Vec<String> {
+        let (effect, held) = match self {
+            Refusal::Foreign { legacy, held, .. } => (legacy, held.as_slice()),
+            Refusal::Ambiguous { effect, held } => (effect, held.as_slice()),
+            Refusal::Mismatched { effect, held, .. } => (effect, std::slice::from_ref(held)),
+        };
+        let observed = match self {
+            Refusal::Foreign { observed, .. } => Some(format!("effect:{}", observed.0)),
+            Refusal::Ambiguous { .. } | Refusal::Mismatched { .. } => None,
+        };
+        std::iter::once(format!("legacy:{}", effect.0))
+            .chain(observed)
+            .chain(held.iter().map(HeldRef::inspection))
+            .collect()
     }
 }
 
@@ -150,6 +181,7 @@ pub fn assess(legacy: &Legacy<'_>, proposed: &Proposed<'_>, held: &[Held]) -> Ad
         return Adoption::Refused(Refusal::Foreign {
             legacy: effect,
             observed: proposed.effect_id.clone(),
+            held: held.iter().map(HeldRef::of).collect(),
         });
     }
     let only = match held {
@@ -158,10 +190,7 @@ pub fn assess(legacy: &Legacy<'_>, proposed: &Proposed<'_>, held: &[Held]) -> Ad
         _ => {
             return Adoption::Refused(Refusal::Ambiguous {
                 effect,
-                held: held
-                    .iter()
-                    .map(|candidate| payload_hash(&candidate.payload))
-                    .collect(),
+                held: held.iter().map(HeldRef::of).collect(),
             })
         }
     };
@@ -177,7 +206,7 @@ pub fn assess(legacy: &Legacy<'_>, proposed: &Proposed<'_>, held: &[Held]) -> Ad
         return Adoption::Refused(Refusal::Mismatched {
             effect,
             parts,
-            held: payload_hash(&only.payload),
+            held: HeldRef::of(only),
         });
     }
     Adoption::Adopted(Adopted {
@@ -196,6 +225,17 @@ pub enum Changed {
     Effect,
     Payload,
     Head,
+}
+
+pub fn changed(parts: &[Changed]) -> String {
+    format!(
+        "(changed={})",
+        parts
+            .iter()
+            .map(|part| part.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 impl Changed {

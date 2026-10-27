@@ -42,6 +42,9 @@ const PULL: &str = "fixture.legacy_pull_request";
 const SEGMENT: &str = "pull-request";
 const ANSWER: &str = "the answer the legacy route published";
 const OLDER_ANSWER: &str = "an older answer";
+const BASE: &str = "main";
+const UNRESOLVED: &str = "unresolved_effect";
+const FOREIGN: &str = "legacy_identity_foreign";
 const PATIENT: Duration = Duration::from_secs(60);
 const LEASE_TERM_MS: u64 = 60_000;
 const CLAIM_ID: &str = "delivery.claim";
@@ -70,7 +73,7 @@ fn adopt_verified_legacy_outputs_without_duplicating_effects() {
 #[test]
 fn write_once_where_no_legacy_result_exists_and_carry_only_an_unchanged_legacy_approval() {
     let measured = exercise(
-        json!({"legacy_cases":["absent","unchanged-approval","postcondition-unmet","changed-payload-approval","claimed-before","foreign-identity","foreign-approval","unreadable-destination"]}),
+        json!({"legacy_cases":["absent","unchanged-approval","postcondition-unmet","changed-payload-approval","claimed-before","foreign-identity","foreign-approval","unreadable-destination","resource-mismatch","foreign-identity-empty"]}),
     );
     assert_eq!(measured["absent_written_once"], json!(true));
     assert_eq!(measured["unchanged_approval_written_once"], json!(true));
@@ -89,6 +92,11 @@ fn write_once_where_no_legacy_result_exists_and_carry_only_an_unchanged_legacy_a
         json!(true)
     );
     assert_eq!(measured["unreadable_destination_not_written"], json!(true));
+    assert_eq!(measured["resource_mismatch_not_adopted"], json!(true));
+    assert_eq!(
+        measured["foreign_identity_never_adopts_or_writes"],
+        json!(true)
+    );
     assert_eq!(measured["duplicate_effects"], json!(0));
 }
 
@@ -111,19 +119,29 @@ fn exercise(input: Value) -> Value {
                 "exact_adopted_without_write",
                 observed.adopted_without_write(),
             ),
-            "ambiguous" => ("ambiguous_refused", observed.refused_without_write()),
-            "payload-mismatch" => ("mismatched_not_adopted", observed.refused_without_write()),
+            "ambiguous" => (
+                "ambiguous_refused",
+                observed.refused_without_write(UNRESOLVED, Value::Null),
+            ),
+            "payload-mismatch" => (
+                "mismatched_not_adopted",
+                observed.refused_without_write(UNRESOLVED, json!(["payload"])),
+            ),
+            "resource-mismatch" => (
+                "resource_mismatch_not_adopted",
+                observed.refused_without_write(UNRESOLVED, json!(["resource"])),
+            ),
             "postcondition-unmet" => (
                 "postcondition_unmet_not_adopted",
-                observed.refused_without_write(),
+                observed.refused_without_write(UNRESOLVED, json!(["postcondition"])),
             ),
             "stale-approval" => (
                 "old_approval_does_not_authorize_changed_v1",
-                observed.awaiting_without_write(),
+                observed.awaiting_without_write(&["head"]),
             ),
             "changed-payload-approval" => (
                 "changed_payload_approval_not_carried",
-                observed.awaiting_without_write(),
+                observed.awaiting_without_write(&["payload"]),
             ),
             "claimed-before" => (
                 "a_held_claim_is_settled_by_its_claim",
@@ -131,11 +149,15 @@ fn exercise(input: Value) -> Value {
             ),
             "foreign-identity" => (
                 "foreign_legacy_identity_not_adopted",
-                observed.refused_without_write(),
+                observed.refused_without_write(FOREIGN, Value::Null),
+            ),
+            "foreign-identity-empty" => (
+                "foreign_identity_never_adopts_or_writes",
+                observed.refused_without_write(FOREIGN, Value::Null),
             ),
             "foreign-approval" => (
                 "approval_of_another_effect_not_carried",
-                observed.awaiting_without_write(),
+                observed.awaiting_without_write(&["effect"]),
             ),
             "unreadable-destination" => (
                 "unreadable_destination_not_written",
@@ -177,31 +199,35 @@ impl Observed {
             && self.view["adopted"]["payload"] == self.view["payload_hash"]
     }
 
-    fn refused_without_write(&self) -> bool {
+    fn refused_without_write(&self, reason: &str, mismatched: Value) -> bool {
+        let legacy = json!(format!(
+            "legacy:{}",
+            self.view["legacy_effect_id"].as_str().unwrap()
+        ));
         self.writes() == 0
-            && self.view["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|run| run["outcome"] == json!("suspended:unresolved_effect"))
-            && self.view["runs"][0]["inspection"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(format!(
-                    "legacy:{}",
-                    self.view["legacy_effect_id"].as_str().unwrap()
-                )))
+            && self.view["runs"].as_array().unwrap().iter().all(|run| {
+                let Some(inspection) = run["inspection"].as_array() else {
+                    return false;
+                };
+                run["outcome"] == json!(format!("suspended:{reason}"))
+                    && run["token"] == mismatched
+                    && run["claim"].is_null()
+                    && inspection.contains(&legacy)
+                    && self.view["held_lines"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|line| inspection.contains(line))
+            })
             && self.view["adopted"].is_null()
             && self.view["claims"] == json!(0)
     }
 
-    fn awaiting_without_write(&self) -> bool {
+    fn awaiting_without_write(&self, changed: &[&str]) -> bool {
         self.writes() == 0
-            && self.view["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|run| run["outcome"] == json!("awaiting_decision:changed"))
+            && self.view["runs"].as_array().unwrap().iter().all(|run| {
+                run["outcome"] == json!("awaiting_decision") && run["changed"] == json!(changed)
+            })
             && self.view["claims"] == json!(0)
     }
 
@@ -253,6 +279,7 @@ struct Case {
 }
 
 struct Published {
+    base: &'static str,
     payload: Payload,
     checked: bool,
     linked: bool,
@@ -278,6 +305,7 @@ struct Approved {
 
 fn exact() -> Published {
     Published {
+        base: BASE,
         payload: Payload::Current,
         checked: true,
         linked: true,
@@ -298,6 +326,8 @@ fn plan_of(name: &str) -> Case {
         "foreign-identity" => ("jira:ISP-910", "fiddle/foreign", "ISP-910"),
         "foreign-approval" => ("jira:ISP-911", "fiddle/elsewhere", "ISP-911"),
         "unreadable-destination" => ("jira:ISP-912", "fiddle/unreadable", "ISP-912"),
+        "resource-mismatch" => ("jira:ISP-913", "fiddle/retargeted", "ISP-913"),
+        "foreign-identity-empty" => ("jira:ISP-914", "fiddle/foreign-empty", "ISP-914"),
         other => panic!("no legacy case is named {other}"),
     };
     let base = Case {
@@ -373,6 +403,17 @@ fn plan_of(name: &str) -> Case {
             legacy_invocation: "jira:ISP-999",
             ..base
         },
+        "resource-mismatch" => Case {
+            legacy: vec![Published {
+                base: "release",
+                ..exact()
+            }],
+            ..base
+        },
+        "foreign-identity-empty" => Case {
+            legacy_invocation: "jira:ISP-999",
+            ..base
+        },
         "unreadable-destination" => Case {
             legacy: vec![exact()],
             unreadable: true,
@@ -427,7 +468,7 @@ impl World {
                 },
             )
         };
-        let resource = format!("pull:{}", case.branch);
+        let resource = format!("pull:{}->{BASE}", case.branch);
         let kind = EffectName::shipped(PULL);
         let identity = LegacyIdentity {
             project: PROJECT.to_string(),
@@ -438,13 +479,19 @@ impl World {
         let legacy_effect = effect_id(PROJECT, case.legacy_invocation, PULL, &resource);
         let observed_effect = effect_id(PROJECT, case.invocation, PULL, &resource);
         let mut legacy_reference = Value::Null;
+        let mut held_lines = Vec::new();
         if !case.legacy.is_empty() {
             self.forge.publish_branch(case.branch, &legacy_head);
         }
         for published in &case.legacy {
-            let number =
-                self.forge
-                    .open_pull(case.branch, &legacy_head, &payload_of(published.payload));
+            let payload = payload_of(published.payload);
+            let number = self
+                .forge
+                .open_pull(case.branch, published.base, &legacy_head, &payload);
+            held_lines.push(json!(format!(
+                "held:pull/{number}@{}",
+                payload_hash(&payload).0
+            )));
             if published.checked {
                 self.forge.request_check(&legacy_head);
             }
@@ -514,6 +561,7 @@ impl World {
                     "target": resource,
                 },
                 "legacy_reference": legacy_reference,
+                "held_lines": held_lines,
                 "payload_hash": payload_hash(&payload_of(Payload::Current)).0,
             }),
             duplicates,
@@ -700,7 +748,12 @@ fn outcome(ran: &Result<Ran, RunError>) -> Value {
             match &ran.suspended {
                 Some(suspension) => json!({
                     "outcome": format!("suspended:{}", suspension.reason),
+                    "detail": suspension.detail,
+                    "token": token(&suspension.detail, "mismatched="),
                     "inspection": suspension.inspection,
+                    "claim": stage
+                        .and_then(|stage| stage.claim.as_ref())
+                        .map(|claim| serde_json::to_value(claim.phase).unwrap()),
                 }),
                 None => json!({
                     "outcome": "ran",
@@ -714,13 +767,23 @@ fn outcome(ran: &Result<Ran, RunError>) -> Value {
                 fault: Fault::Unreadable,
                 ..
             } => json!({"outcome": "destination:unreadable"}),
-            DeliveryError::AwaitingDecision { reason, .. } if reason.contains("changed") => {
-                json!({"outcome": "awaiting_decision:changed", "reason": reason})
-            }
+            DeliveryError::AwaitingDecision { reason, .. } => json!({
+                "outcome": "awaiting_decision",
+                "changed": token(reason, "changed="),
+                "reason": reason,
+            }),
             other => json!({"outcome": format!("claim:{other}")}),
         },
         Err(other) => json!({"outcome": format!("error:{other}")}),
     }
+}
+
+fn token(text: &str, key: &str) -> Value {
+    text.split_once(&format!("({key}"))
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map_or(Value::Null, |(listed, _)| {
+            json!(listed.split(',').collect::<Vec<_>>())
+        })
 }
 
 #[derive(Clone)]
@@ -780,11 +843,11 @@ impl Forge {
         listed.split_whitespace().next().map(str::to_string)
     }
 
-    fn open_pull(&self, branch: &str, head: &str, payload: &str) -> usize {
+    fn open_pull(&self, branch: &str, base: &str, head: &str, payload: &str) -> usize {
         let number = std::fs::read_dir(self.root.join("pulls")).unwrap().count() + 1;
         std::fs::write(
             self.root.join("pulls").join(format!("{number}.json")),
-            json!({"head": branch, "head_sha": head, "payload": payload}).to_string(),
+            json!({"head": branch, "base": base, "head_sha": head, "payload": payload}).to_string(),
         )
         .unwrap();
         self.wrote(&format!("pull {branch}"));
@@ -903,7 +966,7 @@ impl ClaimedDestination for Opener {
     }
 
     fn resource(&self) -> String {
-        format!("pull:{}", self.opening.branch)
+        format!("pull:{}->{BASE}", self.opening.branch)
     }
 
     fn payload(&self) -> String {
@@ -911,10 +974,12 @@ impl ClaimedDestination for Opener {
     }
 
     async fn dispatch(&self, _grant: &Grant<ByClaim>) -> Delivery {
-        let number =
-            self.opening
-                .forge
-                .open_pull(self.opening.branch, &self.opening.head, &self.payload);
+        let number = self.opening.forge.open_pull(
+            self.opening.branch,
+            BASE,
+            &self.opening.head,
+            &self.payload,
+        );
         Delivery::Delivered {
             receipt: format!("pull/{number}"),
         }
@@ -955,7 +1020,11 @@ impl DestinationFacts for Opener {
             .pulls_on(self.opening.branch)
             .into_iter()
             .map(|(number, pull)| Held {
-                resource: format!("pull:{}", pull["head"].as_str().unwrap()),
+                resource: format!(
+                    "pull:{}->{}",
+                    pull["head"].as_str().unwrap(),
+                    pull["base"].as_str().unwrap()
+                ),
                 payload: pull["payload"].as_str().unwrap().to_string(),
                 state: forge.state(
                     self.opening.branch,

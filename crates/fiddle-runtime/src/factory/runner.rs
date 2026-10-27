@@ -14,7 +14,7 @@ use super::artifact::{
     ResolvedArtifact, WriteError,
 };
 use super::budget::{AccountingError, Reservation};
-use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection, UNRESOLVED_EFFECT};
+use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection};
 use super::context::{AttemptContext, ContextMeasure, ContextSettings};
 use super::decision::Approval;
 use super::effect_delivery::{
@@ -31,7 +31,7 @@ use super::fan_out::{
 };
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
-use super::legacy::{assess, carried, Adopted, Adoption, Legacy, Proposed, Refusal};
+use super::legacy::{self, assess, carried, Adopted, Adoption, Legacy, Proposed, Refusal};
 use super::plan::{Construct, FanOutRequest, NodeDescriptor, Plan, PlanError};
 use super::record::{OutputBinding, Purpose, RecordHead, WorkRecord};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope, RecordUpdateError};
@@ -2721,14 +2721,14 @@ async fn delivered(
             )
             .await?
             {
-                (claim, Concluded::Delivered) => (
+                Concluded::Delivered(claim) => (
                     serde_json::json!({
                         "phase": claim.phase,
                         "receipt": claim.receipt,
                     }),
                     Some(claim),
                 ),
-                (claim, Concluded::Adopted(adopted)) => (
+                Concluded::Adopted(claim, adopted) => (
                     serde_json::json!({
                         "phase": claim.phase,
                         "receipt": claim.receipt,
@@ -2736,12 +2736,27 @@ async fn delivered(
                     }),
                     Some(claim),
                 ),
-                (claim, Concluded::Suspended((reason, detail, inspection))) => {
+                Concluded::Suspended(claim, (reason, detail, inspection)) => {
                     return Ok((
                         Stage {
                             node: node.clone(),
                             reused: false,
                             claim: Some(claim),
+                        },
+                        Some(Suspension {
+                            node,
+                            reason,
+                            detail,
+                            inspection,
+                        }),
+                    ))
+                }
+                Concluded::Refused((reason, detail, inspection)) => {
+                    return Ok((
+                        Stage {
+                            node: node.clone(),
+                            reused: false,
+                            claim: None,
                         },
                         Some(Suspension {
                             node,
@@ -2776,9 +2791,10 @@ async fn delivered(
 type Suspended = (&'static str, String, Vec<String>);
 
 enum Concluded {
-    Delivered,
-    Adopted(Box<Adopted>),
-    Suspended(Suspended),
+    Delivered(ClaimStage),
+    Adopted(ClaimStage, Box<Adopted>),
+    Suspended(ClaimStage, Suspended),
+    Refused(Suspended),
 }
 
 enum Inherited {
@@ -2824,13 +2840,9 @@ async fn inherited(
                 refused(DeliveryError::AwaitingDecision {
                     effect: kind.clone(),
                     reason: format!(
-                        "the legacy approval answers a proposal whose {} has since changed; a \
+                        "the legacy approval answers a proposal that has since changed {}; a \
                          changed observed proposal needs a fresh exact approval",
-                        changed
-                            .iter()
-                            .map(|part| part.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" and ")
+                        legacy::changed(&changed)
                     ),
                 })
             }),
@@ -2855,7 +2867,7 @@ async fn claimed(
     declared: &[EffectAuthority],
     reached: &Reached,
     evaluation: Option<&Digest>,
-) -> Result<(ClaimStage, Concluded), RunError> {
+) -> Result<Concluded, RunError> {
     let segment = step.segment.to_string();
     let admission = &tail.admission;
     let lease = session.admit(admission).await?;
@@ -2897,13 +2909,13 @@ async fn claimed(
         Some(legacy) if unclaimed(session, &step.kind, &resource) => {
             match inherited(session, &segment, &step.kind, &legacy, &resource, &payload).await? {
                 Inherited::Adopted(adopted) => {
-                    return Ok((
+                    return Ok(Concluded::Adopted(
                         ClaimStage {
                             phase: ClaimPhase::Committed,
                             receipt: Some(adopted.reference.clone()),
                             dispatched: false,
                         },
-                        Concluded::Adopted(Box::new(adopted)),
+                        Box::new(adopted),
                     ))
                 }
                 Inherited::Refused(refusal) => {
@@ -2915,14 +2927,11 @@ async fn claimed(
                         std::iter::once(format!("{}@{revision}", session.authority.record_ref()))
                             .chain(refusal.inspection())
                             .collect();
-                    return Ok((
-                        ClaimStage {
-                            phase: ClaimPhase::Unknown,
-                            receipt: None,
-                            dispatched: false,
-                        },
-                        Concluded::Suspended((UNRESOLVED_EFFECT, refusal.to_string(), inspection)),
-                    ));
+                    return Ok(Concluded::Refused((
+                        refusal.reason(),
+                        refusal.to_string(),
+                        inspection,
+                    )));
                 }
                 Inherited::Write(decision) => decision,
             }
@@ -2983,21 +2992,21 @@ async fn claimed(
     };
     match outcome {
         ClaimOutcome::Dispatched { receipt } => {
-            Ok((committed(Some(receipt), true), Concluded::Delivered))
+            Ok(Concluded::Delivered(committed(Some(receipt), true)))
         }
-        ClaimOutcome::Observed { receipt } => Ok((committed(receipt, false), Concluded::Delivered)),
+        ClaimOutcome::Observed { receipt } => Ok(Concluded::Delivered(committed(receipt, false))),
         ClaimOutcome::NotSent { proof } => Err(RunError::NotSent { segment, proof }),
         ClaimOutcome::Suspended {
             reason,
             detail,
             inspection,
-        } => Ok((
+        } => Ok(Concluded::Suspended(
             ClaimStage {
                 phase: ClaimPhase::Unknown,
                 receipt: None,
                 dispatched: false,
             },
-            Concluded::Suspended((reason, detail, inspection)),
+            (reason, detail, inspection),
         )),
     }
 }
