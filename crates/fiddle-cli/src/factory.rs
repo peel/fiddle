@@ -12,6 +12,7 @@ use fiddle_core::{
     RequestKey, RunOutcome, Spent, TokenRates, WorkKey,
 };
 use fiddle_runtime::agent::account::Metering;
+use fiddle_runtime::cve::factory as cve;
 use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
     ExecutionStep, Recurrence, RegistryError,
@@ -29,6 +30,7 @@ use fiddle_runtime::factory::claim::ClaimError;
 use fiddle_runtime::factory::context::{
     ContextBound, ContextMeasure, ContextSettings, TokenEstimator,
 };
+use fiddle_runtime::factory::docker_worker::HarvestBounds;
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
 use fiddle_runtime::factory::evaluation::Drafter;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
@@ -48,7 +50,8 @@ use fiddle_runtime::factory::registry::{
 use fiddle_runtime::factory::reservation::{amend, implementation_room, ReservationError};
 use fiddle_runtime::factory::retain::RetainError;
 use fiddle_runtime::factory::runner::{
-    self, Admission, Blocking, FanOutView, RunError, Stage, Suspension, Tail, TailStep, Work,
+    self, Admission, Blocking, EditError, Editor, FanOutView, RunError, Stage, Suspension, Tail,
+    TailStep, Work,
 };
 use fiddle_runtime::factory::scheduler::{Pools, SchedulerError};
 use fiddle_runtime::factory::tool_cache::{NoProgressAllowance, Reuse};
@@ -102,6 +105,13 @@ pub const CONFINED_UNFINISHED: &str = "factory.isolation_profile = \"confined\" 
 const ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(300);
 
 const ACCEPTANCE_SCRATCH: &str = "acceptance";
+
+const EDIT_SCRATCH: &str = "edit";
+
+const EDIT_BOUNDS: HarvestBounds = HarvestBounds {
+    file_bytes: std::num::NonZeroU64::new(8 * 1024 * 1024).unwrap(),
+    total_bytes: std::num::NonZeroU64::new(256 * 1024 * 1024).unwrap(),
+};
 
 const UNROOTED: &str = "its acceptance root is not a relative path inside a workspace";
 
@@ -656,6 +666,7 @@ struct Gated {
     term_ms: u64,
     metering: Option<Metering>,
     developer: Option<Box<dyn Drafter + Send>>,
+    editor: Option<(Box<dyn Editor + Send>, PathBuf)>,
 }
 
 impl Gated {
@@ -733,6 +744,16 @@ impl Gated {
             },
             metering,
         })
+    }
+
+    fn editing(&self) -> Option<runner::Editing<'_>> {
+        self.editor
+            .as_ref()
+            .map(|(editor, scratch)| runner::Editing {
+                editor: &**editor,
+                scratch,
+                bounds: EDIT_BOUNDS,
+            })
     }
 
     fn tail(&self) -> Option<Tail<'_>> {
@@ -1179,6 +1200,8 @@ pub type Reviewing = fn(&Arc<Clients>) -> Box<dyn SemanticReviewer + Send>;
 
 pub type Developing = fn(&Arc<Clients>) -> Box<dyn Drafter + Send>;
 
+pub type Editing = fn(&Arc<Clients>) -> Box<dyn Editor + Send>;
+
 pub struct Gate {
     pub capability: &'static str,
     pub root: &'static str,
@@ -1188,6 +1211,7 @@ pub struct Gate {
     pub transport: fn(&Clients) -> Option<Protocol>,
     pub profiles: Option<fn(DefinitionDigest) -> Approved>,
     pub developer: Option<Developing>,
+    pub editor: Option<Editing>,
 }
 
 pub struct Application {
@@ -1201,16 +1225,30 @@ pub const BUILT_IN: Application = Application {
     effects: &[],
     registrations: built_in::registrations,
     facts: &[],
-    gates: &[Gate {
-        capability: built_in::BRIEF,
-        root: built_in::ORACLE_ROOT,
-        validator: built_in::validator,
-        reviewer: built_in::reviewer,
-        tail: Vec::new,
-        transport: Clients::protocol,
-        profiles: None,
-        developer: None,
-    }],
+    gates: &[
+        Gate {
+            capability: built_in::BRIEF,
+            root: built_in::ORACLE_ROOT,
+            validator: built_in::validator,
+            reviewer: built_in::reviewer,
+            tail: Vec::new,
+            transport: Clients::protocol,
+            profiles: None,
+            developer: None,
+            editor: None,
+        },
+        Gate {
+            capability: cve::MITIGATE,
+            root: cve::ORACLE_ROOT,
+            validator: cve::validator,
+            reviewer: built_in::reviewer,
+            tail: cve::tail,
+            transport: Clients::protocol,
+            profiles: None,
+            developer: None,
+            editor: Some(built_in::cve_editor),
+        },
+    ],
 };
 
 struct LinkedGate {
@@ -1955,6 +1993,16 @@ fn gated(
     let validator = (gate.validator)();
     let profile = selected_profile(&factory.agent_profile, &validator, Some(gate))?;
     let metering = metered(factory, gate, (gate.transport)(clients), &profile)?;
+    let editor = match gate.editor {
+        None => None,
+        Some(editor) => {
+            let edits = config.report.dir.join(EDIT_SCRATCH);
+            std::fs::create_dir_all(&edits).map_err(|error| FactoryError::ScratchUnavailable {
+                reason: error.kind().to_string(),
+            })?;
+            Some((editor(clients), edits))
+        }
+    };
     Ok(Gated {
         oracle: Oracle {
             base,
@@ -1970,6 +2018,7 @@ fn gated(
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
         metering,
         developer: gate.developer.map(|developer| developer(clients)),
+        editor,
     })
 }
 
@@ -2305,26 +2354,36 @@ pub async fn run(
             }),
         false => None,
     };
-    let ran = runner::run(
-        &authority,
-        &scope,
-        &store.repository,
-        Work {
-            descriptor,
-            plan,
-            input: &input,
-            request,
-            facts: &bindings,
-            acceptance: gated.as_ref().map(Gated::acceptance),
-            tail: gated.as_ref().and_then(Gated::tail),
-            budget: gated
-                .as_ref()
-                .and_then(|gated| gated.budget(factory, opened)),
-            context: Some(factory.context.settings()),
-            resources: factory.resources.pools(),
-        },
-    )
-    .await;
+    let submitted = Work {
+        descriptor,
+        plan,
+        input: &input,
+        request,
+        facts: &bindings,
+        acceptance: gated.as_ref().map(Gated::acceptance),
+        tail: gated.as_ref().and_then(Gated::tail),
+        budget: gated
+            .as_ref()
+            .and_then(|gated| gated.budget(factory, opened)),
+        context: Some(factory.context.settings()),
+        resources: factory.resources.pools(),
+    };
+    let ran = match gated.as_ref().and_then(Gated::editing) {
+        None => runner::run(&authority, &scope, &store.repository, submitted).await,
+        Some(editing) => {
+            match runner::run_edited(&authority, &scope, &store.repository, submitted, editing)
+                .await
+            {
+                Ok(ran) => Ok(ran),
+                Err(EditError::Run(error)) => Err(error),
+                Err(EditError::Refused(refusal)) => {
+                    return Err(FactoryError::Failed {
+                        reason: refusal.to_string(),
+                    })
+                }
+            }
+        }
+    };
     let (ran, exhausted) = match ran {
         Ok(ran) => (Some(ran), None),
         Err(error) if error.exhausts_the_budget() => {
@@ -3092,6 +3151,7 @@ mod tests {
             transport: untransported,
             profiles: None,
             developer: None,
+            editor: None,
         }
     }
 
@@ -3679,6 +3739,7 @@ mod tests {
             transport: untransported,
             profiles: None,
             developer: None,
+            editor: None,
         }
     }
 
