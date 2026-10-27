@@ -7,11 +7,13 @@ use fiddle_runtime::factory::evaluation::{
 use fiddle_runtime::factory::registry::Registration;
 use fiddle_runtime::factory::runner::Editor;
 use fiddle_runtime::factory::sources::{FactSource, Facts, JiraIssue};
+use fiddle_runtime::gateway::Gateway;
 use fiddle_runtime::jira::ConfiguredNames;
 use fiddle_runtime::toil::factory::{
-    tail, validator, Ticket, Toil, ToilEditor, ToilReviewer, ORACLE_ROOT, TICKET, TOIL,
+    refused, tail, validator, AmbiguityGate, Planned, Ticket, Toil, ToilEditor, ToilReviewer,
+    ORACLE_ROOT, REACHING, TICKET, TOIL,
 };
-use fiddle_runtime::toil::Refusal;
+use fiddle_runtime::toil::{branch, pull_request_title, Refusal, ReviewBounds};
 
 use super::clients::{ClientRefusal, Clients};
 use super::{FactoryError, Gate, Observation, Observing};
@@ -42,6 +44,7 @@ pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {
     vec![Registration::new(move || {
         let refused = |refusal: ClientRefusal| refusal.to_string();
         clients.repository().map_err(refused)?;
+        clients.git().map_err(refused)?;
         clients.jira().map_err(refused)?;
         clients.model_name().map(Toil::new).map_err(refused)
     })]
@@ -100,13 +103,48 @@ fn ticket(observation: &Observation<'_>, facts: &Facts) -> Result<Ticket, Factor
 
 fn ineligible(refusal: &Refusal) -> FactoryError {
     FactoryError::Ineligible {
-        stated: format!(
-            "`{}` is not work this build takes on. The rule that failed: {}. What the gate \
-             found: {}",
-            refusal.work_item, refusal.failed_rule, refusal.found
-        ),
+        stated: refused(refusal),
         remedy: refusal.remedy.clone(),
     }
+}
+
+fn planned(observation: &Observation<'_>, ticket: &Ticket) -> Result<Planned, FactoryError> {
+    let config = observation.config;
+    let github = config.github.as_ref().ok_or_else(|| {
+        unobservable(
+            "the toil capability publishes to a forge, and the document names no [github] table"
+                .to_string(),
+        )
+    })?;
+    let key = &ticket.facts.id;
+    Ok(Planned {
+        repo: github.repo.to_string(),
+        head_owner: github.repo.owner.clone(),
+        branch: branch(&github.branch_prefix, key),
+        base: github.base.clone(),
+        title: pull_request_title(key, Some(&ticket.facts.summary)),
+        draft: true,
+        reaching: REACHING.to_string(),
+    })
+}
+
+fn ambiguity_gate(
+    observation: &Observation<'_>,
+    gateway: &Gateway,
+) -> Result<AmbiguityGate, FactoryError> {
+    let config = observation.config;
+    let agent = config
+        .agent
+        .as_ref()
+        .ok_or_else(|| unobservable("the document names no [agent] table".to_string()))?;
+    Ok(AmbiguityGate {
+        eligibility: config::toil_bounds(config).eligibility,
+        bounds: ReviewBounds {
+            max_tokens: agent.max_tokens,
+            deadline: agent.deadline.as_duration(),
+        },
+        redaction: gateway.redaction.clone(),
+    })
 }
 
 fn admit(observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryError> {
@@ -123,10 +161,15 @@ fn editor(
         .clients
         .model()
         .map_err(FactoryError::ClientUnresolved)?;
+    let ticket = ticket(observation, facts)?;
+    let planned = planned(observation, &ticket)?;
+    let gate = ambiguity_gate(observation, &gateway)?;
     Ok(Box::new(ToilEditor::new(
         gateway.model,
-        ticket(observation, facts)?,
+        ticket,
         config::toil_bounds(observation.config).scope,
+        gate,
+        planned,
     )))
 }
 
@@ -141,10 +184,15 @@ fn reviewer(
     let repository = observation
         .repository
         .ok_or(FactoryError::RecordUnconfigured)?;
+    let git = observation
+        .clients
+        .git()
+        .map_err(FactoryError::ClientUnresolved)?;
     Ok(Box::new(ToilReviewer::new(
         gateway.model,
         ticket(observation, facts)?,
         repository.to_path_buf(),
+        git,
     )))
 }
 

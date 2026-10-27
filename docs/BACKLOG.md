@@ -3026,6 +3026,13 @@ remote. `factory::publication::tail` publishes through
 `jira.issue_transitioned` with their legacy identities, and implements
 `ClaimedDestination::legacy` for each. The `toil` capability does not link this tail yet; 9.b does
 that on top of 9.0c.
+Status: Resolved 2026-10-28 by 9.b iteration 2 (bean `fiddle-e4ir`). `toil::factory::tail` is
+`publication::tail::<Publishing>`. The accepted `Change` carries the planned branch, base, title
+and draft flag, built from `[github]` with `toil::branch` and `toil::pull_request_title`, as the
+legacy route builds them. `factory_toil` pairs each case with a legacy run on the same stubs. The
+eligible pair publishes one branch, one pull request and one link, and moves the ticket to
+`In Review` on both routes. After a legacy run, an observed run refuses to adopt the branch at
+another commit (exit 10) and writes no second pull request or link.
 
 ### 2026-10-27 — The observed toil route has no separate ambiguity review
 Legacy qualification applies the nine rules of `toil::deterministic`, then the ambiguity review,
@@ -3037,6 +3044,13 @@ and the run then suspends with exit 10. The legacy route refuses such a ticket w
 
 Action: decide whether the ambiguity review becomes a step of its own, or whether the
 `needs_input` terminal replaces it, and record the decision.
+Status: Decided 2026-10-27 by the user and resolved 2026-10-28 by 9.b iteration 2 (bean
+`fiddle-e4ir`). The toil editor runs the legacy ambiguity review (`toil::review_of` with
+`ModelReview`) under the attempt account before it sends the edit request. An unclear ticket ends
+the run with the `rejected` terminal and exit 12, and no edit request is sent. An editor
+`needs_input` answer also ends as `rejected` with exit 12, as the legacy route does. The legacy route
+refuses an unclear ticket with exit 2, so `factory_toil` names `exit` as an allowed difference for
+the `ambiguous` pair.
 
 Origin: implementation (bean `fiddle-e4ir`, 9.b)
 Owner: F8 (feature `fiddle-yaa6`)
@@ -3059,6 +3073,8 @@ release the admission lease of the tail after `RunError::NotSent`, so `factory_p
 20.3 s for its 20 s term before each retry. Measured: with a 1.5 s term the tail steps outlived the
 lease in a quiet run, and with an 8 s term they outlived it once while the whole `fiddle-runtime`
 suite ran.
+Status: 2026-10-28, 9.b iteration 2: `factory_toil` now runs its pairs in parallel, and a 6 s term
+expired during a retry once (exit 20). It sets `lease = "15s"` and waits 16 s before each retry.
 
 ### 2026-10-27 — A legacy toil run that changes nothing fails at the branch step
 On a ticket that has no pull request, a legacy toil run whose agent reports no changed file fails
@@ -3143,3 +3159,44 @@ Action: decide whether `[factory]` names the forge remote itself, and record the
 Origin: implementation (bean `fiddle-1hmy`, 9.0c)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #decision #factory #publication
+
+### 2026-10-28 — Observed toil writes no refusal or rejection note on the ticket
+The legacy toil route posts one `jira.comment_added` note on the ticket when it refuses the ticket
+(`publish_refusal` in `crates/fiddle-cli/src/main.rs`), when acceptance rejects the change, and when
+the agent stops on a question. The observed route posts none: admission refuses before the record
+opens, and `runner::unfinished` runs no tail for a terminal that is not `finished`.
+`factory_toil` names `tracker_notes` as an allowed difference for the `ineligible`, `ambiguous`,
+`rejected` and `needs-input` pairs. Under `--json`, the observed run also does not print why it
+rejected: the reason is in the accepted output in the record.
+
+Action: decide whether an observed run that does not finish tells the ticket, and through which
+claimed effect.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 2)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #decision #factory #toil
+
+### 2026-10-28 — A legacy run that waits for a human decision fails
+With `[github.policy] "jira.pull_request_linked" = "require_human"`, the legacy toil route
+publishes the branch and the pull request, then fails with exit 20: "a workflow runs to an end or
+fails, and this step would wait". The observed route stops at the same step and suspends with
+exit 10 (`tail_awaiting`). `factory_toil` names `exit` as an allowed difference for the
+`human-gate` pair.
+
+Action: none on the observed route. Decide whether the legacy route keeps exit 20.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 2)
+Owner: unassigned
+Tags: #observation #toil
+
+### 2026-10-28 — The jira.issue fact no longer carries the ticket status
+`issue_content` in `crates/fiddle-runtime/src/factory/sources.rs` dropped `status`. The toil tail
+moves the ticket to `In Review` itself. When that transition landed and its answer was lost, the
+retry read a changed fact digest, re-ran the three model requests and posted a second link
+(measured in `factory_toil`, case `lost_transition_answer`, before the change). No rule of
+`toil::deterministic` reads the status. Fiddle's own marked comments are left out of the content
+for the same reason.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 2)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #observation #factory #toil

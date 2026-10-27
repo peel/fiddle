@@ -163,7 +163,6 @@ fn issue_content(state: WorkItemState) -> Value {
         .collect();
     json!({
         "id": state.id,
-        "status": state.status,
         "summary": state.summary,
         "description": state.description,
         "issue_type": state.issue_type,

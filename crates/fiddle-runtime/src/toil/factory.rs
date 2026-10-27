@@ -1,30 +1,37 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fiddle_core::{
-    EffectName, HumanDecisionRequirement, ProducerProfile, WorkItemComment, JIRA_COMMENT_ADDED,
+    EffectName, HumanDecisionRequirement, ProducerProfile, WorkItemComment,
+    ENSURE_BRANCH_PUBLISHED, ENSURE_PULL_REQUEST, JIRA_ISSUE_TRANSITIONED,
+    JIRA_PULL_REQUEST_LINKED,
 };
 use rig_core::completion::message::AssistantContent;
 use rig_core::completion::CompletionModel;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
-use super::qualify::{authorized_comments, deterministic, ticket_text, Eligibility, Refusal};
+use super::qualify::{
+    authorized_comments, deterministic, review_of, ticket_text, Deterministic, Eligibility,
+    Qualification, Refusal,
+};
+use super::review::{ModelReview, ReviewBounds};
 use super::scope::{Change as Measured, Scope};
 use super::TicketFacts;
 use crate::agent::account::{Refused, RequestAccount};
-use crate::effect::{AuthorizedEffect, EffectContext, EffectError, IntegrationOperation};
 use crate::evaluate::{Check, Success};
 use crate::factory::evaluation::{
     Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
     Validator,
 };
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
+use crate::factory::publication::{self, Publication, Publishes, TicketTarget};
 use crate::factory::registry::{Capability, ContractRequirements, EffectAuthority};
-use crate::factory::runner::{Delivered, DeliveryClass, Edit, Editor, TailEffect, TailStep};
+use crate::factory::runner::{Delivered, Edit, Editor, TailStep};
 use crate::factory::sources::JIRA_ISSUE;
-use crate::gateway::GatewayModel;
+use crate::gateway::{GatewayModel, Redaction};
+use crate::git::GitCli;
 use crate::human::validate::Decider;
-use crate::jira::comment::{marker_for, post_marked_comment, read_marked_comment};
-use crate::jira::{JiraError, MarkedComment};
 use crate::workspace::{Workspace, WorkspacePath};
 
 pub const TOIL: &str = "toil";
@@ -35,9 +42,18 @@ pub const ORACLE_ROOT: &str = "fiddle/acceptance";
 
 pub const ORACLE_CHECK: &str = "fiddle/acceptance/toil.sh";
 
-pub const TRACKER_SEGMENT: &str = "tracker-note";
+pub const REACHING: &str = "In Review";
 
-pub const VERDICT: &str = "Answer with the one word satisfied or unsatisfied.";
+pub const VERDICT: &str = "Answer with one JSON object and nothing else: {\"verdict\": \
+     \"satisfied\" or \"unsatisfied\", \"uncertainty\": \"low\", \"medium\" or \"high\", \
+     \"rationale\": \"why\"}.";
+
+pub const PUBLISHED_EFFECTS: [&str; 4] = [
+    ENSURE_BRANCH_PUBLISHED,
+    ENSURE_PULL_REQUEST,
+    JIRA_PULL_REQUEST_LINKED,
+    JIRA_ISSUE_TRANSITIONED,
+];
 
 const ACCEPTANCE: &str = "the change does what the ticket asks and nothing more";
 
@@ -65,11 +81,23 @@ const DIFF_BYTES: usize = 16 * 1024;
 pub struct ToilInput {}
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Planned {
+    pub repo: String,
+    pub head_owner: String,
+    pub branch: String,
+    pub base: String,
+    pub title: String,
+    pub draft: bool,
+    pub reaching: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Change {
     pub issue: String,
     pub revision: String,
     pub summary: String,
     pub files: Vec<String>,
+    pub publication: Planned,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -80,9 +108,8 @@ pub struct Note {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "terminal", content = "payload", rename_all = "snake_case")]
 pub enum Concluded {
-    Finished(Change),
+    Finished(Box<Change>),
     NoChange(Note),
-    NeedsInput(Note),
     Rejected(Note),
 }
 
@@ -148,13 +175,23 @@ impl Ticket {
     }
 }
 
+pub fn refused(refusal: &Refusal) -> String {
+    format!(
+        "`{}` is not work this build takes on. The rule that failed: {}. What the gate found: {}",
+        refusal.work_item, refusal.failed_rule, refusal.found
+    )
+}
+
 fn requirements() -> ContractRequirements {
     ContractRequirements {
         facts: vec![TICKET.to_string()],
-        authority: vec![EffectAuthority {
-            effect: EffectName::shipped(JIRA_COMMENT_ADDED),
-            minimum: HumanDecisionRequirement::Automatic,
-        }],
+        authority: PUBLISHED_EFFECTS
+            .iter()
+            .map(|effect| EffectAuthority {
+                effect: EffectName::shipped(effect),
+                minimum: HumanDecisionRequirement::Automatic,
+            })
+            .collect(),
         resources: vec![],
         acceptance: ACCEPTANCE.to_string(),
     }
@@ -268,27 +305,85 @@ async fn answered(
         .collect())
 }
 
+pub struct AmbiguityGate {
+    pub eligibility: Eligibility,
+    pub bounds: ReviewBounds,
+    pub redaction: Redaction,
+}
+
+impl AmbiguityGate {
+    async fn unclear(
+        &self,
+        model: &GatewayModel,
+        account: &RequestAccount,
+        ticket: &Ticket,
+    ) -> Result<Option<String>, String> {
+        let reached = match deterministic(&ticket.facts, &self.eligibility) {
+            Deterministic::Refused(refusal) => return Ok(Some(refused(&refusal))),
+            Deterministic::Reached(reached) => reached,
+        };
+        let review = ModelReview::new(
+            account.model(model.clone()),
+            self.bounds.clone(),
+            self.redaction.clone(),
+        );
+        match review_of(reached, &review).await {
+            Qualification::Eligible(_) => Ok(None),
+            Qualification::Refused(refusal) => Ok(Some(refused(&refusal))),
+            Qualification::Unreachable(unreachable) => Err(unreachable.reason),
+        }
+    }
+}
+
 pub struct ToilEditor {
     model: GatewayModel,
     ticket: Ticket,
     scope: Scope,
+    gate: AmbiguityGate,
+    planned: Planned,
+    cleared: AtomicBool,
 }
 
 impl ToilEditor {
-    pub fn new(model: GatewayModel, ticket: Ticket, scope: Scope) -> ToilEditor {
+    pub fn new(
+        model: GatewayModel,
+        ticket: Ticket,
+        scope: Scope,
+        gate: AmbiguityGate,
+        planned: Planned,
+    ) -> ToilEditor {
         ToilEditor {
             model,
             ticket,
             scope,
+            gate,
+            planned,
+            cleared: AtomicBool::new(false),
         }
+    }
+
+    async fn unclear(&self, account: &RequestAccount) -> Result<Option<String>, String> {
+        if self.cleared.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let unclear = self
+            .gate
+            .unclear(&self.model, account, &self.ticket)
+            .await?;
+        if unclear.is_none() {
+            self.cleared.store(true, Ordering::SeqCst);
+        }
+        Ok(unclear)
     }
 
     fn repository(&self, workspace: &Workspace) -> Result<String, String> {
         let unlisted = |_| "the edit workspace could not be listed".to_string();
         let mut shown = String::new();
         for path in workspace.list().map_err(unlisted)? {
-            let contents = workspace.read(&path).unwrap_or_default();
-            let entry = format!("=== {} ===\n{contents}\n", path.as_str());
+            let entry = match workspace.read(&path) {
+                Ok(contents) => format!("=== {} ===\n{contents}\n", path.as_str()),
+                Err(_) => format!("=== {} === (not text, not shown)\n", path.as_str()),
+            };
             match shown.len() + entry.len() > SHOWN_BYTES {
                 true => shown.push_str(&format!("=== {} === (not shown)\n", path.as_str())),
                 false => shown.push_str(&entry),
@@ -328,6 +423,19 @@ impl ToilEditor {
             .map_err(|out_of_scope| out_of_scope.to_string())?;
         Ok(written)
     }
+
+    fn finished(&self, summary: &str, files: Vec<String>) -> Value {
+        json!({
+            "terminal": "finished",
+            "payload": {
+                "issue": self.ticket.facts.id,
+                "revision": self.ticket.facts.revision,
+                "summary": summary,
+                "files": files,
+                "publication": self.planned,
+            },
+        })
+    }
 }
 
 fn unfenced(answer: &str) -> &str {
@@ -337,6 +445,21 @@ fn unfenced(answer: &str) -> &str {
         .or_else(|| trimmed.strip_prefix("```"))
         .and_then(|inner| inner.strip_suffix("```"))
         .map_or(trimmed, str::trim)
+}
+
+fn note(terminal: &str, reason: String) -> Value {
+    json!({"terminal": terminal, "payload": {"reason": reason}})
+}
+
+fn concluded_without_change(terminal: &str, reason: &str) -> Option<Value> {
+    match terminal {
+        "no_change" | "rejected" => Some(note(terminal, reason.to_string())),
+        "needs_input" => Some(note(
+            "rejected",
+            format!("the ticket leaves a question open that only a person can answer: {reason}"),
+        )),
+        _ => None,
+    }
 }
 
 #[async_trait::async_trait]
@@ -349,6 +472,9 @@ impl Editor for ToilEditor {
         let account = edit.account.ok_or_else(|| {
             "the toil editor runs only under an attempt envelope, so it sent no request".to_string()
         })?;
+        if let Some(reason) = self.unclear(account).await? {
+            return Ok(note("rejected", reason));
+        }
         let prompt = format!(
             "{PROMPT}\n\nTicket {}:\n{}\n\nRepository:\n{}\n{ANSWER}",
             self.ticket.facts.id,
@@ -362,21 +488,15 @@ impl Editor for ToilEditor {
         match concluded["terminal"].as_str() {
             Some("finished") => {
                 let files = self.written(edit.workspace, &payload["files"])?;
-                Ok(json!({
-                    "terminal": "finished",
-                    "payload": {
-                        "issue": self.ticket.facts.id,
-                        "revision": self.ticket.facts.revision,
-                        "summary": payload["summary"].as_str().unwrap_or_default(),
-                        "files": files,
-                    },
-                }))
+                Ok(self.finished(payload["summary"].as_str().unwrap_or_default(), files))
             }
-            Some(kind @ ("no_change" | "needs_input" | "rejected")) => Ok(json!({
-                "terminal": kind,
-                "payload": {"reason": payload["reason"].as_str().unwrap_or_default()},
-            })),
-            _ => Err("the model answered no terminal value this step knows".to_string()),
+            Some(terminal) => {
+                concluded_without_change(terminal, payload["reason"].as_str().unwrap_or_default())
+                    .ok_or_else(|| {
+                        "the model answered no terminal value this step knows".to_string()
+                    })
+            }
+            None => Err("the model answered no terminal value this step knows".to_string()),
         }
     }
 }
@@ -385,31 +505,82 @@ pub struct ToilReviewer {
     model: GatewayModel,
     ticket: Ticket,
     repository: PathBuf,
+    git: GitCli,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Verdict {
+    Satisfied,
+    Unsatisfied,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Uncertainty {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(serde::Deserialize)]
+struct Reviewed {
+    verdict: Verdict,
+    uncertainty: Uncertainty,
+    rationale: String,
+}
+
+fn judged(answer: &str) -> Result<Judgment, ReviewUnavailable> {
+    let reviewed: Reviewed = serde_json::from_str(unfenced(answer)).map_err(|_| {
+        ReviewUnavailable(
+            "the review answered no verdict and uncertainty this build reads".to_string(),
+        )
+    })?;
+    Ok(Judgment {
+        conclusion: match reviewed.verdict {
+            Verdict::Satisfied => Conclusion::Satisfied,
+            Verdict::Unsatisfied => Conclusion::Unsatisfied,
+        },
+        rationale: reviewed.rationale,
+        uncertainty: match reviewed.uncertainty {
+            Uncertainty::Low => "low",
+            Uncertainty::Medium => "medium",
+            Uncertainty::High => "high",
+        }
+        .to_string(),
+        dispositions: vec![],
+    })
 }
 
 impl ToilReviewer {
-    pub fn new(model: GatewayModel, ticket: Ticket, repository: PathBuf) -> ToilReviewer {
+    pub fn new(
+        model: GatewayModel,
+        ticket: Ticket,
+        repository: PathBuf,
+        git: GitCli,
+    ) -> ToilReviewer {
         ToilReviewer {
             model,
             ticket,
             repository,
+            git,
         }
     }
 
     async fn diff(&self, base: &str, candidate: &str) -> Result<String, ReviewUnavailable> {
-        let out = tokio::process::Command::new("git")
-            .args([
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                base,
-                candidate,
-            ])
-            .current_dir(&self.repository)
-            .env_remove("GIT_EXTERNAL_DIFF")
-            .kill_on_drop(true)
-            .output()
+        let mut command = self.git.repository_command(&self.repository, false);
+        command.args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            base,
+            candidate,
+            "--",
+        ]);
+        let out = self
+            .git
+            .bounded(&mut command, None, &CancellationToken::new())
             .await
             .map_err(|_| ReviewUnavailable("the candidate diff could not be read".to_string()))?;
         if !out.status.success() {
@@ -466,108 +637,58 @@ impl SemanticReviewer for ToilReviewer {
         let answer = answered(&self.model, account, prompt)
             .await
             .map_err(ReviewUnavailable)?;
-        Ok(Judgment {
-            conclusion: match answer.trim().eq_ignore_ascii_case("satisfied") {
-                true => Conclusion::Satisfied,
-                false => Conclusion::Unsatisfied,
-            },
-            rationale: answer,
-            uncertainty: "low".to_string(),
-            dispositions: vec![],
+        judged(&answer)
+    }
+}
+
+pub struct Publishing;
+
+impl Publishes for Publishing {
+    fn publication(delivered: &Delivered<'_>) -> Result<Publication, String> {
+        let change = match serde_json::from_value(delivered.output.clone()) {
+            Ok(Concluded::Finished(change)) => change,
+            Ok(Concluded::NoChange(_) | Concluded::Rejected(_)) => {
+                return Err("only a finished toil change is published".to_string())
+            }
+            Err(_) => return Err("the accepted output is not a toil change".to_string()),
+        };
+        let Change {
+            issue,
+            revision,
+            summary,
+            files,
+            publication: planned,
+        } = *change;
+        Ok(Publication {
+            repo: planned.repo,
+            head_owner: planned.head_owner,
+            branch: planned.branch,
+            base: planned.base,
+            title: planned.title,
+            body: format!(
+                "Opened by fiddle for {} in project {}.\n\n{summary}\n\nChanged: {}\n",
+                delivered.invocation_ref,
+                delivered.project,
+                files.join(", ")
+            ),
+            draft: planned.draft,
+            ticket: Some(TicketTarget {
+                key: issue,
+                updated: revision,
+                reaching: planned.reaching,
+            }),
         })
     }
 }
 
 pub fn tail() -> Vec<TailStep<'static>> {
-    vec![TailStep {
-        segment: TRACKER_SEGMENT,
-        kind: EffectName::shipped(JIRA_COMMENT_ADDED),
-        delivery: DeliveryClass::Convergent,
-        effect: TailEffect::Applied(&noted),
-    }]
-}
-
-fn noted(delivered: &Delivered<'_>) -> Result<Box<dyn crate::effect::DynEffect>, EffectError> {
-    let unbuilt = |reason: &str| EffectError::Unbuildable {
-        kind: EffectName::shipped(JIRA_COMMENT_ADDED),
-        reason: reason.to_string(),
-    };
-    let change: Change = match serde_json::from_value(delivered.output.clone()) {
-        Ok(Concluded::Finished(change)) => change,
-        Ok(_) => return Err(unbuilt("only a finished change is noted on its ticket")),
-        Err(_) => return Err(unbuilt("the accepted output is not a toil change")),
-    };
-    let candidate = delivered.candidate.object.as_str().to_string();
-    Ok(Box::new(TrackerNote {
-        text: format!(
-            "fiddle accepted candidate {candidate} for {}: {} ({})",
-            change.issue,
-            change.summary,
-            change.files.join(", ")
-        ),
-        target: format!("{}@{}", change.issue, change.revision),
-        issue: change.issue,
-        candidate,
-    }))
-}
-
-struct TrackerNote {
-    issue: String,
-    target: String,
-    text: String,
-    candidate: String,
-}
-
-#[async_trait::async_trait]
-impl IntegrationOperation for TrackerNote {
-    type State = MarkedComment;
-    type Error = JiraError;
-
-    fn kind(&self) -> EffectName {
-        EffectName::shipped(JIRA_COMMENT_ADDED)
-    }
-
-    fn target(&self) -> String {
-        self.target.clone()
-    }
-
-    fn minimum(&self) -> HumanDecisionRequirement {
-        HumanDecisionRequirement::Automatic
-    }
-
-    fn payload(&self) -> String {
-        json!({"text": self.text}).to_string()
-    }
-
-    async fn inspect(&self, ctx: &EffectContext) -> Result<Option<MarkedComment>, JiraError> {
-        read_marked_comment(
-            ctx.jira_client()?,
-            &self.issue,
-            &self.candidate,
-            &ctx.cancel,
-        )
-        .await
-    }
-
-    async fn apply(
-        &self,
-        ctx: &EffectContext,
-        authorized: &AuthorizedEffect<Self>,
-    ) -> Result<(), JiraError> {
-        post_marked_comment(
-            ctx.jira_client()?,
-            &self.issue,
-            &self.text,
-            &marker_for(authorized.effect_id()),
-            &ctx.cancel,
-        )
-        .await
-    }
+    publication::tail::<Publishing>()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effect::EffectContext;
     use crate::factory::artifact::{ArtifactKind, ArtifactRef, ObjectId};
     use fiddle_core::Digest;
 
@@ -643,6 +764,42 @@ mod tests {
         assert_eq!(unfenced("  {\"a\":1} "), "{\"a\":1}");
     }
 
+    #[test]
+    fn a_question_the_ticket_leaves_open_rejects_the_run_as_the_legacy_route_does() {
+        let asked = concluded_without_change("needs_input", "which name?").unwrap();
+        assert_eq!(asked["terminal"], json!("rejected"));
+        assert!(asked["payload"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.ends_with("which name?")));
+        assert_eq!(
+            concluded_without_change("no_change", "done").unwrap()["terminal"],
+            json!("no_change")
+        );
+        assert_eq!(concluded_without_change("finished", "x"), None);
+        assert_eq!(concluded_without_change("guessed", "x"), None);
+    }
+
+    #[test]
+    fn the_review_reports_the_uncertainty_the_model_states() {
+        let fenced = judged(
+            "```json\n{\"verdict\":\"unsatisfied\",\"uncertainty\":\"high\",\"rationale\":\"r\"}\n```",
+        )
+        .unwrap();
+        assert_eq!(fenced.conclusion, Conclusion::Unsatisfied);
+        assert_eq!(fenced.uncertainty, "high");
+        assert_eq!(fenced.rationale, "r");
+        let bare =
+            judged("{\"verdict\":\"satisfied\",\"uncertainty\":\"medium\",\"rationale\":\"r\"}")
+                .unwrap();
+        assert_eq!(bare.conclusion, Conclusion::Satisfied);
+        assert_eq!(bare.uncertainty, "medium");
+        assert!(judged("satisfied").is_err());
+        assert!(
+            judged("{\"verdict\":\"satisfied\",\"uncertainty\":\"none\",\"rationale\":\"r\"}")
+                .is_err()
+        );
+    }
+
     fn candidate() -> ArtifactRef {
         ArtifactRef {
             object: ObjectId::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
@@ -651,21 +808,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_a_finished_change_is_noted_on_its_ticket() {
+    fn planned() -> Planned {
+        Planned {
+            repo: "acme/icecube".to_string(),
+            head_owner: "acme".to_string(),
+            branch: "fiddle/ISP-42".to_string(),
+            base: "main".to_string(),
+            title: "[ISP-42] Rename the deprecated helper".to_string(),
+            draft: true,
+            reaching: "In Review".to_string(),
+        }
+    }
+
+    fn published(output: &Value) -> Result<Publication, String> {
         let candidate = candidate();
-        let finished = json!({"terminal": "finished", "payload": {
-            "issue": "ISP-42", "revision": "2026-08-30T10:00:00Z",
-            "summary": "corrected it", "files": ["src/lib.rs"]}});
         let context = EffectContext {
             gh: None,
             git: None,
             jira: None,
-            work: std::path::PathBuf::from("unused"),
-            cancel: tokio_util::sync::CancellationToken::new(),
+            work: PathBuf::from("unused"),
+            cancel: CancellationToken::new(),
         };
-        let noted_change = noted(&Delivered {
-            output: &finished,
+        Publishing::publication(&Delivered {
+            output,
             candidate: &candidate,
             context: &context,
             project: "icecube",
@@ -673,18 +838,38 @@ mod tests {
             checkout: None,
             receipts: &[],
         })
-        .map(|effect| effect.kind().as_str().to_string());
-        assert_eq!(noted_change.ok().as_deref(), Some(JIRA_COMMENT_ADDED));
+    }
+
+    #[test]
+    fn a_finished_change_is_published_where_its_output_plans_it() {
+        let finished = json!({"terminal": "finished", "payload": {
+            "issue": "ISP-42", "revision": "2026-08-30T10:00:00Z",
+            "summary": "corrected it", "files": ["src/lib.rs"], "publication": planned()}});
+        let publication = published(&finished).unwrap();
+        assert_eq!(publication.branch, "fiddle/ISP-42");
+        assert_eq!(publication.title, "[ISP-42] Rename the deprecated helper");
+        assert!(publication.draft);
+        assert!(publication.body.contains("jira:ISP-42"));
+        assert!(publication.body.contains("corrected it"));
+        assert_eq!(
+            publication.ticket,
+            Some(TicketTarget {
+                key: "ISP-42".to_string(),
+                updated: "2026-08-30T10:00:00Z".to_string(),
+                reaching: "In Review".to_string(),
+            })
+        );
         let unchanged = json!({"terminal": "no_change", "payload": {"reason": "done"}});
-        assert!(noted(&Delivered {
-            output: &unchanged,
-            candidate: &candidate,
-            context: &context,
-            project: "icecube",
-            invocation_ref: "jira:ISP-42",
-            checkout: None,
-            receipts: &[],
-        })
-        .is_err());
+        assert!(published(&unchanged).is_err());
+        assert!(published(&json!({"terminal": "finished", "payload": {}})).is_err());
+    }
+
+    #[test]
+    fn the_tail_publishes_through_the_four_legacy_effects_in_order() {
+        let kinds: Vec<String> = tail()
+            .iter()
+            .map(|step| step.kind.as_str().to_string())
+            .collect();
+        assert_eq!(kinds, PUBLISHED_EFFECTS.map(str::to_string));
     }
 }
