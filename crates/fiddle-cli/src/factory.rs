@@ -75,8 +75,6 @@ const CAPABILITY: &str = "capability";
 
 const FACTORY_TABLE: &str = "factory";
 
-const STUB_SOURCE: &str = "stub";
-
 const STUB_REVISION: &str = "stub_fact_revision";
 
 pub const EXECUTION: &str = "observed execution runs the capabilities this application links, \
@@ -1433,14 +1431,18 @@ impl Clients {
         .cloned()
     }
 
-    fn effects(&self, work: PathBuf, cancel: &CancellationToken) -> EffectContext {
-        EffectContext {
-            gh: self.github().ok(),
-            git: self.git().ok(),
-            jira: self.jira().ok(),
+    fn effects(
+        &self,
+        work: PathBuf,
+        cancel: &CancellationToken,
+    ) -> Result<EffectContext, ClientRefusal> {
+        Ok(EffectContext {
+            gh: self.github.is_some().then(|| self.github()).transpose()?,
+            git: self.github.is_some().then(|| self.git()).transpose()?,
+            jira: self.jira.is_some().then(|| self.jira()).transpose()?,
             work,
             cancel: cancel.clone(),
-        }
+        })
     }
 }
 
@@ -2062,9 +2064,15 @@ pub enum FactoryError {
     )]
     BudgetExhausted { reason: String },
 
-    #[error("`budget` amends the account of an observed factory generation, and this binary serves no factory capability")]
-    #[diagnostic(code(fiddle::factory::budget_unserved))]
-    BudgetUnserved,
+    #[error(
+        "`budget` amends the account of an observed factory generation, and {path} has no \
+         [factory] table"
+    )]
+    #[diagnostic(
+        code(fiddle::factory::budget_unserved),
+        help("add a [factory] table with mode = \"observed\" to select factory capabilities")
+    )]
+    BudgetUnserved { path: String },
 }
 
 impl FactoryError {
@@ -2092,7 +2100,7 @@ impl FactoryError {
             | FactoryError::MeteringRefused { .. }
             | FactoryError::ProfileRefused { .. }
             | FactoryError::AmendmentRefused { .. }
-            | FactoryError::BudgetUnserved
+            | FactoryError::BudgetUnserved { .. }
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
@@ -2506,6 +2514,7 @@ fn gated(
     clients: &Arc<Clients>,
     linked: &LinkedGate,
     base: ObjectId,
+    context: EffectContext,
     cancel: &CancellationToken,
 ) -> Result<Gated, FactoryError> {
     let gate = linked.gate;
@@ -2526,7 +2535,7 @@ fn gated(
         host: TrustedHost::new(&scratch, ACCEPTANCE_TIMEOUT, cancel.clone()),
         reviewer: (gate.reviewer)(clients),
         steps: (gate.tail)(),
-        context: clients.effects(config.stub.root.clone(), cancel),
+        context,
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
         metering,
@@ -2816,12 +2825,22 @@ pub async fn run(
         .collect();
 
     let cancel = CancellationToken::new();
+    let context = match gate {
+        Some(_) => Some(
+            clients
+                .effects(config.stub.root.clone(), &cancel)
+                .map_err(FactoryError::ClientUnresolved)?,
+        ),
+        None => None,
+    };
     let authority = store
         .authority(&factory.record_prefix, work.clone(), &cancel)
         .await
         .map_err(|error| store.store_refusal(error))?;
-    let gated = match (gate, base) {
-        (Some(gate), Some(base)) => Some(gated(config, factory, &clients, gate, base, &cancel)?),
+    let gated = match (gate, base, context) {
+        (Some(gate), Some(base), Some(context)) => Some(gated(
+            config, factory, &clients, gate, base, context, &cancel,
+        )?),
         _ => None,
     };
     let steps = gated
@@ -3117,9 +3136,10 @@ fn read(source: &FactSource, stub_root: &Path) -> Result<Observed, IdentityError
     match std::fs::read(stub_root.join(source.path)) {
         Ok(content) => {
             let revision = Digest::of_fields(STUB_REVISION, &[&content]).to_string();
-            let origin = format!("{STUB_SOURCE}:{}", source.path);
             Ok(Observed::Bound(FactBinding::observe(
-                &origin, &revision, &content,
+                source.fact,
+                &revision,
+                &content,
             )?))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Observed::Unavailable(
@@ -3189,6 +3209,53 @@ pub fn main(application: &Application) -> ExitCode {
     }
 }
 
+pub async fn budget(
+    application: &Application,
+    path: &Path,
+    action: &cli::BudgetCommand,
+) -> Result<String, FactoryError> {
+    let cli::BudgetCommand::Raise {
+        invocation_ref,
+        capability,
+        input,
+        operator,
+        reason,
+        max_calls,
+        max_processed_tokens,
+        max_cost_micros,
+        deadline,
+        json,
+    } = action;
+    let reference = reference(invocation_ref)?;
+    let config = config::load(path)?;
+    let deadline = deadline
+        .as_deref()
+        .map(str::parse::<HumanDuration>)
+        .transpose()
+        .map_err(|reason| FactoryError::AmendmentRefused { reason })?;
+    let report = raise(
+        application,
+        &config,
+        path,
+        &reference,
+        capability.as_deref(),
+        input.as_deref(),
+        &Raise {
+            operator,
+            reason,
+            max_calls: *max_calls,
+            max_processed_tokens: *max_processed_tokens,
+            max_cost_micros: *max_cost_micros,
+            deadline,
+        },
+    )
+    .await?;
+    Ok(match json {
+        true => render::factory_raise_json(&report),
+        false => render::factory_raise_human(&report),
+    })
+}
+
 async fn serve(
     cli: &cli::Cli,
     application: &Application,
@@ -3238,51 +3305,9 @@ async fn serve(
             };
             Ok((answer, report.outcome()))
         }
-        cli::Command::Budget {
-            action:
-                cli::BudgetCommand::Raise {
-                    invocation_ref,
-                    capability,
-                    input,
-                    operator,
-                    reason,
-                    max_calls,
-                    max_processed_tokens,
-                    max_cost_micros,
-                    deadline,
-                    json,
-                },
-        } => {
-            let reference = reference(invocation_ref)?;
-            let config = config::load(&cli.config)?;
-            let deadline = deadline
-                .as_deref()
-                .map(str::parse::<HumanDuration>)
-                .transpose()
-                .map_err(|reason| FactoryError::AmendmentRefused { reason })?;
-            let report = raise(
-                application,
-                &config,
-                &cli.config,
-                &reference,
-                capability.as_deref(),
-                input.as_deref(),
-                &Raise {
-                    operator,
-                    reason,
-                    max_calls: *max_calls,
-                    max_processed_tokens: *max_processed_tokens,
-                    max_cost_micros: *max_cost_micros,
-                    deadline,
-                },
-            )
-            .await?;
-            let answer = match json {
-                true => render::factory_raise_json(&report),
-                false => render::factory_raise_human(&report),
-            };
-            Ok((answer, RunOutcome::Completed))
-        }
+        cli::Command::Budget { action } => budget(application, &cli.config, action)
+            .await
+            .map(|answer| (answer, RunOutcome::Completed)),
         cli::Command::Config { .. } => Err(FactoryError::Unserved),
     }
 }

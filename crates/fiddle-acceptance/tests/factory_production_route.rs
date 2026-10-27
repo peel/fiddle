@@ -68,12 +68,17 @@ struct World {
     gateway: StubGateway,
     jira: StubJira,
     stub: PathBuf,
+    state: PathBuf,
     config: PathBuf,
     clone: PathBuf,
 }
 
 impl World {
     fn new(factory: bool) -> World {
+        World::with_calls(factory, 8)
+    }
+
+    fn with_calls(factory: bool, calls: u64) -> World {
         let dir = tempfile::tempdir().unwrap();
         let gateway = StubGateway::deciding(vec![answering(), answering()]);
         let jira = StubJira::holding_the_issue();
@@ -108,6 +113,7 @@ impl World {
             gateway,
             jira,
             stub,
+            state: state.clone(),
         };
         git(
             world.dir.path(),
@@ -128,7 +134,7 @@ impl World {
             ],
         );
         git(&world.clone, &["config", "maintenance.auto", "false"]);
-        let document = world.document(&state, factory.then_some(base.as_str()));
+        let document = world.document(&state, factory.then_some(base.as_str()), calls);
         std::fs::write(&world.config, document).unwrap();
         world
     }
@@ -164,7 +170,7 @@ impl World {
         said_by_git(&at, &["rev-parse", "HEAD"])
     }
 
-    fn document(&self, state: &Path, base: Option<&str>) -> String {
+    fn document(&self, state: &Path, base: Option<&str>, calls: u64) -> String {
         let mut document = format!(
             "[project]\nname = \"icecube\"\n\n[stub]\nroot = {state}\n\n[report]\ndir = {report}\n\n\
              [agent]\nmodel = \"{MODEL}\"\nbase_url = \"{gateway}\"\n\
@@ -188,7 +194,7 @@ impl World {
             document.push_str(&format!(
                 "\n[factory]\nmode = \"observed\"\nrecord_prefix = \"{RECORD_PREFIX}\"\nlease = \"5m\"\n\
                  isolation_profile = \"trusted-host\"\nagent_profile = \"current\"\n\n\
-                 [factory.budget]\nmax_calls = 8\nmax_processed_tokens = 1000000\n\
+                 [factory.budget]\nmax_calls = {calls}\nmax_processed_tokens = 1000000\n\
                  deadline = \"2h\"\nverification_calls = 1\nverification_tokens = 10000\n\n\
                  [factory.provider]\nprotocol = \"chat-completions\"\nreports_usage = true\n\
                  caps_output = true\n\n\
@@ -255,6 +261,28 @@ impl World {
         let start = text.find("[jira]").unwrap();
         let end = text.find("[github]").unwrap();
         std::fs::write(&self.config, format!("{}{}", &text[..start], &text[end..])).unwrap();
+    }
+
+    fn unbuildable_forge(&self) {
+        let blocker = self.dir.path().join("blocker");
+        std::fs::write(&blocker, "a file where the gh config directory must go").unwrap();
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        let held = format!("config_dir = {}", toml_string(&self.stub.join("config")));
+        assert!(
+            text.contains(&held),
+            "the document names the gh config directory"
+        );
+        let blocked = format!("config_dir = {}", toml_string(&blocker.join("config")));
+        std::fs::write(&self.config, text.replace(&held, &blocked)).unwrap();
+    }
+
+    fn stored_objects(&self) -> String {
+        let out = std::process::Command::new("git")
+            .args(["cat-file", "--batch-all-objects", "--batch"])
+            .current_dir(self.remote())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     fn forge_requests(&self) -> Vec<Value> {
@@ -374,6 +402,15 @@ fn exercise(input: Value) -> Value {
             "linked_runs_through_fiddle".to_string(),
             json!(linked_runs && inspect_reads_only),
         );
+        let objects = world.stored_objects();
+        measured.insert(
+            "record_objects_hold_no_secret".to_string(),
+            json!(
+                !refs.is_empty()
+                    && objects.contains(BRIEF_TEXT)
+                    && !SECRETS.iter().any(|secret| objects.contains(secret))
+            ),
+        );
         measured.insert(
             "run".to_string(),
             json!({"exit": ran.code, "stderr": ran.stderr, "payload": payload, "refs": refs}),
@@ -461,6 +498,19 @@ fn exercise(input: Value) -> Value {
         let world = World::new(false);
         let inspected = world.launch(&["inspect", REFERENCE, "--json"]);
         let ran = world.launch(&["run", REFERENCE, "--capability", CAPABILITY, "--json"]);
+        let raised = world.launch(&[
+            "budget",
+            "raise",
+            REFERENCE,
+            "--capability",
+            CAPABILITY,
+            "--operator",
+            "ops-on-call",
+            "--reason",
+            "no factory table",
+            "--max-calls",
+            "2",
+        ]);
         let legacy = inspected.code == Some(0)
             && inspected.payload()["schema"] == json!("fiddle.inspect.v0")
             && ran.code == Some(2)
@@ -468,6 +518,9 @@ fn exercise(input: Value) -> Value {
                 .stderr
                 .contains(&format!("unknown capability `{CAPABILITY}`"))
             && !ran.stderr.contains("fiddle::factory")
+            && raised.code == Some(2)
+            && raised.stderr.contains("fiddle::factory::budget_unserved")
+            && raised.stderr.contains("has no [factory] table")
             && world.requests() == 0
             && world.record_refs().is_empty();
         measured.insert(
@@ -478,8 +531,13 @@ fn exercise(input: Value) -> Value {
             "legacy".to_string(),
             json!({"inspect": inspected.code, "inspect_stderr": inspected.stderr, "run": ran.code, "run_stderr": ran.stderr}),
         );
+        measured.insert(
+            "legacy_budget".to_string(),
+            json!({"exit": raised.code, "stderr": raised.stderr}),
+        );
         launched.push(inspected);
         launched.push(ran);
+        launched.push(raised);
     }
 
     measured.insert(
@@ -518,6 +576,11 @@ fn run_linked_observed_capabilities_from_fiddle_with_deployment_clients() {
         "{measured:#}"
     );
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+    assert_eq!(
+        measured["record_objects_hold_no_secret"],
+        json!(true),
+        "{measured:#}"
+    );
 }
 
 fn refusals() -> Value {
@@ -603,6 +666,28 @@ fn refusals() -> Value {
     launched.push(extension);
 
     let world = World::new(true);
+    world.unbuildable_forge();
+    let unbuilt = world.launch(&brief_run);
+    measured.insert(
+        "unbuildable_tail_client_refused".to_string(),
+        json!(
+            unbuilt.code == Some(2)
+                && unbuilt
+                    .stderr
+                    .contains("fiddle::factory::client_unresolved")
+                && unbuilt
+                    .stderr
+                    .contains("the [github] client could not be built from the document")
+                && quiet(&world)
+        ),
+    );
+    measured.insert(
+        "unbuilt".to_string(),
+        json!({"exit": unbuilt.code, "stderr": unbuilt.stderr, "requests": world.requests()}),
+    );
+    launched.push(unbuilt);
+
+    let world = World::new(true);
     let traversal = briefed("IDENT-1/../../../myself");
     let malformed = world.observed_with("run", CAPABILITY, &traversal);
     measured.insert(
@@ -652,10 +737,128 @@ fn a_linked_capability_is_refused_before_any_request_when_its_clients_or_input_d
         "unset_forge_token_refused",
         "absent_tracker_table_refused",
         "unresolved_table_refused_for_any_capability",
+        "unbuildable_tail_client_refused",
         "malformed_issue_key_sends_no_request",
         "unread_issue_sends_no_model_request",
     ] {
         assert_eq!(measured[refusal], json!(true), "{refusal}: {measured:#}");
     }
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+}
+
+const OPERATOR: &str = "ops-on-call";
+
+const RAISE_REASON: &str = "one brief needs a call for the step and one for the review";
+
+fn raised_budget() -> Value {
+    let world = World::with_calls(true, 1);
+    let input = input();
+    let first = world.observed("run", CAPABILITY);
+    let paid_first = world.gateway.served();
+    let refs_first = world.record_refs();
+    let raised = world.launch(&[
+        "budget",
+        "raise",
+        REFERENCE,
+        "--capability",
+        CAPABILITY,
+        "--input",
+        &input,
+        "--operator",
+        OPERATOR,
+        "--reason",
+        RAISE_REASON,
+        "--max-calls",
+        "2",
+        "--json",
+    ]);
+    let paid_raise = world.gateway.served();
+    let rerun = world.observed("run", CAPABILITY);
+    let raise_payload = raised.payload();
+    let amendment = &raise_payload["budget"]["amendments"][0];
+    let suspended = first.code == Some(10)
+        && first.payload()["outcome"] == json!("suspended")
+        && first.payload()["suspension"]["reason"] == json!("budget_exhausted")
+        && paid_first == 0
+        && refs_first.len() == 1;
+    let amended = raised.code == Some(0)
+        && raise_payload["schema"] == json!("fiddle.budget.v1")
+        && amendment["operator"] == json!(OPERATOR)
+        && amendment["reason"] == json!(RAISE_REASON)
+        && amendment["limits"]["max_calls"] == json!(2)
+        && paid_raise == 0;
+    let retained = rerun.code == Some(0)
+        && rerun.payload()["outcome"] == json!("retained")
+        && world.gateway.served() == 2
+        && world.record_refs() == refs_first;
+    let launched = [&first, &raised, &rerun];
+    json!({
+        "suspended_on_budget": suspended,
+        "raised_through_fiddle": amended,
+        "rerun_retained": retained,
+        "secrets_printed": printed(&launched),
+        "first": {"exit": first.code, "stderr": first.stderr, "payload": first.payload()},
+        "raise": {"exit": raised.code, "stderr": raised.stderr, "payload": raise_payload},
+        "rerun": {"exit": rerun.code, "stderr": rerun.stderr, "outcome": rerun.payload()["outcome"]},
+        "paid": world.gateway.served(),
+    })
+}
+
+#[test]
+fn a_brief_suspended_on_budget_is_raised_through_fiddle_and_reruns_to_retained() {
+    let measured = raised_budget();
+    for held in [
+        "suspended_on_budget",
+        "raised_through_fiddle",
+        "rerun_retained",
+    ] {
+        assert_eq!(measured[held], json!(true), "{held}: {measured:#}");
+    }
+    assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+}
+
+const STUB_FACT_FILE: &str = "facts/fixture.text";
+
+const RECITE: &str = "fixture.recite";
+
+fn recited() -> Value {
+    let world = World::new(true);
+    let at = world.state.join(STUB_FACT_FILE);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, "the text the node requires\n").unwrap();
+    let input = json!({"text": "recited"}).to_string();
+    let ran = world.launch_as(
+        capability_extension_binary(),
+        &[
+            "run",
+            REFERENCE,
+            "--capability",
+            RECITE,
+            "--input",
+            &input,
+            "--json",
+        ],
+        &[],
+    );
+    let payload = ran.payload();
+    json!({
+        "node_with_stub_fact_runs": ran.code == Some(0)
+            && payload["outcome"] == json!("retained")
+            && payload["executed"] == json!(["read"])
+            && payload["outputs"].as_array().is_some_and(|outputs| outputs.len() == 1)
+            && world.record_refs().len() == 1,
+        "exit": ran.code,
+        "stderr": ran.stderr,
+        "payload": payload,
+    })
+}
+
+#[test]
+fn a_node_that_requires_a_stub_fact_runs_from_the_cli() {
+    let measured = recited();
+    assert_eq!(
+        measured["node_with_stub_fact_runs"],
+        json!(true),
+        "{measured:#}"
+    );
 }
