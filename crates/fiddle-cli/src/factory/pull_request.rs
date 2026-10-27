@@ -1,15 +1,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use fiddle_runtime::evaluate::{Check, Success};
 use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectReader, ResolvedArtifact};
 use fiddle_runtime::factory::claim::ClaimPhase;
 use fiddle_runtime::factory::completion::Completion;
-use fiddle_runtime::factory::evaluation::{EvaluationBinding, SemanticReview, Validator, Verdict};
+use fiddle_runtime::factory::evaluation::{EvaluationBinding, Verdict};
 use fiddle_runtime::factory::record::RecordHead;
 use fiddle_runtime::factory::registry::Registration;
 use fiddle_runtime::factory::runner::{Ran, Stage};
 use fiddle_runtime::factory::sources::{self, Facts};
+pub use fiddle_runtime::github::factory::validator;
 use fiddle_runtime::github::factory::{
     self as github, CompletionRefused, Forge, PullRequestInput, PullRequestWork, Settled,
 };
@@ -19,10 +19,6 @@ use super::clients::{ClientRefusal, Clients};
 use super::FactoryError;
 
 pub const CAPABILITY: &str = github::PULL_REQUEST;
-
-const ORACLE_CHECK: &str = "fiddle/acceptance/pull_request.sh";
-
-const ACCEPTANCE: &str = "the answer states what the authorized directions on the pull request ask";
 
 pub fn registration(clients: &Arc<Clients>) -> Registration {
     let clients = Arc::clone(clients);
@@ -42,19 +38,6 @@ fn connected(clients: &Arc<Clients>) -> Result<PullRequestWork, String> {
         forge,
         Arc::new(move || held.model().map_err(|refusal| refusal.to_string())),
     ))
-}
-
-pub fn validator() -> Validator {
-    Validator {
-        checks: vec![Check {
-            program: "sh".to_string(),
-            args: vec![ORACLE_CHECK.to_string()],
-            success: Success::ExitZero,
-        }],
-        review: SemanticReview::Required {
-            clauses: vec![ACCEPTANCE.to_string()],
-        },
-    }
 }
 
 fn numbered(input: &serde_json::Value) -> Result<PullRequestInput, FactoryError> {
