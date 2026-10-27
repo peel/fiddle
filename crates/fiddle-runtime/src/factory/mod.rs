@@ -12,6 +12,7 @@ pub mod evaluation;
 pub mod fan_out;
 pub mod git_record;
 pub mod lease;
+pub mod legacy;
 pub mod plan;
 pub mod record;
 pub mod record_authority;

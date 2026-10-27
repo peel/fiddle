@@ -442,6 +442,10 @@ pub struct Approval {
 }
 
 impl Approval {
+    pub(crate) fn carried(decision: ResolvedDecision, proposal: Digest) -> Approval {
+        Approval { decision, proposal }
+    }
+
     pub fn decision(&self) -> &ResolvedDecision {
         &self.decision
     }
