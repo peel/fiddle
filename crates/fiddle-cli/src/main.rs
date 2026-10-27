@@ -427,7 +427,7 @@ const PULL_REQUEST_DOCUMENT: &str = "pull_request.toml";
 
 const PULL_REQUEST_STAGE: &str = "pull_request";
 
-const MENTION: &str = "fiddle-ai";
+const MENTION: &str = fiddle_runtime::github::factory::MENTION;
 
 fn workflow_of(selection: Selection) -> (CapabilityId, &'static str, &'static str) {
     match selection {

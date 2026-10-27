@@ -2970,11 +2970,11 @@ the app that ran each check (`app.slug`) and no workflow file. So `Verification:
 `github.pull_request` route is `github-actions`, the app, and a required check that another app
 reports does not verify the head. `Verification::config` and `CheckRuns::config` are the same
 digest of the app and the `[github] required_checks` names, both read from the document, so
-`checks_config_changed` cannot occur on this route. The reader asks for the first page of check
-runs only.
+`checks_config_changed` cannot occur on this route. The reader follows pages of 100 runs until it
+holds `total_count` runs, and it reads at most 10 pages; a head with more runs reads as unreadable.
 
-Action: read the workflow runs and jobs of the head (`checks::read_workflow_jobs`), bind the
-workflow path and the content digest of the workflow file at the head, and follow the pages.
+Action: read the workflow runs and jobs of the head (`checks::read_workflow_jobs`), and bind the
+workflow path and the content digest of the workflow file at the head.
 
 Origin: implementation (bean `fiddle-8lak`, 9.c)
 Tags: #debt #factory #github #ci
