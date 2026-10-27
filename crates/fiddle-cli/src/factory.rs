@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -30,6 +30,7 @@ use fiddle_runtime::factory::completion::Completion;
 use fiddle_runtime::factory::context::{
     ContextBound, ContextMeasure, ContextSettings, TokenEstimator,
 };
+use fiddle_runtime::factory::docker_worker::HarvestBounds;
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
 use fiddle_runtime::factory::evaluation::Drafter;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
@@ -49,10 +50,13 @@ use fiddle_runtime::factory::registry::{
 use fiddle_runtime::factory::reservation::{amend, implementation_room, ReservationError};
 use fiddle_runtime::factory::retain::RetainError;
 use fiddle_runtime::factory::runner::{
-    self, Admission, Blocking, FanOutView, RunError, Stage, Suspension, Tail, TailStep, Work,
+    self, Admission, Blocking, EditError, Editing, Editor, FanOutView, RunError, Stage, Suspension,
+    Tail, TailStep, Work,
 };
 use fiddle_runtime::factory::scheduler::{Pools, SchedulerError};
-use fiddle_runtime::factory::sources::{Facts, SourceError};
+use fiddle_runtime::factory::sources::{
+    self as fact_sources, FactContents, FactSource as ObservedSource, Facts, SourceError,
+};
 use fiddle_runtime::factory::tool_cache::{NoProgressAllowance, Reuse};
 use fiddle_runtime::factory::validate::{self, PreflightError, Validated};
 pub use fiddle_runtime::factory::worker::IsolationProfile;
@@ -69,6 +73,7 @@ use tokio_util::sync::CancellationToken;
 mod built_in;
 mod clients;
 mod pull_request;
+mod toil;
 
 pub use clients::{ClientRefusal, Clients};
 
@@ -1198,7 +1203,38 @@ pub struct Application {
     pub registrations: fn(&Arc<Clients>) -> Vec<Registration>,
     pub facts: &'static [FactSource],
     pub gates: &'static [Gate],
+    pub observing: &'static [Observing],
 }
+
+pub struct Observation<'a> {
+    pub config: &'a Config,
+    pub clients: &'a Clients,
+    pub reference: &'a InvocationRef,
+    pub repository: Option<&'a Path>,
+}
+
+pub type Sourcing = fn(&Observation<'_>) -> Result<Vec<Box<dyn ObservedSource>>, FactoryError>;
+
+pub type Admitting = fn(&Observation<'_>, &Facts) -> Result<(), FactoryError>;
+
+pub type Composing = fn(&Observation<'_>, &Facts) -> Result<Box<dyn Editor + Send>, FactoryError>;
+
+pub type Judging =
+    fn(&Observation<'_>, &Facts) -> Result<Box<dyn SemanticReviewer + Send>, FactoryError>;
+
+pub struct Observing {
+    pub capability: &'static str,
+    pub sources: Sourcing,
+    pub admit: Admitting,
+    pub editor: Composing,
+    pub reviewer: Judging,
+}
+
+const EDIT_SCRATCH: &str = "edits";
+
+const EDITED_FILE_BYTES: u64 = 1024 * 1024;
+
+const EDITED_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
 
 pub const BUILT_IN: Application = Application {
     effects: &[],
@@ -1225,7 +1261,9 @@ pub const BUILT_IN: Application = Application {
             profiles: None,
             developer: None,
         },
+        toil::GATE,
     ],
+    observing: &[toil::OBSERVING],
 };
 
 struct LinkedGate {
@@ -1482,6 +1520,14 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::failed))]
     Failed { reason: String },
 
+    #[error("{stated}")]
+    #[diagnostic(code(fiddle::factory::ineligible), help("{remedy}"))]
+    Ineligible { stated: String, remedy: String },
+
+    #[error("the capability cannot observe this work: {reason}")]
+    #[diagnostic(code(fiddle::factory::unobservable))]
+    Unobservable { reason: String },
+
     #[error("the gate linked for `{capability}` cannot meter its paid requests: {reason}")]
     #[diagnostic(
         code(fiddle::factory::metering_refused),
@@ -1544,6 +1590,8 @@ impl FactoryError {
             | FactoryError::ProfileRefused { .. }
             | FactoryError::AmendmentRefused { .. }
             | FactoryError::BudgetUnserved { .. }
+            | FactoryError::Ineligible { .. }
+            | FactoryError::Unobservable { .. }
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
@@ -2147,14 +2195,39 @@ pub async fn inspect(
         .and_then(|sourced| requested(&mut composed, sourced).err())
         .map(|refused| refused.to_string());
     let nodes = composed.plan.nodes();
-    let facts = with_sourced(
-        observed(
-            application.facts,
-            &config.stub.root,
-            &requirements_of(composed.entry.descriptor(), nodes),
-        )?,
-        sourced.as_ref(),
-    );
+    let required = requirements_of(composed.entry.descriptor(), nodes);
+    let observing = application
+        .observing
+        .iter()
+        .find(|observing| observing.capability == composed.entry.descriptor().id.0);
+    let routed = match observing {
+        Some(observing) => {
+            let observation = Observation {
+                config,
+                clients: &clients,
+                reference,
+                repository: factory
+                    .record
+                    .as_ref()
+                    .map(|store| store.repository.as_path()),
+            };
+            Some(inspect_route(observing, &observation, &composed, &required).await?)
+        }
+        None => None,
+    };
+    let (facts, request, inadmissible) = match routed {
+        Some(routed) => (routed.facts, routed.request, routed.inadmissible),
+        None => (
+            with_sourced(
+                observed(application.facts, &config.stub.root, &required)?,
+                sourced.as_ref(),
+            ),
+            None,
+            None,
+        ),
+    };
+    let request = request.unwrap_or(composed.request);
+    let generation = GenerationId::of(&request);
     let mut reasons = unready(&composed, &bound(&facts));
     reasons.extend(unsourced.into_iter().chain(unrequested));
     let record = match &factory.record {
@@ -2164,7 +2237,7 @@ pub async fn inspect(
                 store,
                 &factory.record_prefix,
                 composed.work.clone(),
-                composed.generation,
+                generation,
             )
             .await
         }
@@ -2203,15 +2276,17 @@ pub async fn inspect(
         capability: composed.entry.descriptor(),
         capability_contract: composed.entry.contract(),
         work: composed.work.clone(),
-        request: composed.request,
-        generation: composed.generation,
+        request,
+        generation,
         nodes,
         structure: validate::structure(composed.plan.input_schema(), nodes),
         facts,
         reasons,
         factory,
         record,
-        execution: unexecutable(factory, composed.entry.descriptor().id.0, gate, nodes).or(refused),
+        execution: unexecutable(factory, composed.entry.descriptor().id.0, gate, nodes)
+            .or(refused)
+            .or(inadmissible),
         producer,
     };
     Ok(match json {
@@ -2302,15 +2377,35 @@ pub async fn run(
         requested(&mut composed, sourced)?;
     }
     let descriptor = composed.entry.descriptor();
-    let facts = with_sourced(
-        observed(
-            application.facts,
-            &config.stub.root,
-            &requirements_of(descriptor, composed.plan.nodes()),
-        )?,
-        sourced.as_ref(),
-    );
-    let reasons = unready(&composed, &bound(&facts));
+    let observation = Observation {
+        config,
+        clients: &clients,
+        reference,
+        repository: Some(&store.repository),
+    };
+    let observing = application
+        .observing
+        .iter()
+        .find(|observing| observing.capability == descriptor.id.0);
+    let routed = match observing {
+        Some(observing) => Some(read_route(observing, &observation, &composed, &cancel).await?),
+        None => None,
+    };
+    let facts = match &routed {
+        Some(_) => vec![],
+        None => with_sourced(
+            observed(
+                application.facts,
+                &config.stub.root,
+                &requirements_of(descriptor, composed.plan.nodes()),
+            )?,
+            sourced.as_ref(),
+        ),
+    };
+    let reasons = match &routed {
+        Some(_) => vec![],
+        None => unready(&composed, &bound(&facts)),
+    };
     if !reasons.is_empty() {
         let structural = validate::structure(composed.plan.input_schema(), composed.plan.nodes());
         return Err(match structural.is_ok() && transient(&facts) {
@@ -2331,14 +2426,27 @@ pub async fn run(
         request,
         generation,
     } = composed;
-    let bindings: Vec<FactBinding> = facts
-        .iter()
-        .filter_map(|fact| match &fact.observed {
-            Observed::Bound(binding) => Some(binding.clone()),
-            Observed::Unavailable(_) | Observed::Unlinked(_) => None,
-        })
-        .collect();
-
+    let bindings: Vec<FactBinding> = match &routed {
+        Some(routed) => routed.bindings.clone(),
+        None => facts
+            .iter()
+            .filter_map(|fact| match &fact.observed {
+                Observed::Bound(binding) => Some(binding.clone()),
+                Observed::Unavailable(_) | Observed::Unlinked(_) => None,
+            })
+            .collect(),
+    };
+    let (request, generation) = match &routed {
+        Some(routed) => (routed.request, GenerationId::of(&routed.request)),
+        None => (request, generation),
+    };
+    let produced = match (observing, &routed) {
+        (Some(observing), Some(routed)) => Some((
+            (observing.editor)(&observation, &routed.facts)?,
+            (observing.reviewer)(&observation, &routed.facts)?,
+        )),
+        _ => None,
+    };
     let context = match gate {
         Some(_) => Some(
             clients
@@ -2351,10 +2459,17 @@ pub async fn run(
         .authority(&factory.record_prefix, work.clone(), &cancel)
         .await
         .map_err(|error| store.store_refusal(error))?;
-    let gated = match (gate, base, context) {
+    let mut gated = match (gate, base, context) {
         (Some(gate), Some(base), Some(context)) => Some(gated(
             config, factory, &clients, gate, base, context, &cancel,
         )?),
+        _ => None,
+    };
+    let editor = match (produced, gated.as_mut()) {
+        (Some((editor, reviewer)), Some(gated)) => {
+            gated.reviewer = reviewer;
+            Some(editor)
+        }
         _ => None,
     };
     let steps = gated
@@ -2389,7 +2504,7 @@ pub async fn run(
             }),
         false => None,
     };
-    let work_to_run = Work {
+    let planned = Work {
         descriptor,
         plan,
         input: &input,
@@ -2403,18 +2518,46 @@ pub async fn run(
         context: Some(factory.context.settings()),
         resources: factory.resources.pools(),
     };
-    let ran = match &sourced {
-        Some(sourced) => {
-            runner::run_reading(
-                &authority,
-                &scope,
-                &store.repository,
-                work_to_run,
-                sourced.observations(),
-            )
-            .await
+    let ran = match &editor {
+        None => match &sourced {
+            Some(sourced) => {
+                runner::run_reading(
+                    &authority,
+                    &scope,
+                    &store.repository,
+                    planned,
+                    sourced.observations(),
+                )
+                .await
+            }
+            None => runner::run(&authority, &scope, &store.repository, planned).await,
+        },
+        Some(editor) => {
+            let scratch = config.report.dir.join(EDIT_SCRATCH);
+            std::fs::create_dir_all(&scratch).map_err(|error| {
+                FactoryError::ScratchUnavailable {
+                    reason: error.kind().to_string(),
+                }
+            })?;
+            let editing = Editing {
+                editor: &**editor,
+                scratch: &scratch,
+                bounds: HarvestBounds {
+                    file_bytes: NonZeroU64::new(EDITED_FILE_BYTES).unwrap_or(NonZeroU64::MIN),
+                    total_bytes: NonZeroU64::new(EDITED_TOTAL_BYTES).unwrap_or(NonZeroU64::MIN),
+                },
+            };
+            match runner::run_edited(&authority, &scope, &store.repository, planned, editing).await
+            {
+                Ok(ran) => Ok(ran),
+                Err(EditError::Run(error)) => Err(error),
+                Err(EditError::Refused(refused)) => {
+                    return Err(FactoryError::Failed {
+                        reason: refused.to_string(),
+                    })
+                }
+            }
         }
-        None => runner::run(&authority, &scope, &store.repository, work_to_run).await,
     };
     let (ran, exhausted) = match ran {
         Ok(ran) => (Some(ran), None),
@@ -2630,6 +2773,120 @@ pub async fn raise(
         revision: head.revision().to_string(),
         budget: budget_view(head.record(), composed.generation),
     })
+}
+
+struct Inspected {
+    facts: Vec<Fact>,
+    request: Option<RequestKey>,
+    inadmissible: Option<String>,
+}
+
+async fn inspect_route(
+    observing: &Observing,
+    observation: &Observation<'_>,
+    composed: &Composed<'_>,
+    required: &[Requirement<'_>],
+) -> Result<Inspected, FactoryError> {
+    let sources = (observing.sources)(observation)?;
+    let listed: Vec<&dyn ObservedSource> = sources.iter().map(|source| &**source).collect();
+    let cancel = CancellationToken::new();
+    let read = fact_sources::observe(&listed, &cancel)
+        .await
+        .map_err(unsourced)?;
+    let mut needed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for requirement in required {
+        for fact in &requirement.requirements.facts {
+            needed
+                .entry(fact.as_str())
+                .or_default()
+                .push(requirement.required_by.to_string());
+        }
+    }
+    let facts = needed
+        .into_iter()
+        .map(|(fact, required_by)| Fact {
+            fact: fact.to_string(),
+            required_by,
+            observed: match read.observed(fact) {
+                Some(observed) => Observed::Bound(observed.binding.clone()),
+                None => match read
+                    .unavailable()
+                    .iter()
+                    .find(|unavailable| unavailable.fact == fact)
+                {
+                    Some(unavailable) => Observed::Unavailable(unavailable.reason.clone()),
+                    None => {
+                        Observed::Unlinked("no source this route links observes it".to_string())
+                    }
+                },
+            },
+        })
+        .collect();
+    let request = read
+        .request(&composed.work, &composed.input.to_string())
+        .ok();
+    let inadmissible = match read.required(composed.plan.nodes()) {
+        Ok(_) => (observing.admit)(observation, &read)
+            .err()
+            .map(|refusal| refusal.to_string()),
+        Err(_) => None,
+    };
+    Ok(Inspected {
+        facts,
+        request,
+        inadmissible,
+    })
+}
+
+struct Routed {
+    facts: Facts,
+    bindings: Vec<FactBinding>,
+    request: RequestKey,
+}
+
+async fn read_route(
+    observing: &Observing,
+    observation: &Observation<'_>,
+    composed: &Composed<'_>,
+    cancel: &CancellationToken,
+) -> Result<Routed, FactoryError> {
+    let sources = (observing.sources)(observation)?;
+    let listed: Vec<&dyn ObservedSource> = sources.iter().map(|source| &**source).collect();
+    let facts = fact_sources::observe(&listed, cancel)
+        .await
+        .map_err(unsourced)?;
+    let bindings = facts.required(composed.plan.nodes()).map_err(unsourced)?;
+    let named: BTreeSet<String> = bindings
+        .iter()
+        .map(|binding| binding.source.clone())
+        .collect();
+    let reasons = unready(composed, &named);
+    if !reasons.is_empty() {
+        return Err(FactoryError::Unready { reasons });
+    }
+    FactContents::bound(&bindings, facts.observations())
+        .map_err(|reasons| FactoryError::FactsUnavailable { reasons })?;
+    let request = facts
+        .request(&composed.work, &composed.input.to_string())
+        .map_err(unsourced)?;
+    (observing.admit)(observation, &facts)?;
+    Ok(Routed {
+        facts,
+        bindings,
+        request,
+    })
+}
+
+fn unsourced(error: SourceError) -> FactoryError {
+    match error {
+        SourceError::Unavailable(unavailable) => FactoryError::FactsUnavailable {
+            reasons: unavailable.iter().map(ToString::to_string).collect(),
+        },
+        SourceError::Identity(identity) => FactoryError::Identity(identity),
+        SourceError::Duplicate(_) => FactoryError::Failed {
+            reason: error.to_string(),
+        },
+    }
 }
 
 fn transient(facts: &[Fact]) -> bool {
@@ -3218,6 +3475,7 @@ mod tests {
             registrations: |_| Vec::new(),
             facts: &[],
             gates,
+            observing: &[],
         };
         match application.assemble(&Arc::new(Clients::default())) {
             Ok(_) => "assembled".to_string(),

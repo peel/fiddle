@@ -163,6 +163,7 @@ static APPLICATION: Application = Application {
     registrations,
     facts: FACTS,
     gates: GATES,
+    observing: &[],
 };
 
 fn main() -> ExitCode {

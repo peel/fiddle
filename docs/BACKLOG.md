@@ -2899,6 +2899,11 @@ builds its `answer` destination from the `gh` client of the tail `EffectContext`
 measures, at the gh stub, that each comment post of a `fiddle run` carries the token of the
 variable that `[github] token` names. The route links no developer, so the developer handoff is
 still not measured.
+Status: Toil half closed 2026-10-27 by 9.b (bean `fiddle-e4ir`). `factory_toil` runs the `toil`
+capability through the `fiddle` binary. Its toil editor and its toil reviewer send each model
+request to the `[agent]` stub, and each request carries the `[agent]` key. Its tail step
+`jira.comment_added` posts to the `[jira]` stub through the `jira` client of its `EffectContext`.
+No toil step uses the `gh` or `git` client, so that half stays with 9.c and 9.d.
 
 ### 2026-10-27 — The built-in semantic reviewer cannot see the candidate content
 The `fiddle.brief` reviewer (`ModelReviewer` in `crates/fiddle-cli/src/factory.rs`) asks the
@@ -2915,6 +2920,11 @@ Owner: 9.0b (bean `fiddle-t4vy`) or 9.b (bean `fiddle-e4ir`)
 Tags: #debt #factory #evaluation
 Status: Path moved 2026-10-27 by 9.0a iteration 3. `ModelReviewer` is now in
 `crates/fiddle-cli/src/factory/built_in.rs`. The finding is unchanged.
+Status: Toil half closed 2026-10-27 by 9.b (bean `fiddle-e4ir`). `ToilReviewer`
+(`crates/fiddle-runtime/src/toil/factory.rs`) reads `git diff` from the declared base to the
+candidate in the record repository and sends the diff, up to 16 KiB, with the ticket text.
+`factory_toil` finds the added line of the candidate in the review request. `ModelReviewer` of
+`fiddle.brief` is unchanged.
 
 ### 2026-10-27 — The brief step ignores external cancellation
 `BriefStep::run_accounted` (`crates/fiddle-cli/src/factory.rs`) runs its Jira read, its GitHub
@@ -2971,3 +2981,69 @@ Action: put the published head in the accepted output when an approval is carrie
 
 Origin: implementation (bean `fiddle-8lak`, 9.c)
 Tags: #debt #factory #legacy
+Status: Unchanged by 9.b (bean `fiddle-e4ir`). The toil editor and the toil reviewer make no
+runtime of their own: the runner awaits them on its runtime. `factory::run` does not tie its
+`CancellationToken` to an interrupt, so this is not a claim that an interrupt stops them.
+
+### 2026-10-27 — Observed toil does not publish its candidate to the forge
+The `toil` capability (`crates/fiddle-runtime/src/toil/factory.rs`) ends with one tail step,
+`tracker-note`. It writes one `jira.comment_added` comment on the ticket that names the accepted
+candidate commit. The legacy toil document writes `ensure_branch_published`,
+`ensure_pull_request`, `jira.pull_request_linked` and `jira.issue_transitioned`. The observed route
+writes none of these four. Two runner facts block them. The tail `EffectContext` has one `work`
+directory for the whole run (the `[stub]` root), and `EnsureBranchPublished` pushes the head of
+that directory, not the candidate commit in the record repository. A tail step gets only the output
+and the candidate (`runner::Delivered`), so a link step cannot read the pull request number that an
+earlier step made. So the observed route also has no legacy output to adopt, and it implements no
+`ClaimedDestination::legacy`. A claimed destination also gets no client: `BuildClaimed` receives
+only `Delivered`.
+
+Action: give a tail step a work tree at the accepted candidate and the receipts of earlier steps,
+or a claimed destination its clients. Then add the four legacy steps with their legacy identities
+and adopt the legacy outputs through `ClaimedDestination::legacy`.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #toil
+
+### 2026-10-27 — The observed toil route has no separate ambiguity review
+Legacy qualification applies the nine rules of `toil::deterministic`, then the ambiguity review,
+which is one model request. The observed route applies the same nine rules before it opens the
+record, through `Ticket::qualified`, and refuses with exit 2 and no model request. It does not run
+the ambiguity review. The toil editor answers `needs_input` when the ticket leaves a decision open,
+and the run then suspends with exit 10. The legacy route refuses such a ticket with exit 12.
+`factory_toil` measures both exits.
+
+Action: decide whether the ambiguity review becomes a step of its own, or whether the
+`needs_input` terminal replaces it, and record the decision.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #decision #factory #toil
+
+### 2026-10-27 — A metered run whose tail fails keeps its admission lease
+`runner::run_with` (`crates/fiddle-runtime/src/factory/runner.rs`) releases the admission lease
+after an error only when the error exhausts the budget, or is a development or a rejection error.
+A tail step that fails with a retryable error leaves the lease held until it expires. A retry
+before then answers `admission_held` with exit 11. `factory_toil` sets `lease = "6s"` and waits 7 s
+before its tail retry.
+
+Action: decide whether a run that fails in its tail releases its lease, and record the decision.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #decision #factory #lease
+
+### 2026-10-27 — A legacy toil run that changes nothing fails at the branch step
+On a ticket that has no pull request, a legacy toil run whose agent reports no changed file fails
+with exit 20. The document runs `ensure_branch_published` after `commit`, and that step cannot be
+built: "no step before this one in this run committed the workspace". `factory_toil` pins this
+legacy exit and does not change it. The observed route reports the same case as the `no_change`
+terminal with exit 0.
+
+Action: decide whether a legacy run that changes nothing completes, as the steered rerun already
+does.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b, measured in `factory_toil`)
+Owner: unassigned
+Tags: #observation #toil

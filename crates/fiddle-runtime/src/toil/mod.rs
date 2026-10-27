@@ -1,3 +1,4 @@
+pub mod factory;
 mod naming;
 mod qualify;
 mod review;

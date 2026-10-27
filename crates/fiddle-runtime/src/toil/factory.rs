@@ -1,0 +1,686 @@
+use std::path::PathBuf;
+
+use fiddle_core::{
+    EffectName, HumanDecisionRequirement, ProducerProfile, WorkItemComment, JIRA_COMMENT_ADDED,
+};
+use rig_core::completion::message::AssistantContent;
+use rig_core::completion::CompletionModel;
+use serde_json::{json, Value};
+
+use super::qualify::{authorized_comments, deterministic, ticket_text, Eligibility, Refusal};
+use super::scope::{Change as Measured, Scope};
+use super::TicketFacts;
+use crate::agent::account::{Refused, RequestAccount};
+use crate::effect::{AuthorizedEffect, EffectContext, EffectError, IntegrationOperation};
+use crate::evaluate::{Check, Success};
+use crate::factory::evaluation::{
+    Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
+    Validator,
+};
+use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
+use crate::factory::registry::{Capability, ContractRequirements, EffectAuthority};
+use crate::factory::runner::{Delivered, DeliveryClass, Edit, Editor, TailEffect, TailStep};
+use crate::factory::sources::JIRA_ISSUE;
+use crate::gateway::GatewayModel;
+use crate::human::validate::Decider;
+use crate::jira::comment::{marker_for, post_marked_comment, read_marked_comment};
+use crate::jira::{JiraError, MarkedComment};
+use crate::workspace::{Workspace, WorkspacePath};
+
+pub const TOIL: &str = "toil";
+
+pub const TICKET: &str = JIRA_ISSUE;
+
+pub const ORACLE_ROOT: &str = "fiddle/acceptance";
+
+pub const ORACLE_CHECK: &str = "fiddle/acceptance/toil.sh";
+
+pub const TRACKER_SEGMENT: &str = "tracker-note";
+
+pub const VERDICT: &str = "Answer with the one word satisfied or unsatisfied.";
+
+const ACCEPTANCE: &str = "the change does what the ticket asks and nothing more";
+
+const IMPLEMENT: &str = "implement";
+
+const PROMPT: &str = "Make the change the ticket below asks for in the repository below.";
+
+const ANSWER: &str = "Answer with one JSON object and nothing else. When you made the change, \
+     answer {\"terminal\":\"finished\",\"payload\":{\"summary\":\"...\",\"files\":[{\"path\":\"...\",\
+     \"contents\":\"...\"}]}} and give the whole new contents of each file you change. When the \
+     repository already does what the ticket asks, answer {\"terminal\":\"no_change\",\"payload\":\
+     {\"reason\":\"...\"}}. When the ticket leaves a decision open that only a person can make, \
+     answer {\"terminal\":\"needs_input\",\"payload\":{\"reason\":\"the question\"}}. When the \
+     ticket asks for something this repository must not do, answer {\"terminal\":\"rejected\",\
+     \"payload\":{\"reason\":\"...\"}}.";
+
+const MAX_OUTPUT_TOKENS: u64 = 4096;
+
+const SHOWN_BYTES: usize = 32 * 1024;
+
+const DIFF_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToilInput {}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Change {
+    pub issue: String,
+    pub revision: String,
+    pub summary: String,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Note {
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(tag = "terminal", content = "payload", rename_all = "snake_case")]
+pub enum Concluded {
+    Finished(Change),
+    NoChange(Note),
+    NeedsInput(Note),
+    Rejected(Note),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Ticket {
+    pub facts: TicketFacts,
+    pub text: String,
+}
+
+impl Ticket {
+    pub fn read(
+        content: &Value,
+        revision: &str,
+        repository: Option<&str>,
+        authorized: &[Decider],
+    ) -> Result<Ticket, String> {
+        let text = |field: &str| content[field].as_str().map(str::to_string);
+        let id = text("id").ok_or_else(|| {
+            format!("the content of the fact `{TICKET}` names no issue key, so it is no ticket")
+        })?;
+        let labels = content["labels"].as_array().map(|labels| {
+            labels
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
+        let comments: Vec<WorkItemComment> = content["comments"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|comment| {
+                Some(WorkItemComment {
+                    author: comment["author"].as_str()?.to_string(),
+                    text: comment["text"].as_str()?.to_string(),
+                })
+            })
+            .collect();
+        let facts = TicketFacts {
+            id,
+            revision: Some(revision.to_string()),
+            issue_type: text("issue_type").unwrap_or_default(),
+            labels,
+            repository: repository.map(str::to_string),
+            summary: text("summary").unwrap_or_default(),
+            description: text("description"),
+            comments: Some(comments),
+        };
+        let text = ticket_text(
+            &facts.summary,
+            facts.description.as_deref(),
+            &authorized_comments(facts.comments.as_deref(), authorized),
+        );
+        Ok(Ticket { facts, text })
+    }
+
+    pub fn qualified(&self, eligibility: &Eligibility) -> Result<(), Box<Refusal>> {
+        match deterministic(&self.facts, eligibility).refused() {
+            Some(refusal) => Err(Box::new(refusal.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+fn requirements() -> ContractRequirements {
+    ContractRequirements {
+        facts: vec![TICKET.to_string()],
+        authority: vec![EffectAuthority {
+            effect: EffectName::shipped(JIRA_COMMENT_ADDED),
+            minimum: HumanDecisionRequirement::Automatic,
+        }],
+        resources: vec![],
+        acceptance: ACCEPTANCE.to_string(),
+    }
+}
+
+#[derive(Capability)]
+#[capability(id = "toil", version = 1, input = ToilInput, output = Concluded)]
+pub struct Toil {
+    model: String,
+}
+
+impl Toil {
+    pub fn new(model: &str) -> Toil {
+        Toil {
+            model: model.to_string(),
+        }
+    }
+
+    fn requirements() -> ContractRequirements {
+        requirements()
+    }
+
+    fn compose(&self, input: ToilInput) -> Result<Plan<Concluded>, PlanError> {
+        Ok(Plan::new(
+            input,
+            step(
+                IMPLEMENT,
+                Implement {
+                    model: self.model.clone(),
+                },
+            )?,
+        ))
+    }
+}
+
+struct Implement {
+    model: String,
+}
+
+impl PureStep for Implement {
+    type Input = ToilInput;
+    type Output = Concluded;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![TICKET.to_string()],
+            authority: vec![],
+            resources: vec![],
+            acceptance: ACCEPTANCE.to_string(),
+        }
+    }
+
+    fn producer(&self) -> Option<ProducerProfile> {
+        Some(ProducerProfile {
+            model: self.model.clone(),
+            reasoning: "none".to_string(),
+            prompt: PROMPT.to_string(),
+            tools: vec![],
+            guides: vec![],
+            context_policy: "bounded".to_string(),
+            feedback: "final_gate".to_string(),
+        })
+    }
+
+    fn run(&self, _input: ToilInput) -> Result<Concluded, StepFailure> {
+        Err(StepFailure(
+            "the toil change is made only by its editor in a workspace cut from the declared \
+             base, so this step sent no request"
+                .to_string(),
+        ))
+    }
+}
+
+pub fn validator() -> Validator {
+    Validator {
+        checks: vec![Check {
+            program: "sh".to_string(),
+            args: vec![ORACLE_CHECK.to_string()],
+            success: Success::ExitZero,
+        }],
+        review: SemanticReview::Required {
+            clauses: vec![ACCEPTANCE.to_string()],
+        },
+    }
+}
+
+async fn answered(
+    model: &GatewayModel,
+    account: &RequestAccount,
+    prompt: String,
+) -> Result<String, String> {
+    let request = model
+        .completion_request(prompt)
+        .max_tokens(MAX_OUTPUT_TOKENS)
+        .build();
+    let answered = account
+        .model(model.clone())
+        .completion(request)
+        .await
+        .map_err(|error| match Refused::of(&error) {
+            Some(refused) => refused.to_string(),
+            None => "the model request through [agent] failed".to_string(),
+        })?;
+    Ok(answered
+        .choice
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect())
+}
+
+pub struct ToilEditor {
+    model: GatewayModel,
+    ticket: Ticket,
+    scope: Scope,
+}
+
+impl ToilEditor {
+    pub fn new(model: GatewayModel, ticket: Ticket, scope: Scope) -> ToilEditor {
+        ToilEditor {
+            model,
+            ticket,
+            scope,
+        }
+    }
+
+    fn repository(&self, workspace: &Workspace) -> Result<String, String> {
+        let unlisted = |_| "the edit workspace could not be listed".to_string();
+        let mut shown = String::new();
+        for path in workspace.list().map_err(unlisted)? {
+            let contents = workspace.read(&path).unwrap_or_default();
+            let entry = format!("=== {} ===\n{contents}\n", path.as_str());
+            match shown.len() + entry.len() > SHOWN_BYTES {
+                true => shown.push_str(&format!("=== {} === (not shown)\n", path.as_str())),
+                false => shown.push_str(&entry),
+            }
+        }
+        Ok(shown)
+    }
+
+    fn written(&self, workspace: &Workspace, files: &Value) -> Result<Vec<String>, String> {
+        let files = files
+            .as_array()
+            .ok_or_else(|| "the finished answer names no files array".to_string())?;
+        let mut written = Vec::with_capacity(files.len());
+        for file in files {
+            let (Some(path), Some(contents)) = (file["path"].as_str(), file["contents"].as_str())
+            else {
+                return Err("a finished file names no path or no contents".to_string());
+            };
+            let path = WorkspacePath::parse(path)
+                .map_err(|_| "a finished file names a path outside the workspace".to_string())?;
+            workspace
+                .write(&path, contents)
+                .map_err(|_| format!("the file {} could not be written", path.as_str()))?;
+            written.push(path.as_str().to_string());
+        }
+        let measured = Measured {
+            files_changed: workspace
+                .changed_files()
+                .map_err(|_| "the changed files could not be counted".to_string())?
+                .len(),
+            diff_lines: workspace
+                .changed_lines()
+                .map_err(|_| "the changed lines could not be counted".to_string())?,
+        };
+        self.scope
+            .admits(&measured)
+            .map_err(|out_of_scope| out_of_scope.to_string())?;
+        Ok(written)
+    }
+}
+
+fn unfenced(answer: &str) -> &str {
+    let trimmed = answer.trim();
+    trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|inner| inner.strip_suffix("```"))
+        .map_or(trimmed, str::trim)
+}
+
+#[async_trait::async_trait]
+impl Editor for ToilEditor {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn edit(&self, edit: &Edit<'_>) -> Result<Value, String> {
+        let account = edit.account.ok_or_else(|| {
+            "the toil editor runs only under an attempt envelope, so it sent no request".to_string()
+        })?;
+        let prompt = format!(
+            "{PROMPT}\n\nTicket {}:\n{}\n\nRepository:\n{}\n{ANSWER}",
+            self.ticket.facts.id,
+            self.ticket.text,
+            self.repository(edit.workspace)?
+        );
+        let answer = answered(&self.model, account, prompt).await?;
+        let concluded: Value = serde_json::from_str(unfenced(&answer))
+            .map_err(|_| "the model answered no JSON terminal value".to_string())?;
+        let payload = &concluded["payload"];
+        match concluded["terminal"].as_str() {
+            Some("finished") => {
+                let files = self.written(edit.workspace, &payload["files"])?;
+                Ok(json!({
+                    "terminal": "finished",
+                    "payload": {
+                        "issue": self.ticket.facts.id,
+                        "revision": self.ticket.facts.revision,
+                        "summary": payload["summary"].as_str().unwrap_or_default(),
+                        "files": files,
+                    },
+                }))
+            }
+            Some(kind @ ("no_change" | "needs_input" | "rejected")) => Ok(json!({
+                "terminal": kind,
+                "payload": {"reason": payload["reason"].as_str().unwrap_or_default()},
+            })),
+            _ => Err("the model answered no terminal value this step knows".to_string()),
+        }
+    }
+}
+
+pub struct ToilReviewer {
+    model: GatewayModel,
+    ticket: Ticket,
+    repository: PathBuf,
+}
+
+impl ToilReviewer {
+    pub fn new(model: GatewayModel, ticket: Ticket, repository: PathBuf) -> ToilReviewer {
+        ToilReviewer {
+            model,
+            ticket,
+            repository,
+        }
+    }
+
+    async fn diff(&self, base: &str, candidate: &str) -> Result<String, ReviewUnavailable> {
+        let out = tokio::process::Command::new("git")
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                base,
+                candidate,
+            ])
+            .current_dir(&self.repository)
+            .env_remove("GIT_EXTERNAL_DIFF")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|_| ReviewUnavailable("the candidate diff could not be read".to_string()))?;
+        if !out.status.success() {
+            return Err(ReviewUnavailable(
+                "the record repository holds no diff between the base and the candidate"
+                    .to_string(),
+            ));
+        }
+        let diff = String::from_utf8_lossy(&out.stdout);
+        Ok(match diff.len() > DIFF_BYTES {
+            true => format!(
+                "{}\n(the diff is {} bytes; the rest is not shown)",
+                &diff[..diff.floor_char_boundary(DIFF_BYTES)],
+                diff.len()
+            ),
+            false => diff.into_owned(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl SemanticReviewer for ToilReviewer {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+        let account = request.account.ok_or_else(|| {
+            ReviewUnavailable(
+                "the review runs only under an attempt envelope, so it sent no request".to_string(),
+            )
+        })?;
+        let diff = self
+            .diff(
+                request.facts.base.as_str(),
+                request.facts.candidate.as_str(),
+            )
+            .await?;
+        let checks: Vec<String> = request
+            .facts
+            .checks
+            .iter()
+            .map(|check| serde_json::to_string(check).unwrap_or_default())
+            .collect();
+        let prompt = format!(
+            "Review the candidate {} against each clause.\nTicket {}:\n{}\nClauses:\n{}\n\
+             Checks:\n{}\nDiff:\n{diff}\n{VERDICT}",
+            request.binding.candidate.object,
+            self.ticket.facts.id,
+            self.ticket.text,
+            request.clauses.join("\n"),
+            checks.join("\n"),
+        );
+        let answer = answered(&self.model, account, prompt)
+            .await
+            .map_err(ReviewUnavailable)?;
+        Ok(Judgment {
+            conclusion: match answer.trim().eq_ignore_ascii_case("satisfied") {
+                true => Conclusion::Satisfied,
+                false => Conclusion::Unsatisfied,
+            },
+            rationale: answer,
+            uncertainty: "low".to_string(),
+            dispositions: vec![],
+        })
+    }
+}
+
+pub fn tail() -> Vec<TailStep<'static>> {
+    vec![TailStep {
+        segment: TRACKER_SEGMENT,
+        kind: EffectName::shipped(JIRA_COMMENT_ADDED),
+        delivery: DeliveryClass::Convergent,
+        effect: TailEffect::Applied(&noted),
+    }]
+}
+
+fn noted(delivered: &Delivered<'_>) -> Result<Box<dyn crate::effect::DynEffect>, EffectError> {
+    let unbuilt = |reason: &str| EffectError::Unbuildable {
+        kind: EffectName::shipped(JIRA_COMMENT_ADDED),
+        reason: reason.to_string(),
+    };
+    let change: Change = match serde_json::from_value(delivered.output.clone()) {
+        Ok(Concluded::Finished(change)) => change,
+        Ok(_) => return Err(unbuilt("only a finished change is noted on its ticket")),
+        Err(_) => return Err(unbuilt("the accepted output is not a toil change")),
+    };
+    let candidate = delivered.candidate.object.as_str().to_string();
+    Ok(Box::new(TrackerNote {
+        text: format!(
+            "fiddle accepted candidate {candidate} for {}: {} ({})",
+            change.issue,
+            change.summary,
+            change.files.join(", ")
+        ),
+        target: format!("{}@{}", change.issue, change.revision),
+        issue: change.issue,
+        candidate,
+    }))
+}
+
+struct TrackerNote {
+    issue: String,
+    target: String,
+    text: String,
+    candidate: String,
+}
+
+#[async_trait::async_trait]
+impl IntegrationOperation for TrackerNote {
+    type State = MarkedComment;
+    type Error = JiraError;
+
+    fn kind(&self) -> EffectName {
+        EffectName::shipped(JIRA_COMMENT_ADDED)
+    }
+
+    fn target(&self) -> String {
+        self.target.clone()
+    }
+
+    fn minimum(&self) -> HumanDecisionRequirement {
+        HumanDecisionRequirement::Automatic
+    }
+
+    fn payload(&self) -> String {
+        json!({"text": self.text}).to_string()
+    }
+
+    async fn inspect(&self, ctx: &EffectContext) -> Result<Option<MarkedComment>, JiraError> {
+        read_marked_comment(
+            ctx.jira_client()?,
+            &self.issue,
+            &self.candidate,
+            &ctx.cancel,
+        )
+        .await
+    }
+
+    async fn apply(
+        &self,
+        ctx: &EffectContext,
+        authorized: &AuthorizedEffect<Self>,
+    ) -> Result<(), JiraError> {
+        post_marked_comment(
+            ctx.jira_client()?,
+            &self.issue,
+            &self.text,
+            &marker_for(authorized.effect_id()),
+            &ctx.cancel,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factory::artifact::{ArtifactKind, ArtifactRef, ObjectId};
+    use fiddle_core::Digest;
+
+    const TRIGGER: &str = "fiddle/toil";
+
+    fn content(labels: &[&str]) -> Value {
+        json!({
+            "id": "ISP-42",
+            "status": "Ready",
+            "summary": "Rename the deprecated helper",
+            "description": "Rename the deprecated helper in src/lib.rs so the last index is one \
+                            less than the length.",
+            "issue_type": "Task",
+            "labels": labels,
+            "comments": [
+                {"author": "70121:operator", "text": "Keep the old name as an alias."},
+                {"author": "70121:stranger", "text": "Delete the whole module."},
+            ],
+        })
+    }
+
+    fn eligibility() -> Eligibility {
+        Eligibility {
+            trigger_label: TRIGGER.to_string(),
+            worked_issue_types: vec!["Task".to_string()],
+            bounded_repositories: vec!["acme/icecube".to_string()],
+            shortest_description: 20,
+            authorized_commenters: vec![Decider::JiraAccount("70121:operator".to_string())],
+        }
+    }
+
+    fn read(labels: &[&str]) -> Ticket {
+        Ticket::read(
+            &content(labels),
+            "2026-08-30T10:00:00Z",
+            Some("acme/icecube"),
+            &eligibility().authorized_commenters,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_ticket_read_from_its_fact_is_qualified_by_the_legacy_rules() {
+        let labelled = read(&[TRIGGER]);
+        assert_eq!(labelled.qualified(&eligibility()), Ok(()));
+        assert_eq!(
+            labelled.facts.revision.as_deref(),
+            Some("2026-08-30T10:00:00Z")
+        );
+        let unlabelled = read(&["backend"]).qualified(&eligibility());
+        assert_eq!(
+            unlabelled.map_err(|refusal| refusal.failed_rule),
+            Err(super::super::qualify::TRIGGER_LABEL_PRESENT)
+        );
+    }
+
+    #[test]
+    fn the_ticket_text_carries_authorized_comments_and_no_other() {
+        let ticket = read(&[TRIGGER]);
+        assert!(ticket.text.contains("Keep the old name as an alias."));
+        assert!(!ticket.text.contains("Delete the whole module."));
+    }
+
+    #[test]
+    fn content_with_no_issue_key_is_no_ticket() {
+        let refused = Ticket::read(&json!({"summary": "s"}), "r", None, &[]);
+        assert!(refused.is_err_and(|reason| reason.contains("names no issue key")));
+    }
+
+    #[test]
+    fn a_fenced_answer_reads_as_its_json() {
+        assert_eq!(unfenced("```json\n{\"a\":1}\n```"), "{\"a\":1}");
+        assert_eq!(unfenced("  {\"a\":1} "), "{\"a\":1}");
+    }
+
+    fn candidate() -> ArtifactRef {
+        ArtifactRef {
+            object: ObjectId::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            digest: Digest([1; 32]),
+            kind: ArtifactKind::Candidate,
+        }
+    }
+
+    #[test]
+    fn only_a_finished_change_is_noted_on_its_ticket() {
+        let candidate = candidate();
+        let finished = json!({"terminal": "finished", "payload": {
+            "issue": "ISP-42", "revision": "2026-08-30T10:00:00Z",
+            "summary": "corrected it", "files": ["src/lib.rs"]}});
+        let context = EffectContext {
+            gh: None,
+            git: None,
+            jira: None,
+            work: std::path::PathBuf::from("unused"),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let noted_change = noted(&Delivered {
+            output: &finished,
+            candidate: &candidate,
+            context: &context,
+            project: "icecube",
+            invocation_ref: "jira:ISP-42",
+        })
+        .map(|effect| effect.kind().as_str().to_string());
+        assert_eq!(noted_change.ok().as_deref(), Some(JIRA_COMMENT_ADDED));
+        let unchanged = json!({"terminal": "no_change", "payload": {"reason": "done"}});
+        assert!(noted(&Delivered {
+            output: &unchanged,
+            candidate: &candidate,
+            context: &context,
+            project: "icecube",
+            invocation_ref: "jira:ISP-42",
+        })
+        .is_err());
+    }
+}

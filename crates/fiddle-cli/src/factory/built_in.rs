@@ -47,10 +47,12 @@ pub struct Brief {
 
 pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {
     let briefing = Arc::clone(clients);
-    vec![
+    let mut registrations = vec![
         Registration::new(move || Briefing::connected(&briefing)),
         super::pull_request::registration(clients),
-    ]
+    ];
+    registrations.extend(super::toil::registrations(clients));
+    registrations
 }
 
 pub fn validator() -> Validator {
