@@ -115,7 +115,6 @@ static GATES: &[Gate] = &[
         transport: unmetered,
         profiles: None,
         developer: None,
-        editor: None,
     },
     Gate {
         capability: capability_extension::RELEASE,
@@ -126,7 +125,6 @@ static GATES: &[Gate] = &[
         transport: unmetered,
         profiles: None,
         developer: None,
-        editor: None,
     },
     Gate {
         capability: capability_extension::METERED,
@@ -137,7 +135,6 @@ static GATES: &[Gate] = &[
         transport: chat_completions,
         profiles: Some(capability_extension::metered_profiles),
         developer: Some(metered_drafter),
-        editor: None,
     },
     Gate {
         capability: capability_extension::LOOKUP,
@@ -148,7 +145,6 @@ static GATES: &[Gate] = &[
         transport: chat_completions,
         profiles: Some(capability_extension::metered_profiles),
         developer: Some(lookup_drafter),
-        editor: None,
     },
     Gate {
         capability: capability_extension::SURVEY,
@@ -159,7 +155,6 @@ static GATES: &[Gate] = &[
         transport: chat_completions,
         profiles: None,
         developer: None,
-        editor: None,
     },
 ];
 

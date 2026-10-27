@@ -40,7 +40,7 @@ use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::lease::{Clock, LeaseError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
 use fiddle_runtime::factory::record::SlotEntry;
-use fiddle_runtime::factory::record::{Amendment, Basis, OutputBinding, WorkRecord};
+use fiddle_runtime::factory::record::{Amendment, Basis, OutputBinding, RecordHead, WorkRecord};
 use fiddle_runtime::factory::record_authority::{
     Proceeded, RecordAuthority, RecordScope, RecordUpdateError, RECORD_UPDATED,
 };
@@ -51,8 +51,8 @@ use fiddle_runtime::factory::registry::{
 use fiddle_runtime::factory::reservation::{amend, implementation_room, ReservationError};
 use fiddle_runtime::factory::retain::RetainError;
 use fiddle_runtime::factory::runner::{
-    self, Admission, Blocking, EditError, Editor, FanOutView, RunError, Stage, Suspension, Tail,
-    TailStep, Work,
+    self, Admission, Blocking, EditError, Editor, FanOutView, Ran, RunError, Stage, Suspension,
+    Tail, TailStep, Work,
 };
 use fiddle_runtime::factory::scheduler::{Pools, SchedulerError};
 use fiddle_runtime::factory::sources::{
@@ -672,7 +672,6 @@ struct Gated {
     term_ms: u64,
     metering: Option<Metering>,
     developer: Option<Box<dyn Drafter + Send>>,
-    editor: Option<(Box<dyn Editor + Send>, PathBuf)>,
 }
 
 impl Gated {
@@ -750,16 +749,6 @@ impl Gated {
             },
             metering,
         })
-    }
-
-    fn editing(&self) -> Option<runner::Editing<'_>> {
-        self.editor
-            .as_ref()
-            .map(|(editor, scratch)| runner::Editing {
-                editor: &**editor,
-                scratch,
-                bounds: EDIT_BOUNDS,
-            })
     }
 
     fn tail(&self) -> Option<Tail<'_>> {
@@ -1206,8 +1195,6 @@ pub type Reviewing = fn(&Arc<Clients>) -> Box<dyn SemanticReviewer + Send>;
 
 pub type Developing = fn(&Arc<Clients>) -> Box<dyn Drafter + Send>;
 
-pub type Editing = fn(&Arc<Clients>) -> Box<dyn Editor + Send>;
-
 pub struct Gate {
     pub capability: &'static str,
     pub root: &'static str,
@@ -1217,7 +1204,6 @@ pub struct Gate {
     pub transport: fn(&Clients) -> Option<Protocol>,
     pub profiles: Option<fn(DefinitionDigest) -> Approved>,
     pub developer: Option<Developing>,
-    pub editor: Option<Editing>,
 }
 
 pub struct Application {
@@ -1230,8 +1216,9 @@ pub struct Application {
 
 pub struct Observation<'a> {
     pub config: &'a Config,
-    pub clients: &'a Clients,
+    pub clients: &'a Arc<Clients>,
     pub reference: &'a InvocationRef,
+    pub input: &'a serde_json::Value,
     pub repository: Option<&'a Path>,
 }
 
@@ -1244,12 +1231,37 @@ pub type Composing = fn(&Observation<'_>, &Facts) -> Result<Box<dyn Editor + Sen
 pub type Judging =
     fn(&Observation<'_>, &Facts) -> Result<Box<dyn SemanticReviewer + Send>, FactoryError>;
 
+pub type Completed<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Completion>, FactoryError>> + 'a>,
+>;
+
+pub type Completing = for<'a> fn(
+    &'a Observation<'a>,
+    &'a Ran,
+    Option<&'a RecordHead>,
+    &'a CancellationToken,
+) -> Completed<'a>;
+
 pub struct Observing {
     pub capability: &'static str,
     pub sources: Sourcing,
-    pub admit: Admitting,
-    pub editor: Composing,
-    pub reviewer: Judging,
+    pub admit: Option<Admitting>,
+    pub editor: Option<Composing>,
+    pub reviewer: Option<Judging>,
+    pub completion: Option<Completing>,
+}
+
+fn no_sources(
+    _observation: &Observation<'_>,
+) -> Result<Vec<Box<dyn ObservedSource>>, FactoryError> {
+    Ok(Vec::new())
+}
+
+fn cve_editor(
+    observation: &Observation<'_>,
+    _facts: &Facts,
+) -> Result<Box<dyn Editor + Send>, FactoryError> {
+    Ok(built_in::cve_editor(observation.clients))
 }
 
 pub const BUILT_IN: Application = Application {
@@ -1266,7 +1278,6 @@ pub const BUILT_IN: Application = Application {
             transport: Clients::protocol,
             profiles: None,
             developer: None,
-            editor: None,
         },
         Gate {
             capability: pull_request::CAPABILITY,
@@ -1277,7 +1288,6 @@ pub const BUILT_IN: Application = Application {
             transport: Clients::protocol,
             profiles: None,
             developer: None,
-            editor: None,
         },
         Gate {
             capability: cve::MITIGATE,
@@ -1288,11 +1298,21 @@ pub const BUILT_IN: Application = Application {
             transport: Clients::protocol,
             profiles: None,
             developer: None,
-            editor: Some(built_in::cve_editor),
         },
         toil::GATE,
     ],
-    observing: &[toil::OBSERVING],
+    observing: &[
+        toil::OBSERVING,
+        pull_request::OBSERVING,
+        Observing {
+            capability: cve::MITIGATE,
+            sources: no_sources,
+            admit: None,
+            editor: Some(cve_editor),
+            reviewer: None,
+            completion: None,
+        },
+    ],
 };
 
 struct LinkedGate {
@@ -1922,41 +1942,6 @@ fn composed<'r>(
     })
 }
 
-fn requested(composed: &mut Composed<'_>, sourced: &Facts) -> Result<(), FactoryError> {
-    let request = sourced
-        .request(&composed.work, &composed.input.to_string())
-        .map_err(|refused| match refused {
-            SourceError::Identity(error) => FactoryError::Identity(error),
-            other => FactoryError::FactsUnavailable {
-                reasons: vec![other.to_string()],
-            },
-        })?;
-    composed.request = request;
-    composed.generation = GenerationId::of(&request);
-    Ok(())
-}
-
-fn with_sourced(facts: Vec<Fact>, sourced: Option<&Facts>) -> Vec<Fact> {
-    let Some(sourced) = sourced else {
-        return facts;
-    };
-    facts
-        .into_iter()
-        .map(|fact| {
-            let unavailable = sourced
-                .unavailable()
-                .iter()
-                .find(|unavailable| unavailable.fact == fact.fact);
-            let observed = match (sourced.observed(&fact.fact), unavailable) {
-                (Some(observed), _) => Observed::Bound(observed.binding.clone()),
-                (None, Some(unavailable)) => Observed::Unavailable(unavailable.reason.clone()),
-                (None, None) => fact.observed,
-            };
-            Fact { observed, ..fact }
-        })
-        .collect()
-}
-
 fn bound(facts: &[Fact]) -> BTreeSet<String> {
     facts
         .iter()
@@ -2084,16 +2069,6 @@ fn gated(
     let validator = (gate.validator)();
     let profile = selected_profile(&factory.agent_profile, &validator, Some(gate))?;
     let metering = metered(factory, gate, (gate.transport)(clients), &profile)?;
-    let editor = match gate.editor {
-        None => None,
-        Some(editor) => {
-            let edits = config.report.dir.join(EDIT_SCRATCH);
-            std::fs::create_dir_all(&edits).map_err(|error| FactoryError::ScratchUnavailable {
-                reason: error.kind().to_string(),
-            })?;
-            Some((editor(clients), edits))
-        }
-    };
     Ok(Gated {
         oracle: Oracle {
             base,
@@ -2109,7 +2084,6 @@ fn gated(
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
         metering,
         developer: gate.developer.map(|developer| developer(clients)),
-        editor,
     })
 }
 
@@ -2218,22 +2192,7 @@ pub async fn inspect(
     let clients = Arc::new(Clients::configured(config));
     let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
-    let mut composed = composed(registry, config, reference, capability, input)?;
-    let (sourced, unsourced) = match pull_request::sourced(
-        composed.entry.descriptor().id.0,
-        &clients,
-        &composed.input,
-        &CancellationToken::new(),
-    )
-    .await
-    {
-        Ok(sourced) => (sourced, None),
-        Err(refused) => (None, Some(refused.to_string())),
-    };
-    let unrequested = sourced
-        .as_ref()
-        .and_then(|sourced| requested(&mut composed, sourced).err())
-        .map(|refused| refused.to_string());
+    let composed = composed(registry, config, reference, capability, input)?;
     let nodes = composed.plan.nodes();
     let required = requirements_of(composed.entry.descriptor(), nodes);
     let observing = application
@@ -2246,30 +2205,34 @@ pub async fn inspect(
                 config,
                 clients: &clients,
                 reference,
+                input: &composed.input,
                 repository: factory
                     .record
                     .as_ref()
                     .map(|store| store.repository.as_path()),
             };
-            Some(inspect_route(observing, &observation, &composed, &required).await?)
+            Some(inspect_route(observing, &observation, &composed, &required).await)
         }
         None => None,
     };
-    let (facts, request, inadmissible) = match routed {
-        Some(routed) => (routed.facts, routed.request, routed.inadmissible),
+    let (facts, request, unrouted, inadmissible) = match routed {
+        Some(routed) => (
+            routed.facts,
+            routed.request,
+            routed.reasons,
+            routed.inadmissible,
+        ),
         None => (
-            with_sourced(
-                observed(application.facts, &config.stub.root, &required)?,
-                sourced.as_ref(),
-            ),
+            observed(application.facts, &config.stub.root, &required)?,
             None,
+            vec![],
             None,
         ),
     };
     let request = request.unwrap_or(composed.request);
     let generation = GenerationId::of(&request);
     let mut reasons = unready(&composed, &bound(&facts));
-    reasons.extend(unsourced.into_iter().chain(unrequested));
+    reasons.extend(unrouted);
     let record = match &factory.record {
         None => RecordView::Unconfigured,
         Some(store) => {
@@ -2401,26 +2364,18 @@ pub async fn run(
     let clients = Arc::new(Clients::configured(config));
     let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
-    let mut composed = composed(registry, config, reference, capability, input)?;
+    let composed = composed(registry, config, reference, capability, input)?;
     if let Some(refusal) = clients.unresolved() {
         return Err(FactoryError::ClientUnresolved(refusal));
     }
     let cancel = CancellationToken::new();
-    let sourced = pull_request::sourced(
-        composed.entry.descriptor().id.0,
-        &clients,
-        &composed.input,
-        &cancel,
-    )
-    .await?;
-    if let Some(sourced) = &sourced {
-        requested(&mut composed, sourced)?;
-    }
     let descriptor = composed.entry.descriptor();
+    let boundary = composed.input.clone();
     let observation = Observation {
         config,
         clients: &clients,
         reference,
+        input: &boundary,
         repository: Some(&store.repository),
     };
     let observing = application
@@ -2433,14 +2388,11 @@ pub async fn run(
     };
     let facts = match &routed {
         Some(_) => vec![],
-        None => with_sourced(
-            observed(
-                application.facts,
-                &config.stub.root,
-                &requirements_of(descriptor, composed.plan.nodes()),
-            )?,
-            sourced.as_ref(),
-        ),
+        None => observed(
+            application.facts,
+            &config.stub.root,
+            &requirements_of(descriptor, composed.plan.nodes()),
+        )?,
     };
     let reasons = match &routed {
         Some(_) => vec![],
@@ -2480,11 +2432,12 @@ pub async fn run(
         Some(routed) => (routed.request, GenerationId::of(&routed.request)),
         None => (request, generation),
     };
-    let produced = match (observing, &routed) {
-        (Some(observing), Some(routed)) => Some((
-            (observing.editor)(&observation, &routed.facts)?,
-            (observing.reviewer)(&observation, &routed.facts)?,
-        )),
+    let editor = match (observing.and_then(|observing| observing.editor), &routed) {
+        (Some(editor), Some(routed)) => Some(editor(&observation, &routed.facts)?),
+        _ => None,
+    };
+    let reviewer = match (observing.and_then(|observing| observing.reviewer), &routed) {
+        (Some(reviewer), Some(routed)) => Some(reviewer(&observation, &routed.facts)?),
         _ => None,
     };
     let context = match gate {
@@ -2505,13 +2458,9 @@ pub async fn run(
         )?),
         _ => None,
     };
-    let editor = match (produced, gated.as_mut()) {
-        (Some((editor, reviewer)), Some(gated)) => {
-            gated.reviewer = reviewer;
-            Some(editor)
-        }
-        _ => None,
-    };
+    if let (Some(reviewer), Some(gated)) = (reviewer, gated.as_mut()) {
+        gated.reviewer = reviewer;
+    }
     let steps = gated
         .as_ref()
         .map_or(&[][..], |gated| gated.steps.as_slice());
@@ -2574,15 +2523,15 @@ pub async fn run(
             })
         }
     };
-    let ran = match routed_editing.or_else(|| gated.as_ref().and_then(Gated::editing)) {
-        None => match &sourced {
-            Some(sourced) => {
+    let ran = match routed_editing {
+        None => match &routed {
+            Some(routed) => {
                 runner::run_reading(
                     &authority,
                     &scope,
                     &store.repository,
                     planned,
-                    sourced.observations(),
+                    routed.facts.observations(),
                 )
                 .await
             }
@@ -2608,27 +2557,14 @@ pub async fn run(
         }
         Err(error) => return Err(store.run_refusal(error)),
     };
-    let completion = match (&ran, descriptor.id.0 == pull_request::CAPABILITY) {
-        (Some(ran), true) => {
+    let completing = observing.and_then(|observing| observing.completion);
+    let completion = match (&ran, completing) {
+        (Some(ran), Some(completing)) => {
             let head = authority
                 .read(&cancel)
                 .await
                 .map_err(|error| store.store_refusal(error))?;
-            pull_request::completion(
-                &pull_request::Assessing {
-                    clients: &clients,
-                    required: config
-                        .github
-                        .as_ref()
-                        .map_or(&[][..], |github| github.required_checks.as_slice()),
-                    repository: &store.repository,
-                    head: head.as_ref(),
-                    ran,
-                    input: &input,
-                },
-                &cancel,
-            )
-            .await?
+            completing(&observation, ran, head.as_ref(), &cancel).await?
         }
         _ => None,
     };
@@ -2820,6 +2756,7 @@ pub async fn raise(
 struct Inspected {
     facts: Vec<Fact>,
     request: Option<RequestKey>,
+    reasons: Vec<String>,
     inadmissible: Option<String>,
 }
 
@@ -2828,13 +2765,7 @@ async fn inspect_route(
     observation: &Observation<'_>,
     composed: &Composed<'_>,
     required: &[Requirement<'_>],
-) -> Result<Inspected, FactoryError> {
-    let sources = (observing.sources)(observation)?;
-    let listed: Vec<&dyn ObservedSource> = sources.iter().map(|source| &**source).collect();
-    let cancel = CancellationToken::new();
-    let read = fact_sources::observe(&listed, &cancel)
-        .await
-        .map_err(unsourced)?;
+) -> Inspected {
     let mut needed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for requirement in required {
         for fact in &requirement.requirements.facts {
@@ -2844,6 +2775,34 @@ async fn inspect_route(
                 .push(requirement.required_by.to_string());
         }
     }
+    let cancel = CancellationToken::new();
+    let read = match (observing.sources)(observation) {
+        Ok(sources) => {
+            let listed: Vec<&dyn ObservedSource> = sources.iter().map(|source| &**source).collect();
+            fact_sources::observe(&listed, &cancel)
+                .await
+                .map_err(|refused| unsourced(refused).to_string())
+        }
+        Err(refused) => Err(refused.to_string()),
+    };
+    let read = match read {
+        Ok(read) => read,
+        Err(reason) => {
+            return Inspected {
+                facts: needed
+                    .into_iter()
+                    .map(|(fact, required_by)| Fact {
+                        fact: fact.to_string(),
+                        required_by,
+                        observed: Observed::Unavailable(reason.clone()),
+                    })
+                    .collect(),
+                request: None,
+                reasons: vec![reason],
+                inadmissible: None,
+            }
+        }
+    };
     let facts = needed
         .into_iter()
         .map(|(fact, required_by)| Fact {
@@ -2864,20 +2823,22 @@ async fn inspect_route(
             },
         })
         .collect();
-    let request = read
-        .request(&composed.work, &composed.input.to_string())
-        .ok();
-    let inadmissible = match read.required(composed.plan.nodes()) {
-        Ok(_) => (observing.admit)(observation, &read)
+    let (request, reasons) = match read.request(&composed.work, &composed.input.to_string()) {
+        Ok(request) => (Some(request), vec![]),
+        Err(refused) => (None, vec![unsourced(refused).to_string()]),
+    };
+    let inadmissible = match (read.required(composed.plan.nodes()), observing.admit) {
+        (Ok(_), Some(admit)) => admit(observation, &read)
             .err()
             .map(|refusal| refusal.to_string()),
-        Err(_) => None,
+        _ => None,
     };
-    Ok(Inspected {
+    Inspected {
         facts,
         request,
+        reasons,
         inadmissible,
-    })
+    }
 }
 
 struct Routed {
@@ -2911,7 +2872,9 @@ async fn read_route(
     let request = facts
         .request(&composed.work, &composed.input.to_string())
         .map_err(unsourced)?;
-    (observing.admit)(observation, &facts)?;
+    if let Some(admit) = observing.admit {
+        admit(observation, &facts)?;
+    }
     Ok(Routed {
         facts,
         bindings,
@@ -3508,7 +3471,6 @@ mod tests {
             transport: untransported,
             profiles: None,
             developer: None,
-            editor: None,
         }
     }
 
@@ -4097,7 +4059,6 @@ mod tests {
             transport: untransported,
             profiles: None,
             developer: None,
-            editor: None,
         }
     }
 

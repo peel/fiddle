@@ -9,16 +9,26 @@ use fiddle_runtime::factory::evaluation::{EvaluationBinding, SemanticReview, Val
 use fiddle_runtime::factory::record::RecordHead;
 use fiddle_runtime::factory::registry::Registration;
 use fiddle_runtime::factory::runner::{Ran, Stage};
-use fiddle_runtime::factory::sources::{self, Facts};
+use fiddle_runtime::factory::sources::{FactSource, Observed, Unavailable};
 use fiddle_runtime::github::factory::{
     self as github, CompletionRefused, Forge, PullRequestInput, PullRequestWork, Settled,
 };
+use fiddle_runtime::github::GhCli;
 use tokio_util::sync::CancellationToken;
 
 use super::clients::{ClientRefusal, Clients};
-use super::FactoryError;
+use super::{Completed, FactoryError, Observation, Observing};
 
 pub const CAPABILITY: &str = github::PULL_REQUEST;
+
+pub const OBSERVING: Observing = Observing {
+    capability: CAPABILITY,
+    sources,
+    admit: None,
+    editor: None,
+    reviewer: None,
+    completion: Some(completing),
+};
 
 const ORACLE_CHECK: &str = "fiddle/acceptance/pull_request.sh";
 
@@ -63,28 +73,75 @@ fn numbered(input: &serde_json::Value) -> Result<PullRequestInput, FactoryError>
     })
 }
 
-pub async fn sourced(
-    capability: &str,
-    clients: &Clients,
-    input: &serde_json::Value,
-    cancel: &CancellationToken,
-) -> Result<Option<Facts>, FactoryError> {
-    if capability != CAPABILITY {
-        return Ok(None);
+struct Conversing {
+    gh: GhCli,
+    repo: String,
+    pull_request: u64,
+    handle: String,
+}
+
+#[async_trait::async_trait]
+impl FactSource for Conversing {
+    fn fact(&self) -> &str {
+        github::CONVERSATION
     }
-    let input = numbered(input)?;
-    let gh = clients.github().map_err(FactoryError::ClientUnresolved)?;
-    let repo = clients
-        .repository()
-        .map_err(FactoryError::ClientUnresolved)?;
-    let handle = clients.handle().map_err(FactoryError::ClientUnresolved)?;
-    let source = github::conversation(&gh, repo, input.pull_request, handle);
-    sources::observe(&[&source], cancel)
+
+    fn directs(&self) -> bool {
+        true
+    }
+
+    async fn observe(&self, cancel: &CancellationToken) -> Result<Observed, Unavailable> {
+        github::conversation(&self.gh, &self.repo, self.pull_request, &self.handle)
+            .observe(cancel)
+            .await
+    }
+}
+
+fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, FactoryError> {
+    let input = numbered(observation.input)?;
+    let clients = observation.clients;
+    Ok(vec![Box::new(Conversing {
+        gh: clients.github().map_err(FactoryError::ClientUnresolved)?,
+        repo: clients
+            .repository()
+            .map_err(FactoryError::ClientUnresolved)?
+            .to_string(),
+        pull_request: input.pull_request,
+        handle: clients
+            .handle()
+            .map_err(FactoryError::ClientUnresolved)?
+            .to_string(),
+    })])
+}
+
+fn completing<'a>(
+    observation: &'a Observation<'a>,
+    ran: &'a Ran,
+    head: Option<&'a RecordHead>,
+    cancel: &'a CancellationToken,
+) -> Completed<'a> {
+    Box::pin(async move {
+        let repository = observation
+            .repository
+            .ok_or(FactoryError::RecordUnconfigured)?;
+        let required = observation
+            .config
+            .github
+            .as_ref()
+            .map_or(&[][..], |github| github.required_checks.as_slice());
+        completion(
+            &Assessing {
+                clients: observation.clients,
+                required,
+                repository,
+                head,
+                ran,
+                input: observation.input,
+            },
+            cancel,
+        )
         .await
-        .map(Some)
-        .map_err(|refused| FactoryError::FactsUnavailable {
-            reasons: vec![refused.to_string()],
-        })
+    })
 }
 
 fn evaluated(
@@ -145,16 +202,16 @@ fn published(reader: Option<&ObjectReader>, head: Option<&RecordHead>, ran: &Ran
             })
 }
 
-pub struct Assessing<'a> {
-    pub clients: &'a Clients,
-    pub required: &'a [String],
-    pub repository: &'a Path,
-    pub head: Option<&'a RecordHead>,
-    pub ran: &'a Ran,
-    pub input: &'a serde_json::Value,
+struct Assessing<'a> {
+    clients: &'a Clients,
+    required: &'a [String],
+    repository: &'a Path,
+    head: Option<&'a RecordHead>,
+    ran: &'a Ran,
+    input: &'a serde_json::Value,
 }
 
-pub async fn completion(
+async fn completion(
     assessing: &Assessing<'_>,
     cancel: &CancellationToken,
 ) -> Result<Option<Completion>, FactoryError> {

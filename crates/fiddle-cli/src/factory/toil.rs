@@ -26,15 +26,15 @@ pub const GATE: Gate = Gate {
     transport: Clients::protocol,
     profiles: None,
     developer: None,
-    editor: None,
 };
 
 pub const OBSERVING: Observing = Observing {
     capability: TOIL,
     sources,
-    admit,
-    editor,
-    reviewer,
+    admit: Some(admit),
+    editor: Some(editor),
+    reviewer: Some(reviewer),
+    completion: None,
 };
 
 pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {
