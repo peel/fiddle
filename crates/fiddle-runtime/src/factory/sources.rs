@@ -1,0 +1,515 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use fiddle_core::{
+    Digest, Direction, FactBinding, IdentityError, Observation, RequestKey, WorkItemComment,
+    WorkItemState, WorkKey,
+};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use super::plan::NodeDescriptor;
+use crate::github::{GhCli, HumanResponse, Reviewed};
+use crate::human::validate::Decider;
+use crate::jira::{ConfiguredNames, JiraHttp, JiraWorkItemPort};
+use crate::ports::WorkItemPort;
+
+pub const JIRA_ISSUE: &str = "jira.issue";
+pub const GITHUB_CONVERSATION: &str = "github.conversation";
+pub const GITHUB_CHECKS: &str = "github.checks";
+
+const DIRECTION: &str = "factory.direction";
+const UNWRITTEN: &str = "unwritten";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Observed {
+    pub binding: FactBinding,
+    pub content: Value,
+    pub directions: Vec<Direction>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("the fact `{fact}` cannot be read now: {reason}")]
+pub struct Unavailable {
+    pub fact: String,
+    pub reason: String,
+    pub directs: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SourceError {
+    #[error("the fact `{0}` is observed by more than one source")]
+    Duplicate(String),
+
+    #[error(
+        "{} cannot be read now, so nothing that needs {} is bound or run",
+        .0.iter().map(|unavailable| format!("`{}`", unavailable.fact)).collect::<Vec<_>>().join(", "),
+        match .0.len() { 1 => "it", _ => "them" }
+    )]
+    Unavailable(Vec<Unavailable>),
+
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+}
+
+#[async_trait::async_trait]
+pub trait FactSource: Send + Sync {
+    fn fact(&self) -> &str;
+
+    fn directs(&self) -> bool {
+        false
+    }
+
+    async fn observe(&self, cancel: &CancellationToken) -> Result<Observed, Unavailable>;
+}
+
+pub struct JiraIssue {
+    fact: String,
+    port: JiraWorkItemPort,
+    site: String,
+    key: String,
+    authorized: Vec<Decider>,
+}
+
+impl JiraIssue {
+    pub fn new(fact: &str, http: JiraHttp, names: ConfiguredNames, site: &str, key: &str) -> Self {
+        JiraIssue {
+            fact: fact.to_string(),
+            port: JiraWorkItemPort::new(http, names, site),
+            site: site.to_string(),
+            key: key.to_string(),
+            authorized: Vec::new(),
+        }
+    }
+
+    pub fn directed_by(self, authorized: Vec<Decider>) -> Self {
+        JiraIssue { authorized, ..self }
+    }
+
+    fn unavailable(&self, reason: &str) -> Unavailable {
+        let prefix = format!("{}: ", self.site);
+        let reason = reason.strip_prefix(&prefix).unwrap_or(reason);
+        Unavailable {
+            fact: self.fact.clone(),
+            reason: format!("the issue {} could not be read: {reason}", self.key),
+            directs: self.directs(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl FactSource for JiraIssue {
+    fn fact(&self) -> &str {
+        &self.fact
+    }
+
+    fn directs(&self) -> bool {
+        !self.authorized.is_empty()
+    }
+
+    async fn observe(&self, cancel: &CancellationToken) -> Result<Observed, Unavailable> {
+        let (state, revision) = match self.port.observe(&self.key, cancel).await {
+            Observation::Available {
+                value,
+                revision: Some(revision),
+                ..
+            } => (value, revision),
+            Observation::Available { revision: None, .. } => {
+                return Err(self.unavailable("the site answered no revision"))
+            }
+            Observation::Unavailable { reason, .. } | Observation::NotApplicable { reason } => {
+                return Err(self.unavailable(&reason))
+            }
+        };
+        let directions = jira_directions(
+            &self.fact,
+            state.comments.as_deref().unwrap_or_default(),
+            &self.authorized,
+        );
+        let content = issue_content(state);
+        bound(&self.fact, &revision, content, directions, self.directs())
+    }
+}
+
+fn jira_directions(
+    fact: &str,
+    comments: &[WorkItemComment],
+    authorized: &[Decider],
+) -> Vec<Direction> {
+    let mut directions: Vec<Direction> = comments
+        .iter()
+        .filter(|comment| !crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
+        .filter(|comment| !comment.text.trim().is_empty())
+        .map(|comment| Direction {
+            id: reference(fact, "comment", &comment.author, comment.text.trim()),
+            authorized: !crate::toil::authorized_comments(
+                Some(std::slice::from_ref(comment)),
+                authorized,
+            )
+            .is_empty(),
+        })
+        .collect();
+    directions.sort_by(|left, right| left.id.cmp(&right.id));
+    directions.dedup();
+    directions
+}
+
+fn issue_content(state: WorkItemState) -> Value {
+    let comments: Vec<Value> = state
+        .comments
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|comment| !crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
+        .map(|comment| json!({"author": comment.author, "text": comment.text}))
+        .collect();
+    json!({
+        "id": state.id,
+        "status": state.status,
+        "summary": state.summary,
+        "description": state.description,
+        "issue_type": state.issue_type,
+        "labels": state.labels,
+        "comments": comments,
+    })
+}
+
+pub struct PullRequestConversation<'a> {
+    pub fact: &'a str,
+    pub gh: &'a GhCli,
+    pub repo: &'a str,
+    pub pr: u64,
+    pub handle: &'a str,
+}
+
+impl PullRequestConversation<'_> {
+    fn unavailable(&self, reason: String) -> Unavailable {
+        Unavailable {
+            fact: self.fact.to_string(),
+            reason,
+            directs: true,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl FactSource for PullRequestConversation<'_> {
+    fn fact(&self) -> &str {
+        self.fact
+    }
+
+    fn directs(&self) -> bool {
+        true
+    }
+
+    async fn observe(&self, cancel: &CancellationToken) -> Result<Observed, Unavailable> {
+        if self.handle.trim().is_empty() {
+            return Err(self.unavailable(
+                "no mention handle is configured, so no direction can be selected".to_string(),
+            ));
+        }
+        let reviews = crate::github::read_reviews(
+            self.gh,
+            self.repo,
+            self.pr,
+            crate::human::CONVERSATION_PAGES,
+            cancel,
+        )
+        .await
+        .map_err(|error| {
+            self.unavailable(format!(
+                "the reviews of {}#{} could not be read: {error}",
+                self.repo, self.pr
+            ))
+        })?;
+        let conversation = crate::github::read_conversation(
+            self.gh,
+            self.repo,
+            self.pr,
+            crate::human::CONVERSATION_PAGES,
+            cancel,
+        )
+        .await
+        .map_err(|error| {
+            self.unavailable(format!(
+                "the conversation of {}#{} could not be read: {error}",
+                self.repo, self.pr
+            ))
+        })?;
+        let revision = latest(&reviews, &conversation);
+        let (mentioning_reviews, mentioning_conversation) =
+            crate::github::mentioning(reviews, conversation, self.handle);
+        let mut said: Vec<Said> = mentioning_reviews
+            .into_iter()
+            .map(|review| Said {
+                reference: reference(self.fact, "review", &review.id.to_string(), &review.body),
+                author: review.author.login,
+                body: review.body,
+                authorized: crate::capability::speaks(
+                    review.author_kind,
+                    &review.author_association,
+                ),
+            })
+            .chain(mentioning_conversation.into_iter().map(|comment| Said {
+                reference: reference(
+                    self.fact,
+                    "comment",
+                    &comment.comment.to_string(),
+                    &comment.body,
+                ),
+                authorized: crate::capability::speaks(
+                    comment.author_kind,
+                    &comment.author_association,
+                ),
+                author: comment.author.login,
+                body: comment.body,
+            }))
+            .collect();
+        said.sort_by(|left, right| left.reference.cmp(&right.reference));
+        let directions = said
+            .iter()
+            .map(|it| Direction {
+                id: it.reference.clone(),
+                authorized: it.authorized,
+            })
+            .collect();
+        let content = json!({
+            "directions": said
+                .iter()
+                .filter(|it| it.authorized)
+                .map(|it| json!({"id": it.reference, "author": it.author, "body": it.body}))
+                .collect::<Vec<_>>(),
+        });
+        bound(self.fact, &revision, content, directions, true)
+    }
+}
+
+struct Said {
+    reference: String,
+    author: String,
+    body: String,
+    authorized: bool,
+}
+
+fn reference(fact: &str, kind: &str, id: &str, body: &str) -> String {
+    let digest = Digest::of_fields(DIRECTION, &[kind.as_bytes(), body.as_bytes()]);
+    format!("{fact}:{kind}/{id}/{digest}")
+}
+
+fn latest(reviews: &[Reviewed], conversation: &[HumanResponse]) -> String {
+    reviews
+        .iter()
+        .filter_map(|review| review.submitted_at.as_deref())
+        .chain(
+            conversation
+                .iter()
+                .map(|comment| comment.updated_at.as_str()),
+        )
+        .filter(|at| !at.trim().is_empty())
+        .max()
+        .unwrap_or(UNWRITTEN)
+        .to_string()
+}
+
+pub struct RequiredChecks<'a> {
+    pub fact: &'a str,
+    pub gh: &'a GhCli,
+    pub repo: &'a str,
+    pub head: &'a str,
+    pub required: &'a [String],
+}
+
+#[async_trait::async_trait]
+impl FactSource for RequiredChecks<'_> {
+    fn fact(&self) -> &str {
+        self.fact
+    }
+
+    async fn observe(&self, cancel: &CancellationToken) -> Result<Observed, Unavailable> {
+        let observed =
+            crate::github::observe_checks(self.gh, self.repo, self.head, self.required, cancel)
+                .await;
+        let state = match observed {
+            Observation::Available { value, .. } => value,
+            Observation::Unavailable { reason, .. } | Observation::NotApplicable { reason } => {
+                return Err(Unavailable {
+                    fact: self.fact.to_string(),
+                    reason,
+                    directs: false,
+                })
+            }
+        };
+        let content = json!({
+            "head": state.head_sha,
+            "required": self.required,
+            "missing": state.required_missing,
+            "failed": state.failed,
+            "pending": state.pending,
+        });
+        bound(self.fact, self.head, content, Vec::new(), false)
+    }
+}
+
+fn bound(
+    fact: &str,
+    revision: &str,
+    content: Value,
+    directions: Vec<Direction>,
+    directs: bool,
+) -> Result<Observed, Unavailable> {
+    let refused = |reason: String| Unavailable {
+        fact: fact.to_string(),
+        reason,
+        directs,
+    };
+    let bytes = serde_json::to_vec(&content)
+        .map_err(|error| refused(format!("the observed content does not serialize: {error}")))?;
+    let binding = FactBinding::observe(fact, revision, &bytes)
+        .map_err(|error| refused(format!("the observation cannot be bound: {error}")))?;
+    Ok(Observed {
+        binding,
+        content,
+        directions,
+    })
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Facts {
+    observed: Vec<Observed>,
+    unavailable: Vec<Unavailable>,
+}
+
+pub async fn observe(
+    sources: &[&dyn FactSource],
+    cancel: &CancellationToken,
+) -> Result<Facts, SourceError> {
+    let mut named = BTreeSet::new();
+    for source in sources {
+        if !named.insert(source.fact()) {
+            return Err(SourceError::Duplicate(source.fact().to_string()));
+        }
+    }
+    let mut facts = Facts::default();
+    for source in sources {
+        match source.observe(cancel).await {
+            Ok(observed) => facts.observed.push(observed),
+            Err(unavailable) => facts.unavailable.push(Unavailable {
+                directs: source.directs(),
+                ..unavailable
+            }),
+        }
+    }
+    Ok(facts)
+}
+
+impl Facts {
+    pub fn observations(&self) -> &[Observed] {
+        &self.observed
+    }
+
+    pub fn observed(&self, fact: &str) -> Option<&Observed> {
+        self.observed
+            .iter()
+            .find(|observed| observed.binding.source == fact)
+    }
+
+    pub fn unavailable(&self) -> &[Unavailable] {
+        &self.unavailable
+    }
+
+    pub fn bindings(&self) -> Vec<FactBinding> {
+        self.observed
+            .iter()
+            .map(|observed| observed.binding.clone())
+            .collect()
+    }
+
+    pub fn required(&self, nodes: &[NodeDescriptor]) -> Result<Vec<FactBinding>, SourceError> {
+        let needed: BTreeSet<&str> = nodes
+            .iter()
+            .flat_map(|node| node.requirements.facts.iter().map(String::as_str))
+            .collect();
+        let missing: Vec<Unavailable> = self
+            .unavailable
+            .iter()
+            .filter(|unavailable| needed.contains(unavailable.fact.as_str()))
+            .cloned()
+            .collect();
+        match missing.is_empty() {
+            true => Ok(self.bindings()),
+            false => Err(SourceError::Unavailable(missing)),
+        }
+    }
+
+    pub fn request(&self, work: &WorkKey, requirements: &str) -> Result<RequestKey, SourceError> {
+        let undirected: Vec<Unavailable> = self
+            .unavailable
+            .iter()
+            .filter(|unavailable| unavailable.directs)
+            .cloned()
+            .collect();
+        if !undirected.is_empty() {
+            return Err(SourceError::Unavailable(undirected));
+        }
+        let observed: Vec<Direction> = self
+            .observed
+            .iter()
+            .flat_map(|observed| observed.directions.iter().cloned())
+            .collect();
+        let selected: Vec<&str> = observed
+            .iter()
+            .filter(|direction| direction.authorized)
+            .map(|direction| direction.id.as_str())
+            .collect();
+        Ok(RequestKey::derive(
+            work,
+            requirements,
+            &observed,
+            &selected,
+        )?)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FactContents(BTreeMap<String, Value>);
+
+impl FactContents {
+    pub fn bound(bindings: &[FactBinding], observed: &[Observed]) -> Result<Self, Vec<String>> {
+        let mut contents = BTreeMap::new();
+        let mut reasons = Vec::new();
+        for observed in observed {
+            let source = observed.binding.source.as_str();
+            let recomputed = serde_json::to_vec(&observed.content)
+                .ok()
+                .and_then(|bytes| {
+                    FactBinding::observe(source, &observed.binding.revision, &bytes).ok()
+                });
+            let keyed = bindings.iter().find(|binding| binding.source == source);
+            match (keyed, recomputed) {
+                (None, _) => reasons.push(format!(
+                    "the content of the fact `{source}` has no binding in this run"
+                )),
+                (Some(keyed), Some(recomputed)) if *keyed == recomputed => {
+                    if contents
+                        .insert(source.to_string(), observed.content.clone())
+                        .is_some()
+                    {
+                        reasons.push(format!(
+                            "the content of the fact `{source}` is given more than once"
+                        ));
+                    }
+                }
+                (Some(_), _) => reasons.push(format!(
+                    "the content of the fact `{source}` does not match the binding the run is \
+                     keyed on"
+                )),
+            }
+        }
+        match reasons.is_empty() {
+            true => Ok(FactContents(contents)),
+            false => Err(reasons),
+        }
+    }
+
+    pub fn content(&self, fact: &str) -> Option<&Value> {
+        self.0.get(fact)
+    }
+}

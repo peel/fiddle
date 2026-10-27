@@ -33,6 +33,7 @@ use fiddle_runtime::factory::scheduler::{
     Access, Claim, Envelope, Funding, Gate, Node, NodeState, Pools, Resource, ResourceGrant,
     ResourceKind, Scheduler, SchedulerError, Share,
 };
+use fiddle_runtime::factory::sources::FactContents;
 use fiddle_runtime::git::GitCli;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -257,6 +258,7 @@ fn two_costed_children_run_together_on_the_one_attempt_envelope() {
         lease: &lease,
         account: Some(&account),
         term_ms: TERM_MS,
+        contents: &FactContents::default(),
     }))
     .unwrap();
 
@@ -453,6 +455,7 @@ fn a_fan_out_longer_than_its_lease_term_renews_and_keeps_its_admitted_epoch() {
         lease: &lease,
         account: None,
         term_ms: SHORT_TERM_MS,
+        contents: &FactContents::default(),
     }));
     let fanned = match fanned {
         Ok(fanned) => fanned,
@@ -546,6 +549,7 @@ fn an_account_of_another_envelope_is_refused_before_any_child_runs() {
         lease: &lease,
         account: Some(&account),
         term_ms: TERM_MS,
+        contents: &FactContents::default(),
     }));
     match refused {
         Err(FanOutError::ForeignAccount {
@@ -611,6 +615,7 @@ fn an_early_refusal_still_records_the_children_already_running() {
         lease: &lease,
         account: Some(&account),
         term_ms: TERM_MS,
+        contents: &FactContents::default(),
     }));
     drop(elsewhere);
     match refused {
@@ -752,6 +757,7 @@ fn children_drained_after_an_early_refusal_renew_the_lease_and_keep_their_outcom
         lease: &lease,
         account: Some(&account),
         term_ms: SHORT_TERM_MS,
+        contents: &FactContents::default(),
     }));
     drop(elsewhere);
     match refused {
@@ -1106,6 +1112,7 @@ fn fanned_out(
         lease,
         account: None,
         term_ms: TERM_MS,
+        contents: &FactContents::default(),
     }))
     .unwrap()
 }

@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::fan_out::{JoinPolicy, Joined, SlotOutcome, SlotResult};
 use super::registry::ContractRequirements;
 use super::schema::{self, SchemaError};
+use super::sources::FactContents;
 use super::validate::{self, PreflightError, Validated};
 use crate::agent::account::RequestAccount;
 
@@ -41,19 +42,59 @@ pub trait PureStep: Send + Sync + 'static {
 
     fn run(&self, input: Self::Input) -> Result<Self::Output, StepFailure>;
 
-    fn run_accounted(
+    fn run_given(
         &self,
         input: Self::Input,
-        account: &RequestAccount,
+        given: &Given<'_>,
     ) -> Result<Self::Output, StepFailure> {
-        match self.producer() {
-            Some(_) => Err(StepFailure(format!(
+        match (self.producer(), given.account()) {
+            (Some(_), Some(account)) => Err(StepFailure(format!(
                 "the agent step declares a producer and does not debit its model requests, so \
                  it does not run under the attempt envelope {}",
                 account.envelope()
             ))),
-            None => self.run(input),
+            _ => self.run(input),
         }
+    }
+}
+
+pub struct Given<'a> {
+    node: &'a str,
+    declared: &'a [String],
+    contents: Option<&'a FactContents>,
+    account: Option<&'a RequestAccount>,
+}
+
+impl Given<'_> {
+    pub fn account(&self) -> Option<&RequestAccount> {
+        self.account
+    }
+
+    pub fn content(&self, fact: &str) -> Result<&Value, StepFailure> {
+        if !self.declared.iter().any(|held| held == fact) {
+            return Err(StepFailure(format!(
+                "the step at `{}` does not declare the fact `{fact}`, so it cannot read it",
+                self.node
+            )));
+        }
+        self.contents
+            .and_then(|contents| contents.content(fact))
+            .ok_or_else(|| {
+                StepFailure(format!(
+                    "the step at `{}` declares the fact `{fact}`, and this run holds no bound \
+                     content for it",
+                    self.node
+                ))
+            })
+    }
+
+    pub fn typed<T: DeserializeOwned>(&self, fact: &str) -> Result<T, StepFailure> {
+        serde_json::from_value(self.content(fact)?.clone()).map_err(|error| {
+            StepFailure(format!(
+                "the content of the fact `{fact}` is not the type the step at `{}` reads: {error}",
+                self.node
+            ))
+        })
     }
 }
 
@@ -191,6 +232,7 @@ struct Execution<'a> {
     account: Option<&'a RequestAccount>,
     fanned: Option<&'a BTreeMap<NodeId, Vec<Value>>>,
     request: Option<FanOutRequest>,
+    contents: Option<&'a FactContents>,
 }
 
 pub struct FanOutRequest {
@@ -271,6 +313,7 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
         })?;
     }
     let requirements = step.requirements();
+    let facts = requirements.facts.clone();
     let definition = requirements.definition(PURE_STEP, &input_schema, &output_schema)?;
     let producer = step
         .producer()
@@ -303,14 +346,18 @@ pub fn step<S: PureStep>(segment: &str, step: S) -> Result<Flow<S::Input, S::Out
         }
         trace.visited.push(path.clone());
         trace.executed.push(path.clone());
-        let ran = match trace.account {
-            Some(account) => step.run_accounted(input, account),
-            None => step.run(input),
+        let given = Given {
+            node: path.as_str(),
+            declared: &facts,
+            contents: trace.contents,
+            account: trace.account,
         };
-        let output = ran.map_err(|failure| PlanError::Step {
-            path: path.as_str().to_string(),
-            failure,
-        })?;
+        let output = step
+            .run_given(input, &given)
+            .map_err(|failure| PlanError::Step {
+                path: path.as_str().to_string(),
+                failure,
+            })?;
         let value =
             serde_json::to_value(&output).map_err(|error| PlanError::Output(error.to_string()))?;
         trace.fresh.push((path, value));
@@ -729,7 +776,19 @@ impl<T: Payload> Plan<T> {
 
     pub fn run(&self) -> Result<Ran<T>, PlanError> {
         let retained = BTreeMap::new();
-        let advanced = self.execute(&retained, None, None, None)?;
+        let advanced = self.execute(&retained, None, None, None, None)?;
+        match advanced.output {
+            Some(output) => Ok(Ran {
+                output,
+                executed: advanced.executed,
+            }),
+            None => unreachable!("a plan that never pauses always finishes or fails"),
+        }
+    }
+
+    pub fn run_reading(&self, contents: &FactContents) -> Result<Ran<T>, PlanError> {
+        let retained = BTreeMap::new();
+        let advanced = self.execute(&retained, None, None, None, Some(contents))?;
         match advanced.output {
             Some(output) => Ok(Ran {
                 output,
@@ -744,7 +803,7 @@ impl<T: Payload> Plan<T> {
         retained: &BTreeMap<NodeId, Value>,
         pause: &Pause<'_>,
     ) -> Result<Advanced<T>, PlanError> {
-        self.execute(retained, Some(pause), None, None)
+        self.execute(retained, Some(pause), None, None, None)
     }
 
     pub fn advance_within(
@@ -753,7 +812,7 @@ impl<T: Payload> Plan<T> {
         pause: &Pause<'_>,
         account: Option<&RequestAccount>,
     ) -> Result<Advanced<T>, PlanError> {
-        self.execute(retained, Some(pause), account, None)
+        self.execute(retained, Some(pause), account, None, None)
     }
 
     pub fn advance_fanning(
@@ -763,7 +822,18 @@ impl<T: Payload> Plan<T> {
         account: Option<&RequestAccount>,
         fanned: &BTreeMap<NodeId, Vec<Value>>,
     ) -> Result<Advanced<T>, PlanError> {
-        self.execute(retained, Some(pause), account, Some(fanned))
+        self.execute(retained, Some(pause), account, Some(fanned), None)
+    }
+
+    pub fn advance_reading(
+        &self,
+        retained: &BTreeMap<NodeId, Value>,
+        pause: &Pause<'_>,
+        account: Option<&RequestAccount>,
+        fanned: Option<&BTreeMap<NodeId, Vec<Value>>>,
+        contents: &FactContents,
+    ) -> Result<Advanced<T>, PlanError> {
+        self.execute(retained, Some(pause), account, fanned, Some(contents))
     }
 
     fn execute(
@@ -772,6 +842,7 @@ impl<T: Payload> Plan<T> {
         pause: Option<&Pause<'_>>,
         account: Option<&RequestAccount>,
         fanned: Option<&BTreeMap<NodeId, Vec<Value>>>,
+        contents: Option<&FactContents>,
     ) -> Result<Advanced<T>, PlanError> {
         validate::structure(&self.input_schema, &self.nodes)?;
         let mut trace = Execution {
@@ -784,6 +855,7 @@ impl<T: Payload> Plan<T> {
             account,
             fanned,
             request: None,
+            contents,
         };
         let output = match (self.run)(&mut trace) {
             Ok(output) => Some(output),

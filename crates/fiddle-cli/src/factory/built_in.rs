@@ -7,7 +7,7 @@ use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReview, SemanticReviewer,
     Validator,
 };
-use fiddle_runtime::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
+use fiddle_runtime::factory::plan::{step, Given, Plan, PlanError, PureStep, StepFailure};
 use fiddle_runtime::factory::registry::{
     CapabilityDefinition, CapabilityDescriptor, ContractRequirements, Registration,
 };
@@ -261,11 +261,10 @@ impl PureStep for BriefStep {
         ))
     }
 
-    fn run_accounted(
-        &self,
-        input: BriefInput,
-        account: &RequestAccount,
-    ) -> Result<Brief, StepFailure> {
+    fn run_given(&self, input: BriefInput, given: &Given<'_>) -> Result<Brief, StepFailure> {
+        let Some(account) = given.account() else {
+            return self.run(input);
+        };
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {

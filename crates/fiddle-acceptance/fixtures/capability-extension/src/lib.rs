@@ -18,7 +18,7 @@ use fiddle_runtime::factory::evaluation::{
     Conclusion, Draft as Drafting, Drafter, Judgment, ReviewRequest, ReviewUnavailable,
     SemanticReview, SemanticReviewer, SensorRefused, Validator,
 };
-use fiddle_runtime::factory::plan::{fan_out, step, Plan, PlanError, PureStep, StepFailure};
+use fiddle_runtime::factory::plan::{fan_out, step, Given, Plan, PlanError, PureStep, StepFailure};
 use fiddle_runtime::factory::registry::{
     Capability, ContractRequirements, EffectAuthority, Registration, ResourceClaim,
 };
@@ -676,11 +676,10 @@ impl PureStep for Develop {
         ))
     }
 
-    fn run_accounted(
-        &self,
-        input: Brief,
-        account: &fiddle_runtime::agent::account::RequestAccount,
-    ) -> Result<Concluded, StepFailure> {
+    fn run_given(&self, input: Brief, given: &Given<'_>) -> Result<Concluded, StepFailure> {
+        let Some(account) = given.account() else {
+            return self.run(input);
+        };
         for _ in 0..METERED_TURNS {
             let answer = std::thread::scope(|scope| {
                 scope
