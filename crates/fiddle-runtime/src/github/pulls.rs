@@ -42,6 +42,7 @@ pub fn pull_request_target(repo: &str, head_owner: &str, head: &str, base: &str)
     format!("{repo}/pulls/{base}...{head_owner}:{head}")
 }
 
+#[derive(Clone)]
 pub struct EnsurePullRequest {
     repo: String,
     head_owner: String,

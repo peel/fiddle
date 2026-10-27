@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::plan::NodeDescriptor;
-use crate::github::{GhCli, HumanResponse, Reviewed};
+use crate::github::GhCli;
 use crate::human::validate::Decider;
 use crate::jira::{ConfiguredNames, JiraHttp, JiraWorkItemPort};
 use crate::ports::WorkItemPort;
@@ -234,12 +234,12 @@ impl FactSource for PullRequestConversation<'_> {
                 self.repo, self.pr
             ))
         })?;
-        let revision = latest(&reviews, &conversation);
         let (mentioning_reviews, mentioning_conversation) =
             crate::github::mentioning(reviews, conversation, self.handle);
         let mut said: Vec<Said> = mentioning_reviews
             .into_iter()
             .map(|review| Said {
+                at: review.submitted_at.clone().unwrap_or_default(),
                 reference: reference(self.fact, "review", &review.id.to_string(), &review.body),
                 author: review.author.login,
                 body: review.body,
@@ -249,6 +249,7 @@ impl FactSource for PullRequestConversation<'_> {
                 ),
             })
             .chain(mentioning_conversation.into_iter().map(|comment| Said {
+                at: comment.updated_at.clone(),
                 reference: reference(
                     self.fact,
                     "comment",
@@ -264,6 +265,7 @@ impl FactSource for PullRequestConversation<'_> {
             }))
             .collect();
         said.sort_by(|left, right| left.reference.cmp(&right.reference));
+        let revision = latest(&said);
         let directions = said
             .iter()
             .map(|it| Direction {
@@ -283,6 +285,7 @@ impl FactSource for PullRequestConversation<'_> {
 }
 
 struct Said {
+    at: String,
     reference: String,
     author: String,
     body: String,
@@ -294,15 +297,10 @@ fn reference(fact: &str, kind: &str, id: &str, body: &str) -> String {
     format!("{fact}:{kind}/{id}/{digest}")
 }
 
-fn latest(reviews: &[Reviewed], conversation: &[HumanResponse]) -> String {
-    reviews
-        .iter()
-        .filter_map(|review| review.submitted_at.as_deref())
-        .chain(
-            conversation
-                .iter()
-                .map(|comment| comment.updated_at.as_str()),
-        )
+fn latest(said: &[Said]) -> String {
+    said.iter()
+        .filter(|it| it.authorized)
+        .map(|it| it.at.as_str())
         .filter(|at| !at.trim().is_empty())
         .max()
         .unwrap_or(UNWRITTEN)
@@ -511,5 +509,37 @@ impl FactContents {
 
     pub fn content(&self, fact: &str) -> Option<&Value> {
         self.0.get(fact)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(at: &str, authorized: bool) -> Said {
+        Said {
+            at: at.to_string(),
+            reference: format!("github.conversation:comment/{at}"),
+            author: "someone".to_string(),
+            body: "@fiddle-ai please rename it".to_string(),
+            authorized,
+        }
+    }
+
+    #[test]
+    fn the_conversation_revision_moves_only_with_an_authorized_direction() {
+        let directed = [said("2026-10-27T10:00:00Z", true)];
+        let with_a_stranger = [
+            said("2026-10-27T10:00:00Z", true),
+            said("2026-10-27T11:00:00Z", false),
+        ];
+        let redirected = [
+            said("2026-10-27T10:00:00Z", true),
+            said("2026-10-27T12:00:00Z", true),
+        ];
+        assert_eq!(latest(&directed), "2026-10-27T10:00:00Z");
+        assert_eq!(latest(&with_a_stranger), latest(&directed));
+        assert_eq!(latest(&redirected), "2026-10-27T12:00:00Z");
+        assert_eq!(latest(&[said("2026-10-27T11:00:00Z", false)]), UNWRITTEN);
     }
 }

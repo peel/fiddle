@@ -670,6 +670,8 @@ mod tests {
             context: &context,
             project: "icecube",
             invocation_ref: "jira:ISP-42",
+            checkout: None,
+            receipts: &[],
         })
         .map(|effect| effect.kind().as_str().to_string());
         assert_eq!(noted_change.ok().as_deref(), Some(JIRA_COMMENT_ADDED));
@@ -680,6 +682,8 @@ mod tests {
             context: &context,
             project: "icecube",
             invocation_ref: "jira:ISP-42",
+            checkout: None,
+            receipts: &[],
         })
         .is_err());
     }

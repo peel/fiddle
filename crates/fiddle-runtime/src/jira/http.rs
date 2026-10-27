@@ -15,6 +15,7 @@ pub struct JiraResponse {
     pub body: serde_json::Value,
 }
 
+#[derive(Clone)]
 pub struct JiraHttp {
     client: reqwest::Client,
     base_url: String,
@@ -110,6 +111,7 @@ impl JiraHttp {
     }
 }
 
+#[derive(Clone)]
 struct Credential {
     header: HeaderValue,
     encoded: String,

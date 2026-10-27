@@ -14,6 +14,7 @@ pub mod git_record;
 pub mod lease;
 pub mod legacy;
 pub mod plan;
+pub mod publication;
 pub mod record;
 pub mod record_authority;
 pub mod registry;

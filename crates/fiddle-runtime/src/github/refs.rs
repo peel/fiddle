@@ -42,7 +42,7 @@ impl ObservedState for BranchRef {
     }
 }
 
-#[derive(Effect)]
+#[derive(Clone, Effect)]
 #[effect(
     name = ENSURE_BRANCH_PUBLISHED,
     minimum = "automatic",

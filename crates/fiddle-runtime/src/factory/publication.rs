@@ -1,0 +1,557 @@
+use fiddle_core::{
+    EffectName, ENSURE_BRANCH_PUBLISHED, ENSURE_PULL_REQUEST, JIRA_ISSUE_TRANSITIONED,
+    JIRA_PULL_REQUEST_LINKED,
+};
+use serde_json::Value;
+
+use super::claim::{Delivery, Inspection};
+use super::effect_delivery::{Barrier, ByClaim, Fault, Grant};
+use super::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
+use super::runner::{ClaimedDestination, Delivered, DeliveryClass, TailEffect, TailStep};
+use crate::effect::{
+    AdapterError, AuthorizedEffect, EffectContext, EffectError, EffectOutcome, EffectPhase,
+    IntegrationOperation, ObservedState,
+};
+use crate::github::pulls::EnsurePullRequest;
+use crate::github::refs::EnsureBranchPublished;
+use crate::github::{encode, GhError};
+use crate::jira::{LinkPullRequest, TransitionIssue};
+
+pub const BRANCH_SEGMENT: &str = "branch";
+
+pub const PULL_REQUEST_SEGMENT: &str = "pull-request";
+
+pub const LINK_SEGMENT: &str = "tracker-link";
+
+pub const TRANSITION_SEGMENT: &str = "transition";
+
+const PUBLISHED: &str = "published";
+
+const OPEN: &str = "open";
+
+const LINKED: &str = "linked";
+
+const PULL_PREFIX: &str = "pull/";
+
+const COMMENT_PREFIX: &str = "comment/";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TicketTarget {
+    pub key: String,
+    pub updated: String,
+    pub reaching: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Publication {
+    pub repo: String,
+    pub head_owner: String,
+    pub branch: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+    pub ticket: Option<TicketTarget>,
+}
+
+pub trait Publishes: Send + Sync + 'static {
+    fn publication(delivered: &Delivered<'_>) -> Result<Publication, String>;
+}
+
+pub fn tail<P: Publishes>() -> Vec<TailStep<'static>> {
+    let mut steps = forge_tail::<P>();
+    steps.push(claimed(LINK_SEGMENT, JIRA_PULL_REQUEST_LINKED, &link::<P>));
+    steps.push(claimed(
+        TRANSITION_SEGMENT,
+        JIRA_ISSUE_TRANSITIONED,
+        &transition::<P>,
+    ));
+    steps
+}
+
+pub fn forge_tail<P: Publishes>() -> Vec<TailStep<'static>> {
+    vec![
+        claimed(BRANCH_SEGMENT, ENSURE_BRANCH_PUBLISHED, &branch::<P>),
+        claimed(
+            PULL_REQUEST_SEGMENT,
+            ENSURE_PULL_REQUEST,
+            &pull_request::<P>,
+        ),
+    ]
+}
+
+type Built = Result<Box<dyn ClaimedDestination>, EffectError>;
+
+fn claimed(
+    segment: &'static str,
+    kind: &'static str,
+    build: &'static (dyn Fn(&Delivered<'_>) -> Built + Send + Sync),
+) -> TailStep<'static> {
+    TailStep {
+        segment,
+        kind: EffectName::shipped(kind),
+        delivery: DeliveryClass::Claimed,
+        effect: TailEffect::Claimed(build),
+    }
+}
+
+fn unbuilt(kind: &'static str, reason: String) -> EffectError {
+    EffectError::Unbuildable {
+        kind: EffectName::shipped(kind),
+        reason,
+    }
+}
+
+fn planned<P: Publishes>(
+    delivered: &Delivered<'_>,
+    kind: &'static str,
+) -> Result<Publication, EffectError> {
+    P::publication(delivered).map_err(|reason| unbuilt(kind, reason))
+}
+
+fn ticket_of(publication: &Publication, kind: &'static str) -> Result<TicketTarget, EffectError> {
+    publication.ticket.clone().ok_or_else(|| {
+        unbuilt(
+            kind,
+            "the publication names no ticket, so nothing on a tracker is written".to_string(),
+        )
+    })
+}
+
+fn branch<P: Publishes>(delivered: &Delivered<'_>) -> Built {
+    let publication = planned::<P>(delivered, ENSURE_BRANCH_PUBLISHED)?;
+    let checkout = delivered.checkout.ok_or_else(|| {
+        unbuilt(
+            ENSURE_BRANCH_PUBLISHED,
+            "the tail holds no work tree at the accepted candidate, so no branch can carry it"
+                .to_string(),
+        )
+    })?;
+    let operation = EnsureBranchPublished::new(
+        publication.repo.clone(),
+        publication.branch.clone(),
+        delivered.candidate.object.as_str().to_string(),
+    );
+    let mut context = delivered.context.clone();
+    context.work = checkout.to_path_buf();
+    Ok(Box::new(Destination::new(
+        operation,
+        context,
+        delivered,
+        PUBLISHED,
+        Holding::Branch {
+            repo: publication.repo,
+            branch: publication.branch,
+        },
+        "",
+    )))
+}
+
+fn pull_request<P: Publishes>(delivered: &Delivered<'_>) -> Built {
+    let publication = planned::<P>(delivered, ENSURE_PULL_REQUEST)?;
+    let operation = EnsurePullRequest::new(
+        publication.repo.clone(),
+        publication.head_owner.clone(),
+        publication.branch.clone(),
+        publication.base.clone(),
+        publication.title.clone(),
+        publication.body.clone(),
+        publication.draft,
+    );
+    Ok(Box::new(Destination::new(
+        operation,
+        delivered.context.clone(),
+        delivered,
+        OPEN,
+        Holding::PullRequest {
+            repo: publication.repo,
+            head_owner: publication.head_owner,
+            branch: publication.branch,
+            base: publication.base,
+            draft: publication.draft,
+        },
+        PULL_PREFIX,
+    )))
+}
+
+fn earned_pull_request(delivered: &Delivered<'_>) -> Result<u64, EffectError> {
+    delivered
+        .receipt(PULL_REQUEST_SEGMENT)
+        .and_then(|receipt| receipt["receipt"].as_str())
+        .and_then(|receipt| receipt.strip_prefix(PULL_PREFIX))
+        .and_then(|number| number.parse().ok())
+        .ok_or_else(|| {
+            unbuilt(
+                JIRA_PULL_REQUEST_LINKED,
+                "no earlier step of this tail names the pull request it opened, so nothing \
+                 can be linked"
+                    .to_string(),
+            )
+        })
+}
+
+fn link<P: Publishes>(delivered: &Delivered<'_>) -> Built {
+    let publication = planned::<P>(delivered, JIRA_PULL_REQUEST_LINKED)?;
+    let ticket = ticket_of(&publication, JIRA_PULL_REQUEST_LINKED)?;
+    let number = earned_pull_request(delivered)?;
+    let operation = LinkPullRequest::new(
+        ticket.key.clone(),
+        &ticket.updated,
+        publication.repo.clone(),
+        number,
+        delivered.project,
+        delivered.invocation_ref,
+    )
+    .map_err(|error| unbuilt(JIRA_PULL_REQUEST_LINKED, error.to_string()))?;
+    let marker = operation.marker();
+    Ok(Box::new(Destination::new(
+        operation,
+        delivered.context.clone(),
+        delivered,
+        LINKED,
+        Holding::Link {
+            repo: publication.repo,
+            issue: ticket.key,
+            updated: ticket.updated,
+            marker,
+            project: delivered.project.to_string(),
+            invocation_ref: delivered.invocation_ref.to_string(),
+        },
+        COMMENT_PREFIX,
+    )))
+}
+
+fn transition<P: Publishes>(delivered: &Delivered<'_>) -> Built {
+    let publication = planned::<P>(delivered, JIRA_ISSUE_TRANSITIONED)?;
+    let ticket = ticket_of(&publication, JIRA_ISSUE_TRANSITIONED)?;
+    let operation = TransitionIssue::new(&ticket.key, &ticket.updated, &ticket.reaching)
+        .map_err(|error| unbuilt(JIRA_ISSUE_TRANSITIONED, error.to_string()))?;
+    Ok(Box::new(Destination::new(
+        operation,
+        delivered.context.clone(),
+        delivered,
+        &ticket.reaching,
+        Holding::Transition {
+            issue: ticket.key,
+            updated: ticket.updated,
+            reaching: ticket.reaching.clone(),
+        },
+        "",
+    )))
+}
+
+enum Holding {
+    Branch {
+        repo: String,
+        branch: String,
+    },
+    PullRequest {
+        repo: String,
+        head_owner: String,
+        branch: String,
+        base: String,
+        draft: bool,
+    },
+    Link {
+        repo: String,
+        issue: String,
+        updated: String,
+        marker: String,
+        project: String,
+        invocation_ref: String,
+    },
+    Transition {
+        issue: String,
+        updated: String,
+        reaching: String,
+    },
+}
+
+struct Destination<O> {
+    operation: O,
+    context: EffectContext,
+    identity: LegacyIdentity,
+    postcondition: String,
+    holding: Holding,
+    prefix: &'static str,
+}
+
+impl<O: IntegrationOperation + Clone + 'static> Destination<O> {
+    fn new(
+        operation: O,
+        context: EffectContext,
+        delivered: &Delivered<'_>,
+        postcondition: &str,
+        holding: Holding,
+        prefix: &'static str,
+    ) -> Destination<O> {
+        Destination {
+            identity: LegacyIdentity {
+                project: delivered.project.to_string(),
+                invocation_ref: delivered.invocation_ref.to_string(),
+                effect: operation.kind(),
+                target: operation.target(),
+            },
+            operation,
+            context,
+            postcondition: postcondition.to_string(),
+            holding,
+            prefix,
+        }
+    }
+
+    fn receipt(&self, state: &O::State) -> String {
+        format!("{}{}", self.prefix, state.reference().unwrap_or_default())
+    }
+}
+
+#[async_trait::async_trait]
+impl<O: IntegrationOperation + Clone + 'static> ClaimedDestination for Destination<O> {
+    fn barrier(&self) -> Barrier {
+        Barrier::Unbarred
+    }
+
+    fn resource(&self) -> String {
+        self.operation.target()
+    }
+
+    fn payload(&self) -> String {
+        self.operation.payload()
+    }
+
+    async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
+        let authorized = match AuthorizedEffect::claimed(grant, self.operation.clone()) {
+            Ok(authorized) => authorized,
+            Err(refused) => {
+                return Delivery::NotSent {
+                    proof: refused.to_string(),
+                }
+            }
+        };
+        if let Err(error) = self.operation.apply(&self.context, &authorized).await {
+            return match error.outcome(EffectPhase::Apply) {
+                EffectOutcome::NotCommitted => Delivery::NotSent {
+                    proof: error.to_string(),
+                },
+                EffectOutcome::Committed | EffectOutcome::Unknown => Delivery::Unknown {
+                    reason: error.to_string(),
+                },
+            };
+        }
+        match self.operation.inspect(&self.context).await {
+            Ok(Some(state)) => Delivery::Delivered {
+                receipt: self.receipt(&state),
+            },
+            Ok(None) => Delivery::Unknown {
+                reason: "the destination took the write and does not show its result yet"
+                    .to_string(),
+            },
+            Err(error) => Delivery::Unknown {
+                reason: format!("the destination took the write and could not be read: {error}"),
+            },
+        }
+    }
+
+    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+        match self.operation.inspect(&self.context).await {
+            Ok(Some(state)) => Inspection::Committed {
+                receipt: self.receipt(&state),
+            },
+            Ok(None) => Inspection::Unresolved {
+                reason: "the destination does not show the write, and that does not prove it \
+                         never landed"
+                    .to_string(),
+            },
+            Err(error) => Inspection::Unresolved {
+                reason: format!("the destination could not be read: {error}"),
+            },
+        }
+    }
+
+    fn legacy(&self) -> Option<Legacy<'_>> {
+        Some(Legacy {
+            identity: self.identity.clone(),
+            postcondition: self.postcondition.clone(),
+            head: String::new(),
+            approval: None,
+            facts: self,
+        })
+    }
+}
+
+fn unread(error: &GhError) -> Fault {
+    match error {
+        GhError::Http { status, .. } => Fault::Rejected { status: *status },
+        _ => Fault::Unreachable,
+    }
+}
+
+fn reference(text: &str) -> Result<ShortRef, Fault> {
+    ShortRef::parse(text).map_err(|_| Fault::Unreadable)
+}
+
+#[async_trait::async_trait]
+impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination<O> {
+    async fn held(&self, identity: &LegacyIdentity) -> Result<Vec<Held>, Fault> {
+        let held = |payload: String, state: &str, at: &str| -> Result<Held, Fault> {
+            Ok(Held {
+                resource: identity.target.clone(),
+                payload,
+                state: state.to_string(),
+                reference: reference(at)?,
+            })
+        };
+        let context = &self.context;
+        match &self.holding {
+            Holding::Branch { repo, branch } => {
+                let gh = context.gh_client().map_err(|_| Fault::Unreachable)?;
+                let path = format!("/repos/{repo}/git/ref/heads/{branch}");
+                match gh.api("GET", &path, None, &context.cancel).await {
+                    Ok(answered) => {
+                        let sha = answered.body["object"]["sha"]
+                            .as_str()
+                            .ok_or(Fault::Unreadable)?;
+                        let payload = EnsureBranchPublished::new(
+                            repo.clone(),
+                            branch.clone(),
+                            sha.to_string(),
+                        )
+                        .payload();
+                        Ok(vec![held(payload, &self.postcondition, sha)?])
+                    }
+                    Err(GhError::Http { status: 404, .. }) => Ok(vec![]),
+                    Err(error) => Err(unread(&error)),
+                }
+            }
+            Holding::PullRequest {
+                repo,
+                head_owner,
+                branch,
+                base,
+                draft,
+            } => {
+                let gh = context.gh_client().map_err(|_| Fault::Unreachable)?;
+                let path = format!(
+                    "/repos/{repo}/pulls?head={}&base={}&state=open",
+                    encode(&format!("{head_owner}:{branch}")),
+                    encode(base),
+                );
+                let answered = gh
+                    .api("GET", &path, None, &context.cancel)
+                    .await
+                    .map_err(|error| unread(&error))?;
+                let listed = answered.body.as_array().ok_or(Fault::Unreadable)?;
+                listed
+                    .iter()
+                    .map(|open| {
+                        let number = open["number"].as_u64().ok_or(Fault::Unreadable)?;
+                        let text =
+                            |field: &str| open[field].as_str().unwrap_or_default().to_string();
+                        let payload = EnsurePullRequest::new(
+                            repo.clone(),
+                            head_owner.clone(),
+                            branch.clone(),
+                            base.clone(),
+                            text("title"),
+                            text("body"),
+                            open["draft"].as_bool().unwrap_or(*draft),
+                        )
+                        .payload();
+                        held(
+                            payload,
+                            &self.postcondition,
+                            &format!("{PULL_PREFIX}{number}"),
+                        )
+                    })
+                    .collect()
+            }
+            Holding::Link {
+                repo,
+                issue,
+                updated,
+                marker,
+                project,
+                invocation_ref,
+            } => {
+                let jira = context.jira_client().map_err(|_| Fault::Unreachable)?;
+                let path = format!("/rest/api/3/issue/{issue}?fields=comment");
+                let answered = jira
+                    .api("GET", &path, None, &context.cancel)
+                    .await
+                    .map_err(|_| Fault::Unreachable)?;
+                if !(200..300).contains(&answered.status) {
+                    return Err(Fault::Rejected {
+                        status: answered.status,
+                    });
+                }
+                let comments = answered.body["fields"]["comment"]["comments"]
+                    .as_array()
+                    .ok_or(Fault::Unreadable)?;
+                comments
+                    .iter()
+                    .filter(|comment| comment["body"].to_string().contains(marker.as_str()))
+                    .map(|comment| {
+                        let id = comment["id"].as_str().ok_or(Fault::Unreadable)?;
+                        let payload = linked_number(&comment["body"], repo)
+                            .and_then(|number| {
+                                LinkPullRequest::new(
+                                    issue.clone(),
+                                    updated,
+                                    repo.clone(),
+                                    number,
+                                    project,
+                                    invocation_ref,
+                                )
+                                .ok()
+                            })
+                            .map_or_else(|| comment["body"].to_string(), |link| link.payload());
+                        held(
+                            payload,
+                            &self.postcondition,
+                            &format!("{COMMENT_PREFIX}{id}"),
+                        )
+                    })
+                    .collect()
+            }
+            Holding::Transition {
+                issue,
+                updated,
+                reaching,
+            } => {
+                let jira = context.jira_client().map_err(|_| Fault::Unreachable)?;
+                let path = format!("/rest/api/3/issue/{issue}?fields=status,updated");
+                let answered = jira
+                    .api("GET", &path, None, &context.cancel)
+                    .await
+                    .map_err(|_| Fault::Unreachable)?;
+                if !(200..300).contains(&answered.status) {
+                    return Err(Fault::Rejected {
+                        status: answered.status,
+                    });
+                }
+                let status = &answered.body["fields"]["status"];
+                match status["name"].as_str() == Some(reaching.as_str()) {
+                    false => Ok(vec![]),
+                    true => {
+                        let payload = TransitionIssue::new(issue, updated, reaching)
+                            .map_err(|_| Fault::Unreadable)?
+                            .payload();
+                        let id = status["id"].as_str().unwrap_or_default();
+                        Ok(vec![held(payload, reaching, &format!("status/{id}"))?])
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn linked_number(body: &Value, repo: &str) -> Option<u64> {
+    let text = body.to_string();
+    let after = text.split(&format!("pull request {repo}#")).nth(1)?;
+    after
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}

@@ -471,6 +471,7 @@ impl RecordSettings {
             | RunError::Write(_)
             | RunError::Identity(_)
             | RunError::Renewal(_)
+            | RunError::Checkout(_)
             | RunError::Legacy { .. } => FactoryError::Failed { reason },
         }
     }
@@ -2443,7 +2444,7 @@ pub async fn run(
     let context = match gate {
         Some(_) => Some(
             clients
-                .effects(config.stub.root.clone(), &cancel)
+                .effects(forge_work(config), &cancel)
                 .map_err(FactoryError::ClientUnresolved)?,
         ),
         None => None,
@@ -2892,6 +2893,14 @@ fn unsourced(error: SourceError) -> FactoryError {
             reason: error.to_string(),
         },
     }
+}
+
+fn forge_work(config: &Config) -> PathBuf {
+    config
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.fixture.clone())
+        .unwrap_or_else(|| config.stub.root.clone())
 }
 
 fn transient(facts: &[Fact]) -> bool {

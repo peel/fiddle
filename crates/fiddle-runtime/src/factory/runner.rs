@@ -105,6 +105,23 @@ pub struct Delivered<'a> {
     pub context: &'a EffectContext,
     pub project: &'a str,
     pub invocation_ref: &'a str,
+    pub checkout: Option<&'a Path>,
+    pub receipts: &'a [Receipt],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    pub segment: String,
+    pub value: Value,
+}
+
+impl Delivered<'_> {
+    pub fn receipt(&self, segment: &str) -> Option<&Value> {
+        self.receipts
+            .iter()
+            .find(|receipt| receipt.segment == segment)
+            .map(|receipt| &receipt.value)
+    }
 }
 
 pub type BuildEffect =
@@ -512,6 +529,9 @@ pub enum RunError {
     #[error(transparent)]
     Repository(#[from] RepositoryUnavailable),
 
+    #[error("the tail cannot hold the accepted candidate in a work tree: {0}")]
+    Checkout(String),
+
     #[error(transparent)]
     Write(#[from] WriteError),
 
@@ -559,6 +579,7 @@ struct Reached {
 struct Session<'a, 'b> {
     authority: &'a RecordAuthority,
     scope: &'a RecordScope<'b>,
+    repository: std::path::PathBuf,
     reader: ObjectReader,
     writer: ObjectWriter,
     held: Option<String>,
@@ -1305,6 +1326,7 @@ async fn run_with(
     let mut session = Session {
         authority,
         scope,
+        repository: repository.to_path_buf(),
         reader: ObjectReader::new(repository)?,
         writer: ObjectWriter::new(repository)?,
         held,
@@ -1596,14 +1618,28 @@ async fn finish(
     let mut suspended = None;
     if let Some(tail) = &work.tail {
         let declared = declared(work, nodes);
+        let checkout = Checkout::of(&session.repository, &tail.context.work, &reached.candidate)?;
+        let mut receipts = Vec::with_capacity(tail.steps.len());
         for step in tail.steps {
-            let (stage, suspension) =
-                delivered(session, tail, step, &reached, accepted.as_ref(), &declared).await?;
+            let delivery = Delivering {
+                tail,
+                step,
+                reached: &reached,
+                evaluation: accepted.as_ref(),
+                declared: &declared,
+                checkout: checkout.as_ref().map(Checkout::path),
+                receipts: &receipts,
+            };
+            let (stage, suspension, receipt) = delivered(session, &delivery).await?;
             effects.push(stage);
             if suspension.is_some() {
                 suspended = suspension;
                 break;
             }
+            receipts.push(Receipt {
+                segment: step.segment.to_string(),
+                value: receipt,
+            });
         }
     }
     session.settle_envelope().await?;
@@ -1876,7 +1912,7 @@ async fn developed(
         .filter(|fact| node.requirements.facts.contains(&fact.source))
         .cloned()
         .collect();
-    let current = |binding: &&OutputBinding| binding.facts == read;
+    let current = |binding: &&OutputBinding| retains(&binding.facts, &read);
     let mut resumed = None;
     if let Some(binding) = session.intact(&key).filter(current).cloned() {
         let json = json_under(session.outputs(), &key)
@@ -2875,14 +2911,104 @@ impl ClaimedAdapter for Destined<'_> {
     }
 }
 
+fn retains(bound: &[FactBinding], current: &[FactBinding]) -> bool {
+    bound.len() == current.len()
+        && current
+            .iter()
+            .all(|fact| bound.iter().any(|held| held.retains(fact).unwrap_or(false)))
+}
+
+struct Checkout {
+    dir: tempfile::TempDir,
+}
+
+impl Checkout {
+    fn of(
+        repository: &Path,
+        work: &Path,
+        candidate: &ArtifactRef,
+    ) -> Result<Option<Checkout>, RunError> {
+        let Some(origin) = checkout_git(work, &["remote", "get-url", "origin"]).ok() else {
+            return Ok(None);
+        };
+        let objects = checkout_git(
+            repository,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map(|common| Path::new(&common).join("objects"))
+        .map_err(RunError::Checkout)?;
+        let dir = tempfile::Builder::new()
+            .prefix("fiddle-publish-")
+            .tempdir()
+            .map_err(|error| RunError::Checkout(format!("no work tree: {}", error.kind())))?;
+        let root = dir.path();
+        checkout_git(root, &["init", "-q"]).map_err(RunError::Checkout)?;
+        std::fs::write(
+            root.join(".git")
+                .join("objects")
+                .join("info")
+                .join("alternates"),
+            format!("{}\n", objects.display()),
+        )
+        .map_err(|error| RunError::Checkout(format!("no object link: {}", error.kind())))?;
+        checkout_git(root, &["remote", "add", "origin", &origin]).map_err(RunError::Checkout)?;
+        checkout_git(
+            root,
+            &["checkout", "-q", "--detach", candidate.object.as_str()],
+        )
+        .map_err(RunError::Checkout)?;
+        Ok(Some(Checkout { dir }))
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn checkout_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .args(args)
+        .output()
+        .map_err(|error| format!("git {} could not run: {}", args[0], error.kind()))?;
+    match output.status.success() {
+        true => Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+        false => Err(format!(
+            "git {} failed with {}",
+            args[0],
+            output
+                .status
+                .code()
+                .map_or("no status".to_string(), |code| code.to_string())
+        )),
+    }
+}
+
+struct Delivering<'d> {
+    tail: &'d Tail<'d>,
+    step: &'d TailStep<'d>,
+    reached: &'d Reached,
+    evaluation: Option<&'d Digest>,
+    declared: &'d [EffectAuthority],
+    checkout: Option<&'d Path>,
+    receipts: &'d [Receipt],
+}
+
 async fn delivered(
     session: &mut Session<'_, '_>,
-    tail: &Tail<'_>,
-    step: &TailStep<'_>,
-    reached: &Reached,
-    evaluation: Option<&Digest>,
-    declared: &[EffectAuthority],
-) -> Result<(Stage, Option<Suspension>), RunError> {
+    delivery: &Delivering<'_>,
+) -> Result<(Stage, Option<Suspension>, Value), RunError> {
+    let Delivering {
+        tail,
+        step,
+        reached,
+        evaluation,
+        declared,
+        checkout,
+        receipts,
+    } = *delivery;
     let Reached {
         terminal,
         output,
@@ -2901,6 +3027,8 @@ async fn delivered(
         context: tail.context,
         project: session.scope.project,
         invocation_ref: session.scope.invocation_ref,
+        checkout,
+        receipts,
     };
     let built = match step.effect {
         TailEffect::Applied(build) => {
@@ -2937,7 +3065,16 @@ async fn delivered(
         )),
         input: Digest::of_fields(TAIL_INPUT, &fields),
     };
-    if session.intact(&key).is_some() {
+    if let Some(held) = session.intact(&key) {
+        let receipt = held
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.kind == ArtifactKind::Evidence)
+            .find_map(|artifact| match session.reader.resolve(artifact) {
+                Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice(&bytes).ok(),
+                _ => None,
+            })
+            .unwrap_or(Value::Null);
         return Ok((
             Stage {
                 node,
@@ -2945,6 +3082,7 @@ async fn delivered(
                 claim: None,
             },
             None,
+            receipt,
         ));
     }
     let (receipt, claim) = match built {
@@ -3012,6 +3150,7 @@ async fn delivered(
                             inspection,
                             refusal: None,
                         }),
+                        Value::Null,
                     ))
                 }
                 Concluded::Refused(refusal, inspection) => {
@@ -3028,6 +3167,7 @@ async fn delivered(
                             inspection,
                             refusal: Some(*refusal),
                         }),
+                        Value::Null,
                     ))
                 }
             }
@@ -3049,6 +3189,7 @@ async fn delivered(
             claim,
         },
         None,
+        receipt,
     ))
 }
 

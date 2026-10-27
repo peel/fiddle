@@ -2912,6 +2912,11 @@ Status: Partly resolved 2026-10-27 by 9.d (bean `fiddle-slsp`). `fiddle.cve` lin
 `[agent]` bearer, each request at the Jira stub carries the `[jira]` basic credential, and each
 `gh` call carries the `[github]` token. A `Gate::developer` (a `Drafter`) that uses `Clients` is
 still not measured, because no built-in route links one.
+Status: Tail half measured 2026-10-27 by 9.0c (bean `fiddle-1hmy`), in the runtime and not
+through the `fiddle` binary. `factory_publication` runs the four publication steps of
+`factory::publication`. They push the branch through the `git` client, open the pull request
+through the `gh` client, and link and transition the ticket through the `jira` client of the tail
+`EffectContext`, each at its stub. No route of `fiddle` links these steps yet.
 
 ### 2026-10-27 — The built-in semantic reviewer cannot see the candidate content
 The `fiddle.brief` reviewer (`ModelReviewer` in `crates/fiddle-cli/src/factory.rs`) asks the
@@ -3013,6 +3018,14 @@ and adopt the legacy outputs through `ClaimedDestination::legacy`.
 Origin: implementation (bean `fiddle-e4ir`, 9.b)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #toil
+Status: Mechanism added 2026-10-27 by 9.0c (bean `fiddle-1hmy`). The runner gives each tail step
+the receipts of the earlier tail steps (`runner::Delivered::receipts`), and a work tree at the
+accepted candidate (`runner::Delivered::checkout`) when the tail work directory names an `origin`
+remote. `factory::publication::tail` publishes through
+`ensure_branch_published`, `ensure_pull_request`, `jira.pull_request_linked` and
+`jira.issue_transitioned` with their legacy identities, and implements
+`ClaimedDestination::legacy` for each. The `toil` capability does not link this tail yet; 9.b does
+that on top of 9.0c.
 
 ### 2026-10-27 — The observed toil route has no separate ambiguity review
 Legacy qualification applies the nine rules of `toil::deterministic`, then the ambiguity review,
@@ -3041,6 +3054,11 @@ Action: decide whether a run that fails in its tail releases its lease, and reco
 Origin: implementation (bean `fiddle-e4ir`, 9.b)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #decision #factory #lease
+Status: Also applies 2026-10-27 to 9.0c (bean `fiddle-1hmy`) without a budget. `run_with` does not
+release the admission lease of the tail after `RunError::NotSent`, so `factory_publication` waits
+20.3 s for its 20 s term before each retry. Measured: with a 1.5 s term the tail steps outlived the
+lease in a quiet run, and with an 8 s term they outlived it once while the whole `fiddle-runtime`
+suite ran.
 
 ### 2026-10-27 — A legacy toil run that changes nothing fails at the branch step
 On a ticket that has no pull request, a legacy toil run whose agent reports no changed file fails
@@ -3106,3 +3124,22 @@ and plan each one.
 
 Origin: implementation (bean `fiddle-slsp`, 9.d)
 Tags: #debt #factory #cve
+Status: Partly unblocked 2026-10-27 by 9.0c (bean `fiddle-1hmy`). A claimed destination now
+reaches the configured clients through `Delivered::context`, and `factory::publication::forge_tail`
+publishes a branch and a pull request from the accepted candidate. `fiddle.cve` links neither yet;
+9.d does that on top of 9.0c.
+
+### 2026-10-27 — The tail publishes to the origin of the `[workspace] fixture`
+`runner::Checkout` builds the work tree at the accepted candidate from the record repository and
+names the `origin` remote of the tail `EffectContext::work` as its own `origin`. `fiddle run` sets
+that work directory to `[workspace] fixture`, and to the `[stub] root` when no fixture is named
+(`forge_work` in `crates/fiddle-cli/src/factory.rs`). When the work directory has no `origin`,
+the tail has no checkout, and the branch step of `factory::publication` refuses to build. So a
+deployment that publishes from an observed route names a `[workspace] fixture` whose `origin` is
+the forge repository, as the legacy routes already need.
+
+Action: decide whether `[factory]` names the forge remote itself, and record the decision.
+
+Origin: implementation (bean `fiddle-1hmy`, 9.0c)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #decision #factory #publication

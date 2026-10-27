@@ -691,6 +691,8 @@ mod tests {
             context: &context,
             project: "icecube",
             invocation_ref: LEGACY_REFERENCE,
+            checkout: None,
+            receipts: &[],
         })
     }
 

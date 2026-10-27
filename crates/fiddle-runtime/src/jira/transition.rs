@@ -32,7 +32,7 @@ impl ObservedState for TransitionedIssue {
     }
 }
 
-#[derive(Effect)]
+#[derive(Clone, Effect)]
 #[effect(
     name = JIRA_ISSUE_TRANSITIONED,
     minimum = "automatic",

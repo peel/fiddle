@@ -22,7 +22,7 @@ pub fn link_text(repo: &str, number: u64) -> String {
     )
 }
 
-#[derive(Effect)]
+#[derive(Clone, Effect)]
 #[effect(
     name = JIRA_PULL_REQUEST_LINKED,
     minimum = "automatic",
