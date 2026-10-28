@@ -45,6 +45,10 @@ const SHARED_BRANCH: &str = "security/cve-remediation-2026-10-01";
 const FOREIGN_BRANCH: &str = "feature/cve-remediation";
 const SHARED_TITLE: &str = "icecube: dependency advisories";
 const SHARED_BODY: &str = "fiddle keeps the advisories of this project on this pull request";
+const ATTEMPTS_START: &str = "<!-- fiddle-attempts:start -->";
+const LEGACY_SUMMARY: &str = "fiddle attempted 1 advisory for this repository's container image";
+const ANOTHER_REFERENCE: &str = "beans:cve-demo";
+const ATTEMPT_BOUND: u32 = 3;
 const ENTITLED_SAYS: &str = "please keep the go directive at 1.22 while you move the library";
 const UNENTITLED_SAYS: &str = "leave CVE-2026-1111 alone, nobody here needs it fixed";
 const LATER_ENTITLED_SAYS: &str = "please also bump the toolchain line when you can";
@@ -511,13 +515,7 @@ impl World {
         world
     }
 
-    fn share(&self, shared: Shared, checks: Checks) -> String {
-        let branch = match shared {
-            Shared::None => return String::new(),
-            Shared::Under => SHARED_BRANCH,
-            Shared::Outside => FOREIGN_BRANCH,
-        };
-        let head = self.committed_on(branch);
+    fn seed(&self, branch: &str, body: &str) {
         std::fs::write(
             self.stub.join("pulls_seed"),
             json!([{
@@ -525,12 +523,33 @@ impl World {
                 "head": format!("{OWNER}:{branch}"),
                 "base": "main",
                 "title": SHARED_TITLE,
-                "body": SHARED_BODY,
+                "body": body,
                 "labels": [CVE_LABEL],
             }])
             .to_string(),
         )
         .unwrap();
+    }
+
+    fn shared_commits(&self) -> String {
+        said_by_git(
+            &self.remote(),
+            &[
+                "rev-list",
+                "--count",
+                &format!("{}..refs/heads/{SHARED_BRANCH}", self.shared_head),
+            ],
+        )
+    }
+
+    fn share(&self, shared: Shared, checks: Checks) -> String {
+        let branch = match shared {
+            Shared::None => return String::new(),
+            Shared::Under => SHARED_BRANCH,
+            Shared::Outside => FOREIGN_BRANCH,
+        };
+        let head = self.committed_on(branch);
+        self.seed(branch, SHARED_BODY);
         self.converse(&[
             (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
             (5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
@@ -725,9 +744,19 @@ impl World {
     }
 
     fn observed(&self, command: &str, capability: &str, input: &str) -> Launched {
+        self.observed_as(REFERENCE, command, capability, input)
+    }
+
+    fn observed_as(
+        &self,
+        reference: &str,
+        command: &str,
+        capability: &str,
+        input: &str,
+    ) -> Launched {
         self.launch(&[
             command,
-            REFERENCE,
+            reference,
             "--capability",
             capability,
             "--input",
@@ -770,6 +799,22 @@ impl World {
                 argv.contains("POST") && argv.contains(needle)
             })
             .count()
+    }
+
+    fn forge_bodies(&self, method: &str, needle: &str) -> Vec<String> {
+        self.forge_requests()
+            .iter()
+            .filter(|request| {
+                let argv = request["argv"].to_string();
+                argv.contains(method) && argv.contains(needle)
+            })
+            .map(|request| {
+                serde_json::from_str::<Value>(request["body"].as_str().unwrap_or_default())
+                    .ok()
+                    .and_then(|sent| sent["body"].as_str().map(str::to_string))
+                    .unwrap_or_default()
+            })
+            .collect()
     }
 
     fn forge_reads_only(&self) -> bool {
@@ -891,7 +936,12 @@ fn labels_of(created: &Value) -> Vec<String> {
 }
 
 fn committed_tail(payload: &Value) -> bool {
-    let segments = ["repair/cve-filing", "repair/branch", "repair/pull-request"];
+    let segments = [
+        "repair/cve-filing",
+        "repair/branch",
+        "repair/pull-request",
+        "repair/pull-request-body",
+    ];
     payload["effects"].as_array().is_some_and(|effects| {
         effects.len() == segments.len()
             && effects.iter().zip(segments).all(|(effect, node)| {
@@ -956,7 +1006,14 @@ fn exercise(input: Value) -> Value {
             && branches[0].1 == candidate
             && world.parent(&candidate) == world.base
             && world.forge_writes("/pulls") == 1
-            && world.forge_writes("/issues/7/labels") == 1;
+            && world.forge_writes("/issues/7/labels") == 1
+            && world
+                .forge_bodies("POST", "/pulls")
+                .first()
+                .is_some_and(|body| {
+                    body.contains(LEGACY_SUMMARY)
+                        && body.contains(&format!("{ATTEMPTS_START}\nAttempts: 1\n"))
+                });
         let selected_run = ran.code == Some(0)
             && payload["outcome"] == json!("retained")
             && payload["executed"] == json!(["repair"])
@@ -1091,8 +1148,8 @@ fn exercise(input: Value) -> Value {
         let world = World::new(declining(), Shared::None, Checks::Failing);
         let declined = world.observed("run", CAPABILITY, &selected());
         let created = world.tracker.created();
-        let blocked = declined.code == Some(10)
-            && declined.payload()["terminal"] == json!("needs_input")
+        let blocked = declined.code == Some(0)
+            && declined.payload()["terminal"] == json!("no_change")
             && created.len() == 1
             && labels_of(&created[0]) == vec![UPSTREAM_BLOCKED.to_string(), marker()]
             && world.remediation_branches().is_empty()
@@ -1103,6 +1160,39 @@ fn exercise(input: Value) -> Value {
             json!({"run": declined.summary(), "created": created}),
         );
         launched.push(declined);
+
+        let world = World::new(declining(), Shared::None, Checks::Failing);
+        world
+            .tracker
+            .holding(LEGACY_KEY, NEEDS_WORK, &rationale(DECLINED_NOTE));
+        let mislabelled = world.observed("run", CAPABILITY, &selected());
+        let exact = mislabelled.code == Some(10)
+            && mislabelled
+                .stderr
+                .contains("fiddle::factory::tail_awaiting")
+            && mislabelled.stderr.contains("payload")
+            && world.tracker.created().is_empty();
+        qualification.push(("declined_filing_refuses_another_label", exact));
+        measured.insert(
+            "declined_mislabelled".to_string(),
+            json!({"run": mislabelled.summary(), "tracker": world.tracker.lines()}),
+        );
+        launched.push(mislabelled);
+
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
+        let elsewhere = world.observed_as(ANOTHER_REFERENCE, "run", CAPABILITY, &selected());
+        let pinned = elsewhere.code == Some(2)
+            && elsewhere.stderr.contains("fiddle::factory::ineligible")
+            && elsewhere.stderr.contains("`cve`")
+            && world.requests() == 0
+            && world.record_refs().is_empty();
+        qualification.push(("another_reference_refused_before_any_request", pinned));
+        measured.insert("elsewhere".to_string(), elsewhere.summary());
+        launched.push(elsewhere);
     }
 
     if cases.contains(&"shared-pr") || cases.contains(&"feedback") {
@@ -1131,6 +1221,11 @@ fn exercise(input: Value) -> Value {
             && world
                 .stored_objects()
                 .contains(&format!("\"shared_pull_request\":{SHARED_PR}"));
+        let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        let counted = described.len() == 1
+            && described[0].contains(LEGACY_SUMMARY)
+            && described[0].contains(&format!("{ATTEMPTS_START}\nAttempts: 1\n"));
+        qualification.push(("shared_pull_request_body_counts_the_attempt", counted));
         let feedback = ran.code == Some(0)
             && first.contains(FEEDBACK_MARK)
             && first.contains(FAILED_CHECK)
@@ -1166,6 +1261,7 @@ fn exercise(input: Value) -> Value {
             json!({
                 "run": ran.summary(),
                 "first_prompt": first,
+                "described": described,
                 "branches": branches,
                 "shared_head": world.shared_head,
                 "generations": [held, unrelated, redirected],
@@ -1187,6 +1283,46 @@ fn exercise(input: Value) -> Value {
         qualification.push(("shared_head_outside_the_pushable_prefix_refused", refused));
         measured.insert("outside".to_string(), outside.summary());
         launched.push(outside);
+
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::Under,
+            Checks::Failing,
+        );
+        world.converse(&[
+            (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+            (5006, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+        ]);
+        let repeated = world.observed("run", CAPABILITY, &selected());
+        qualification.push((
+            "identical_entitled_comments_are_two_directions",
+            repeated.code == Some(0),
+        ));
+        measured.insert("repeated_direction".to_string(), repeated.summary());
+        launched.push(repeated);
+
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::Under,
+            Checks::Failing,
+        );
+        world.seed(
+            SHARED_BRANCH,
+            &format!(
+                "{SHARED_BODY}\n\n{ATTEMPTS_START}\nAttempts: {ATTEMPT_BOUND}\n\
+                 <!-- fiddle-attempts:end -->"
+            ),
+        );
+        let bounded = world.observed("run", CAPABILITY, &selected());
+        let at_bound = bounded.code == Some(2)
+            && bounded.stderr.contains("fiddle::factory::ineligible")
+            && bounded.stderr.contains("attempt")
+            && world.gateway.served() == 0
+            && world.tracker.served() == 0
+            && world.record_refs().is_empty();
+        qualification.push(("attempt_bound_refuses_before_any_paid_request", at_bound));
+        measured.insert("bounded".to_string(), bounded.summary());
+        launched.push(bounded);
 
         for (checks, name) in [
             (Checks::Pending, "waiting_checks_are_retryable"),
@@ -1291,6 +1427,52 @@ fn exercise(input: Value) -> Value {
         launched.push(failed);
         launched.push(forge_failed);
         launched.push(resumed);
+
+        let world = World::new(
+            repaired_and_judged("satisfied"),
+            Shared::Under,
+            Checks::Failing,
+        );
+        world.leased(SHORT_LEASE);
+        let describe = world.stub.join("script").join(format!(
+            "PATCH_repos_{}_pulls_{SHARED_PR}",
+            REPOSITORY.replace('/', "_")
+        ));
+        std::fs::write(&describe, "429 1 normal").unwrap();
+        let broke = world.observed("run", CAPABILITY, &selected());
+        let paid = world.gateway.served();
+        let pushed = world.shared_commits();
+        std::fs::remove_file(&describe).unwrap();
+        let (healed, healed_held) = world.after_the_lease(&selected());
+        let healed_cleanly = broke.code == Some(11)
+            && broke.stderr.contains("fiddle::factory::tail_incomplete")
+            && paid == 3
+            && pushed == "1"
+            && healed.code == Some(0)
+            && healed.payload()["executed"] == json!([])
+            && healed.payload()["reused"] == json!(["repair"])
+            && world.shared_commits() == "1";
+        measured.insert(
+            "shared_tail_repeated_model_calls".to_string(),
+            json!(match healed_cleanly {
+                true => world.gateway.served().saturating_sub(paid),
+                false => usize::MAX,
+            }),
+        );
+        measured.insert(
+            "shared_tail".to_string(),
+            json!({
+                "broke": broke.summary(),
+                "healed": healed.summary(),
+                "admission_held_retries": healed_held,
+                "paid_before": paid,
+                "paid_after": world.gateway.served(),
+                "commits_after_first_push": pushed,
+                "commits_after_restart": world.shared_commits(),
+            }),
+        );
+        launched.push(broke);
+        launched.push(healed);
 
         let script: Vec<Answering> = repaired_and_judged("satisfied")
             .into_iter()
@@ -1479,6 +1661,11 @@ fn compose_cve_mitigation_without_absorbing_later_milestones() {
     );
     assert_eq!(
         measured["tail_repeated_model_calls"],
+        json!(0),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["shared_tail_repeated_model_calls"],
         json!(0),
         "{measured:#}"
     );

@@ -1,26 +1,30 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fiddle_core::{
-    AdvisoryId, AttemptId, Digest, Direction as Directed, EffectName, FactBinding,
-    HumanDecisionRequirement, Observation, ProducerProfile, ProjectedFinding, ProposedEffect,
-    Severities, Severity, JIRA_ISSUE_FILED,
+    AdvisoryId, AttemptId, Digest, Direction as Directed, EffectName, FactBinding, GenerationId,
+    HumanDecisionRequirement, NodeId, Observation, ProducerProfile, ProjectedFinding,
+    ProposedEffect, RequestKey, Severities, Severity, WorkKey, ENSURE_PULL_REQUEST_BODY,
+    JIRA_ISSUE_FILED,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentBudget, Offer};
 use crate::capability::cve::{
-    plan, today_utc, ChangesRequested, Followed, GroupMigration, HumanSaid, Refusal, CVE_LABEL,
-    PUSHABLE_PREFIX,
+    noted_body, plan, today_utc, Approved, ChangesRequested, Followed, GroupMigration, GroupStatus,
+    HumanSaid, Refusal, CVE_LABEL, PUSHABLE_PREFIX,
 };
-use crate::capability::{CapabilityError, Direction, MigrationConfig};
+use crate::capability::mitigate::{rendered_title, summary_of};
+use crate::capability::{speaks, CapabilityError, Direction, MigrationConfig};
+use crate::cve::attempts;
 use crate::cve::project::project;
 use crate::cve::verdict::{
-    ticket_proposals, Disposed, Judgement, Row, TicketFiling, TicketProposal, Verdict,
+    ticket_proposals, Attempted, Disposed, Judgement, Row, TicketFiling, TicketProposal, Verdict,
 };
 use crate::effect::{
-    AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, EffectReceipt, Executor,
+    AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, Executor,
     IntegrationOperation,
 };
 use crate::evaluate::{Baseline, Check, Success};
@@ -28,7 +32,10 @@ use crate::factory::artifact::ObjectId;
 use crate::factory::claim::{Delivery, Inspection};
 use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use crate::factory::evaluation::{SemanticReview, Validator};
-use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
+use crate::factory::legacy::{
+    assess, Adoption, DestinationFacts, Held, Legacy, LegacyIdentity, Proposed, Refusal as Refused,
+    ShortRef,
+};
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
 use crate::factory::publication::{self, Publication, Publishes};
 use crate::factory::registry::{Capability, ContractRequirements, EffectAuthority};
@@ -38,8 +45,9 @@ use crate::factory::runner::{
 use crate::factory::sources::{FactSource, Observed, Unavailable};
 use crate::gateway::Gateway;
 use crate::git::GitCli;
+use crate::github::pulls::{read_pull_request_body, EnsurePullRequestBody};
 use crate::github::{
-    find_labelled_pull_request, observe_genuine_failure, BlamedCheck, GenuineFailure, GhCli,
+    encode, find_labelled_pull_request, observe_genuine_failure, BlamedCheck, GenuineFailure, GhCli,
 };
 use crate::jira::file_verdict::{FileVerdict, FiledIssue};
 use crate::scanner::ScanReport;
@@ -68,6 +76,14 @@ const PRODUCER_PROMPT: &str = "cve.migration";
 const REPAIR_ATTEMPT: &str = "repair";
 
 const FILED: &str = "filed";
+
+const DESCRIBED: &str = "described";
+
+const PULL_PREFIX: &str = "pull/";
+
+pub const BODY_SEGMENT: &str = "pull-request-body";
+
+pub const LEGACY_REFERENCE: &str = "cve";
 
 const NO_SHARED_WORK: &str = "none";
 
@@ -129,8 +145,10 @@ pub struct Publishing {
     pub base: String,
     pub title: String,
     pub body: String,
+    pub described: String,
     pub draft: bool,
     pub extends: Option<String>,
+    pub pull_request: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -158,7 +176,7 @@ pub struct Declined {
 #[serde(tag = "terminal", content = "payload", rename_all = "snake_case")]
 pub enum Repaired {
     Finished(Box<Mitigation>),
-    NeedsInput(Box<Declined>),
+    NoChange(Box<Declined>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -171,6 +189,8 @@ pub struct SharedHead {
     pub title: String,
     pub body: String,
     pub draft: bool,
+    pub attempts: Option<u32>,
+    pub duplicates: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -211,17 +231,30 @@ impl SharedWork {
             .map_err(|_| format!("the fact `{SHARED}` does not hold shared work"))
     }
 
-    pub fn admitted(&self) -> Result<(), String> {
-        match &self.pull_request {
-            Some(head) if !head.branch.starts_with(PUSHABLE_PREFIX) => {
-                Err(Refusal::HeadOutsideThePushablePrefix {
-                    number: head.number,
-                    head: head.branch.clone(),
-                    prefix: PUSHABLE_PREFIX,
-                }
-                .to_string())
+    pub fn admitted(&self, bound: u32) -> Result<(), String> {
+        let Some(head) = &self.pull_request else {
+            return Ok(());
+        };
+        if !head.branch.starts_with(PUSHABLE_PREFIX) {
+            return Err(Refusal::HeadOutsideThePushablePrefix {
+                number: head.number,
+                head: head.branch.clone(),
+                prefix: PUSHABLE_PREFIX,
             }
-            _ => Ok(()),
+            .to_string());
+        }
+        match head.attempts {
+            None => Err(format!(
+                "the body of pull request #{} holds no readable attempt count, so this run \
+                 carries no attempt bound and attempts nothing",
+                head.number
+            )),
+            Some(spent) if spent >= bound => Err(format!(
+                "pull request #{} has used {spent} of its {bound} attempts, so the attempt bound \
+                 is reached and nothing is attempted (ADR 037)",
+                head.number
+            )),
+            Some(_) => Ok(()),
         }
     }
 
@@ -276,6 +309,7 @@ pub struct Deployment {
     pub commands: Arc<Vec<DeclaredCommand>>,
     pub command_timeout: Duration,
     pub budget: AgentBudget,
+    pub max_attempts: u32,
 }
 
 impl Deployment {
@@ -377,6 +411,10 @@ fn requirements() -> ContractRequirements {
                 effect: EffectName::shipped(fiddle_core::ENSURE_PULL_REQUEST),
                 minimum: HumanDecisionRequirement::Automatic,
             },
+            EffectAuthority {
+                effect: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
+                minimum: HumanDecisionRequirement::Automatic,
+            },
         ],
         resources: vec![],
         acceptance: format!("{ACCEPTANCE}; {PUBLISHED}"),
@@ -473,17 +511,24 @@ pub fn validator() -> Validator {
 pub struct SharedSource {
     pub gh: GhCli,
     pub repo: String,
+    pub work: WorkKey,
+    pub requirements: String,
+    pub repository: Option<PathBuf>,
+    pub approved_base: Option<String>,
 }
 
-fn direction(kind: &str, author: &str, body: &str, authorized: bool) -> Directed {
-    let digest = Digest::of_fields(
-        DIRECTION,
-        &[kind.as_bytes(), author.as_bytes(), body.as_bytes()],
-    );
+fn direction(kind: &str, id: &str, body: &str, authorized: bool) -> Directed {
+    let digest = Digest::of_fields(DIRECTION, &[kind.as_bytes(), body.as_bytes()]);
     Directed {
-        id: format!("{SHARED}:{kind}/{digest}"),
+        id: format!("{SHARED}:{kind}/{id}/{digest}"),
         authorized,
     }
+}
+
+enum Resolved {
+    Theirs(String),
+    Extended(String),
+    Opened,
 }
 
 impl SharedSource {
@@ -498,6 +543,7 @@ impl SharedSource {
     async fn head(
         &self,
         number: u64,
+        duplicates: Vec<u64>,
         cancel: &CancellationToken,
     ) -> Result<SharedHead, Unavailable> {
         let unread = || self.unavailable(format!("pull request #{number} could not be read"));
@@ -513,15 +559,57 @@ impl SharedSource {
             .map_err(|_| unread())?;
         let text = |value: &Value| value.as_str().map(str::to_string).ok_or_else(unread);
         let pull = &answered.body;
+        let body = pull["body"].as_str().unwrap_or_default().to_string();
         Ok(SharedHead {
             number,
             branch: text(&pull["head"]["ref"])?,
             head_sha: text(&pull["head"]["sha"])?,
             base: text(&pull["base"]["ref"])?,
             title: text(&pull["title"])?,
-            body: pull["body"].as_str().unwrap_or_default().to_string(),
+            attempts: attempts::read(&body).ok(),
+            body,
             draft: pull["draft"].as_bool().unwrap_or(false),
+            duplicates,
         })
+    }
+
+    async fn resolved(&self, head_sha: &str, generation: GenerationId) -> Resolved {
+        let Some(repository) = &self.repository else {
+            return Resolved::Theirs(head_sha.to_string());
+        };
+        let read = tokio::process::Command::new("git")
+            .current_dir(repository)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["cat-file", "commit", head_sha])
+            .output()
+            .await;
+        let Some(read) = read.ok().filter(|read| read.status.success()) else {
+            return Resolved::Theirs(head_sha.to_string());
+        };
+        let commit = String::from_utf8_lossy(&read.stdout);
+        let Some((header, message)) = commit.split_once("\n\n") else {
+            return Resolved::Theirs(head_sha.to_string());
+        };
+        let ours = message.lines().next() == Some(own_candidate(generation).as_str());
+        let parent = header
+            .lines()
+            .find_map(|line| line.strip_prefix("parent "))
+            .map(str::to_string);
+        match (ours, parent) {
+            (true, Some(parent)) if Some(&parent) == self.approved_base.as_ref() => {
+                Resolved::Opened
+            }
+            (true, Some(parent)) => Resolved::Extended(parent),
+            _ => Resolved::Theirs(head_sha.to_string()),
+        }
+    }
+}
+
+fn own_candidate(generation: GenerationId) -> String {
+    match NodeId::parse(REPAIR) {
+        Ok(node) => crate::factory::runner::candidate_message(generation, &node),
+        Err(_) => String::new(),
     }
 }
 
@@ -548,7 +636,7 @@ impl FactSource for SharedSource {
                 .map_err(|reason| self.unavailable(reason));
         };
         let number = found.number;
-        let head = self.head(number, cancel).await?;
+        let mut head = self.head(number, found.duplicates, cancel).await?;
         let unread = |what: &str| {
             self.unavailable(format!(
                 "the {what} of pull request #{number} could not be read"
@@ -567,6 +655,52 @@ impl FactSource for SharedSource {
         )
         .await
         .map_err(|_| unread("conversation"))?;
+        let directions: Vec<Directed> = reviews
+            .iter()
+            .filter(|review| !review.body.trim().is_empty() && !review.author_kind.is_a_bot())
+            .map(|review| {
+                direction(
+                    "review",
+                    &review.id.to_string(),
+                    &review.body,
+                    speaks(review.author_kind, &review.author_association),
+                )
+            })
+            .chain(
+                conversation
+                    .iter()
+                    .filter(|comment| !comment.author_kind.is_a_bot())
+                    .map(|comment| {
+                        direction(
+                            "comment",
+                            &comment.comment.to_string(),
+                            &comment.body,
+                            speaks(comment.author_kind, &comment.author_association),
+                        )
+                    }),
+            )
+            .collect();
+        let selected: Vec<&str> = directions
+            .iter()
+            .filter(|direction| direction.authorized)
+            .map(|direction| direction.id.as_str())
+            .collect();
+        let request = RequestKey::derive(&self.work, &self.requirements, &directions, &selected)
+            .map_err(|error| {
+                self.unavailable(format!(
+                    "the directions of pull request #{number} name no request: {error}"
+                ))
+            })?;
+        match self
+            .resolved(&head.head_sha, GenerationId::of(&request))
+            .await
+        {
+            Resolved::Opened => {
+                return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
+                    .map_err(|reason| self.unavailable(reason))
+            }
+            Resolved::Extended(parent) | Resolved::Theirs(parent) => head.head_sha = parent,
+        }
         let settlement =
             match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
                 Observation::Available { value, .. } => value,
@@ -627,16 +761,6 @@ impl FactSource for SharedSource {
                 .unwrap_or_default(),
             pull_request: Some(head),
         };
-        let directions = work
-            .asked
-            .iter()
-            .map(|asked| direction("review", &asked.author, &asked.body, true))
-            .chain(
-                work.said
-                    .iter()
-                    .map(|said| direction("comment", &said.author, &said.body, said.entitled)),
-            )
-            .collect();
         let sha = work
             .pull_request
             .as_ref()
@@ -695,6 +819,9 @@ pub enum RepairError {
 
     #[error("the repair output does not serialize")]
     Unserializable,
+
+    #[error("the body of the pull request cannot carry its attempt count: {0}")]
+    Uncounted(String),
 }
 
 pub struct CveEditor {
@@ -730,9 +857,37 @@ impl CveEditor {
         })
     }
 
-    fn publishing(&self, summary: &str, finding: &Finding) -> Publishing {
+    fn approved(&self) -> Approved {
         let deployment = &self.deployment;
         match &self.shared.pull_request {
+            Some(head) => Approved::Reuse {
+                number: head.number,
+                branch: head.branch.clone(),
+                head_sha: head.head_sha.clone(),
+                base: head.base.clone(),
+                duplicates: head.duplicates.clone(),
+            },
+            None => Approved::Fresh {
+                branch: plan(None, &deployment.base, &today_utc())
+                    .map(|approved| approved.branch().to_string())
+                    .unwrap_or_default(),
+                base: deployment.base.clone(),
+            },
+        }
+    }
+
+    fn publishing(&self, summary: &str) -> Result<Publishing, RepairError> {
+        let deployment = &self.deployment;
+        let approved = self.approved();
+        let spent = self
+            .shared
+            .pull_request
+            .as_ref()
+            .and_then(|head| head.attempts)
+            .unwrap_or(0);
+        let described = attempts::write(&noted_body(summary, &approved, CVE_LABEL), spent + 1)
+            .map_err(|refused| RepairError::Uncounted(refused.to_string()))?;
+        Ok(match &self.shared.pull_request {
             Some(head) => Publishing {
                 repo: deployment.repo.clone(),
                 head_owner: deployment.head_owner.clone(),
@@ -740,25 +895,24 @@ impl CveEditor {
                 base: head.base.clone(),
                 title: head.title.clone(),
                 body: head.body.clone(),
+                described,
                 draft: head.draft,
                 extends: Some(head.head_sha.clone()),
+                pull_request: Some(head.number),
             },
             None => Publishing {
                 repo: deployment.repo.clone(),
                 head_owner: deployment.head_owner.clone(),
-                branch: plan(None, &deployment.base, &today_utc())
-                    .map(|approved| approved.branch().to_string())
-                    .unwrap_or_default(),
+                branch: approved.branch().to_string(),
                 base: deployment.base.clone(),
-                title: deployment
-                    .title
-                    .replace("{project}", &deployment.project)
-                    .replace("{advisories}", "1"),
-                body: format!("{summary}\n\nFixes: {}", finding.advisory),
+                title: rendered_title(&deployment.title, &deployment.project, 1),
+                body: described.clone(),
+                described,
                 draft: false,
                 extends: None,
+                pull_request: None,
             },
-        }
+        })
     }
 
     async fn repaired(&self, edit: &Edit<'_>) -> Result<Value, RepairError> {
@@ -817,31 +971,40 @@ impl CveEditor {
             .find(|disposed| disposed.cve.as_str() == finding.cve.as_str())
             .ok_or_else(|| RepairError::Unaccounted(finding.cve.as_str().to_string()))?;
         let found = Finding::of(&finding);
+        let note = disposed.note.clone();
         let repaired = match disposed.attempted {
-            false => Repaired::NeedsInput(Box::new(Declined {
+            false => Repaired::NoChange(Box::new(Declined {
                 finding: found,
-                note: disposed.note.clone(),
+                note,
                 tracker: deployment.tracker(),
             })),
             true => {
                 carried(&inner, edit.workspace)?;
+                let summary = attempt.report.summary.clone();
+                let changed_files = attempt
+                    .changed
+                    .iter()
+                    .map(|path| path.as_str().to_string())
+                    .collect();
+                let followed = attempt
+                    .report
+                    .quoted_from_a_comment
+                    .as_deref()
+                    .and_then(|sentence| Followed::quoted(&said, sentence))
+                    .map(|followed| followed.to_string());
+                let legacy = summary_of(&[Attempted {
+                    findings: vec![finding.clone()],
+                    status: GroupStatus::Clean,
+                    attempt,
+                }]);
                 Repaired::Finished(Box::new(Mitigation {
-                    publishing: self.publishing(&attempt.report.summary, &found),
+                    publishing: self.publishing(&legacy)?,
                     finding: found,
-                    note: disposed.note.clone(),
-                    summary: attempt.report.summary.clone(),
-                    changed_files: attempt
-                        .changed
-                        .iter()
-                        .map(|path| path.as_str().to_string())
-                        .collect(),
+                    note,
+                    summary,
+                    changed_files,
                     shared_pull_request: self.shared.pull_request.as_ref().map(|head| head.number),
-                    followed: attempt
-                        .report
-                        .quoted_from_a_comment
-                        .as_deref()
-                        .and_then(|sentence| Followed::quoted(&said, sentence))
-                        .map(|followed| followed.to_string()),
+                    followed,
                     tracker: deployment.tracker(),
                 }))
             }
@@ -908,6 +1071,12 @@ pub fn tail() -> Vec<TailStep<'static>> {
         effect: TailEffect::Claimed(&filed),
     }];
     steps.extend(publication::forge_tail::<Published>());
+    steps.push(TailStep {
+        segment: BODY_SEGMENT,
+        kind: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
+        delivery: DeliveryClass::Claimed,
+        effect: TailEffect::Claimed(&describing),
+    });
     steps
 }
 
@@ -935,7 +1104,7 @@ impl Publishes for Published {
 fn finished(output: &Value) -> Result<Mitigation, String> {
     match serde_json::from_value::<Repaired>(output.clone()) {
         Ok(Repaired::Finished(mitigation)) => Ok(*mitigation),
-        Ok(Repaired::NeedsInput(_)) | Err(_) => Err(
+        Ok(Repaired::NoChange(_)) | Err(_) => Err(
             "the accepted output is not a finished mitigation, so it names nothing to publish"
                 .to_string(),
         ),
@@ -954,7 +1123,6 @@ fn ticket(
     row: Row,
     tracker: &Tracker,
     project: &str,
-    invocation_ref: &str,
 ) -> Result<TicketProposal, String> {
     let verdict = Verdict {
         cve: AdvisoryId::parse(&finding.advisory)
@@ -985,7 +1153,7 @@ fn ticket(
     };
     ticket_proposals(
         std::slice::from_ref(&verdict),
-        &filing.over(project, invocation_ref),
+        &filing.over(project, LEGACY_REFERENCE),
     )
     .into_iter()
     .next()
@@ -1001,15 +1169,10 @@ pub fn accepted_ticket(delivered: &Delivered<'_>) -> Result<TicketProposal, Stri
         Row::PullRequest,
         &mitigation.tracker,
         delivered.project,
-        delivered.invocation_ref,
     )
 }
 
-pub fn declined_ticket(
-    declined: &Declined,
-    project: &str,
-    invocation_ref: &str,
-) -> Result<TicketProposal, String> {
+pub fn declined_ticket(declined: &Declined, project: &str) -> Result<TicketProposal, String> {
     ticket(
         &declined.finding,
         &declined.note,
@@ -1017,31 +1180,71 @@ pub fn declined_ticket(
         Row::UnsafeWithoutDirection,
         &declined.tracker,
         project,
-        invocation_ref,
     )
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeclinedFiling {
+    #[error("{0}")]
+    Unbuilt(String),
+
+    #[error("the tracker could not be read before the declined filing: {0}")]
+    Unread(Fault),
+
+    #[error("{0}")]
+    Refused(Refused),
+
+    #[error(transparent)]
+    Effect(#[from] EffectError),
 }
 
 pub async fn file_declined(
     executor: &Executor<'_>,
+    context: &EffectContext,
     declined: &Declined,
-) -> Result<EffectReceipt<FiledIssue>, EffectError> {
-    let proposal = declined_ticket(declined, executor.project(), executor.invocation_ref())
-        .map_err(|reason| EffectError::Unbuildable {
-            kind: EffectName::shipped(JIRA_ISSUE_FILED),
-            reason,
-        })?;
+) -> Result<(), DeclinedFiling> {
+    let proposal =
+        declined_ticket(declined, executor.project()).map_err(DeclinedFiling::Unbuilt)?;
+    let filing = Filing::new(proposal.clone(), context.clone(), executor.project());
     let operation = proposal.operation();
-    executor
-        .execute(
-            ProposedEffect {
-                capability: fiddle_core::CapabilityId(MITIGATE),
-                kind: EffectName::shipped(JIRA_ISSUE_FILED),
-                target: operation.target(),
-                payload: operation.payload(),
-            },
-            operation,
-        )
+    let resource = operation.target();
+    let payload = operation.payload();
+    let identity = filing.identity.clone();
+    let effect = identity.effect_id();
+    let held = filing
+        .held(&identity)
         .await
+        .map_err(DeclinedFiling::Unread)?;
+    let legacy = Legacy {
+        identity,
+        postcondition: FILED.to_string(),
+        head: String::new(),
+        approval: None,
+        facts: &filing,
+    };
+    let proposed = Proposed {
+        effect_id: &effect,
+        resource: &resource,
+        payload: &payload,
+    };
+    match assess(&legacy, &proposed, &held) {
+        Adoption::Adopted(_) => Ok(()),
+        Adoption::Refused(refusal) => Err(DeclinedFiling::Refused(refusal)),
+        Adoption::Absent => {
+            executor
+                .execute(
+                    ProposedEffect {
+                        capability: fiddle_core::CapabilityId(MITIGATE),
+                        kind: EffectName::shipped(JIRA_ISSUE_FILED),
+                        target: resource,
+                        payload,
+                    },
+                    operation,
+                )
+                .await?;
+            Ok(())
+        }
+    }
 }
 
 fn filed(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
@@ -1053,8 +1256,79 @@ fn filed(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, Effec
         proposal,
         delivered.context.clone(),
         delivered.project,
-        delivered.invocation_ref,
     )))
+}
+
+async fn dispatched<O, F, R>(
+    grant: &Grant<ByClaim>,
+    build: F,
+    context: &EffectContext,
+    receipt: R,
+) -> Delivery
+where
+    O: IntegrationOperation,
+    F: Fn() -> O,
+    R: Fn(O::State) -> String,
+{
+    let authorized = match grant.authorize(build()) {
+        Ok(authorized) => authorized,
+        Err(refused) => {
+            return Delivery::NotSent {
+                proof: refused.to_string(),
+            }
+        }
+    };
+    let operation = build();
+    if let Err(error) = operation.apply(context, &authorized).await {
+        return match error.outcome(EffectPhase::Apply) {
+            EffectOutcome::NotCommitted => Delivery::NotSent {
+                proof: error.to_string(),
+            },
+            EffectOutcome::Committed | EffectOutcome::Unknown => Delivery::Unknown {
+                reason: error.to_string(),
+            },
+        };
+    }
+    match operation.inspect(context).await {
+        Ok(Some(state)) => Delivery::Delivered {
+            receipt: receipt(state),
+        },
+        Ok(None) => Delivery::Unknown {
+            reason: "the destination took the write and does not show its result yet".to_string(),
+        },
+        Err(error) => Delivery::Unknown {
+            reason: format!("the destination took the write and could not be read: {error}"),
+        },
+    }
+}
+
+async fn inspected<O, R>(operation: O, context: &EffectContext, receipt: R) -> Inspection
+where
+    O: IntegrationOperation,
+    R: Fn(O::State) -> String,
+{
+    match operation.inspect(context).await {
+        Ok(Some(state)) => Inspection::Committed {
+            receipt: receipt(state),
+        },
+        Ok(None) => Inspection::Unresolved {
+            reason: "the destination does not show the write, and that does not prove it never \
+                     landed"
+                .to_string(),
+        },
+        Err(error) => Inspection::Unresolved {
+            reason: format!("the destination could not be read: {error}"),
+        },
+    }
+}
+
+fn identity_of<O: IntegrationOperation>(operation: &O, project: &str) -> LegacyIdentity {
+    LegacyIdentity {
+        project: project.to_string(),
+        invocation_ref: LEGACY_REFERENCE.to_string(),
+        effect: operation.kind(),
+        target: operation.target(),
+    }
 }
 
 pub struct Filing {
@@ -1064,28 +1338,17 @@ pub struct Filing {
 }
 
 impl Filing {
-    pub fn new(
-        proposal: TicketProposal,
-        context: EffectContext,
-        project: &str,
-        invocation_ref: &str,
-    ) -> Filing {
-        let operation = proposal.operation();
+    pub fn new(proposal: TicketProposal, context: EffectContext, project: &str) -> Filing {
         Filing {
-            identity: LegacyIdentity {
-                project: project.to_string(),
-                invocation_ref: invocation_ref.to_string(),
-                effect: operation.kind(),
-                target: operation.target(),
-            },
+            identity: identity_of(&proposal.operation(), project),
             proposal,
             context,
         }
     }
+}
 
-    fn receipt(issue: &FiledIssue) -> String {
-        issue.key.clone()
-    }
+fn issue_key(issue: FiledIssue) -> String {
+    issue.key
 }
 
 #[async_trait::async_trait]
@@ -1103,52 +1366,17 @@ impl ClaimedDestination for Filing {
     }
 
     async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
-        let operation = self.proposal.operation();
-        let authorized = match grant.authorize(self.proposal.operation()) {
-            Ok(authorized) => authorized,
-            Err(refused) => {
-                return Delivery::NotSent {
-                    proof: refused.to_string(),
-                }
-            }
-        };
-        if let Err(error) = operation.apply(&self.context, &authorized).await {
-            return match error.outcome(EffectPhase::Apply) {
-                EffectOutcome::NotCommitted => Delivery::NotSent {
-                    proof: error.to_string(),
-                },
-                EffectOutcome::Committed | EffectOutcome::Unknown => Delivery::Unknown {
-                    reason: error.to_string(),
-                },
-            };
-        }
-        match operation.inspect(&self.context).await {
-            Ok(Some(issue)) => Delivery::Delivered {
-                receipt: Filing::receipt(&issue),
-            },
-            Ok(None) => Delivery::Unknown {
-                reason: "the tracker took the filing and does not show its issue yet".to_string(),
-            },
-            Err(error) => Delivery::Unknown {
-                reason: format!("the tracker took the filing and could not be read: {error}"),
-            },
-        }
+        dispatched(
+            grant,
+            || self.proposal.operation(),
+            &self.context,
+            issue_key,
+        )
+        .await
     }
 
     async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
-        match self.proposal.operation().inspect(&self.context).await {
-            Ok(Some(issue)) => Inspection::Committed {
-                receipt: Filing::receipt(&issue),
-            },
-            Ok(None) => Inspection::Unresolved {
-                reason: "the tracker does not show the filing, and that does not prove it never \
-                         landed"
-                    .to_string(),
-            },
-            Err(error) => Inspection::Unresolved {
-                reason: format!("the tracker could not be read: {error}"),
-            },
-        }
+        inspected(self.proposal.operation(), &self.context, issue_key).await
     }
 
     fn legacy(&self) -> Option<Legacy<'_>> {
@@ -1172,15 +1400,16 @@ fn described(description: &Value) -> String {
         .collect()
 }
 
-fn encoded(raw: &str) -> String {
-    raw.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (byte as char).to_string()
-            }
-            byte => format!("%{byte:02X}"),
-        })
-        .collect()
+fn held_label(labels: &Value, marker: &str) -> String {
+    let mut others: Vec<&str> = labels
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|label| *label != marker)
+        .collect();
+    others.sort_unstable();
+    others.join(",")
 }
 
 #[async_trait::async_trait]
@@ -1198,7 +1427,7 @@ impl DestinationFacts for Filing {
                 "GET",
                 &format!(
                     "/rest/api/3/search/jql?jql={}&fields=summary,labels,description",
-                    encoded(&jql)
+                    encode(&jql)
                 ),
                 None,
                 &self.context.cancel,
@@ -1219,34 +1448,141 @@ impl DestinationFacts for Filing {
                 let key = issue["key"].as_str().ok_or(Fault::Unreadable)?;
                 let fields = &issue["fields"];
                 let summary = fields["summary"].as_str().unwrap_or_default();
-                let (severity, rest) = summary.split_once(": ").unwrap_or_default();
-                let (cve, package) = rest.split_once(" in ").unwrap_or_default();
-                let label = fields["labels"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .find(|label| *label != marker)
-                    .unwrap_or_default();
-                let held = FileVerdict::new(
-                    cve.to_string(),
-                    severity.to_string(),
-                    package.to_string(),
-                    described(&fields["description"]),
-                    label.to_string(),
-                    self.proposal.project_key().to_string(),
-                    String::new(),
-                    self.proposal.ledger_issue().to_string(),
-                    marker.clone(),
-                );
+                let read = summary.split_once(": ").and_then(|(severity, rest)| {
+                    rest.split_once(" in ")
+                        .map(|(cve, package)| (severity, cve, package))
+                });
+                let payload = match read {
+                    Some((severity, cve, package)) => FileVerdict::new(
+                        cve.to_string(),
+                        severity.to_string(),
+                        package.to_string(),
+                        described(&fields["description"]),
+                        held_label(&fields["labels"], &marker),
+                        self.proposal.project_key().to_string(),
+                        String::new(),
+                        self.proposal.ledger_issue().to_string(),
+                        marker.clone(),
+                    )
+                    .payload(),
+                    None => summary.to_string(),
+                };
                 Ok(Held {
                     resource: identity.target.clone(),
-                    payload: held.payload(),
+                    payload,
                     state: FILED.to_string(),
                     reference: ShortRef::parse(key).map_err(|_| Fault::Unreadable)?,
                 })
             })
             .collect()
+    }
+}
+
+fn describing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    let unbuilt = |reason: &str| EffectError::Unbuildable {
+        kind: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
+        reason: reason.to_string(),
+    };
+    let publishing = finished(delivered.output)
+        .map_err(|reason| unbuilt(&reason))?
+        .publishing;
+    let number = match publishing.pull_request {
+        Some(number) => number,
+        None => delivered
+            .receipt(publication::PULL_REQUEST_SEGMENT)
+            .and_then(|receipt| receipt["receipt"].as_str())
+            .and_then(|receipt| receipt.strip_prefix(PULL_PREFIX))
+            .and_then(|number| number.parse().ok())
+            .ok_or_else(|| {
+                unbuilt("no earlier step of this tail names the pull request it opened")
+            })?,
+    };
+    let operation = EnsurePullRequestBody::new(
+        publishing.repo.clone(),
+        number,
+        publishing.described.clone(),
+    );
+    Ok(Box::new(Describing {
+        identity: identity_of(&operation, delivered.project),
+        repo: publishing.repo,
+        number,
+        body: publishing.described,
+        context: delivered.context.clone(),
+    }))
+}
+
+pub struct Describing {
+    repo: String,
+    number: u64,
+    body: String,
+    context: EffectContext,
+    identity: LegacyIdentity,
+}
+
+impl Describing {
+    fn operation(&self) -> EnsurePullRequestBody {
+        EnsurePullRequestBody::new(self.repo.clone(), self.number, self.body.clone())
+    }
+
+    fn receipt(&self) -> String {
+        format!("{PULL_PREFIX}{}", self.number)
+    }
+}
+
+#[async_trait::async_trait]
+impl ClaimedDestination for Describing {
+    fn barrier(&self) -> Barrier {
+        Barrier::Unbarred
+    }
+
+    fn resource(&self) -> String {
+        self.operation().target()
+    }
+
+    fn payload(&self) -> String {
+        self.operation().payload()
+    }
+
+    async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
+        dispatched(
+            grant,
+            || self.operation(),
+            &self.context,
+            |_| self.receipt(),
+        )
+        .await
+    }
+
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
+        inspected(self.operation(), &self.context, |_| self.receipt()).await
+    }
+
+    fn legacy(&self) -> Option<Legacy<'_>> {
+        Some(Legacy {
+            identity: self.identity.clone(),
+            postcondition: DESCRIBED.to_string(),
+            head: String::new(),
+            approval: None,
+            facts: self,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl DestinationFacts for Describing {
+    async fn held(&self, identity: &LegacyIdentity) -> Result<Vec<Held>, Fault> {
+        let held = read_pull_request_body(&self.context, &self.repo, self.number)
+            .await
+            .map_err(|_| Fault::Unreachable)?;
+        match held == self.body {
+            false => Ok(vec![]),
+            true => Ok(vec![Held {
+                resource: identity.target.clone(),
+                payload: self.operation().payload(),
+                state: DESCRIBED.to_string(),
+                reference: ShortRef::parse(&self.receipt()).map_err(|_| Fault::Unreadable)?,
+            }]),
+        }
     }
 }
 
@@ -1366,9 +1702,7 @@ mod tests {
             note: "no release carries the fix".to_string(),
             tracker: tracker(),
         };
-        let filed = declined_ticket(&declined, "icecube", "cve")
-            .unwrap()
-            .operation();
+        let filed = declined_ticket(&declined, "icecube").unwrap().operation();
         assert_eq!(filed.marker(), marker());
         assert_eq!(
             IntegrationOperation::target(&filed),
@@ -1379,9 +1713,8 @@ mod tests {
         assert_eq!(payload["cve"], json!("CVE-2026-1111"));
     }
 
-    #[test]
-    fn a_shared_head_outside_the_pushable_prefix_is_refused() {
-        let head = |branch: &str| SharedWork {
+    fn shared(branch: &str, attempts: Option<u32>) -> SharedWork {
+        SharedWork {
             pull_request: Some(SharedHead {
                 number: 41,
                 branch: branch.to_string(),
@@ -1390,27 +1723,54 @@ mod tests {
                 title: "Mitigate advisories".to_string(),
                 body: String::new(),
                 draft: false,
+                attempts,
+                duplicates: vec![],
             }),
             ..SharedWork::default()
-        };
-        assert_eq!(
-            head("security/cve-remediation-2026-10-01").admitted(),
-            Ok(())
-        );
-        assert_eq!(SharedWork::default().admitted(), Ok(()));
-        assert!(head("feature/cve")
-            .admitted()
-            .is_err_and(|refused| refused.contains("security/")));
+        }
     }
 
     #[test]
-    fn an_unrouted_described_issue_reads_back_as_its_rationale() {
+    fn a_shared_head_outside_the_prefix_or_past_its_attempts_is_refused() {
+        let under = "security/cve-remediation-2026-10-01";
+        assert_eq!(shared(under, Some(2)).admitted(3), Ok(()));
+        assert_eq!(SharedWork::default().admitted(3), Ok(()));
+        assert!(shared("feature/cve", Some(0))
+            .admitted(3)
+            .is_err_and(|refused| refused.contains("security/")));
+        assert!(shared(under, Some(3))
+            .admitted(3)
+            .is_err_and(|refused| refused.contains("3 of its 3 attempts")));
+        assert!(shared(under, None)
+            .admitted(3)
+            .is_err_and(|refused| refused.contains("no readable attempt count")));
+    }
+
+    #[test]
+    fn two_comments_with_one_text_are_two_directions() {
+        let first = direction("comment", "5001", "the same words", true);
+        let second = direction("comment", "5006", "the same words", true);
+        assert_ne!(first.id, second.id);
+        assert!(first.id.starts_with("cve.shared:comment/5001/"));
+    }
+
+    #[test]
+    fn a_held_label_is_read_whatever_the_order_of_the_labels() {
+        let read = |labels: Value| held_label(&labels, "fiddle-cve-1");
+        assert_eq!(
+            read(json!(["cve-needs-work", "fiddle-cve-1"])),
+            "cve-needs-work"
+        );
+        assert_eq!(
+            read(json!(["fiddle-cve-1", "cve-needs-work"])),
+            "cve-needs-work"
+        );
+        assert_eq!(read(json!(["b", "fiddle-cve-1", "a"])), "a,b");
         let description = json!({
             "type": "doc",
             "version": 1,
             "content": [{"type": "paragraph", "content": [{"type": "text", "text": "the reason"}]}],
         });
         assert_eq!(described(&description), "the reason");
-        assert_eq!(encoded("labels = a b"), "labels%20%3D%20a%20b");
     }
 }

@@ -3128,22 +3128,37 @@ and the pull request labelled `security/cve` through `factory::publication::forg
 workspace is cut from the head of the shared pull request (`Editor::extends`). The direction and the
 checks of that pull request are the fact `cve.shared`, so an authorized direction enters the request
 key. Checks that have not settled, and reads that fail, exit 11 with `facts_unavailable`. A
-declined advisory is filed as `cve-upstream-blocked`. These differences remain:
+declined advisory is filed as `cve-upstream-blocked`.
+Status: Further resolved 2026-10-28 by 9.d iteration 3 (bean `fiddle-slsp`). The tail rewrites the
+body of the pull request with the legacy summary and the attempt count (`ensure_pull_request_body`,
+the segment `pull-request-body`), and a new pull request carries the same body. The route refuses
+a shared pull request whose attempt count has reached `[agent] max_capability_attempts`, and one
+whose count it cannot read. A head that is the candidate this generation pushed is read as the
+head it extended, so a restart after a tail failure keeps the retained repair. Each direction id
+names its comment or review. The route refuses every reference except `cve`. The declined filing
+compares resource, payload and state before a marker hit counts as filed. A declined advisory ends
+`no_change` with exit 0, as the legacy row `unsafe_without_direction` does. These differences remain:
 
 - One generation mitigates one advisory.
-- On a shared pull request, the route adopts the pull request with its title and body. It does not
-  rewrite the body as the legacy `ensure_pull_request_body` does, and it does not count attempts.
 - No rescan compares the candidate with the scan.
 - The agent tools and the `[workspace] check` run on the host, under `trusted-host`.
 - The declined filing runs through the legacy effect executor in the completion of the route
   (`crates/fiddle-cli/src/factory/cve.rs`), and not as a claimed tail step, because the runner runs
-  no tail after a `needs_input` terminal. The record holds no receipt of it. Its convergence is the
-  marker search of the legacy effect, which does not compare the label of an issue it finds.
+  no tail after a terminal other than `finished`. The record holds no receipt of it. Before it
+  writes, it compares an issue under the marker with the proposal through `factory::legacy::assess`,
+  and a mismatch exits 10 with `fiddle::factory::tail_awaiting`.
+- An issue that the legacy route filed is not adopted, because its rationale text differs from the
+  rationale of the observed proposal. The filing refuses it with `unresolved_effect` and writes no
+  second issue.
+- At the attempt bound the route exits 2 with `fiddle::factory::ineligible`. The legacy route
+  completes with exit 0 and the row `attempt_bound_reached`.
+- A check that has not settled and a read that fails share the reason `facts_unavailable`. Only the
+  text of the reason tells them apart.
 - `inspect` reads the shared pull request on the forge to bind `cve.shared`.
 Status: Partly unblocked 2026-10-27 by 9.0c (bean `fiddle-1hmy`). A claimed destination now
 reaches the configured clients through `Delivered::context`, and `factory::publication::forge_tail`
-publishes a branch and a pull request from the accepted candidate. `fiddle.cve` links neither yet;
-9.d does that on top of 9.0c.
+publishes a branch and a pull request from the accepted candidate. `fiddle.cve` links both since 9.d
+iteration 2.
 
 ### 2026-10-27 — The tail publishes to the origin of the `[workspace] fixture`
 `runner::CandidateTree` builds the work tree at the accepted candidate from the record repository,

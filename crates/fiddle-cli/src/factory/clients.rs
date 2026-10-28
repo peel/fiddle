@@ -187,6 +187,7 @@ fn deployment(
             max_changed_files: agent.max_changed_files,
             tool_timeout: agent.tool_timeout.as_duration(),
         },
+        max_attempts: u32::try_from(agent.max_capability_attempts).unwrap_or(u32::MAX),
     })
 }
 

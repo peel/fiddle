@@ -1042,7 +1042,7 @@ fn stamped(today: &str, work_id: &str) -> String {
     }
 }
 
-fn rendered_title(template: &str, project: &str, advisories: usize) -> String {
+pub fn rendered_title(template: &str, project: &str, advisories: usize) -> String {
     template
         .replace("{project}", project)
         .replace("{advisories}", &advisories.to_string())
@@ -1052,7 +1052,7 @@ fn counted_advisories(attempted: &[Attempted]) -> usize {
     attempted.iter().map(|it| it.findings.len()).sum()
 }
 
-fn summary_of(attempted: &[Attempted]) -> String {
+pub fn summary_of(attempted: &[Attempted]) -> String {
     let advisories: usize = attempted.iter().map(|it| it.findings.len()).sum();
     let committed = match attempted.iter().any(Attempted::committed) {
         true => "committed what it changed",

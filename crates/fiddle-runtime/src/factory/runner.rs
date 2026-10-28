@@ -1881,7 +1881,7 @@ fn json_of(writer: &ObjectWriter, value: &Value) -> Result<ArtifactRef, RunError
     Ok(writer.blob(ArtifactKind::Json, &output)?)
 }
 
-fn candidate_message(generation: GenerationId, node: &NodeId) -> String {
+pub(crate) fn candidate_message(generation: GenerationId, node: &NodeId) -> String {
     format!("fiddle candidate {} {}", generation.0, node.as_str())
 }
 

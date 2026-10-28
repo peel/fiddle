@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use fiddle_core::{CapabilityId, DeploymentRule, EffectName, JIRA_ISSUE_FILED};
+use fiddle_core::{CapabilityId, DeploymentRule, EffectName, WorkKey, JIRA_ISSUE_FILED};
 use fiddle_runtime::cve::factory::{
-    self as cve, CveEditor, CveRequest, Declined, Mitigate, Repaired, SharedSource, SharedWork,
-    SHARED,
+    self as cve, CveEditor, CveRequest, Declined, DeclinedFiling, Mitigate, Repaired, SharedSource,
+    SharedWork, LEGACY_REFERENCE, SHARED,
 };
 use fiddle_runtime::effect::{Executor, ReadRetry, Recurrence};
 use fiddle_runtime::factory::agent_profile::TerminalKind;
@@ -43,6 +43,9 @@ pub const OBSERVING: Observing = Observing {
 const SELECTION_REMEDY: &str = "name an advisory that the scan reports at a grade \
      [orchestration.cve] severities names, or one with a published exploit";
 
+const REFERENCE_REMEDY: &str = "run the CVE route as `cve`, the reference the legacy route \
+     files and publishes under";
+
 const PREFIX_REMEDY: &str = "close the shared pull request, or move its head branch under \
      security/";
 
@@ -59,6 +62,17 @@ pub fn registration(clients: &Arc<Clients>) -> Registration {
 }
 
 fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, FactoryError> {
+    let reference = observation.reference.as_str();
+    if reference != LEGACY_REFERENCE {
+        return Err(FactoryError::Ineligible {
+            stated: format!(
+                "the CVE route works the reference `{LEGACY_REFERENCE}`, and this run names \
+                 `{reference}`, under which the legacy filings and branches of the advisory \
+                 are not found"
+            ),
+            remedy: REFERENCE_REMEDY.to_string(),
+        });
+    }
     let clients = observation.clients;
     let deployment = clients.cve().map_err(FactoryError::ClientUnresolved)?;
     let request: CveRequest =
@@ -71,12 +85,21 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
         stated: refused.to_string(),
         remedy: SELECTION_REMEDY.to_string(),
     })?;
+    let config = observation.config;
     Ok(vec![Box::new(SharedSource {
         gh: clients.github().map_err(FactoryError::ClientUnresolved)?,
         repo: clients
             .repository()
             .map_err(FactoryError::ClientUnresolved)?
             .to_string(),
+        work: WorkKey::derive(&config.project.name, observation.reference)?,
+        requirements: observation.input.to_string(),
+        repository: observation.repository.map(std::path::Path::to_path_buf),
+        approved_base: config
+            .factory
+            .as_ref()
+            .and_then(|factory| factory.acceptance.as_ref())
+            .map(|acceptance| acceptance.base.as_str().to_string()),
     })])
 }
 
@@ -89,9 +112,14 @@ fn shared(facts: &Facts) -> Result<SharedWork, FactoryError> {
     SharedWork::read(&observed.content).map_err(|reason| FactoryError::Unobservable { reason })
 }
 
-fn admit(_observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryError> {
+fn admit(observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryError> {
+    let bound = observation
+        .clients
+        .cve()
+        .map_err(FactoryError::ClientUnresolved)?
+        .max_attempts;
     shared(facts)?
-        .admitted()
+        .admitted(bound)
         .map_err(|stated| FactoryError::Ineligible {
             stated,
             remedy: PREFIX_REMEDY.to_string(),
@@ -140,7 +168,7 @@ fn declined(repository: &std::path::Path, ran: &Ran) -> Option<Declined> {
         .filter(|artifact| artifact.kind == ArtifactKind::Json)
         .find_map(|artifact| match reader.resolve(artifact) {
             Ok(ResolvedArtifact::Json(value)) => match serde_json::from_value(value) {
-                Ok(Repaired::NeedsInput(declined)) => Some(*declined),
+                Ok(Repaired::NoChange(declined)) => Some(*declined),
                 _ => None,
             },
             _ => None,
@@ -154,7 +182,7 @@ fn completing<'a>(
     cancel: &'a CancellationToken,
 ) -> Completed<'a> {
     Box::pin(async move {
-        if ran.terminal != Some(TerminalKind::NeedsInput) {
+        if ran.terminal != Some(TerminalKind::NoChange) {
             return Ok(None);
         }
         let repository = observation
@@ -181,14 +209,19 @@ fn completing<'a>(
             &Untraced,
             ReadRetry::none(),
         );
-        match cve::file_declined(&executor, &declined).await {
-            Ok(_) => Ok(None),
-            Err(error) => {
-                let reason = format!("the declined advisory was not filed: {error}");
-                Err(match error.recurrence() {
-                    Recurrence::Correctable => FactoryError::TailIncomplete { reason },
-                    Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
-                    Recurrence::Permanent => FactoryError::Failed { reason },
+        match cve::file_declined(&executor, &context, &declined).await {
+            Ok(()) => Ok(None),
+            Err(refused) => {
+                let reason = format!("the declined advisory was not filed: {refused}");
+                Err(match refused {
+                    DeclinedFiling::Refused(_) => FactoryError::TailAwaiting { reason },
+                    DeclinedFiling::Unread(_) => FactoryError::TailIncomplete { reason },
+                    DeclinedFiling::Unbuilt(_) => FactoryError::Failed { reason },
+                    DeclinedFiling::Effect(error) => match error.recurrence() {
+                        Recurrence::Correctable => FactoryError::TailIncomplete { reason },
+                        Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
+                        Recurrence::Permanent => FactoryError::Failed { reason },
+                    },
                 })
             }
         }
