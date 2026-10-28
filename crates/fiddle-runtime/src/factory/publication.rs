@@ -15,6 +15,7 @@ use crate::effect::{
 use crate::github::pulls::EnsurePullRequest;
 use crate::github::refs::EnsureBranchPublished;
 use crate::github::{encode, GhError};
+use crate::jira::canonical_revision;
 use crate::jira::comment::carries_a_marker_fiddle_writes;
 use crate::jira::{AddComment, JiraHttp, LinkPullRequest, TransitionIssue};
 
@@ -683,15 +684,21 @@ async fn myself(
 struct Commented {
     id: String,
     author: String,
+    updated: Option<String>,
     said: Vec<String>,
 }
 
-async fn comments_of(
+struct Thread {
+    updated: Option<String>,
+    comments: Vec<Commented>,
+}
+
+async fn thread_of(
     jira: &JiraHttp,
     issue: &str,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Result<Vec<Commented>, Fault> {
-    let path = format!("/rest/api/3/issue/{issue}?fields=comment");
+) -> Result<Thread, Fault> {
+    let path = format!("/rest/api/3/issue/{issue}?fields=comment,updated");
     let answered = jira
         .api("GET", &path, None, cancel)
         .await
@@ -701,7 +708,8 @@ async fn comments_of(
             status: answered.status,
         });
     }
-    answered.body["fields"]["comment"]["comments"]
+    let fields = &answered.body["fields"];
+    let comments = fields["comment"]["comments"]
         .as_array()
         .ok_or(Fault::Unreadable)?
         .iter()
@@ -712,28 +720,64 @@ async fn comments_of(
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
+                updated: comment["updated"].as_str().and_then(canonical_revision),
                 said: paragraphs(&comment["body"]),
             })
         })
-        .collect()
+        .collect::<Result<Vec<Commented>, Fault>>()?;
+    Ok(Thread {
+        updated: fields["updated"].as_str().and_then(canonical_revision),
+        comments,
+    })
+}
+
+async fn comments_of(
+    jira: &JiraHttp,
+    issue: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<Commented>, Fault> {
+    Ok(thread_of(jira, issue, cancel).await?.comments)
+}
+
+pub struct Noting<'a> {
+    pub note: &'a TrackerNote,
+    pub project: &'a str,
+    pub invocation_ref: &'a str,
 }
 
 pub async fn noted_already(
     jira: &JiraHttp,
-    issue: &str,
-    text: &str,
+    noting: &Noting<'_>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, Fault> {
+    let note = noting.note;
+    let marker = AddComment::new(
+        note.key.clone(),
+        &note.updated,
+        note.text.clone(),
+        noting.project,
+        noting.invocation_ref,
+    )
+    .map_err(|_| Fault::Unreadable)?
+    .marker();
     let account = myself(jira, cancel).await?;
-    Ok(comments_of(jira, issue, cancel)
-        .await?
+    let thread = thread_of(jira, &note.key, cancel).await?;
+    let ours = |comment: &Commented| match comment.said.as_slice() {
+        [said, carried] => {
+            comment.author == account
+                && *said == note.text
+                && carries_a_marker_fiddle_writes(carried)
+        }
+        _ => false,
+    };
+    let identical = thread
+        .comments
         .iter()
-        .any(|comment| match comment.said.as_slice() {
-            [said, marker] => {
-                comment.author == account && said == text && carries_a_marker_fiddle_writes(marker)
-            }
-            _ => false,
-        }))
+        .any(|comment| ours(comment) && comment.said.last() == Some(&marker));
+    let unchanged_since = thread.comments.last().is_some_and(|comment| {
+        ours(comment) && comment.updated.is_some() && comment.updated == thread.updated
+    });
+    Ok(identical || unchanged_since)
 }
 
 fn paragraphs(body: &Value) -> Vec<String> {

@@ -9,12 +9,12 @@ use fiddle_runtime::effect::{
 use fiddle_runtime::factory::evaluation::{
     Judgment, ReviewRequest, ReviewUnavailable, SemanticReviewer,
 };
-use fiddle_runtime::factory::publication::noted_already;
+use fiddle_runtime::factory::publication::{noted_already, Noting, TrackerNote};
 use fiddle_runtime::factory::registry::Registration;
 use fiddle_runtime::factory::runner::Editor;
 use fiddle_runtime::factory::sources::{FactSource, Facts, JiraIssue};
 use fiddle_runtime::gateway::Gateway;
-use fiddle_runtime::jira::{AddComment, ConfiguredNames, JiraError, MarkedComment};
+use fiddle_runtime::jira::{AddComment, ConfiguredNames, JiraError, JiraHttp, MarkedComment};
 use fiddle_runtime::toil::factory::{
     refused, rejected, tail, validator, AmbiguityGate, Planned, Ticket, Toil, ToilEditor,
     ToilReviewer, ORACLE_ROOT, TICKET, TOIL,
@@ -230,6 +230,10 @@ pub async fn publish_refusal(
     Ok(executor.execute(proposed, comment).await?)
 }
 
+fn tracker(jira: Result<JiraHttp, ClientRefusal>, work_item: &str) -> Result<JiraHttp, String> {
+    jira.map_err(|_| crate::render::refusal_unpublished(work_item, &JiraError::Unconfigured))
+}
+
 fn told_refusal<'a>(observation: &'a Observation<'a>, facts: &'a Facts) -> Told<'a> {
     Box::pin(async move {
         let config = observation.config;
@@ -239,12 +243,26 @@ fn told_refusal<'a>(observation: &'a Observation<'a>, facts: &'a Facts) -> Told<
         let Err(refusal) = ticket.qualified(&config::toil_bounds(config).eligibility) else {
             return;
         };
-        let (Ok(jira), Some(github)) = (observation.clients.jira(), config.github.as_ref()) else {
-            return;
+        let jira = match tracker(observation.clients.jira(), &refusal.work_item) {
+            Ok(jira) => jira,
+            Err(unpublished) => {
+                eprintln!("{unpublished}");
+                return;
+            }
         };
         let cancel = observation.cancel;
-        let text = refusal_note(&refusal);
-        match noted_already(&jira, &refusal.work_item, &text, cancel).await {
+        let noting = TrackerNote {
+            key: refusal.work_item.clone(),
+            updated: ticket.facts.revision.clone().unwrap_or_default(),
+            text: refusal_note(&refusal),
+        };
+        let invocation = observation.reference.as_str();
+        let identity = Noting {
+            note: &noting,
+            project: &config.project.name,
+            invocation_ref: &invocation,
+        };
+        match noted_already(&jira, &identity, cancel).await {
             Ok(false) => {}
             Ok(true) => return,
             Err(fault) => {
@@ -262,14 +280,20 @@ fn told_refusal<'a>(observation: &'a Observation<'a>, facts: &'a Facts) -> Told<
             .to_path_buf();
         let context = EffectContext::tracking(jira, work, cancel.clone());
         let trace = AttemptTrace::new();
+        let unforged = config::PolicyTable::default();
+        let untimed = config::ReadRetryTable::default();
+        let (policy, read_retry) = match config.github.as_ref() {
+            Some(github) => (&github.policy, github.read_retry.as_read_retry()),
+            None => (&unforged, untimed.as_read_retry()),
+        };
         let executor = Executor::new(
             fiddle_core::TOIL,
             config.project.name.clone(),
             observation.reference.as_str(),
-            &github.policy,
+            policy,
             &context,
             &trace,
-            github.read_retry.as_read_retry(),
+            read_retry,
         );
         let told = publish_refusal(
             &executor,
@@ -361,4 +385,24 @@ impl SemanticReviewer for Unrouted {
 
 fn unrouted(_clients: &Arc<Clients>) -> Box<dyn SemanticReviewer + Send> {
     Box::new(Unrouted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_with_no_tracker_prints_the_legacy_diagnostic() {
+        let missing = tracker(
+            Err(ClientRefusal::Unconfigured { table: "[jira]" }),
+            "ISP-42",
+        );
+        assert_eq!(
+            missing.err(),
+            Some(crate::render::refusal_unpublished(
+                "ISP-42",
+                &JiraError::Unconfigured
+            ))
+        );
+    }
 }

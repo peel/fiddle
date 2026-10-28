@@ -3189,6 +3189,19 @@ Status: Decided 2026-10-28 by the user (decision B) and resolved by 9.b iteratio
   first note moved `fields.updated` and with it the legacy identity.
 `factory_toil` compares the note texts on each pair and finds them equal; `ineligible_retry`
 measures 1 note after two runs.
+Status: 2026-10-28, 9.b iteration 4. `noted_already` adopts a held note only when it is the same
+legacy effect: a comment of the configured account with the same text and the marker of
+`AddComment::new` for this project, invocation and ticket revision. It also adopts the newest
+comment when it is such a note of the account and the ticket has not changed since it (its
+`updated` equals the ticket `updated`). That second rule covers the retry, whose revision our own
+note moved. A later change to the ticket makes the next refusal post a new note, as legacy does
+(`ineligible_retry`: 1 note after the retry, 2 after a later change). `told_refusal` prints the
+legacy `refusal_unpublished` diagnostic when no tracker client resolves, and uses the default
+policy when the document names no `[github]` table, as legacy does. `lost_note_answer` loses the
+answer to the claimed note of a needs-input run; the retry reads the note through its claim, sends
+nothing and leaves 1 note. `legacy_note_present` holds `fields.updated` on comments, so the legacy
+identity of the note matches; the observed run then adopts the legacy note through
+`ClaimedDestination::legacy` and leaves 1 note.
 
 Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 2)
 Owner: F8 (feature `fiddle-yaa6`)
@@ -3245,12 +3258,11 @@ Tags: #debt #factory #toil
 
 
 ### 2026-10-28 — factory_toil invalidation control exited 10 with no model request once
-In the fiddle-acceptance suite run of 9.b iteration 3 (log `i3-acceptance.log` in the loop
-directory), the invalidation control of `factory_toil` exited 10 and sent 0 model requests, where it
-expects exit 0 and 3 requests. The machine load average was about 1000 then. The focused test passed
-in 4 other runs that day, so the control sent 3 requests in each, and it also sent 3 requests with
-exit 0 in 5 mutation probe runs. The failed run printed no outcome. The test now records the outcome, the suspension and the budget of
-that run.
+In one fiddle-acceptance suite run of 9.b iteration 3 (log `i3-acceptance.log` in the loop
+directory), the invalidation control of `factory_toil` exited 10 and sent 0 model requests. The cause
+is not known. `factory_toil` asserts that the control exits 0 and sends 3 model requests. When the
+exit assertion fails, it prints the outcome, the suspension and the budget of that run, so a
+recurrence names its cause.
 
 Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 3)
 Owner: F8 (feature `fiddle-yaa6`)

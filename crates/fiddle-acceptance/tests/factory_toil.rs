@@ -72,6 +72,7 @@ fn allowed(case: &str) -> Value {
 
 struct Posted {
     body: String,
+    at: String,
 }
 
 struct Held {
@@ -88,6 +89,7 @@ struct Recorded {
     comment_answer_lost: bool,
     transitions_refused_with: Option<u16>,
     transition_answer_lost: bool,
+    comments_keep_the_revision: bool,
     moves: u32,
 }
 
@@ -117,6 +119,7 @@ impl Tracker {
             comment_answer_lost: false,
             transitions_refused_with: None,
             transition_answer_lost: false,
+            comments_keep_the_revision: false,
             moves: 0,
         }));
         let serving = Arc::clone(&state);
@@ -176,6 +179,10 @@ impl Tracker {
 
     fn loses_the_next_comment_answer(&self) {
         self.held().comment_answer_lost = true;
+    }
+
+    fn keeps_the_revision_on_comments(&self) {
+        self.held().comments_keep_the_revision = true;
     }
 
     fn loses_the_next_transition_answer(&self) {
@@ -329,10 +336,18 @@ fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
             Some(ticket) => (200, issue_of(ticket, &held.comments, target)),
         },
         ("POST", path) if path == write => {
+            if !held.comments_keep_the_revision {
+                held.moved();
+            }
+            let at = held
+                .ticket
+                .as_ref()
+                .map(|ticket| ticket.revision.clone())
+                .unwrap_or_default();
             held.comments.push(Posted {
                 body: sent.to_string(),
+                at,
             });
-            held.moved();
             match std::mem::take(&mut held.comment_answer_lost) {
                 true => refusal(502),
                 false => (
@@ -383,8 +398,8 @@ fn issue_of(ticket: &Held, comments: &[Posted], target: &str) -> String {
                     .ok()
                     .and_then(|sent| sent.get("body").cloned())
                     .unwrap_or_else(|| json!(posted.body)),
-                "created": REVISION_SENT,
-                "updated": REVISION_SENT,
+                "created": posted.at,
+                "updated": posted.at,
             })
         })
         .collect();
@@ -1128,7 +1143,7 @@ fn unread_field() -> Measured {
             "stderr": invalidated.stderr,
             "outcome": invalidated.payload()["outcome"],
             "suspension": invalidated.payload()["suspension"],
-            "exhausted": invalidated.payload()["budget"],
+            "budget": invalidated.payload()["budget"],
         }),
     );
     Measured {
@@ -1175,21 +1190,87 @@ fn ineligible_retry() -> Measured {
     let noted = world.tracker.notes();
     let moved = world.tracker.revision() != REVISION_SENT;
     let retried = world.run(Route::Observed);
+    let after_retry = world.tracker.notes().len();
+    world.tracker.touches_an_unread_field();
+    let later = world.run(Route::Observed);
     let mut fields = serde_json::Map::new();
     fields.insert(
         "ineligible_retry".to_string(),
         json!({
-            "exits": [first.code, retried.code],
+            "exits": [first.code, retried.code, later.code],
             "notes_after_first": noted.len(),
             "note_moved_the_revision": moved,
-            "notes_after_retry": world.tracker.notes().len(),
+            "notes_after_retry": after_retry,
+            "notes_after_a_later_change": world.tracker.notes().len(),
             "paid": world.gateway.served(),
             "tracker": world.tracker.lines(),
         }),
     );
     Measured {
         fields,
-        launched: vec![first, retried],
+        launched: vec![first, retried, later],
+    }
+}
+
+fn effects(launched: &Launched) -> Value {
+    launched.payload()["effects"].clone()
+}
+
+fn lost_note_answer() -> Measured {
+    let world = World::leasing("needs-input");
+    world.tracker.loses_the_next_comment_answer();
+    let failed = world.run(Route::Observed);
+    let paid_before = world.gateway.served();
+    let notes_before = world.tracker.notes().len();
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let retried = world.run(Route::Observed);
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "lost_note_answer".to_string(),
+        json!({
+            "first_exit": failed.code,
+            "note_landed_in_the_first_run": notes_before == 1,
+            "retry_exit": retried.code,
+            "repeat_model_calls": world.gateway.served() - paid_before,
+            "notes": world.tracker.notes().len(),
+            "retried_effects": effects(&retried),
+            "failed": failed.summary(),
+            "retried": retried.summary(),
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![failed, retried],
+    }
+}
+
+fn legacy_note_present() -> Measured {
+    let script: Vec<Answering> = legacy_script("needs-input")
+        .into_iter()
+        .map(Answering::Always)
+        .chain(observed_script("needs-input"))
+        .collect();
+    let world = World::built("needs-input", script, LEASE, "");
+    world.tracker.keeps_the_revision_on_comments();
+    let legacy = world.run(Route::Legacy);
+    let legacy_notes = world.tracker.notes();
+    let observed = world.run(Route::Observed);
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "legacy_note_present".to_string(),
+        json!({
+            "exits": [legacy.code, observed.code],
+            "notes": [legacy_notes.len(), world.tracker.notes().len()],
+            "observed_effects": effects(&observed),
+            "observed": observed.summary(),
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![legacy, observed],
     }
 }
 
@@ -1218,6 +1299,8 @@ fn exercise(input: Value) -> Value {
         running.push(std::thread::spawn(unread_field));
         running.push(std::thread::spawn(legacy_present));
         running.push(std::thread::spawn(ineligible_retry));
+        running.push(std::thread::spawn(lost_note_answer));
+        running.push(std::thread::spawn(legacy_note_present));
     }
     let mut measured = serde_json::Map::new();
     let mut launched = Vec::new();
@@ -1385,7 +1468,7 @@ fn compose_toil_through_the_observed_runtime() {
         );
     }
     let retried = &measured["ineligible_retry"];
-    assert_eq!(retried["exits"], json!([2, 2]), "{retried:#}");
+    assert_eq!(retried["exits"], json!([2, 2, 2]), "{retried:#}");
     assert_eq!(retried["notes_after_first"], json!(1), "{retried:#}");
     assert_eq!(
         retried["note_moved_the_revision"],
@@ -1393,6 +1476,33 @@ fn compose_toil_through_the_observed_runtime() {
         "{retried:#}"
     );
     assert_eq!(retried["notes_after_retry"], json!(1), "{retried:#}");
+    assert_eq!(
+        retried["notes_after_a_later_change"],
+        json!(2),
+        "{retried:#}"
+    );
+    let lost = &measured["lost_note_answer"];
+    assert_eq!(
+        lost["note_landed_in_the_first_run"],
+        json!(true),
+        "{lost:#}"
+    );
+    assert_eq!(lost["retry_exit"], json!(12), "{lost:#}");
+    assert_eq!(lost["repeat_model_calls"], json!(0), "{lost:#}");
+    assert_eq!(lost["notes"], json!(1), "{lost:#}");
+    assert_eq!(
+        lost["retried_effects"][0]["claim"]["dispatched"],
+        json!(false),
+        "{lost:#}"
+    );
+    let noted = &measured["legacy_note_present"];
+    assert_eq!(noted["exits"], json!([12, 12]), "{noted:#}");
+    assert_eq!(noted["notes"], json!([1, 1]), "{noted:#}");
+    assert_eq!(
+        noted["observed_effects"][0]["claim"]["dispatched"],
+        json!(false),
+        "{noted:#}"
+    );
     assert_eq!(retried["paid"], json!(0), "{retried:#}");
 
     for retry in ["lost_link_answer", "lost_transition_answer"] {
@@ -1417,11 +1527,9 @@ fn compose_toil_through_the_observed_runtime() {
     assert_eq!(unread["repeat_model_calls"], json!(0), "{unread:#}");
     assert_eq!(unread["links"], json!(1), "{unread:#}");
     assert_eq!(unread["status"], json!("In Review"), "{unread:#}");
-    assert_eq!(
-        measured["invalidation_control"]["model_calls"],
-        json!(3),
-        "{measured:#}"
-    );
+    let invalidated = &measured["invalidation_control"];
+    assert_eq!(invalidated["exit"], json!(0), "{invalidated:#}");
+    assert_eq!(invalidated["model_calls"], json!(3), "{invalidated:#}");
 
     let present = &measured["legacy_present"];
     assert_eq!(present["legacy_exit"], json!(0), "{present:#}");
