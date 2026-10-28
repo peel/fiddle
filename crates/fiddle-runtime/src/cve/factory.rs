@@ -20,13 +20,13 @@ use crate::cve::verdict::{
     ticket_proposals, Disposed, Judgement, Row, TicketFiling, TicketProposal, Verdict,
 };
 use crate::effect::{
-    AdapterError, AuthorizedEffect, EffectContext, EffectError, EffectOutcome, EffectPhase,
-    EffectReceipt, Executor, IntegrationOperation,
+    AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, EffectReceipt, Executor,
+    IntegrationOperation,
 };
 use crate::evaluate::{Baseline, Check, Success};
 use crate::factory::artifact::ObjectId;
 use crate::factory::claim::{Delivery, Inspection};
-use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant};
+use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use crate::factory::evaluation::{SemanticReview, Validator};
 use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
@@ -1104,7 +1104,7 @@ impl ClaimedDestination for Filing {
 
     async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
         let operation = self.proposal.operation();
-        let authorized = match AuthorizedEffect::claimed(grant, self.proposal.operation()) {
+        let authorized = match grant.authorize(self.proposal.operation()) {
             Ok(authorized) => authorized,
             Err(refused) => {
                 return Delivery::NotSent {
@@ -1135,7 +1135,7 @@ impl ClaimedDestination for Filing {
         }
     }
 
-    async fn inspect(&self, _grant: &Grant<ByClaim>) -> Inspection {
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
         match self.proposal.operation().inspect(&self.context).await {
             Ok(Some(issue)) => Inspection::Committed {
                 receipt: Filing::receipt(&issue),

@@ -3020,8 +3020,8 @@ Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #toil
 Status: Mechanism added 2026-10-27 by 9.0c (bean `fiddle-1hmy`). The runner gives each tail step
 the receipts of the earlier tail steps (`runner::Delivered::receipts`), and a work tree at the
-accepted candidate (`runner::Delivered::checkout`) when the tail work directory names an `origin`
-remote. `factory::publication::tail` publishes through
+accepted candidate (`runner::Delivered::checkout`, a `runner::CandidateTree` built only when a
+step asks for its path) when the tail work directory names an `origin` remote. `factory::publication::tail` publishes through
 `ensure_branch_published`, `ensure_pull_request`, `jira.pull_request_linked` and
 `jira.issue_transitioned` with their legacy identities, and implements
 `ClaimedDestination::legacy` for each. The `toil` capability does not link this tail yet; 9.b does
@@ -3055,10 +3055,8 @@ Origin: implementation (bean `fiddle-e4ir`, 9.b)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #decision #factory #lease
 Status: Also applies 2026-10-27 to 9.0c (bean `fiddle-1hmy`) without a budget. `run_with` does not
-release the admission lease of the tail after `RunError::NotSent`, so `factory_publication` waits
-20.3 s for its 20 s term before each retry. Measured: with a 1.5 s term the tail steps outlived the
-lease in a quiet run, and with an 8 s term they outlived it once while the whole `fiddle-runtime`
-suite ran.
+release the admission lease of the tail after `RunError::NotSent`, so `factory_publication` sets a
+20 s term (`TERM_MS`) and waits 20.3 s (`LAPSE`) before each retry.
 
 ### 2026-10-27 — A legacy toil run that changes nothing fails at the branch step
 On a ticket that has no pull request, a legacy toil run whose agent reports no changed file fails
@@ -3148,11 +3146,12 @@ publishes a branch and a pull request from the accepted candidate. `fiddle.cve` 
 9.d does that on top of 9.0c.
 
 ### 2026-10-27 — The tail publishes to the origin of the `[workspace] fixture`
-`runner::Checkout` builds the work tree at the accepted candidate from the record repository and
-names the `origin` remote of the tail `EffectContext::work` as its own `origin`. `fiddle run` sets
-that work directory to `[workspace] fixture`, and to the `[stub] root` when no fixture is named
-(`forge_work` in `crates/fiddle-cli/src/factory.rs`). When the work directory has no `origin`,
-the tail has no checkout, and the branch step of `factory::publication` refuses to build. So a
+`runner::CandidateTree` builds the work tree at the accepted candidate from the record repository,
+when a tail step first asks for its path, and names the `origin` remote of the tail
+`EffectContext::work` as its own `origin`. `fiddle run` sets that work directory to
+`[workspace] fixture`, and to the `[stub] root` when no fixture is named (`forge_work` in
+`crates/fiddle-cli/src/factory.rs`). When the work directory has no `origin`, the branch step of
+`factory::publication` refuses to build. A tail whose stages are all reused builds no tree. So a
 deployment that publishes from an observed route names a `[workspace] fixture` whose `origin` is
 the forge repository, as the legacy routes already need.
 

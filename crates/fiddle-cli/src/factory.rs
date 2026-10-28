@@ -471,7 +471,6 @@ impl RecordSettings {
             | RunError::Write(_)
             | RunError::Identity(_)
             | RunError::Renewal(_)
-            | RunError::Checkout(_)
             | RunError::Legacy { .. } => FactoryError::Failed { reason },
         }
     }
