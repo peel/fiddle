@@ -26,8 +26,8 @@ use super::effect_delivery::{
 };
 use super::evaluation::{
     self, accept, develop_from, AcceptanceError, AcceptanceWorker, Developer, Development, Draft,
-    DraftSensors, Drafter, Evaluated, EvaluationBinding, GateFailure, NoCandidate, Oracle, Reading,
-    Request, Resumed, SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
+    DraftSensors, Drafter, EvaluationBinding, GateFailure, NoCandidate, Oracle, Reading, Request,
+    Resumed, SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
 };
 use super::fan_out::{
     Attempt, Bounds, FanOutError, Joined, Parent, SharedEnvelope, SlotOutcome, SlotResult, Slots,
@@ -68,7 +68,6 @@ const OUTPUT_FILE: &str = "output.json";
 const ACCEPTANCE: &str = "acceptance";
 const CONTROLLER: &str = "controller";
 const NOTHING: &str = "none";
-const ACCEPTED: &str = "accepted";
 const ADMISSION_ATTEMPTS: usize = 3;
 pub(crate) const RUN_ENVELOPE: &str = "run";
 pub(crate) const VERIFY_ENVELOPE: &str = "verify";
@@ -1574,15 +1573,8 @@ async fn proceed(
     let (evaluation, accepted) = match &work.acceptance {
         None => (None, None),
         Some(acceptance) => {
-            let (stage, binding) = evaluated(
-                session,
-                repository,
-                &reached,
-                &work.request,
-                acceptance,
-                work.budget.as_ref(),
-            )
-            .await?;
+            let (stage, binding) =
+                evaluated(session, repository, &reached, work, nodes, acceptance).await?;
             (Some(stage), Some(binding))
         }
     };
@@ -1989,15 +1981,8 @@ async fn developed(
             candidate,
             binding: binding.clone(),
         };
-        let (stage, accepted) = evaluated(
-            session,
-            repository,
-            &reached,
-            &work.request,
-            acceptance,
-            work.budget.as_ref(),
-        )
-        .await?;
+        let (stage, accepted) =
+            evaluated(session, repository, &reached, work, nodes, acceptance).await?;
         let terminal = TerminalKind::of(&reached.output);
         return finish(
             session,
@@ -2113,7 +2098,13 @@ async fn developed(
             binding,
             id,
             evaluated.verdict.clone(),
-            findings_of(evaluated),
+            findings_of(
+                &evaluated.verdict,
+                evaluated
+                    .judgment
+                    .as_ref()
+                    .map(|judgment| judgment.rationale.as_str()),
+            ),
         ));
     }
     match stop {
@@ -2250,15 +2241,11 @@ struct Unfinished {
     kind: TerminalKind,
 }
 
-fn findings_of(evaluated: &Evaluated) -> Vec<String> {
-    match &evaluated.verdict {
+fn findings_of(verdict: &Verdict, rationale: Option<&str>) -> Vec<String> {
+    match verdict {
         Verdict::Accepted => vec![],
         Verdict::Rejected { failed } => failed.clone(),
-        Verdict::Unsatisfied => evaluated
-            .judgment
-            .iter()
-            .map(|judgment| judgment.rationale.clone())
-            .collect(),
+        Verdict::Unsatisfied => rationale.into_iter().map(str::to_string).collect(),
     }
 }
 
@@ -2936,30 +2923,44 @@ async fn evaluated(
     session: &mut Session<'_, '_>,
     repository: &Path,
     reached: &Reached,
-    request: &RequestKey,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
     acceptance: &Acceptance<'_>,
-    budget: Option<&Budget<'_>>,
 ) -> Result<(Stage, Digest), RunError> {
     let candidate = &reached.candidate;
     let node = stage(&reached.terminal, ACCEPTANCE)?;
-    let expected = expected_evaluation(session, repository, reached, request, acceptance)?;
+    let expected = expected_evaluation(session, repository, reached, &work.request, acceptance)?;
     if let Some(binding) = session.intact(&expected) {
-        match verdict(&session.reader, binding) {
-            Some(verdict) if verdict == ACCEPTED => {
+        let id = binding.id();
+        match retained_evaluation(&session.reader, binding) {
+            Some(evaluated) if evaluated.verdict == Verdict::Accepted => {
                 return Ok((
                     Stage {
                         node,
                         reused: true,
                         claim: None,
                     },
-                    binding.id(),
+                    id,
                 ))
             }
-            Some(verdict) => return Err(RunError::Rejected(verdict.to_string())),
+            Some(evaluated) => {
+                let findings = findings_of(
+                    &evaluated.verdict,
+                    evaluated
+                        .judged
+                        .as_ref()
+                        .map(|judgment| judgment.rationale.as_str()),
+                );
+                told(session, work, nodes, reached, Some(&id), &findings).await?;
+                let verdict = serde_json::to_value(&evaluated.verdict)
+                    .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
+                return Err(RunError::Rejected(verdict.to_string()));
+            }
             None => {}
         }
     }
-    if let (Some(budget), SemanticReview::Required { .. }) = (budget, &acceptance.validator.review)
+    if let (Some(budget), SemanticReview::Required { .. }) =
+        (work.budget.as_ref(), &acceptance.validator.review)
     {
         session.settle_envelope().await?;
         session
@@ -2977,7 +2978,7 @@ async fn evaluated(
             &Request {
                 repository,
                 candidate,
-                requirements: request,
+                requirements: &work.request,
                 oracle: acceptance.oracle,
                 validator: acceptance.validator,
                 account: account.as_ref(),
@@ -2998,6 +2999,14 @@ async fn evaluated(
     let id = binding.id();
     session.publish(&[binding], true).await?;
     if evaluated.verdict != Verdict::Accepted {
+        let findings = findings_of(
+            &evaluated.verdict,
+            evaluated
+                .judgment
+                .as_ref()
+                .map(|judgment| judgment.rationale.as_str()),
+        );
+        told(session, work, nodes, reached, Some(&id), &findings).await?;
         let verdict = serde_json::to_value(&evaluated.verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
         return Err(RunError::Rejected(verdict.to_string()));
@@ -3012,16 +3021,27 @@ async fn evaluated(
     ))
 }
 
-fn verdict(reader: &ObjectReader, binding: &OutputBinding) -> Option<Value> {
+#[derive(serde::Deserialize)]
+struct RetainedEvaluation {
+    verdict: Verdict,
+    judged: Option<RetainedJudgment>,
+}
+
+#[derive(serde::Deserialize)]
+struct RetainedJudgment {
+    rationale: String,
+}
+
+fn retained_evaluation(
+    reader: &ObjectReader,
+    binding: &OutputBinding,
+) -> Option<RetainedEvaluation> {
     binding
         .artifacts
         .iter()
         .filter(|artifact| artifact.kind == ArtifactKind::Evidence)
         .find_map(|artifact| match reader.resolve(artifact) {
-            Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .map(|evidence| evidence["verdict"].clone())
-                .filter(|verdict| !verdict.is_null()),
+            Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice(&bytes).ok(),
             _ => None,
         })
 }

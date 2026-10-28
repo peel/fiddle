@@ -3239,6 +3239,22 @@ reads an earlier rejected evaluation from the record. So such a run posts no rej
 step of `Tail::rejected` suspends for a human decision, the run still reports the `rejected`
 terminal with exit 12.
 
+Status: Rejection-tail recovery resolved 2026-10-28 by 9.b (bean `fiddle-e4ir`).
+`runner::evaluated` now runs the rejection tail for both a fresh evaluation and a retained
+rejection. The retained verdict and review rationale supply the same findings to that tail.
+`factory_resume::a_rejected_evaluation_retries_only_its_incomplete_rejection_tail` proves that
+a fresh rejection attempts the tail, a retry finishes the failed step without another model,
+check or review call, and a third run repeats no effect.
+`factory_toil::a_rejected_evaluation_resolves_its_lost_note_answer_after_a_fresh_checkout` proves
+that a fresh checkout resolves the lost note response to a committed claim with receipt
+`comment/40001`, leaves one note and makes no further model call. The exit-12 behaviour for a
+suspended rejection tail remains as described above.
+The `factory_toil` binary now reserves all configured nextest threads and runs at most two
+fixture worlds at a time. The affected-crate suite and an isolated retry both recorded expired
+15-second leases: running all fifteen worlds together could exhaust a lease before a note or
+recovery step. The test keeps the same lease and assertions. Its paired runs and restart worlds
+all still execute, with bounded concurrency and without competing tests from that nextest run.
+
 Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 3)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #toil

@@ -925,6 +925,66 @@ fn a_known_rejection_is_not_paid_for_again() {
 }
 
 #[test]
+fn a_rejected_evaluation_retries_only_its_incomplete_rejection_tail() {
+    let world = World::new();
+    std::fs::write(world.tracker_down(), "down").unwrap();
+    let order = |attempt| Order {
+        world: &world,
+        attempt,
+        requirement: REQUIREMENT,
+        plan: implemented(&world.model(attempt, Mode::Wrong)),
+        accepted: true,
+        tail: vec![("note", DeliveryClass::Convergent, LINK)],
+        declared: vec![LINK],
+        labelled: None,
+        facts: vec![],
+        budget: None,
+    };
+    let first_attempt = world.attempt("first");
+    let first = go_noting(
+        order(&first_attempt),
+        AgentProfile::current,
+        None,
+        &[],
+        true,
+    );
+    assert!(matches!(first, Err(RunError::Effect { .. })), "{first:?}");
+    assert_eq!(world.calls().link, 1);
+    std::fs::remove_file(world.tracker_down()).unwrap();
+    let before = world.calls();
+    let retry_attempt = world.attempt("retry");
+    let retry = go_noting(
+        order(&retry_attempt),
+        AgentProfile::current,
+        None,
+        &[],
+        true,
+    );
+    assert!(matches!(retry, Err(RunError::Rejected(_))), "{retry:?}");
+    assert_eq!(
+        world.calls().since(before),
+        json!({"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 1})
+    );
+    let before = world.calls();
+    let final_attempt = world.attempt("final");
+    let final_run = go_noting(
+        order(&final_attempt),
+        AgentProfile::current,
+        None,
+        &[],
+        true,
+    );
+    assert!(
+        matches!(final_run, Err(RunError::Rejected(_))),
+        "{final_run:?}"
+    );
+    assert_eq!(
+        world.calls().since(before),
+        json!({"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 0})
+    );
+}
+
+#[test]
 fn refuse_unsupported_execution_forms_before_dispatch() {
     let measured = exercise_refusals();
     assert_eq!(
@@ -1867,6 +1927,16 @@ fn go_observing(
     developer: Option<&dyn Drafter>,
     contents: &[Observed],
 ) -> Result<Ran, RunError> {
+    go_noting(order, chosen, developer, contents, false)
+}
+
+fn go_noting(
+    order: Order<'_>,
+    chosen: Chosen,
+    developer: Option<&dyn Drafter>,
+    contents: &[Observed],
+    on_rejection: bool,
+) -> Result<Ran, RunError> {
     registered();
     let Order {
         world,
@@ -2075,8 +2145,8 @@ fn go_observing(
             tail: Some(Tail {
                 context: &context,
                 trace: &Silent,
-                steps: &steps,
-                rejected: &[],
+                steps: if on_rejection { &[] } else { &steps },
+                rejected: if on_rejection { &steps } else { &[] },
                 admission: Admission {
                     clock: tail_clock,
                     owner: "resume",

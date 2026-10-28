@@ -1216,6 +1216,34 @@ fn effects(launched: &Launched) -> Value {
     launched.payload()["effects"].clone()
 }
 
+#[test]
+fn a_rejected_evaluation_resolves_its_lost_note_answer_after_a_fresh_checkout() {
+    let world = World::leasing("rejected");
+    world.tracker.loses_the_next_comment_answer();
+    let first = world.run(Route::Observed);
+    assert_eq!(first.code, Some(12), "{:#}", first.summary());
+    assert_eq!(world.tracker.notes().len(), 1);
+    let paid = world.gateway.served();
+    assert_eq!(paid, 3);
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let retried = world.run(Route::Observed);
+    assert_eq!(retried.code, Some(12), "{:#}", retried.summary());
+    assert_eq!(world.gateway.served(), paid);
+    assert_eq!(world.tracker.notes().len(), 1);
+    let refs = world.record_refs();
+    assert_eq!(refs.len(), 1);
+    let record: Value = serde_json::from_str(&support::git_says(
+        &world.record_remote,
+        &["show", &format!("{}:record.json", refs[0])],
+    ))
+    .unwrap();
+    let claims = record["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 1, "{record:#}");
+    assert_eq!(claims[0]["phase"], json!("committed"), "{record:#}");
+    assert_eq!(claims[0]["receipt"], json!("comment/40001"), "{record:#}");
+}
+
 fn lost_note_answer() -> Measured {
     let world = World::leasing("needs-input");
     world.tracker.loses_the_next_comment_answer();
@@ -1288,26 +1316,39 @@ fn exercise(input: Value) -> Value {
         .collect();
     assert!(unpaired.is_empty(), "no pair is defined for {unpaired:?}");
     let cases: Vec<String> = PAIRED.iter().map(|case| case.to_string()).collect();
-    let mut running: Vec<std::thread::JoinHandle<Measured>> = cases
+    let mut pending: Vec<Box<dyn FnOnce() -> Measured + Send>> = cases
         .iter()
         .cloned()
-        .map(|case| std::thread::spawn(move || pair(&case)))
+        .map(|case| Box::new(move || pair(&case)) as Box<dyn FnOnce() -> Measured + Send>)
         .collect();
     if input["tail_retry"] == json!(true) {
-        running.push(std::thread::spawn(lost_link_answer));
-        running.push(std::thread::spawn(lost_transition_answer));
-        running.push(std::thread::spawn(unread_field));
-        running.push(std::thread::spawn(legacy_present));
-        running.push(std::thread::spawn(ineligible_retry));
-        running.push(std::thread::spawn(lost_note_answer));
-        running.push(std::thread::spawn(legacy_note_present));
+        pending.extend(
+            [
+                lost_link_answer as fn() -> Measured,
+                lost_transition_answer,
+                unread_field,
+                legacy_present,
+                ineligible_retry,
+                lost_note_answer,
+                legacy_note_present,
+            ]
+            .into_iter()
+            .map(|case| Box::new(case) as Box<dyn FnOnce() -> Measured + Send>),
+        );
     }
     let mut measured = serde_json::Map::new();
     let mut launched = Vec::new();
-    for handle in running {
-        let mut case = handle.join().expect("a case runs to its end");
-        measured.append(&mut case.fields);
-        launched.append(&mut case.launched);
+    let mut pending = pending.into_iter();
+    loop {
+        let running: Vec<_> = pending.by_ref().take(2).map(std::thread::spawn).collect();
+        if running.is_empty() {
+            break;
+        }
+        for handle in running {
+            let mut case = handle.join().expect("a case runs to its end");
+            measured.append(&mut case.fields);
+            launched.append(&mut case.launched);
+        }
     }
 
     let unmatched: Vec<String> = cases
