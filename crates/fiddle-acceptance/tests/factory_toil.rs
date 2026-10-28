@@ -1491,16 +1491,16 @@ fn compose_toil_through_the_observed_runtime() {
     assert_eq!(lost["repeat_model_calls"], json!(0), "{lost:#}");
     assert_eq!(lost["notes"], json!(1), "{lost:#}");
     assert_eq!(
-        lost["retried_effects"][0]["claim"]["dispatched"],
-        json!(false),
+        lost["retried_effects"][0]["claim"],
+        json!({"dispatched": false, "phase": "committed", "receipt": "comment/40001"}),
         "{lost:#}"
     );
     let noted = &measured["legacy_note_present"];
     assert_eq!(noted["exits"], json!([12, 12]), "{noted:#}");
     assert_eq!(noted["notes"], json!([1, 1]), "{noted:#}");
     assert_eq!(
-        noted["observed_effects"][0]["claim"]["dispatched"],
-        json!(false),
+        noted["observed_effects"][0]["claim"],
+        json!({"dispatched": false, "phase": "committed", "receipt": "comment/40001"}),
         "{noted:#}"
     );
     assert_eq!(retried["paid"], json!(0), "{retried:#}");
