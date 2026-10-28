@@ -77,6 +77,7 @@ mod pull_request;
 mod toil;
 
 pub use clients::{ClientRefusal, Clients};
+pub use toil::{publish_refusal, RefusalUnpublished};
 
 use crate::cli;
 use crate::config::{self, Config, ConfigError, HumanDuration, Rule};
@@ -603,7 +604,7 @@ impl DeploymentPolicy for RunPolicy {
     }
 }
 
-fn run_policy(config: &Config, store: &RecordSettings, steps: &[TailStep<'_>]) -> RunPolicy {
+fn run_policy(config: &Config, store: &RecordSettings, steps: &[&TailStep<'_>]) -> RunPolicy {
     RunPolicy {
         record: strictest(
             config,
@@ -667,6 +668,7 @@ struct Gated {
     host: TrustedHost,
     reviewer: Box<dyn SemanticReviewer + Send>,
     steps: Vec<TailStep<'static>>,
+    rejected: Vec<TailStep<'static>>,
     context: EffectContext,
     owner: String,
     term_ms: u64,
@@ -752,10 +754,11 @@ impl Gated {
     }
 
     fn tail(&self) -> Option<Tail<'_>> {
-        (!self.steps.is_empty()).then(|| Tail {
+        (!self.steps.is_empty() || !self.rejected.is_empty()).then(|| Tail {
             context: &self.context,
             trace: &Untraced,
             steps: &self.steps,
+            rejected: &self.rejected,
             admission: Admission {
                 clock: Arc::new(WallClock),
                 owner: &self.owner,
@@ -1216,10 +1219,12 @@ pub struct Application {
 
 pub struct Observation<'a> {
     pub config: &'a Config,
+    pub path: &'a Path,
     pub clients: &'a Arc<Clients>,
     pub reference: &'a InvocationRef,
     pub input: &'a serde_json::Value,
     pub repository: Option<&'a Path>,
+    pub cancel: &'a CancellationToken,
 }
 
 pub type Sourcing = fn(&Observation<'_>) -> Result<Vec<Box<dyn ObservedSource>>, FactoryError>;
@@ -1242,12 +1247,18 @@ pub type Completing = for<'a> fn(
     &'a CancellationToken,
 ) -> Completed<'a>;
 
+pub type Told<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+
+pub type Telling = for<'a> fn(&'a Observation<'a>, &'a Facts) -> Told<'a>;
+
 pub struct Observing {
     pub capability: &'static str,
     pub sources: Sourcing,
     pub admit: Option<Admitting>,
+    pub refused: Option<Telling>,
     pub editor: Option<Composing>,
     pub reviewer: Option<Judging>,
+    pub rejected: Option<fn() -> Vec<TailStep<'static>>>,
     pub completion: Option<Completing>,
 }
 
@@ -1308,8 +1319,10 @@ pub const BUILT_IN: Application = Application {
             capability: cve::MITIGATE,
             sources: no_sources,
             admit: None,
+            refused: None,
             editor: Some(cve_editor),
             reviewer: None,
+            rejected: None,
             completion: None,
         },
     ],
@@ -2079,6 +2092,7 @@ fn gated(
         host: TrustedHost::new(&scratch, ACCEPTANCE_TIMEOUT, cancel.clone()),
         reviewer: (gate.reviewer)(clients),
         steps: (gate.tail)(),
+        rejected: Vec::new(),
         context,
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
@@ -2201,8 +2215,10 @@ pub async fn inspect(
         .find(|observing| observing.capability == composed.entry.descriptor().id.0);
     let routed = match observing {
         Some(observing) => {
+            let cancel = CancellationToken::new();
             let observation = Observation {
                 config,
+                path,
                 clients: &clients,
                 reference,
                 input: &composed.input,
@@ -2210,6 +2226,7 @@ pub async fn inspect(
                     .record
                     .as_ref()
                     .map(|store| store.repository.as_path()),
+                cancel: &cancel,
             };
             Some(inspect_route(observing, &observation, &composed, &required).await)
         }
@@ -2373,10 +2390,12 @@ pub async fn run(
     let boundary = composed.input.clone();
     let observation = Observation {
         config,
+        path,
         clients: &clients,
         reference,
         input: &boundary,
         repository: Some(&store.repository),
+        cancel: &cancel,
     };
     let observing = application
         .observing
@@ -2461,10 +2480,17 @@ pub async fn run(
     if let (Some(reviewer), Some(gated)) = (reviewer, gated.as_mut()) {
         gated.reviewer = reviewer;
     }
-    let steps = gated
+    if let (Some(rejected), Some(gated)) = (
+        observing.and_then(|observing| observing.rejected),
+        gated.as_mut(),
+    ) {
+        gated.rejected = rejected();
+    }
+    let steps: Vec<&TailStep<'_>> = gated
         .as_ref()
-        .map_or(&[][..], |gated| gated.steps.as_slice());
-    let policy = run_policy(config, store, steps);
+        .map(|gated| gated.steps.iter().chain(&gated.rejected).collect())
+        .unwrap_or_default();
+    let policy = run_policy(config, store, &steps);
     let invocation = reference.as_str();
     let scope = RecordScope {
         capability: descriptor.id,
@@ -2873,7 +2899,12 @@ async fn read_route(
         .request(&composed.work, &composed.input.to_string())
         .map_err(unsourced)?;
     if let Some(admit) = observing.admit {
-        admit(observation, &facts)?;
+        if let Err(refused) = admit(observation, &facts) {
+            if let Some(telling) = observing.refused {
+                telling(observation, &facts).await;
+            }
+            return Err(refused);
+        }
     }
     Ok(Routed {
         facts,

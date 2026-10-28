@@ -26,8 +26,8 @@ use super::effect_delivery::{
 };
 use super::evaluation::{
     self, accept, develop_from, AcceptanceError, AcceptanceWorker, Developer, Development, Draft,
-    DraftSensors, Drafter, EvaluationBinding, GateFailure, NoCandidate, Oracle, Reading, Request,
-    Resumed, SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
+    DraftSensors, Drafter, Evaluated, EvaluationBinding, GateFailure, NoCandidate, Oracle, Reading,
+    Request, Resumed, SemanticReview, SemanticReviewer, SensorRefused, Turn, Validator, Verdict,
 };
 use super::fan_out::{
     Attempt, Bounds, FanOutError, Joined, Parent, SharedEnvelope, SlotOutcome, SlotResult, Slots,
@@ -108,6 +108,7 @@ pub struct Delivered<'a> {
     pub invocation_ref: &'a str,
     pub checkout: Option<&'a CandidateTree>,
     pub receipts: &'a [Receipt],
+    pub findings: &'a [String],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -171,7 +172,14 @@ pub struct Tail<'a> {
     pub context: &'a EffectContext,
     pub trace: &'a dyn EffectTrace,
     pub steps: &'a [TailStep<'a>],
+    pub rejected: &'a [TailStep<'a>],
     pub admission: Admission<'a>,
+}
+
+impl<'a> Tail<'a> {
+    fn every(&self) -> impl Iterator<Item = &TailStep<'a>> {
+        self.steps.iter().chain(self.rejected)
+    }
 }
 
 pub struct Budget<'a> {
@@ -1542,15 +1550,27 @@ async fn proceed(
         })?;
 
     let concluded = TerminalKind::of(&output);
-    if let Some(kind) = concluded.filter(|kind| *kind != TerminalKind::Finished) {
-        return unfinished(session, executed, reused, outputs, terminal, kind).await;
-    }
     let reached = Reached {
         terminal,
         output,
         candidate,
         binding,
     };
+    if let Some(kind) = concluded.filter(|kind| *kind != TerminalKind::Finished) {
+        return unfinished(
+            session,
+            work,
+            nodes,
+            Unfinished {
+                executed,
+                reused,
+                outputs,
+                reached,
+                kind,
+            },
+        )
+        .await;
+    }
     let (evaluation, accepted) = match &work.acceptance {
         None => (None, None),
         Some(acceptance) => {
@@ -1628,6 +1648,7 @@ async fn finish(
                 declared: &declared,
                 checkout: Some(&checkout),
                 receipts: &receipts,
+                findings: &[],
             };
             let (stage, suspension, receipt) = delivered(session, &delivery).await?;
             effects.push(stage);
@@ -1929,19 +1950,28 @@ async fn developed(
                 })
             }
         };
+        let candidate = candidate_of(&binding, &node.path)?;
         if let Some(kind) = TerminalKind::of(&output).filter(|kind| *kind != TerminalKind::Finished)
         {
             return unfinished(
                 session,
-                vec![],
-                vec![node.path.clone()],
-                vec![binding],
-                node.path.clone(),
-                kind,
+                work,
+                nodes,
+                Unfinished {
+                    executed: vec![],
+                    reused: vec![node.path.clone()],
+                    outputs: vec![binding.clone()],
+                    reached: Reached {
+                        terminal: node.path.clone(),
+                        output,
+                        candidate,
+                        binding,
+                    },
+                    kind,
+                },
             )
             .await;
         }
-        let candidate = candidate_of(&binding, &node.path)?;
         let reached = Reached {
             terminal: node.path.clone(),
             output,
@@ -2077,19 +2107,42 @@ async fn developed(
         session
             .publish(&[evaluation], settles_last && index + 1 == attempts.len())
             .await?;
-        last = Some((value, candidate, binding, id, evaluated.verdict.clone()));
+        last = Some((
+            value,
+            candidate,
+            binding,
+            id,
+            evaluated.verdict.clone(),
+            findings_of(evaluated),
+        ));
     }
     match stop {
-        Some(Stop::Concluded(kind, (_, json, candidate))) => {
-            let binding = drafted(session, work.descriptor, node, &key, json, candidate)?;
+        Some(Stop::Concluded(kind, (output, json, candidate))) => {
+            let binding = drafted(
+                session,
+                work.descriptor,
+                node,
+                &key,
+                json,
+                candidate.clone(),
+            )?;
             session.keep(std::slice::from_ref(&binding)).await?;
             return unfinished(
                 session,
-                vec![node.path.clone()],
-                vec![],
-                vec![binding],
-                node.path.clone(),
-                kind,
+                work,
+                nodes,
+                Unfinished {
+                    executed: vec![node.path.clone()],
+                    reused: vec![],
+                    outputs: vec![binding.clone()],
+                    reached: Reached {
+                        terminal: node.path.clone(),
+                        output,
+                        candidate,
+                        binding,
+                    },
+                    kind,
+                },
             )
             .await;
         }
@@ -2107,8 +2160,15 @@ async fn developed(
     if let Some(reason) = abandoned {
         return Err(RunError::Development(counted(reason, session.measured)));
     }
-    let (output, candidate, binding, accepted, verdict) = last.ok_or(RunError::Empty)?;
+    let (output, candidate, binding, accepted, verdict, findings) = last.ok_or(RunError::Empty)?;
     if verdict != Verdict::Accepted {
+        let reached = Reached {
+            terminal: node.path.clone(),
+            output,
+            candidate,
+            binding,
+        };
+        told(session, work, nodes, &reached, Some(&accepted), &findings).await?;
         let verdict = serde_json::to_value(&verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
         return Err(RunError::Rejected(verdict.to_string()));
@@ -2140,14 +2200,89 @@ async fn developed(
     .await
 }
 
-async fn unfinished(
+struct Told {
+    effects: Vec<Stage>,
+    suspended: Option<Suspension>,
+}
+
+async fn told(
     session: &mut Session<'_, '_>,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+    reached: &Reached,
+    evaluation: Option<&Digest>,
+    findings: &[String],
+) -> Result<Told, RunError> {
+    let mut told = Told {
+        effects: Vec::new(),
+        suspended: None,
+    };
+    let Some(tail) = &work.tail else {
+        return Ok(told);
+    };
+    let declared = declared(work, nodes);
+    for step in tail.rejected {
+        let delivery = Delivering {
+            tail,
+            step,
+            reached,
+            evaluation,
+            declared: &declared,
+            checkout: None,
+            receipts: &[],
+            findings,
+        };
+        let (stage, suspension, _) = delivered(session, &delivery).await?;
+        told.effects.push(stage);
+        if suspension.is_some() {
+            told.suspended = suspension;
+            break;
+        }
+    }
+    Ok(told)
+}
+
+struct Unfinished {
     executed: Vec<NodeId>,
     reused: Vec<NodeId>,
     outputs: Vec<OutputBinding>,
-    terminal: NodeId,
+    reached: Reached,
     kind: TerminalKind,
+}
+
+fn findings_of(evaluated: &Evaluated) -> Vec<String> {
+    match &evaluated.verdict {
+        Verdict::Accepted => vec![],
+        Verdict::Rejected { failed } => failed.clone(),
+        Verdict::Unsatisfied => evaluated
+            .judgment
+            .iter()
+            .map(|judgment| judgment.rationale.clone())
+            .collect(),
+    }
+}
+
+async fn unfinished(
+    session: &mut Session<'_, '_>,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+    unfinished: Unfinished,
 ) -> Result<Ran, RunError> {
+    let Unfinished {
+        executed,
+        reused,
+        outputs,
+        reached,
+        kind,
+    } = unfinished;
+    let told = match kind {
+        TerminalKind::Rejected => told(session, work, nodes, &reached, None, &[]).await?,
+        _ => Told {
+            effects: vec![],
+            suspended: None,
+        },
+    };
+    let terminal = reached.terminal;
     session.settle_envelope().await?;
     session.release().await?;
     let revision = session
@@ -2162,14 +2297,17 @@ async fn unfinished(
         reused,
         outputs,
         evaluation: None,
-        effects: vec![],
-        suspended: (kind == TerminalKind::NeedsInput).then(|| Suspension {
-            node: terminal,
-            reason: NEEDS_INPUT,
-            detail: "the agent step asks for input before it can finish".to_string(),
-            inspection: vec![],
-            refusal: None,
-        }),
+        effects: told.effects,
+        suspended: match kind {
+            TerminalKind::NeedsInput => Some(Suspension {
+                node: terminal,
+                reason: NEEDS_INPUT,
+                detail: "the agent step asks for input before it can finish".to_string(),
+                inspection: vec![],
+                refusal: None,
+            }),
+            _ => told.suspended,
+        },
         terminal: Some(kind),
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
@@ -2316,7 +2454,7 @@ fn supported(work: &Work<'_>, nodes: &[NodeDescriptor], editing: bool) -> Result
         }
     }
     let mut segments = BTreeSet::from([ACCEPTANCE]);
-    for step in work.tail.iter().flat_map(|tail| tail.steps) {
+    for step in work.tail.iter().flat_map(Tail::every) {
         let legal = !step.segment.contains('/') && NodeId::parse(step.segment).is_ok();
         if !legal || !segments.insert(step.segment) {
             return Err(RunError::Segment(step.segment.to_string()));
@@ -2366,13 +2504,12 @@ fn admitted(
     record: &WorkRecord,
     generation: GenerationId,
 ) -> Result<(), RunError> {
-    let steps = work.tail.iter().flat_map(|tail| tail.steps);
+    let steps = work.tail.iter().flat_map(Tail::every);
     let admission = work
         .tail
         .as_ref()
         .filter(|tail| {
-            tail.steps
-                .iter()
+            tail.every()
                 .any(|step| step.delivery == DeliveryClass::Claimed)
         })
         .map(|tail| &tail.admission);
@@ -3002,6 +3139,7 @@ struct Delivering<'d> {
     declared: &'d [EffectAuthority],
     checkout: Option<&'d CandidateTree>,
     receipts: &'d [Receipt],
+    findings: &'d [String],
 }
 
 async fn delivered(
@@ -3016,6 +3154,7 @@ async fn delivered(
         declared,
         checkout,
         receipts,
+        findings,
     } = *delivery;
     let Reached {
         terminal,
@@ -3037,6 +3176,7 @@ async fn delivered(
         invocation_ref: session.scope.invocation_ref,
         checkout,
         receipts,
+        findings,
     };
     let spelled = output.to_string();
     let mut fields: Vec<&[u8]> = vec![

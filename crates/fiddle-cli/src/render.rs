@@ -19,6 +19,7 @@ use fiddle_runtime::factory::runner::FanOutView;
 use fiddle_runtime::factory::scheduler::Pools;
 use fiddle_runtime::factory::validate::EdgeKind;
 use fiddle_runtime::ledger::{ActivationReport, ExportReport, FactoryIdentity};
+use fiddle_runtime::toil::{Quoted, Refusal, Source};
 use fiddle_runtime::{EvidenceError, Transcripts};
 use std::path::Path;
 
@@ -1796,6 +1797,69 @@ pub fn diagnostic(error: &dyn miette::Diagnostic) -> String {
         Ok(()) => rendered,
         Err(_) => format!("{error}"),
     }
+}
+
+const THE_TICKET_TEXT_THE_RULE_READ: &str = "The text on this issue that the rule read:";
+
+const THE_MESSAGE_THE_MODEL_HOST_REPORTED: &str = "The message the model host reported:";
+
+pub fn announcement_for(source: Source) -> &'static str {
+    match source {
+        Source::Ticket => THE_TICKET_TEXT_THE_RULE_READ,
+        Source::ModelHost => THE_MESSAGE_THE_MODEL_HOST_REPORTED,
+    }
+}
+
+pub fn announcing(quoted: &Quoted) -> String {
+    format!("{} {}", announcement_for(quoted.source()), quoted.text())
+}
+
+pub fn quoted_from(refusal: &Refusal, source: Source) -> Option<&Quoted> {
+    refusal
+        .quoted
+        .as_ref()
+        .filter(|quoted| quoted.source() == source)
+}
+
+pub fn rule_that_failed(rule: &str) -> String {
+    format!("The rule that failed: {rule}")
+}
+
+pub fn what_the_gate_found(found: &str) -> String {
+    format!("What the gate found: {found}")
+}
+
+pub fn would_change_that(remedy: &str) -> String {
+    format!("What would change that: {remedy}")
+}
+
+pub fn refusal_note(refusal: &Refusal) -> String {
+    let mut told = vec![
+        format!(
+            "fiddle did not take `{}` on, and this comment is the whole reason.",
+            refusal.work_item
+        ),
+        rule_that_failed(refusal.failed_rule),
+        what_the_gate_found(&refusal.found),
+        would_change_that(&refusal.remedy),
+    ];
+    if let Some(quoted) = quoted_from(refusal, Source::Ticket) {
+        told.push(announcing(quoted));
+    }
+    told.join("\n")
+}
+
+pub fn opened_by_fiddle(
+    reference: &fiddle_core::InvocationRef,
+    project: &str,
+    document: &Path,
+) -> String {
+    format!(
+        "Opened by fiddle for {} in project {project}.\n\nThe steps this run took are the \
+         steps {} names, in the order it names them.\n",
+        reference.as_str(),
+        document.display(),
+    )
 }
 
 #[cfg(test)]

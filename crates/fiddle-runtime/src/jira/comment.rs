@@ -242,7 +242,7 @@ pub async fn post_marked_comment(
     }
 }
 
-#[derive(Effect)]
+#[derive(Clone, Effect)]
 #[effect(
     name = JIRA_COMMENT_ADDED,
     minimum = "automatic",

@@ -2076,6 +2076,7 @@ fn go_observing(
                 context: &context,
                 trace: &Silent,
                 steps: &steps,
+                rejected: &[],
                 admission: Admission {
                     clock: tail_clock,
                     owner: "resume",

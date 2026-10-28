@@ -693,6 +693,7 @@ mod tests {
             invocation_ref: LEGACY_REFERENCE,
             checkout: None,
             receipts: &[],
+            findings: &[],
         })
     }
 

@@ -858,6 +858,7 @@ impl World {
                     context: &context,
                     trace: &Untraced,
                     steps: &steps,
+                    rejected: &[],
                     admission: Admission {
                         clock: Arc::new(WallClock),
                         owner: "publication-test",

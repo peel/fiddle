@@ -438,7 +438,7 @@ const THE_NOTE_REACHED_NO_WORK_ITEM: &str = "rejection_unpublished";
 pub const A_QUESTION_STOPPED_IT: &str = "made no change, because it needs an answer to this \
      first:";
 
-fn question_note(work_item: &str, question: &str) -> String {
+pub fn question_note(work_item: &str, question: &str) -> String {
     [
         format!("fiddle took `{work_item}` on and {A_QUESTION_STOPPED_IT}"),
         format!("- {}", question.trim()),
@@ -451,7 +451,7 @@ fn question_note(work_item: &str, question: &str) -> String {
     .join("\n")
 }
 
-fn rejection_note(work_item: &str, findings: &[Published]) -> String {
+pub fn rejection_note(work_item: &str, findings: &[Published]) -> String {
     let mut told = vec![
         format!(
             "fiddle took `{work_item}` on, changed the project for it, and then rejected its \

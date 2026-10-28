@@ -1,6 +1,6 @@
 use fiddle_core::{
-    EffectName, ENSURE_BRANCH_PUBLISHED, ENSURE_PULL_REQUEST, JIRA_ISSUE_TRANSITIONED,
-    JIRA_PULL_REQUEST_LINKED,
+    EffectName, ENSURE_BRANCH_PUBLISHED, ENSURE_PULL_REQUEST, JIRA_COMMENT_ADDED,
+    JIRA_ISSUE_TRANSITIONED, JIRA_PULL_REQUEST_LINKED,
 };
 use serde_json::Value;
 
@@ -15,7 +15,8 @@ use crate::effect::{
 use crate::github::pulls::EnsurePullRequest;
 use crate::github::refs::EnsureBranchPublished;
 use crate::github::{encode, GhError};
-use crate::jira::{LinkPullRequest, TransitionIssue};
+use crate::jira::comment::carries_a_marker_fiddle_writes;
+use crate::jira::{AddComment, JiraHttp, LinkPullRequest, TransitionIssue};
 
 pub const BRANCH_SEGMENT: &str = "branch";
 
@@ -25,9 +26,13 @@ pub const LINK_SEGMENT: &str = "tracker-link";
 
 pub const TRANSITION_SEGMENT: &str = "transition";
 
+pub const NOTE_SEGMENT: &str = "tracker-note";
+
 const OPEN: &str = "open";
 
 const LINKED_BY_THIS_ACCOUNT: &str = "linked by the account this deployment configures";
+
+const NOTED_BY_THIS_ACCOUNT: &str = "noted by the account this deployment configures";
 
 const UNMOVED: &str = "new";
 
@@ -56,6 +61,21 @@ pub struct Publication {
 
 pub trait Publishes: Send + Sync + 'static {
     fn publication(delivered: &Delivered<'_>) -> Result<Publication, String>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackerNote {
+    pub key: String,
+    pub updated: String,
+    pub text: String,
+}
+
+pub trait Notes: Send + Sync + 'static {
+    fn note(delivered: &Delivered<'_>) -> Result<TrackerNote, String>;
+}
+
+pub fn note_tail<N: Notes>() -> Vec<TailStep<'static>> {
+    vec![claimed(NOTE_SEGMENT, JIRA_COMMENT_ADDED, &note::<N>)]
 }
 
 pub fn tail<P: Publishes>() -> Vec<TailStep<'static>> {
@@ -247,6 +267,33 @@ fn transition<P: Publishes>(delivered: &Delivered<'_>) -> Built {
     )))
 }
 
+fn note<N: Notes>(delivered: &Delivered<'_>) -> Built {
+    let note = N::note(delivered).map_err(|reason| unbuilt(JIRA_COMMENT_ADDED, reason))?;
+    let operation = AddComment::new(
+        note.key.clone(),
+        &note.updated,
+        note.text,
+        delivered.project,
+        delivered.invocation_ref,
+    )
+    .map_err(|error| unbuilt(JIRA_COMMENT_ADDED, error.to_string()))?;
+    let marker = operation.marker();
+    Ok(Box::new(Destination::new(
+        operation,
+        delivered.context.clone(),
+        delivered,
+        NOTED_BY_THIS_ACCOUNT,
+        Holding::Note {
+            issue: note.key,
+            updated: note.updated,
+            marker,
+            project: delivered.project.to_string(),
+            invocation_ref: delivered.invocation_ref.to_string(),
+        },
+        COMMENT_PREFIX,
+    )))
+}
+
 enum Holding {
     Branch {
         repo: String,
@@ -271,6 +318,13 @@ enum Holding {
         issue: String,
         updated: String,
         reaching: String,
+    },
+    Note {
+        issue: String,
+        updated: String,
+        marker: String,
+        project: String,
+        invocation_ref: String,
     },
 }
 
@@ -529,6 +583,42 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                     })
                     .collect()
             }
+            Holding::Note {
+                issue,
+                updated,
+                marker,
+                project,
+                invocation_ref,
+            } => {
+                let jira = context.jira_client().map_err(|_| Fault::Unreachable)?;
+                let account = myself(jira, &context.cancel).await?;
+                comments_of(jira, issue, &context.cancel)
+                    .await?
+                    .into_iter()
+                    .filter(|comment| comment.said.last() == Some(marker))
+                    .map(|comment| {
+                        let payload = match comment.said.as_slice() {
+                            [text, _] => AddComment::new(
+                                issue.clone(),
+                                updated,
+                                text.clone(),
+                                project,
+                                invocation_ref,
+                            )
+                            .ok()
+                            .filter(|noted| noted.marker() == *marker)
+                            .map(|noted| noted.payload()),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| comment.said.join("\n"));
+                        let state = match comment.author == account {
+                            true => NOTED_BY_THIS_ACCOUNT.to_string(),
+                            false => format!("noted by another account ({})", comment.author),
+                        };
+                        held(payload, &state, &format!("{COMMENT_PREFIX}{}", comment.id))
+                    })
+                    .collect()
+            }
             Holding::Transition {
                 issue,
                 updated,
@@ -588,6 +678,62 @@ async fn myself(
         .as_str()
         .map(str::to_string)
         .ok_or(Fault::Unreadable)
+}
+
+struct Commented {
+    id: String,
+    author: String,
+    said: Vec<String>,
+}
+
+async fn comments_of(
+    jira: &JiraHttp,
+    issue: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<Commented>, Fault> {
+    let path = format!("/rest/api/3/issue/{issue}?fields=comment");
+    let answered = jira
+        .api("GET", &path, None, cancel)
+        .await
+        .map_err(|_| Fault::Unreachable)?;
+    if !(200..300).contains(&answered.status) {
+        return Err(Fault::Rejected {
+            status: answered.status,
+        });
+    }
+    answered.body["fields"]["comment"]["comments"]
+        .as_array()
+        .ok_or(Fault::Unreadable)?
+        .iter()
+        .map(|comment| {
+            Ok(Commented {
+                id: comment["id"].as_str().ok_or(Fault::Unreadable)?.to_string(),
+                author: comment["author"]["accountId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                said: paragraphs(&comment["body"]),
+            })
+        })
+        .collect()
+}
+
+pub async fn noted_already(
+    jira: &JiraHttp,
+    issue: &str,
+    text: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<bool, Fault> {
+    let account = myself(jira, cancel).await?;
+    Ok(comments_of(jira, issue, cancel)
+        .await?
+        .iter()
+        .any(|comment| match comment.said.as_slice() {
+            [said, marker] => {
+                comment.author == account && said == text && carries_a_marker_fiddle_writes(marker)
+            }
+            _ => false,
+        }))
 }
 
 fn paragraphs(body: &Value) -> Vec<String> {

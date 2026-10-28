@@ -3051,6 +3051,9 @@ the run with the `rejected` terminal and exit 12, and no edit request is sent. A
 `needs_input` answer also ends as `rejected` with exit 12, as the legacy route does. The legacy route
 refuses an unclear ticket with exit 2, so `factory_toil` names `exit` as an allowed difference for
 the `ambiguous` pair.
+Status: Decided 2026-10-28 by the user (decision A, bean `fiddle-e4ir`): the observed route keeps
+exit 12 for an unclear ticket. `factory_toil` pins the pair to exit 2 on the legacy route and exit 12
+on the observed route.
 
 Origin: implementation (bean `fiddle-e4ir`, 9.b)
 Owner: F8 (feature `fiddle-yaa6`)
@@ -3171,6 +3174,22 @@ rejected: the reason is in the accepted output in the record.
 Action: decide whether an observed run that does not finish tells the ticket, and through which
 claimed effect.
 
+Status: Decided 2026-10-28 by the user (decision B) and resolved by 9.b iteration 3 (bean
+`fiddle-e4ir`). The observed route posts the legacy note text on the four paths.
+- Rejected, unclear and needs-input: the runner runs the steps of `Tail::rejected` when a run ends
+  with the `rejected` terminal or when acceptance rejects the developed candidate. The toil step is
+  `publication::note_tail`: a claimed `jira.comment_added` with the legacy identity
+  (`AddComment::new` on the issue and the revision the ticket was read at) and exact adoption of a
+  held marked comment. The text is `refusal_note`, `question_note` or `rejection_note`, the
+  functions the legacy route uses.
+- Ineligible: admission refuses before the record opens, so no claim can hold the note. The
+  `Observing::refused` hook posts it through the legacy executor (`publish_refusal`), as the legacy
+  route does. Before it posts, `publication::noted_already` adopts a marked comment of the
+  configured account whose text is the same note. A retry therefore posts no second note, though the
+  first note moved `fields.updated` and with it the legacy identity.
+`factory_toil` compares the note texts on each pair and finds them equal; `ineligible_retry`
+measures 1 note after two runs.
+
 Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 2)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #decision #factory #toil
@@ -3199,3 +3218,28 @@ for the same reason.
 Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 2)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #observation #factory #toil
+
+### 2026-10-28 — A rejected run notes its ticket only on the edited development path
+`runner::developed` runs `Tail::rejected` before it returns `RunError::Rejected`. `runner::evaluated`
+returns `RunError::Rejected` without that tail. It serves plans without an editor, and a retry that
+reads an earlier rejected evaluation from the record. So such a run posts no rejection note. When a
+step of `Tail::rejected` suspends for a human decision, the run still reports the `rejected`
+terminal with exit 12.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 3)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #toil
+
+### 2026-10-28 — The observed toil pull request carries no work log
+The legacy toil route builds the pull request body with `render::opened_by_fiddle` and then appends
+the work log of the run (`toil::body_carrying` in `capability/workflow.rs`). The observed route uses
+the same opening, read from the same toil document path, and appends nothing, because no transcript
+or tool receipt of the editor reaches the tail. `factory_toil` compares the first three lines of the
+two bodies.
+
+Action: decide whether the editor records a work log the tail can append.
+
+Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 3)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #toil
+

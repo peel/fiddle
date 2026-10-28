@@ -25,8 +25,10 @@ pub const OBSERVING: Observing = Observing {
     capability: CAPABILITY,
     sources,
     admit: None,
+    refused: None,
     editor: None,
     reviewer: None,
+    rejected: None,
     completion: Some(completing),
 };
 
