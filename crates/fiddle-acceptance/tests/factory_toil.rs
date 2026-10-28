@@ -18,6 +18,7 @@ const DESCRIPTION: &str =
     "Rename the deprecated helper in src/lib.rs so the last index is one less than the length.";
 const CHANGED_DESCRIPTION: &str = "Rename the deprecated helper in src/lib.rs so the last index \
      saturates at zero for an empty slice.";
+const FIDDLE_ACCOUNT: &str = "70121:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const SITE: &str = "https://icecube.atlassian.net";
 const REPO: &str = "acme/icecube";
 const BRANCH: &str = "refs/heads/fiddle/ISP-42";
@@ -288,6 +289,7 @@ fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
     let write = format!("/rest/api/3/issue/{TICKET}/comment");
     let moves = format!("/rest/api/3/issue/{TICKET}/transitions");
     match (method, path) {
+        ("GET", "/rest/api/3/myself") => (200, json!({"accountId": FIDDLE_ACCOUNT}).to_string()),
         ("GET", path) if path == moves => (
             200,
             json!({"transitions": [{"id": "31", "name": "Move to In Review", "to": {
@@ -363,7 +365,7 @@ fn issue_of(ticket: &Held, comments: &[Posted], target: &str) -> String {
         .map(|(at, posted)| {
             json!({
                 "id": format!("40{:03}", at + 1),
-                "author": {"accountId": "70121:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "displayName": "fiddle"},
+                "author": {"accountId": FIDDLE_ACCOUNT, "displayName": "fiddle"},
                 "body": serde_json::from_str::<Value>(&posted.body)
                     .ok()
                     .and_then(|sent| sent.get("body").cloned())
