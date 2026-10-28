@@ -3248,8 +3248,8 @@ Tags: #debt #factory #toil
 In the fiddle-acceptance suite run of 9.b iteration 3 (log `i3-acceptance.log` in the loop
 directory), the invalidation control of `factory_toil` exited 10 and sent 0 model requests, where it
 expects exit 0 and 3 requests. The machine load average was about 1000 then. The focused test passed
-in 8 other runs that day, and 5 of those reached the control, each with exit 0 and 3 requests. The
-run printed no outcome then. The test now records the outcome, the suspension and the budget of
+in 4 other runs that day, so the control sent 3 requests in each, and it also sent 3 requests with
+exit 0 in 5 mutation probe runs. The failed run printed no outcome. The test now records the outcome, the suspension and the budget of
 that run.
 
 Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 3)
