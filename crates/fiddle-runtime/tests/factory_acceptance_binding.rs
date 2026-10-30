@@ -138,6 +138,64 @@ fn refuse_an_evaluation_that_cannot_bind_its_oracle() {
     );
 }
 
+#[test]
+fn backslash_programs_are_refused_before_execution_or_semantic_review() {
+    let world = world();
+    let marker = world._dir.path().join("candidate-program-ran");
+    let script = format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display());
+    let candidate = commit(
+        &world.repository,
+        Some(&world.good),
+        &[
+            (r"tests\acceptance/check.sh", Some(&script)),
+            (r"candidate\check.sh", Some(&script)),
+        ],
+        "add literal backslash executables outside the oracle",
+    );
+    let measured: Vec<_> = [r"tests\acceptance/check.sh", r"candidate\check.sh"]
+        .into_iter()
+        .map(|program| {
+            if marker.exists() {
+                std::fs::remove_file(&marker).unwrap();
+            }
+            let reviewer = Reviewer::answering(Some(Conclusion::Satisfied));
+            let mut run = Run::of(&world, &candidate);
+            run.validator = reviewed();
+            run.validator.checks = vec![Check {
+                program: program.to_string(),
+                args: vec![],
+                success: Success::ExitZero,
+            }];
+            let result = run.go(&reviewer);
+            json!({
+                "program": program,
+                "refused": matches!(result, Err(AcceptanceError::CandidateProgram(_))),
+                "reviews": reviewer.calls(),
+                "executed": marker.exists(),
+            })
+        })
+        .collect();
+    assert_eq!(
+        measured,
+        [r"tests\acceptance/check.sh", r"candidate\check.sh"].map(|program| json!({
+            "program": program, "refused": true, "reviews": 0, "executed": false,
+        }))
+    );
+
+    for (program, args) in [(CHECK, vec![]), ("sh", vec![CHECK.to_string()])] {
+        let reviewer = Reviewer::answering(Some(Conclusion::Satisfied));
+        let mut run = Run::of(&world, &world.good);
+        run.validator = reviewed();
+        run.validator.checks = vec![Check {
+            program: program.to_string(),
+            args,
+            success: Success::ExitZero,
+        }];
+        assert_eq!(verdict(&run.go(&reviewer).unwrap()), "accepted");
+        assert_eq!(reviewer.calls(), 1);
+    }
+}
+
 struct World {
     _dir: tempfile::TempDir,
     repository: PathBuf,

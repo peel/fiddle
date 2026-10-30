@@ -905,9 +905,29 @@ fn changed_files(
     Ok(files)
 }
 
+enum ProgramLocation {
+    Host,
+    Relative,
+    Refused,
+}
+
+fn program_location(program: &str) -> ProgramLocation {
+    if program.contains('\\') {
+        ProgramLocation::Refused
+    } else if program.starts_with('/') || !program.contains('/') {
+        ProgramLocation::Host
+    } else {
+        ProgramLocation::Relative
+    }
+}
+
 fn approved_program(program: &str, root: &WorkspacePath) -> Result<(), AcceptanceError> {
-    if program.starts_with('/') || !program.contains('/') {
-        return Ok(());
+    match program_location(program) {
+        ProgramLocation::Host => return Ok(()),
+        ProgramLocation::Refused => {
+            return Err(AcceptanceError::CandidateProgram(program.to_string()));
+        }
+        ProgramLocation::Relative => {}
     }
     match WorkspacePath::parse(program) {
         Ok(path) if beneath(path.as_str(), root) => Ok(()),
@@ -962,10 +982,10 @@ impl TrustedHost {
     fn digest(&self, checks: &[Check]) -> Digest {
         let mut programs = BTreeMap::new();
         for check in checks {
-            let host = check.program.starts_with('/') || !check.program.contains('/');
-            let resolved = match host {
-                false => "oracle".to_string(),
-                true => match host_program(&check.program) {
+            let resolved = match program_location(&check.program) {
+                ProgramLocation::Refused => "refused".to_string(),
+                ProgramLocation::Relative => "oracle".to_string(),
+                ProgramLocation::Host => match host_program(&check.program) {
                     Some(path) => match std::fs::read(&path) {
                         Ok(bytes) => {
                             Digest::of_fields(PROGRAM, &[check.program.as_bytes(), &bytes])
