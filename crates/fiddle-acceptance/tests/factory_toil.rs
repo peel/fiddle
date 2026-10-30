@@ -12,23 +12,30 @@ const REFERENCE: &str = "jira:ISP-42";
 const CAPABILITY: &str = "toil";
 const TRIGGER_LABEL: &str = "fiddle/toil";
 const TRIGGER_LABEL_RULE: &str = "the trigger label is present";
+const ASKS_FOR_A_CHANGE_RULE: &str = "the ticket asks for a change and not a product decision";
 const SUMMARY: &str = "Rename the deprecated helper";
 const DESCRIPTION: &str =
     "Rename the deprecated helper in src/lib.rs so the last index is one less than the length.";
 const CHANGED_DESCRIPTION: &str = "Rename the deprecated helper in src/lib.rs so the last index \
      saturates at zero for an empty slice.";
+const FIDDLE_ACCOUNT: &str = "70121:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const SITE: &str = "https://icecube.atlassian.net";
 const REPO: &str = "acme/icecube";
+const BRANCH: &str = "refs/heads/fiddle/ISP-42";
 const REVISION_SENT: &str = "2026-08-30T10:00:00.000+0000";
 const REVISION_MOVED: &str = "2026-08-30T11:30:00.000+0000";
 const RECORD_PREFIX: &str = "fiddle/meta";
 const ORACLE_CHECK: &str = "fiddle/acceptance/toil.sh";
-const VERDICT_NEEDLE: &str = "satisfied or unsatisfied";
-const MARKER: &str = "fiddle-effect:";
+const AMBIGUITY_NEEDLE: &str = "deciding which of two things it amounts to";
+const LEGACY_EDIT_NEEDLE: &str = "Make the one change a ticket asked for";
+const OBSERVED_EDIT_NEEDLE: &str = "Make the change the ticket below asks for";
+const VERDICT_NEEDLE: &str = "\\\"satisfied\\\" or \\\"unsatisfied\\\"";
+const LINK_NEEDLE: &str = "pull request acme/icecube#";
 const QUESTION: &str = "Which name should the helper take?";
+const LINK_POLICY: &str = "[github.policy]\n\"jira.pull_request_linked\" = \"require_human\"\n";
 const LEASE: &str = "5m";
-const SHORT_LEASE: &str = "6s";
-const LEASE_LAPSE: std::time::Duration = std::time::Duration::from_secs(7);
+const SHORT_LEASE: &str = "15s";
+const LEASE_LAPSE: std::time::Duration = std::time::Duration::from_secs(16);
 
 const MODEL_CREDENTIAL: &str = "LITELLM_API_KEY";
 const FORGE_CREDENTIAL: &str = "FIDDLE_GITHUB_TOKEN";
@@ -41,8 +48,31 @@ const SECRETS: [&str; 3] = [MODEL_SENTINEL, FORGE_SENTINEL, JIRA_SENTINEL];
 
 const REPAIRED: &str = support::REPAIRED_FIXTURE;
 
+const PAIRED: [&str; 8] = [
+    "eligible",
+    "ineligible",
+    "ambiguous",
+    "no-change",
+    "rejected",
+    "needs-input",
+    "human-gate",
+    "out-of-scope",
+];
+
+const SCOPE_LIMIT: &str = "[orchestration.toil]\nmax_diff_lines = 1\n";
+
+fn allowed(case: &str) -> Value {
+    match case {
+        "ambiguous" => json!({"exit": [2, 12]}),
+        "no-change" => json!({"exit": [20, 0]}),
+        "human-gate" => json!({"exit": [20, 10]}),
+        _ => json!({}),
+    }
+}
+
 struct Posted {
     body: String,
+    at: String,
 }
 
 struct Held {
@@ -56,7 +86,21 @@ struct Recorded {
     lines: Vec<String>,
     ticket: Option<Held>,
     comments: Vec<Posted>,
-    comments_refused_with: Option<u16>,
+    comment_answer_lost: bool,
+    transitions_refused_with: Option<u16>,
+    transition_answer_lost: bool,
+    comments_keep_the_revision: bool,
+    moves: u32,
+}
+
+impl Recorded {
+    fn moved(&mut self) {
+        self.moves += 1;
+        let at = format!("2026-08-30T12:{:02}:00.000+0000", self.moves);
+        if let Some(ticket) = self.ticket.as_mut() {
+            ticket.revision = at;
+        }
+    }
 }
 
 struct Tracker {
@@ -72,7 +116,11 @@ impl Tracker {
             lines: Vec::new(),
             ticket: None,
             comments: Vec::new(),
-            comments_refused_with: None,
+            comment_answer_lost: false,
+            transitions_refused_with: None,
+            transition_answer_lost: false,
+            comments_keep_the_revision: false,
+            moves: 0,
         }));
         let serving = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -109,8 +157,40 @@ impl Tracker {
         ticket.revision = REVISION_MOVED.to_string();
     }
 
-    fn refuses_comments_with(&self, status: Option<u16>) {
-        self.held().comments_refused_with = status;
+    fn touches_an_unread_field(&self) {
+        self.held().moved();
+    }
+
+    fn revision(&self) -> String {
+        self.held()
+            .ticket
+            .as_ref()
+            .map(|ticket| ticket.revision.clone())
+            .unwrap_or_default()
+    }
+
+    fn status(&self) -> String {
+        self.held()
+            .ticket
+            .as_ref()
+            .map(|ticket| ticket.status.clone())
+            .unwrap_or_default()
+    }
+
+    fn loses_the_next_comment_answer(&self) {
+        self.held().comment_answer_lost = true;
+    }
+
+    fn keeps_the_revision_on_comments(&self) {
+        self.held().comments_keep_the_revision = true;
+    }
+
+    fn loses_the_next_transition_answer(&self) {
+        self.held().transition_answer_lost = true;
+    }
+
+    fn refuses_transitions_with(&self, status: Option<u16>) {
+        self.held().transitions_refused_with = status;
     }
 
     fn comments(&self) -> Vec<String> {
@@ -118,6 +198,31 @@ impl Tracker {
             .comments
             .iter()
             .map(|posted| posted.body.clone())
+            .collect()
+    }
+
+    fn links(&self) -> usize {
+        self.comments()
+            .iter()
+            .filter(|body| body.contains(LINK_NEEDLE))
+            .count()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.comments()
+            .iter()
+            .filter(|body| !body.contains(LINK_NEEDLE))
+            .map(|body| {
+                serde_json::from_str::<Value>(body).ok().map_or_else(
+                    || body.clone(),
+                    |sent| {
+                        sent["body"]["content"][0]["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string()
+                    },
+                )
+            })
             .collect()
     }
 
@@ -187,6 +292,13 @@ fn unrouted() -> String {
     json!({"errorMessages": ["the site serves no resource at that path"], "errors": {}}).to_string()
 }
 
+fn refusal(status: u16) -> (u16, String) {
+    (
+        status,
+        json!({"errorMessages": ["the site cannot take this write now"], "errors": {}}).to_string(),
+    )
+}
+
 fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
     let mut parts = line.split_whitespace();
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
@@ -197,6 +309,7 @@ fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
     let write = format!("/rest/api/3/issue/{TICKET}/comment");
     let moves = format!("/rest/api/3/issue/{TICKET}/transitions");
     match (method, path) {
+        ("GET", "/rest/api/3/myself") => (200, json!({"accountId": FIDDLE_ACCOUNT}).to_string()),
         ("GET", path) if path == moves => (
             200,
             json!({"transitions": [{"id": "31", "name": "Move to In Review", "to": {
@@ -204,33 +317,45 @@ fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
                 "statusCategory": {"id": "4", "key": "indeterminate", "name": "In Progress"}}}]})
             .to_string(),
         ),
-        ("POST", path) if path == moves => match held.ticket.as_mut() {
-            None => (404, unrouted()),
-            Some(ticket) => {
-                ticket.status = "In Review".to_string();
-                (204, String::new())
-            }
+        ("POST", path) if path == moves => match held.transitions_refused_with {
+            Some(status) => refusal(status),
+            None => match held.ticket.as_mut() {
+                None => (404, unrouted()),
+                Some(ticket) => {
+                    ticket.status = "In Review".to_string();
+                    held.moved();
+                    match std::mem::take(&mut held.transition_answer_lost) {
+                        true => refusal(502),
+                        false => (204, String::new()),
+                    }
+                }
+            },
         },
         ("GET", path) if path == read => match &held.ticket {
             None => (404, unrouted()),
             Some(ticket) => (200, issue_of(ticket, &held.comments, target)),
         },
-        ("POST", path) if path == write => match held.comments_refused_with {
-            Some(status) => (
-                status,
-                json!({"errorMessages": ["the site cannot take a comment now"], "errors": {}})
-                    .to_string(),
-            ),
-            None => {
-                held.comments.push(Posted {
-                    body: sent.to_string(),
-                });
-                (
+        ("POST", path) if path == write => {
+            if !held.comments_keep_the_revision {
+                held.moved();
+            }
+            let at = held
+                .ticket
+                .as_ref()
+                .map(|ticket| ticket.revision.clone())
+                .unwrap_or_default();
+            held.comments.push(Posted {
+                body: sent.to_string(),
+                at,
+            });
+            match std::mem::take(&mut held.comment_answer_lost) {
+                true => refusal(502),
+                false => (
                     201,
                     json!({"id": format!("40{:03}", held.comments.len())}).to_string(),
-                )
+                ),
             }
-        },
+        }
         _ => (404, unrouted()),
     }
 }
@@ -268,13 +393,13 @@ fn issue_of(ticket: &Held, comments: &[Posted], target: &str) -> String {
         .map(|(at, posted)| {
             json!({
                 "id": format!("40{:03}", at + 1),
-                "author": {"accountId": "70121:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "displayName": "fiddle"},
+                "author": {"accountId": FIDDLE_ACCOUNT, "displayName": "fiddle"},
                 "body": serde_json::from_str::<Value>(&posted.body)
                     .ok()
                     .and_then(|sent| sent.get("body").cloned())
                     .unwrap_or_else(|| json!(posted.body)),
-                "created": REVISION_SENT,
-                "updated": REVISION_SENT,
+                "created": posted.at,
+                "updated": posted.at,
             })
         })
         .collect();
@@ -304,12 +429,23 @@ fn said(content: &str) -> Reply {
     accepted(body)
 }
 
-fn legacy_review() -> Reply {
-    accepted(support::reports(json!({
-        "verdict": "asks_for_a_change",
-        "quoting": DESCRIPTION,
-        "certainty": 0.92,
-    })))
+fn judgement(case: &str) -> Value {
+    match case {
+        "ambiguous" => json!({
+            "verdict": "needs_a_product_decision",
+            "quoting": SUMMARY,
+            "certainty": 0.81,
+        }),
+        _ => json!({
+            "verdict": "asks_for_a_change",
+            "quoting": SUMMARY,
+            "certainty": 0.92,
+        }),
+    }
+}
+
+fn legacy_review(case: &str) -> Reply {
+    accepted(support::reports(judgement(case)))
 }
 
 fn legacy_write() -> Reply {
@@ -337,20 +473,21 @@ fn legacy_verdict(verdict: &str) -> Reply {
 
 fn legacy_script(case: &str) -> Vec<Reply> {
     match case {
-        "eligible" => vec![
-            legacy_review(),
+        "eligible" | "human-gate" | "legacy-present" | "out-of-scope" => vec![
+            legacy_review(case),
             legacy_write(),
             legacy_report(),
             legacy_verdict("accepted"),
         ],
+        "ambiguous" => vec![legacy_review(case)],
         "rejected" => vec![
-            legacy_review(),
+            legacy_review(case),
             legacy_write(),
             legacy_report(),
             legacy_verdict("rejected"),
         ],
         "no-change" => vec![
-            legacy_review(),
+            legacy_review(case),
             accepted(support::reports(json!({
                 "changed_files": [],
                 "summary": "the helper already carries the name the ticket asks for",
@@ -359,7 +496,7 @@ fn legacy_script(case: &str) -> Vec<Reply> {
             legacy_verdict("accepted"),
         ],
         "needs-input" => vec![
-            legacy_review(),
+            legacy_review(case),
             accepted(support::reports(json!({
                 "changed_files": [],
                 "summary": "the ticket names an option it does not specify, so this attempt wrote nothing",
@@ -392,15 +529,22 @@ fn observed_answer(case: &str) -> String {
     }
 }
 
+fn observed_verdict(case: &str) -> String {
+    match case {
+        "rejected" => json!({"verdict": "unsatisfied", "uncertainty": "medium", "rationale": "the change renames nothing"}),
+        _ => json!({"verdict": "satisfied", "uncertainty": "low", "rationale": "the helper is renamed"}),
+    }
+    .to_string()
+}
+
 fn observed_script(case: &str) -> Vec<Answering> {
-    let verdict = match case {
-        "rejected" => "unsatisfied: the change renames nothing",
-        _ => "satisfied",
-    };
-    (0..8)
+    (0..12)
         .map(|_| {
             choosing(
-                vec![(VERDICT_NEEDLE, said(verdict))],
+                vec![
+                    (AMBIGUITY_NEEDLE, said(&judgement(case).to_string())),
+                    (VERDICT_NEEDLE, said(&observed_verdict(case))),
+                ],
                 said(&observed_answer(case)),
             )
         })
@@ -423,6 +567,12 @@ impl Launched {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    Legacy,
+    Observed,
+}
+
 struct World {
     scenario: Scenario,
     tracker: Tracker,
@@ -434,19 +584,7 @@ struct World {
 }
 
 impl World {
-    fn legacy(case: &str) -> World {
-        World::built(case, false, LEASE)
-    }
-
-    fn observed(case: &str) -> World {
-        World::built(case, true, LEASE)
-    }
-
-    fn observed_leasing(case: &str, lease: &str) -> World {
-        World::built(case, true, lease)
-    }
-
-    fn built(case: &str, observed: bool, lease: &str) -> World {
+    fn built(case: &str, script: Vec<Answering>, lease: &str, extra: &str) -> World {
         let scenario = Scenario::new();
         let fixture = scenario.write_fixture_repo();
         let forge = scenario.dir().join("gh-stub");
@@ -469,40 +607,55 @@ impl World {
             "ineligible" => vec!["backend".to_string()],
             _ => vec![TRIGGER_LABEL.to_string()],
         });
-        let gateway = match observed {
-            false => StubGateway::serving(legacy_script(case)),
-            true => StubGateway::deciding(observed_script(case)),
-        };
         let world = World {
             record_remote: scenario.dir().join("record.git"),
             record_clone: scenario.dir().join("record-checkout"),
             observed_config: scenario.dir().join("observed.toml"),
             scenario,
             tracker,
-            gateway,
+            gateway: StubGateway::deciding(script),
             forge,
         };
-        let tables = world.tables(&fixture);
+        let tables = world.tables(&fixture, extra);
         world.scenario.append_config(&tables);
-        if observed {
-            let base = world.record_base();
-            world.clone_the_record();
-            let document = format!(
-                "{}\n{}",
-                world.scenario.config_text(),
-                world.factory(&base, lease)
-            );
-            std::fs::write(&world.observed_config, document).unwrap();
-        }
+        let base = world.record_base();
+        world.clone_the_record();
+        let document = format!(
+            "{}\n{}",
+            world.scenario.config_text(),
+            world.factory(&base, lease)
+        );
+        std::fs::write(&world.observed_config, document).unwrap();
         world
     }
 
-    fn tables(&self, fixture: &Path) -> String {
+    fn paired(case: &str, route: Route) -> World {
+        let script = match route {
+            Route::Legacy => legacy_script(case)
+                .into_iter()
+                .map(Answering::Always)
+                .collect(),
+            Route::Observed => observed_script(case),
+        };
+        let extra = match case {
+            "human-gate" => LINK_POLICY,
+            "out-of-scope" => SCOPE_LIMIT,
+            _ => "",
+        };
+        World::built(case, script, LEASE, extra)
+    }
+
+    fn leasing(case: &str) -> World {
+        World::built(case, observed_script(case), SHORT_LEASE, "")
+    }
+
+    fn tables(&self, fixture: &Path, extra: &str) -> String {
         format!(
             "[github]\nrepo = \"{REPO}\"\nbase = \"main\"\n\
              token = {{ env = \"{FORGE_CREDENTIAL}\" }}\n\
              cli = {{ program = {gh}, args = [\"--stub-dir\", {stub}] }}\n\
              git = \"git\"\nconfig_dir = {config_dir}\ntimeout = \"120s\"\n\n\
+             {extra}\n\
              [agent]\nmodel = \"a-model\"\nbase_url = \"{gateway}\"\n\
              api_key = {{ env = \"{MODEL_CREDENTIAL}\" }}\nmax_turns = 4\nmax_tokens = 512\n\
              max_changed_files = 4\ndeadline = \"300s\"\ntool_timeout = \"300s\"\n\n\
@@ -526,7 +679,7 @@ impl World {
         format!(
             "[factory]\nmode = \"observed\"\nrecord_prefix = \"{RECORD_PREFIX}\"\nlease = \"{lease}\"\n\
              isolation_profile = \"trusted-host\"\nagent_profile = \"current\"\n\n\
-             [factory.budget]\nmax_calls = 8\nmax_processed_tokens = 1000000\n\
+             [factory.budget]\nmax_calls = 12\nmax_processed_tokens = 1000000\n\
              deadline = \"2h\"\nverification_calls = 1\nverification_tokens = 10000\n\n\
              [factory.provider]\nprotocol = \"chat-completions\"\nreports_usage = true\n\
              caps_output = true\n\n\
@@ -624,22 +777,21 @@ impl World {
         }
     }
 
-    fn run_legacy(&self) -> Launched {
-        self.launch(&self.scenario.config_path(), &["run", REFERENCE])
-    }
-
-    fn run_observed(&self) -> Launched {
-        self.launch(
-            &self.observed_config,
-            &[
-                "run",
-                REFERENCE,
-                "--capability",
-                CAPABILITY,
-                "--input",
-                "{}",
-            ],
-        )
+    fn run(&self, route: Route) -> Launched {
+        match route {
+            Route::Legacy => self.launch(&self.scenario.config_path(), &["run", REFERENCE]),
+            Route::Observed => self.launch(
+                &self.observed_config,
+                &[
+                    "run",
+                    REFERENCE,
+                    "--capability",
+                    CAPABILITY,
+                    "--input",
+                    "{}",
+                ],
+            ),
+        }
     }
 
     fn inspect_observed(&self) -> Launched {
@@ -654,6 +806,14 @@ impl World {
                 "{}",
             ],
         )
+    }
+
+    fn requests(&self, needle: &str) -> usize {
+        self.gateway
+            .request_bodies()
+            .iter()
+            .filter(|body| body.contains(needle))
+            .count()
     }
 
     fn reached_the_gateway_with_its_key(&self) -> bool {
@@ -674,9 +834,6 @@ impl World {
     }
 
     fn record_refs(&self) -> Vec<String> {
-        if !self.record_remote.exists() {
-            return Vec::new();
-        }
         support::git_says(
             &self.record_remote,
             &["for-each-ref", "--format=%(refname)", "refs/heads/fiddle/"],
@@ -684,6 +841,14 @@ impl World {
         .lines()
         .map(str::to_string)
         .collect()
+    }
+
+    fn published_branch(&self) -> Option<String> {
+        let sha = support::git_says(
+            &self.forge.join("remote.git"),
+            &["for-each-ref", "--format=%(objectname)", BRANCH],
+        );
+        Some(sha.trim().to_string()).filter(|sha| !sha.is_empty())
     }
 
     fn pull_requests(&self) -> usize {
@@ -699,12 +864,48 @@ impl World {
             .count()
     }
 
-    fn tracker_notes(&self) -> Vec<String> {
-        self.tracker
-            .comments()
-            .into_iter()
-            .filter(|body| body.contains(MARKER))
-            .collect()
+    fn record_holds(&self, text: &str) -> bool {
+        support::git_says(
+            &self.record_remote,
+            &["cat-file", "--batch-all-objects", "--batch"],
+        )
+        .contains(text)
+    }
+
+    fn pull_request_opening(&self) -> Option<String> {
+        let world = std::fs::read_to_string(self.forge.join("world")).unwrap_or_default();
+        let scenario = self.scenario.dir().display().to_string();
+        world
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| {
+                entry["key"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("POST") && key.contains("pulls"))
+            })
+            .find_map(|entry| {
+                let sent: Value = serde_json::from_str(entry["body"].as_str()?).ok()?;
+                let body = sent["body"].as_str()?.replace(&scenario, "<scenario>");
+                Some(body.lines().take(3).collect::<Vec<_>>().join("\n"))
+            })
+    }
+
+    fn footprint(&self, route: Route, ran: &Launched) -> Value {
+        let edit = match route {
+            Route::Legacy => LEGACY_EDIT_NEEDLE,
+            Route::Observed => OBSERVED_EDIT_NEEDLE,
+        };
+        json!({
+            "exit": ran.code,
+            "ambiguity_reviewed": self.requests(AMBIGUITY_NEEDLE) > 0,
+            "edited": self.requests(edit) > 0,
+            "branch_published": self.published_branch().is_some(),
+            "pull_requests": self.pull_requests(),
+            "links": self.tracker.links(),
+            "status": self.tracker.status(),
+            "notes": self.tracker.notes(),
+            "pull_request_opening": self.pull_request_opening(),
+        })
     }
 }
 
@@ -724,21 +925,13 @@ fn path(at: &Path) -> &str {
     at.to_str().unwrap()
 }
 
-fn printed(launched: &[&Launched]) -> bool {
+fn printed(launched: &[Launched]) -> bool {
     launched.iter().any(|launched| {
         SECRETS
             .iter()
             .any(|secret| launched.stdout.contains(secret) || launched.stderr.contains(secret))
     })
 }
-
-const LEGACY_EXITS: [(&str, i32); 5] = [
-    ("eligible", 0),
-    ("ineligible", 2),
-    ("no-change", 20),
-    ("rejected", 12),
-    ("needs-input", 12),
-];
 
 fn core_files_changed_since_toil() -> Vec<String> {
     let root = support::repo_root();
@@ -770,216 +963,466 @@ fn core_files_changed_since_toil() -> Vec<String> {
     changed.lines().map(str::to_string).collect()
 }
 
+fn differences(legacy: &Value, observed: &Value) -> Value {
+    let fields = legacy.as_object().expect("a footprint is an object");
+    fields
+        .iter()
+        .filter(|(field, value)| observed.get(field.as_str()) != Some(value))
+        .map(|(field, value)| {
+            (
+                field.clone(),
+                json!([
+                    value,
+                    observed.get(field.as_str()).cloned().unwrap_or(Value::Null)
+                ]),
+            )
+        })
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
+}
+
+struct Measured {
+    fields: serde_json::Map<String, Value>,
+    launched: Vec<Launched>,
+}
+
+fn pair(case: &str) -> Measured {
+    let legacy = World::paired(case, Route::Legacy);
+    let legacy_ran = legacy.run(Route::Legacy);
+    let legacy_footprint = legacy.footprint(Route::Legacy, &legacy_ran);
+
+    let observed = World::paired(case, Route::Observed);
+    let inspected = observed.inspect_observed();
+    let inspection = inspected.payload();
+    let inspect_held = inspected.code == Some(0)
+        && inspection["schema"] == json!("fiddle.inspect.v1")
+        && inspection["facts"][0]["fact"] == json!("jira.issue")
+        && inspection["facts"][0]["state"] == json!("bound")
+        && observed.gateway.served() == 0
+        && observed.record_refs().is_empty()
+        && observed.tracker.writes() == 0
+        && match case {
+            "ineligible" => {
+                inspection["execution"]["available"] == json!(false)
+                    && inspection["execution"]["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains(TRIGGER_LABEL_RULE))
+            }
+            _ => inspection["execution"]["available"] == json!(true),
+        };
+    let observed_ran = observed.run(Route::Observed);
+    let observed_footprint = observed.footprint(Route::Observed, &observed_ran);
+    let differ = differences(&legacy_footprint, &observed_footprint);
+    let expected = allowed(case);
+    let rule = match case {
+        "ineligible" => Some(TRIGGER_LABEL_RULE),
+        "ambiguous" => Some(ASKS_FOR_A_CHANGE_RULE),
+        _ => None,
+    };
+    let rule_named = rule.is_none_or(|rule| {
+        legacy_ran.stderr.contains(rule)
+            && (observed_ran.stderr.contains(rule) || observed.record_holds(rule))
+    });
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        case.to_string(),
+        json!({
+            "legacy": legacy_footprint,
+            "observed": observed_footprint,
+            "differences": differ,
+            "allowed": expected,
+            "matched": differ == expected,
+            "rule_named_on_both": rule_named,
+            "observed_tracker_writes": observed.tracker.writes(),
+            "inspect_held": inspect_held,
+            "legacy_paid": legacy.gateway.served(),
+            "observed_paid": observed.gateway.served(),
+            "observed_record_refs": observed.record_refs(),
+            "reached_the_gateway_with_its_key": observed.gateway.served() == 0
+                || observed.reached_the_gateway_with_its_key(),
+            "reviewer_read_the_diff": observed.reviewer_read_the_diff(),
+            "branch_sha": observed.published_branch(),
+            "legacy_run": legacy_ran.summary(),
+            "observed_run": observed_ran.summary(),
+            "observed_tracker": observed.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![legacy_ran, inspected, observed_ran],
+    }
+}
+
+fn lost_link_answer() -> Measured {
+    lost_answer("lost_link_answer", Tracker::loses_the_next_comment_answer)
+}
+
+fn lost_transition_answer() -> Measured {
+    lost_answer(
+        "lost_transition_answer",
+        Tracker::loses_the_next_transition_answer,
+    )
+}
+
+fn lost_answer(name: &str, loses: fn(&Tracker)) -> Measured {
+    let world = World::leasing("eligible");
+    loses(&world.tracker);
+    let failed = world.run(Route::Observed);
+    let paid_before = world.gateway.served();
+    let links_before = world.tracker.links();
+    let moved_by_the_link = world.tracker.revision() != REVISION_SENT;
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let retried = world.run(Route::Observed);
+    let paid_after = world.gateway.served();
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        name.to_string(),
+        json!({
+            "failed": failed.summary(),
+            "retried": retried.summary(),
+            "first_exit_nonzero": failed.code.is_some_and(|code| code != 0),
+            "write_landed_in_the_first_run": links_before == 1,
+            "write_moved_the_revision": moved_by_the_link,
+            "retry_exit": retried.code,
+            "repeat_model_calls": paid_after - paid_before,
+            "paid_before": paid_before,
+            "links": world.tracker.links(),
+            "pull_requests": world.pull_requests(),
+            "status": world.tracker.status(),
+            "reused": retried.payload()["reused"],
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![failed, retried],
+    }
+}
+
+fn unread_field() -> Measured {
+    let world = World::leasing("eligible");
+    world.tracker.refuses_transitions_with(Some(429));
+    let failed = world.run(Route::Observed);
+    let paid_before = world.gateway.served();
+    world.tracker.refuses_transitions_with(None);
+    world.tracker.touches_an_unread_field();
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let retried = world.run(Route::Observed);
+    let paid_after = world.gateway.served();
+    let branch_after_retry = world.published_branch();
+    let links_after_retry = world.tracker.links();
+    let status_after_retry = world.tracker.status();
+    world.tracker.rewrites_the_description();
+    world.clone_the_record();
+    let invalidated = world.run(Route::Observed);
+    let reran = world.gateway.served() - paid_after;
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "unread_field".to_string(),
+        json!({
+            "failed": failed.summary(),
+            "retried": retried.summary(),
+            "first_exit": failed.code,
+            "retry_exit": retried.code,
+            "repeat_model_calls": paid_after - paid_before,
+            "paid_before": paid_before,
+            "links": links_after_retry,
+            "pull_requests": world.pull_requests(),
+            "status": status_after_retry,
+            "branch": branch_after_retry,
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    fields.insert(
+        "invalidation_control".to_string(),
+        json!({
+            "exit": invalidated.code,
+            "model_calls": reran,
+            "stderr": invalidated.stderr,
+            "outcome": invalidated.payload()["outcome"],
+            "suspension": invalidated.payload()["suspension"],
+            "budget": invalidated.payload()["budget"],
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![failed, retried, invalidated],
+    }
+}
+
+fn legacy_present() -> Measured {
+    let script: Vec<Answering> = legacy_script("legacy-present")
+        .into_iter()
+        .map(Answering::Always)
+        .chain(observed_script("eligible"))
+        .collect();
+    let world = World::built("eligible", script, LEASE, "");
+    let legacy = world.run(Route::Legacy);
+    let legacy_branch = world.published_branch();
+    let legacy_pulls = world.pull_requests();
+    let legacy_links = world.tracker.links();
+    let observed = world.run(Route::Observed);
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "legacy_present".to_string(),
+        json!({
+            "legacy": legacy.summary(),
+            "observed": observed.summary(),
+            "legacy_exit": legacy.code,
+            "observed_exit": observed.code,
+            "branch_unmoved": legacy_branch.is_some() && world.published_branch() == legacy_branch,
+            "pull_requests": [legacy_pulls, world.pull_requests()],
+            "links": [legacy_links, world.tracker.links()],
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![legacy, observed],
+    }
+}
+
+fn ineligible_retry() -> Measured {
+    let world = World::paired("ineligible", Route::Observed);
+    let first = world.run(Route::Observed);
+    let noted = world.tracker.notes();
+    let moved = world.tracker.revision() != REVISION_SENT;
+    let retried = world.run(Route::Observed);
+    let after_retry = world.tracker.notes().len();
+    world.tracker.touches_an_unread_field();
+    let later = world.run(Route::Observed);
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "ineligible_retry".to_string(),
+        json!({
+            "exits": [first.code, retried.code, later.code],
+            "notes_after_first": noted.len(),
+            "note_moved_the_revision": moved,
+            "notes_after_retry": after_retry,
+            "notes_after_a_later_change": world.tracker.notes().len(),
+            "paid": world.gateway.served(),
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![first, retried, later],
+    }
+}
+
+fn effects(launched: &Launched) -> Value {
+    launched.payload()["effects"].clone()
+}
+
+#[test]
+fn a_rejected_evaluation_resolves_its_lost_note_answer_after_a_fresh_checkout() {
+    let world = World::leasing("rejected");
+    world.tracker.loses_the_next_comment_answer();
+    let first = world.run(Route::Observed);
+    assert_eq!(first.code, Some(12), "{:#}", first.summary());
+    assert_eq!(world.tracker.notes().len(), 1);
+    let paid = world.gateway.served();
+    assert_eq!(paid, 3);
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let retried = world.run(Route::Observed);
+    assert_eq!(retried.code, Some(12), "{:#}", retried.summary());
+    assert_eq!(world.gateway.served(), paid);
+    assert_eq!(world.tracker.notes().len(), 1);
+    let refs = world.record_refs();
+    assert_eq!(refs.len(), 1);
+    let record: Value = serde_json::from_str(&support::git_says(
+        &world.record_remote,
+        &["show", &format!("{}:record.json", refs[0])],
+    ))
+    .unwrap();
+    let claims = record["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 1, "{record:#}");
+    assert_eq!(claims[0]["phase"], json!("committed"), "{record:#}");
+    assert_eq!(claims[0]["receipt"], json!("comment/40001"), "{record:#}");
+}
+
+fn lost_note_answer() -> Measured {
+    let world = World::leasing("needs-input");
+    world.tracker.loses_the_next_comment_answer();
+    let failed = world.run(Route::Observed);
+    let paid_before = world.gateway.served();
+    let notes_before = world.tracker.notes().len();
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let retried = world.run(Route::Observed);
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "lost_note_answer".to_string(),
+        json!({
+            "first_exit": failed.code,
+            "note_landed_in_the_first_run": notes_before == 1,
+            "retry_exit": retried.code,
+            "repeat_model_calls": world.gateway.served() - paid_before,
+            "notes": world.tracker.notes().len(),
+            "retried_effects": effects(&retried),
+            "failed": failed.summary(),
+            "retried": retried.summary(),
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![failed, retried],
+    }
+}
+
+fn legacy_note_present() -> Measured {
+    let script: Vec<Answering> = legacy_script("needs-input")
+        .into_iter()
+        .map(Answering::Always)
+        .chain(observed_script("needs-input"))
+        .collect();
+    let world = World::built("needs-input", script, LEASE, "");
+    world.tracker.keeps_the_revision_on_comments();
+    let legacy = world.run(Route::Legacy);
+    let legacy_notes = world.tracker.notes();
+    let observed = world.run(Route::Observed);
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        "legacy_note_present".to_string(),
+        json!({
+            "exits": [legacy.code, observed.code],
+            "notes": [legacy_notes.len(), world.tracker.notes().len()],
+            "observed_effects": effects(&observed),
+            "observed": observed.summary(),
+            "tracker": world.tracker.lines(),
+        }),
+    );
+    Measured {
+        fields,
+        launched: vec![legacy, observed],
+    }
+}
+
 fn exercise(input: Value) -> Value {
-    let cases: Vec<String> = input["cases"]
+    let named: Vec<String> = input["cases"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
-    let mut measured = serde_json::Map::new();
-    let mut launched: Vec<Launched> = Vec::new();
-    let mut legacy_unchanged = true;
-    let mut gates_preserved = true;
-    let mut ineligible_paid = 0;
-    let mut inspect_reads_only = true;
-
-    for case in &cases {
-        let legacy = World::legacy(case);
-        let ran = legacy.run_legacy();
-        let pinned = LEGACY_EXITS
-            .iter()
-            .find(|(named, _)| named == case)
-            .map(|(_, code)| *code);
-        let legacy_held = ran.code == pinned
-            && legacy.record_refs().is_empty()
-            && !ran.stdout.contains("fiddle.run.v1")
-            && match case.as_str() {
-                "eligible" => legacy.pull_requests() == 1 && legacy.tracker_notes().len() == 1,
-                _ => legacy.pull_requests() == 0,
-            };
-        legacy_unchanged &= legacy_held;
-        if case == "ineligible" {
-            ineligible_paid += legacy.gateway.served();
-        }
-
-        let observed = World::observed(case);
-        let inspected = observed.inspect_observed();
-        let inspection = inspected.payload();
-        let fact = &inspection["facts"][0];
-        let inspect_held = inspected.code == Some(0)
-            && inspection["schema"] == json!("fiddle.inspect.v1")
-            && fact["fact"] == json!("jira.issue")
-            && fact["state"] == json!("bound")
-            && observed.gateway.served() == 0
-            && observed.record_refs().is_empty()
-            && observed.tracker.writes() == 0
-            && match case.as_str() {
-                "ineligible" => {
-                    inspection["execution"]["available"] == json!(false)
-                        && inspection["execution"]["reason"]
-                            .as_str()
-                            .is_some_and(|reason| reason.contains(TRIGGER_LABEL_RULE))
-                }
-                _ => inspection["execution"]["available"] == json!(true),
-            };
-        inspect_reads_only &= inspect_held;
-        let tracked = observed.run_observed();
-        let payload = tracked.payload();
-        let paid = observed.gateway.served();
-        let notes = observed.tracker_notes();
-        let v1 = payload["schema"] == json!("fiddle.run.v1");
-        let observed_held = match case.as_str() {
-            "eligible" => {
-                tracked.code == Some(0)
-                    && v1
-                    && payload["evaluation"].is_object()
-                    && notes.len() == 1
-                    && notes[0].contains(TICKET)
-                    && observed.record_refs().len() == 1
-                    && paid == 2
-                    && observed.reached_the_gateway_with_its_key()
-                    && observed.reviewer_read_the_diff()
-                    && payload["identities"]["generation"] == inspection["identities"]["generation"]
-            }
-            "ineligible" => {
-                tracked.code == Some(2)
-                    && tracked.stderr.contains(TRIGGER_LABEL_RULE)
-                    && ran.stderr.contains(TRIGGER_LABEL_RULE)
-                    && paid == 0
-                    && observed.record_refs().is_empty()
-                    && observed.tracker.writes() == 0
-            }
-            "no-change" => {
-                tracked.code == Some(0)
-                    && v1
-                    && payload["terminal"] == json!("no_change")
-                    && notes.is_empty()
-                    && paid == 1
-            }
-            "rejected" => {
-                tracked.code == Some(12) && notes.is_empty() && observed.tracker.writes() == 0
-            }
-            "needs-input" => {
-                tracked.code == Some(10)
-                    && v1
-                    && payload["outcome"] == json!("suspended")
-                    && notes.is_empty()
-                    && paid == 1
-            }
-            _ => false,
-        };
-        gates_preserved &= observed_held;
-        if case == "ineligible" {
-            ineligible_paid += paid;
-        }
-        measured.insert(
-            case.clone(),
-            json!({
-                "legacy": ran.summary(),
-                "legacy_held": legacy_held,
-                "legacy_paid": legacy.gateway.served(),
-                "inspected": inspected.summary(),
-                "inspect_held": inspect_held,
-                "observed": tracked.summary(),
-                "observed_held": observed_held,
-                "observed_paid": paid,
-                "observed_notes": notes.len(),
-                "observed_tracker": observed.tracker.lines(),
-            }),
-        );
-        launched.push(ran);
-        launched.push(inspected);
-        launched.push(tracked);
-    }
-
-    let bounded = World::observed("eligible");
-    let text = std::fs::read_to_string(&bounded.observed_config).unwrap();
-    std::fs::write(
-        &bounded.observed_config,
-        format!("{text}\n[orchestration.toil]\nmax_diff_lines = 1\n"),
-    )
-    .unwrap();
-    let beyond = bounded.run_observed();
-    let scope_held = beyond.code.is_some_and(|code| code != 0)
-        && beyond.stderr.contains("max_diff_lines")
-        && bounded.gateway.served() == 1
-        && bounded.tracker_notes().is_empty()
-        && bounded.tracker.writes() == 0;
-    measured.insert(
-        "scope_control".to_string(),
-        json!({"held": scope_held, "run": beyond.summary(), "paid": bounded.gateway.served()}),
-    );
-    gates_preserved &= scope_held;
-    launched.push(beyond);
-
+    let unpaired: Vec<&String> = named
+        .iter()
+        .filter(|case| !PAIRED.contains(&case.as_str()))
+        .collect();
+    assert!(unpaired.is_empty(), "no pair is defined for {unpaired:?}");
+    let cases: Vec<String> = PAIRED.iter().map(|case| case.to_string()).collect();
+    let mut pending: Vec<Box<dyn FnOnce() -> Measured + Send>> = cases
+        .iter()
+        .cloned()
+        .map(|case| Box::new(move || pair(&case)) as Box<dyn FnOnce() -> Measured + Send>)
+        .collect();
     if input["tail_retry"] == json!(true) {
-        let world = World::observed_leasing("eligible", SHORT_LEASE);
-        world.tracker.refuses_comments_with(Some(429));
-        let failed = world.run_observed();
-        let paid_before = world.gateway.served();
-        world.tracker.refuses_comments_with(None);
-        std::thread::sleep(LEASE_LAPSE);
-        world.clone_the_record();
-        let retried = world.run_observed();
-        let paid_after = world.gateway.served();
-        let tail_retry_held = failed.code == Some(11)
-            && paid_before == 2
-            && retried.code == Some(0)
-            && world.tracker_notes().len() == 1
-            && retried.payload()["reused"]
-                .as_array()
-                .is_some_and(|reused| !reused.is_empty());
-        measured.insert(
-            "tail_repeat_model_calls".to_string(),
-            json!(paid_after - paid_before),
+        pending.extend(
+            [
+                lost_link_answer as fn() -> Measured,
+                lost_transition_answer,
+                unread_field,
+                legacy_present,
+                ineligible_retry,
+                lost_note_answer,
+                legacy_note_present,
+            ]
+            .into_iter()
+            .map(|case| Box::new(case) as Box<dyn FnOnce() -> Measured + Send>),
         );
-        world.tracker.rewrites_the_description();
-        world.clone_the_record();
-        let invalidated = world.run_observed();
-        let reran = world.gateway.served() - paid_after;
-        measured.insert(
-            "invalidation_control".to_string(),
-            json!({
-                "exit": invalidated.code,
-                "model_calls": reran,
-                "reran": invalidated.code == Some(0) && reran == 2,
-                "stderr": invalidated.stderr,
-            }),
-        );
-        measured.insert(
-            "tail_retry".to_string(),
-            json!({
-                "held": tail_retry_held,
-                "failed": failed.summary(),
-                "retried": retried.summary(),
-                "tracker": world.tracker.lines(),
-            }),
-        );
-        gates_preserved &= tail_retry_held && reran == 2;
-        launched.push(failed);
-        launched.push(retried);
-        launched.push(invalidated);
+    }
+    let mut measured = serde_json::Map::new();
+    let mut launched = Vec::new();
+    let mut pending = pending.into_iter();
+    loop {
+        let running: Vec<_> = pending.by_ref().take(2).map(std::thread::spawn).collect();
+        if running.is_empty() {
+            break;
+        }
+        for handle in running {
+            let mut case = handle.join().expect("a case runs to its end");
+            measured.append(&mut case.fields);
+            launched.append(&mut case.launched);
+        }
     }
 
-    let core = core_files_changed_since_toil();
-    measured.insert("core_files".to_string(), json!(core));
-    measured.insert("core_domain_additions".to_string(), json!(core.len()));
+    let unmatched: Vec<String> = cases
+        .iter()
+        .filter(|case| measured[case.as_str()]["matched"] != json!(true))
+        .cloned()
+        .collect();
+    let unnamed: Vec<String> = cases
+        .iter()
+        .filter(|case| measured[case.as_str()]["rule_named_on_both"] != json!(true))
+        .cloned()
+        .collect();
+    let inspect_writes: Vec<String> = cases
+        .iter()
+        .filter(|case| measured[case.as_str()]["inspect_held"] != json!(true))
+        .cloned()
+        .collect();
+    measured.insert("unmatched_pairs".to_string(), json!(unmatched));
+    measured.insert("rule_unnamed".to_string(), json!(unnamed));
+    measured.insert("inspect_wrote".to_string(), json!(inspect_writes));
+    let scoped = &measured["out-of-scope"];
+    let scope_held = scoped["observed"]["exit"]
+        .as_i64()
+        .is_some_and(|code| code != 0)
+        && scoped["observed_run"]["stderr"]
+            .as_str()
+            .is_some_and(|stderr| stderr.contains("max_diff_lines"))
+        && scoped["observed"]["branch_published"] == json!(false)
+        && scoped["observed"]["pull_requests"] == json!(0)
+        && scoped["observed"]["links"] == json!(0)
+        && scoped["observed_tracker_writes"] == json!(0);
+    measured.insert("scope_held".to_string(), json!(scope_held));
+    measured.insert(
+        "observed_gates_preserved".to_string(),
+        json!(unmatched.is_empty() && unnamed.is_empty() && scope_held),
+    );
+    let legacy_unchanged = measured["eligible"]["legacy"]["exit"] == json!(0)
+        && measured["eligible"]["legacy"]["pull_requests"] == json!(1)
+        && measured["eligible"]["legacy"]["links"] == json!(1)
+        && measured["eligible"]["legacy"]["status"] == json!("In Review")
+        && measured["eligible"]["legacy"]["notes"] == json!([])
+        && cases.iter().all(|case| {
+            measured[case.as_str()]["legacy_run"]["payload"]["schema"] != json!("fiddle.run.v1")
+        });
     measured.insert(
         "legacy_behavior_unchanged".to_string(),
         json!(legacy_unchanged),
     );
     measured.insert(
-        "observed_gates_preserved".to_string(),
-        json!(gates_preserved),
+        "ineligible_paid_calls".to_string(),
+        json!(
+            measured["ineligible"]["legacy_paid"]
+                .as_u64()
+                .unwrap_or(u64::MAX)
+                + measured["ineligible"]["observed_paid"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX)
+        ),
     );
-    measured.insert("ineligible_paid_calls".to_string(), json!(ineligible_paid));
-    measured.insert("inspect_reads_only".to_string(), json!(inspect_reads_only));
-    measured.insert(
-        "secrets_printed".to_string(),
-        json!(printed(&launched.iter().collect::<Vec<_>>())),
-    );
+    if input["tail_retry"] == json!(true) {
+        let repeated = ["lost_link_answer", "lost_transition_answer", "unread_field"]
+            .iter()
+            .map(|retry| {
+                measured[*retry]["repeat_model_calls"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX)
+            })
+            .fold(0u64, u64::saturating_add);
+        measured.insert("tail_repeat_model_calls".to_string(), json!(repeated));
+    }
+    let core = core_files_changed_since_toil();
+    measured.insert("core_files".to_string(), json!(core));
+    measured.insert("core_domain_additions".to_string(), json!(core.len()));
+    measured.insert("secrets_printed".to_string(), json!(printed(&launched)));
     Value::Object(measured)
 }
 
@@ -987,6 +1430,20 @@ fn exercise(input: Value) -> Value {
 fn compose_toil_through_the_observed_runtime() {
     let measured = exercise(
         json!({"cases":["eligible","ineligible","no-change","rejected","needs-input"],"tail_retry":true}),
+    );
+    println!("{measured:#}");
+    let paired = |field: &str| -> Value {
+        PAIRED
+            .iter()
+            .map(|case| (case.to_string(), measured[*case][field].clone()))
+            .collect::<serde_json::Map<String, Value>>()
+            .into()
+    };
+    assert_eq!(
+        paired("differences"),
+        paired("allowed"),
+        "each observed run differs from its legacy pair only by the named differences: \
+         {measured:#}"
     );
     assert_eq!(
         measured["legacy_behavior_unchanged"],
@@ -1005,6 +1462,120 @@ fn compose_toil_through_the_observed_runtime() {
     );
     assert_eq!(measured["ineligible_paid_calls"], json!(0), "{measured:#}");
     assert_eq!(measured["core_domain_additions"], json!(0), "{measured:#}");
-    assert_eq!(measured["inspect_reads_only"], json!(true), "{measured:#}");
+    assert_eq!(measured["inspect_wrote"], json!([]), "{measured:#}");
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+
+    let eligible = &measured["eligible"];
+    assert_eq!(eligible["observed_paid"], json!(3), "{eligible:#}");
+    assert_eq!(
+        eligible["reviewer_read_the_diff"],
+        json!(true),
+        "{eligible:#}"
+    );
+    assert_eq!(
+        eligible["reached_the_gateway_with_its_key"],
+        json!(true),
+        "{eligible:#}"
+    );
+    assert_eq!(
+        eligible["observed_record_refs"].as_array().map(Vec::len),
+        Some(1),
+        "{eligible:#}"
+    );
+    let ambiguous = &measured["ambiguous"];
+    assert_eq!(
+        ambiguous["observed"]["edited"],
+        json!(false),
+        "{ambiguous:#}"
+    );
+    assert_eq!(ambiguous["observed"]["exit"], json!(12), "{ambiguous:#}");
+    assert_eq!(ambiguous["observed_paid"], json!(1), "{ambiguous:#}");
+    let gated = &measured["human-gate"];
+    assert_eq!(gated["observed"]["links"], json!(0), "{gated:#}");
+    assert_eq!(gated["observed"]["pull_requests"], json!(1), "{gated:#}");
+    assert_eq!(
+        measured["scope_held"],
+        json!(true),
+        "{:#}",
+        measured["out-of-scope"]
+    );
+    for case in ["ineligible", "ambiguous", "rejected", "needs-input"] {
+        let noted = &measured[case]["observed"]["notes"];
+        assert_eq!(
+            noted.as_array().map(Vec::len),
+            Some(1),
+            "{:#}",
+            measured[case]
+        );
+    }
+    let retried = &measured["ineligible_retry"];
+    assert_eq!(retried["exits"], json!([2, 2, 2]), "{retried:#}");
+    assert_eq!(retried["notes_after_first"], json!(1), "{retried:#}");
+    assert_eq!(
+        retried["note_moved_the_revision"],
+        json!(true),
+        "{retried:#}"
+    );
+    assert_eq!(retried["notes_after_retry"], json!(1), "{retried:#}");
+    assert_eq!(
+        retried["notes_after_a_later_change"],
+        json!(2),
+        "{retried:#}"
+    );
+    let lost = &measured["lost_note_answer"];
+    assert_eq!(
+        lost["note_landed_in_the_first_run"],
+        json!(true),
+        "{lost:#}"
+    );
+    assert_eq!(lost["retry_exit"], json!(12), "{lost:#}");
+    assert_eq!(lost["repeat_model_calls"], json!(0), "{lost:#}");
+    assert_eq!(lost["notes"], json!(1), "{lost:#}");
+    assert_eq!(
+        lost["retried_effects"][0]["claim"],
+        json!({"dispatched": false, "phase": "committed", "receipt": "comment/40001"}),
+        "{lost:#}"
+    );
+    let noted = &measured["legacy_note_present"];
+    assert_eq!(noted["exits"], json!([12, 12]), "{noted:#}");
+    assert_eq!(noted["notes"], json!([1, 1]), "{noted:#}");
+    assert_eq!(
+        noted["observed_effects"][0]["claim"],
+        json!({"dispatched": false, "phase": "committed", "receipt": "comment/40001"}),
+        "{noted:#}"
+    );
+    assert_eq!(retried["paid"], json!(0), "{retried:#}");
+
+    for retry in ["lost_link_answer", "lost_transition_answer"] {
+        let lost = &measured[retry];
+        assert_eq!(lost["first_exit_nonzero"], json!(true), "{lost:#}");
+        assert_eq!(
+            lost["write_landed_in_the_first_run"],
+            json!(true),
+            "{lost:#}"
+        );
+        assert_eq!(lost["write_moved_the_revision"], json!(true), "{lost:#}");
+        assert_eq!(lost["retry_exit"], json!(0), "{lost:#}");
+        assert_eq!(lost["repeat_model_calls"], json!(0), "{lost:#}");
+        assert_eq!(lost["links"], json!(1), "{lost:#}");
+        assert_eq!(lost["pull_requests"], json!(1), "{lost:#}");
+        assert_eq!(lost["status"], json!("In Review"), "{lost:#}");
+    }
+
+    let unread = &measured["unread_field"];
+    assert_eq!(unread["first_exit"], json!(11), "{unread:#}");
+    assert_eq!(unread["retry_exit"], json!(0), "{unread:#}");
+    assert_eq!(unread["repeat_model_calls"], json!(0), "{unread:#}");
+    assert_eq!(unread["links"], json!(1), "{unread:#}");
+    assert_eq!(unread["status"], json!("In Review"), "{unread:#}");
+    let invalidated = &measured["invalidation_control"];
+    assert_eq!(invalidated["exit"], json!(0), "{invalidated:#}");
+    assert_eq!(invalidated["model_calls"], json!(3), "{invalidated:#}");
+
+    let present = &measured["legacy_present"];
+    assert_eq!(present["legacy_exit"], json!(0), "{present:#}");
+    assert_eq!(present["observed_exit"], json!(10), "{present:#}");
+    assert_eq!(present["branch_unmoved"], json!(true), "{present:#}");
+    assert_eq!(present["pull_requests"], json!([1, 1]), "{present:#}");
+    assert_eq!(present["links"], json!([1, 1]), "{present:#}");
 }

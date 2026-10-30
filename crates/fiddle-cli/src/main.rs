@@ -1,26 +1,24 @@
 use clap::Parser;
 use config::ConfigError;
 use fiddle_cli::exit::{self, Exit};
+use fiddle_cli::factory::publish_refusal;
+use fiddle_cli::render::{announcing, quoted_from, rule_that_failed, what_the_gate_found};
 use fiddle_cli::{cli, config, factory, render};
 use fiddle_core::{
-    CapabilityId, FiddleBuild, InvocationRef, InvocationRefError, InvocationScheme, ProposedEffect,
-    RunOutcome, WorkStateView,
+    CapabilityId, FiddleBuild, InvocationRef, InvocationRefError, InvocationScheme, RunOutcome,
+    WorkStateView,
 };
 use fiddle_runtime::agent::transcript;
 use fiddle_runtime::capability::workflow::{
     Workflow, WorkflowCapability, WorkflowFile, WorkflowPorts,
 };
-use fiddle_runtime::effect::{
-    DeploymentPolicy, EffectContext, EffectError, EffectReceipt, Executor, IntegrationOperation,
-    StepParams,
-};
+use fiddle_runtime::effect::{DeploymentPolicy, EffectContext, Executor, StepParams};
 use fiddle_runtime::human::interpret::InterpretationBounds;
 use fiddle_runtime::human::DecisionChannel;
-use fiddle_runtime::jira::{AddComment, MarkedComment};
 use fiddle_runtime::journal::{MeteredModel, ModelMeter};
 use fiddle_runtime::ledger::{Activated, ExportContext, ExportReport, Exporter};
 use fiddle_runtime::ports::{ChangePort, WorkItemPort};
-use fiddle_runtime::toil::{Eligible, Quoted, Refusal, Source, TicketFacts};
+use fiddle_runtime::toil::{Eligible, Refusal, Source, TicketFacts};
 use fiddle_runtime::{
     Addressed, AgentBudget, AttemptContext, AttemptTrace, Capability, ConfiguredNames,
     DeclaredCommand, Extend, FixtureRepair, GatewayError, GhCli, GitCli, JiraError, JiraHttp,
@@ -724,40 +722,6 @@ async fn observe(
     .await)
 }
 
-const THE_TICKET_TEXT_THE_RULE_READ: &str = "The text on this issue that the rule read:";
-
-const THE_MESSAGE_THE_MODEL_HOST_REPORTED: &str = "The message the model host reported:";
-
-fn announcement_for(source: Source) -> &'static str {
-    match source {
-        Source::Ticket => THE_TICKET_TEXT_THE_RULE_READ,
-        Source::ModelHost => THE_MESSAGE_THE_MODEL_HOST_REPORTED,
-    }
-}
-
-fn announcing(quoted: &Quoted) -> String {
-    format!("{} {}", announcement_for(quoted.source()), quoted.text())
-}
-
-fn quoted_from(refusal: &Refusal, source: Source) -> Option<&Quoted> {
-    refusal
-        .quoted
-        .as_ref()
-        .filter(|quoted| quoted.source() == source)
-}
-
-fn rule_that_failed(rule: &str) -> String {
-    format!("The rule that failed: {rule}")
-}
-
-fn what_the_gate_found(found: &str) -> String {
-    format!("What the gate found: {found}")
-}
-
-fn would_change_that(remedy: &str) -> String {
-    format!("What would change that: {remedy}")
-}
-
 fn not_work_this_build_takes_on(refusal: &Refusal) -> String {
     let stated = format!(
         "`{}` is not work this build takes on. {}. {}",
@@ -1129,61 +1093,6 @@ async fn qualified(
             Err(Ineligible::of(&refusal).into())
         }
     }
-}
-
-fn refusal_note(refusal: &Refusal) -> String {
-    let mut told = vec![
-        format!(
-            "fiddle did not take `{}` on, and this comment is the whole reason.",
-            refusal.work_item
-        ),
-        rule_that_failed(refusal.failed_rule),
-        what_the_gate_found(&refusal.found),
-        would_change_that(&refusal.remedy),
-    ];
-    if let Some(quoted) = quoted_from(refusal, Source::Ticket) {
-        told.push(announcing(quoted));
-    }
-    told.join("\n")
-}
-
-#[derive(Debug, thiserror::Error)]
-enum RefusalUnpublished {
-    #[error("{0}")]
-    Tracker(#[from] JiraError),
-
-    #[error("{0}")]
-    Effect(#[from] EffectError),
-}
-
-async fn publish_refusal(
-    executor: &Executor<'_>,
-    project: &str,
-    reference: &InvocationRef,
-    refusal: &Refusal,
-    revision: Option<&str>,
-) -> Result<EffectReceipt<MarkedComment>, RefusalUnpublished> {
-    let revision = revision.ok_or_else(|| {
-        JiraError::Malformed(format!(
-            "the read of `{}` carried no revision, and this comment's identity is built from \
-             one, so the refusal reached no ticket",
-            refusal.work_item
-        ))
-    })?;
-    let comment = AddComment::new(
-        refusal.work_item.clone(),
-        revision,
-        refusal_note(refusal),
-        project,
-        &reference.as_str(),
-    )?;
-    let proposed = ProposedEffect {
-        capability: executor.capability(),
-        kind: comment.kind(),
-        target: comment.target(),
-        payload: comment.payload(),
-    };
-    Ok(executor.execute(proposed, comment).await?)
 }
 
 fn build_identity() -> FiddleBuild {
@@ -1830,13 +1739,10 @@ fn build_capability<'a>(
                             reference.value(),
                             None,
                         )),
-                        body: Some(format!(
-                            "Opened by fiddle for {} in project {}.\n\n\
-                             The steps this run took are the steps {} names, in the \
-                             order it names them.\n",
-                            reference.as_str(),
-                            config.project.name,
-                            document.display(),
+                        body: Some(render::opened_by_fiddle(
+                            reference,
+                            &config.project.name,
+                            &document,
                         )),
                         draft: true,
                         account: github.account.clone(),
@@ -2236,6 +2142,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
 mod tests {
     use super::*;
     use fiddle_cli::exit::{INVALID_INPUT as EXIT_INVALID_INPUT, RETRYABLE as EXIT_RETRYABLE};
+    use fiddle_cli::render::{announcement_for, refusal_note};
     use fiddle_core::{ChangeSetState, NextAction, Observation, Published};
     use fiddle_runtime::ChangePort;
     use std::path::PathBuf;

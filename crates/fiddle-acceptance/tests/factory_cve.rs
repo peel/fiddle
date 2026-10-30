@@ -198,6 +198,7 @@ struct Issue {
 
 #[derive(Default)]
 struct Held {
+    lose_create_answer: bool,
     down: bool,
     issues: Vec<Issue>,
     properties: HashMap<String, String>,
@@ -249,6 +250,10 @@ impl Tracker {
 
     fn down(&self, down: bool) {
         self.state().down = down;
+    }
+
+    fn lose_create_answer(&self) {
+        self.state().lose_create_answer = true;
     }
 
     fn holding(&self, key: &str, label: &str, rationale: &str) {
@@ -363,6 +368,9 @@ fn tracked(mut stream: std::net::TcpStream, held: &Arc<Mutex<Held>>) -> std::io:
         held.authorizations.push(authorization);
         answered(&line, &sent, &mut held)
     };
+    if status == 0 {
+        return Ok(());
+    }
     stream.write_all(
         format!(
             "HTTP/1.1 {status} Answered\r\ncontent-type: application/json\r\n\
@@ -447,6 +455,9 @@ fn answered(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
                 description: fields["description"].clone(),
             });
             held.created.push(body);
+            if std::mem::take(&mut held.lose_create_answer) {
+                return (0, String::new());
+            }
             (201, json!({"id": "10100", "key": key}).to_string())
         }
         _ => (404, r#"{"errorMessages":["no such resource"]}"#.to_string()),
@@ -745,6 +756,37 @@ impl World {
 
     fn observed(&self, command: &str, capability: &str, input: &str) -> Launched {
         self.observed_as(REFERENCE, command, capability, input)
+    }
+
+    fn legacy(&self) -> Launched {
+        let mut report = scan("HIGH");
+        report["extraInfo"] = json!({"clientName":"wizcli", "clientVersion":"fixture"});
+        report["scanOriginResource"] = json!({
+            "__typename":"ContainerImage", "name":"registry.example/icecube:1",
+            "id":"sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        });
+        let scan = self.dir.path().join("scan.json");
+        std::fs::write(&scan, report.to_string()).unwrap();
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        let before_factory = text
+            .split("[factory]")
+            .next()
+            .unwrap()
+            .replace("check = { program = \"true\" }\n", "");
+        let document = before_factory.replace(
+            "[workspace]\n",
+            &format!(
+                "[workspace]\nroot = {}\n",
+                toml_string(&self.dir.path().join("workspaces"))
+            ),
+        );
+        let script = "source=$1; shift; while [ $# -gt 0 ]; do if [ \"$1\" = --json-output-file ]; then cp \"$source\" \"$2\"; exit; fi; shift; done; exit 2";
+        let document = format!(
+            "{document}\n[scanner]\ncli = {{ program = \"sh\", args = [\"-c\", {}, \"scan\", {}] }}\n\n[[workspace.checks]]\nprogram = \"true\"\nargs = []\nsuccess = \"exit-zero\"\n",
+            serde_json::to_string(script).unwrap(), toml_string(&scan)
+        );
+        std::fs::write(&self.config, document).unwrap();
+        self.launch(&["run", REFERENCE, "--capability", "cve_mitigate", "--json"])
     }
 
     fn observed_as(
@@ -1167,10 +1209,10 @@ fn exercise(input: Value) -> Value {
             .holding(LEGACY_KEY, NEEDS_WORK, &rationale(DECLINED_NOTE));
         let mislabelled = world.observed("run", CAPABILITY, &selected());
         let exact = mislabelled.code == Some(10)
-            && mislabelled
-                .stderr
-                .contains("fiddle::factory::tail_awaiting")
-            && mislabelled.stderr.contains("payload")
+            && mislabelled.payload()["suspension"]["reason"] == json!("unresolved_effect")
+            && mislabelled.payload()["suspension"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("payload"))
             && world.tracker.created().is_empty();
         qualification.push(("declined_filing_refuses_another_label", exact));
         measured.insert(
@@ -1700,4 +1742,148 @@ fn compose_cve_mitigation_without_absorbing_later_milestones() {
         "{measured:#}"
     );
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+}
+
+#[test]
+fn a_declined_filing_resolves_its_lost_answer_from_a_fresh_checkout() {
+    let world = World::new(declining(), Shared::None, Checks::Failing);
+    world.leased(SHORT_LEASE);
+    world.tracker.lose_create_answer();
+    let first = world.observed("run", CAPABILITY, &selected());
+    assert_eq!(world.tracker.created().len(), 1, "{:?}", first.summary());
+    assert_eq!(world.gateway.served(), 1);
+    let refs = world.record_refs();
+    assert_eq!(refs.len(), 1);
+    let record: Value = serde_json::from_str(&said_by_git(
+        &world.remote(),
+        &["show", &format!("{}:record.json", refs[0])],
+    ))
+    .unwrap();
+    let claims = record["claims"].as_array().unwrap();
+    assert_eq!(
+        claims.len(),
+        1,
+        "the declined filing needs a durable claim: {record}"
+    );
+    assert_eq!(claims[0]["phase"], json!("unknown"));
+    std::fs::remove_dir_all(&world.clone).unwrap();
+    git(
+        world.dir.path(),
+        &["clone", "-q", path(&world.remote()), path(&world.clone)],
+    );
+    let (resumed, _) = world.after_the_lease(&selected());
+    assert_eq!(resumed.code, Some(0), "{:?}", resumed.summary());
+    assert_eq!(world.tracker.created().len(), 1);
+    assert_eq!(world.gateway.served(), 1);
+    let record: Value = serde_json::from_str(&said_by_git(
+        &world.remote(),
+        &["show", &format!("{}:record.json", refs[0])],
+    ))
+    .unwrap();
+    assert_eq!(record["claims"][0]["phase"], json!("committed"));
+}
+
+#[test]
+fn a_shared_publication_resumes_from_a_checkout_without_the_pushed_candidate() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    world.leased(SHORT_LEASE);
+    let describe = world.stub.join("script").join(format!(
+        "PATCH_repos_{}_pulls_{SHARED_PR}",
+        REPOSITORY.replace('/', "_")
+    ));
+    std::fs::write(&describe, "429 1 normal").unwrap();
+    let first = world.observed("run", CAPABILITY, &selected());
+    assert_eq!(first.code, Some(11), "{:?}", first.summary());
+    assert_eq!(world.gateway.served(), 3);
+    assert_eq!(world.shared_commits(), "1");
+    std::fs::remove_file(&describe).unwrap();
+    std::fs::remove_dir_all(&world.clone).unwrap();
+    git(
+        world.dir.path(),
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--single-branch",
+            "--branch",
+            "main",
+            path(&world.remote()),
+            path(&world.clone),
+        ],
+    );
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    let (resumed, _) = world.after_the_lease(&selected());
+    assert_eq!(resumed.code, Some(0), "{:?}", resumed.summary());
+    assert_eq!(
+        world.gateway.served(),
+        3,
+        "the fresh checkout must reuse the retained repair"
+    );
+    assert_eq!(resumed.payload()["executed"], json!([]));
+    assert_eq!(world.shared_commits(), "1");
+}
+
+#[test]
+fn declined_advisories_preserve_the_legacy_disposition_and_filing_identity() {
+    let legacy = World::new(declining(), Shared::None, Checks::Failing);
+    let observed = World::new(declining(), Shared::None, Checks::Failing);
+    let before = legacy.legacy();
+    let after = observed.observed("run", CAPABILITY, &selected());
+    assert_eq!(before.code, Some(0), "{:?}", before.summary());
+    assert_eq!(after.code, before.code, "{:?}", after.summary());
+    assert_eq!(legacy.gateway.served(), 1);
+    assert_eq!(observed.gateway.served(), 1);
+    let old_issues = legacy.tracker.created();
+    let new_issues = observed.tracker.created();
+    assert_eq!(old_issues.len(), 1, "{:?}", before.summary());
+    assert_eq!(new_issues.len(), 1);
+    assert_eq!(labels_of(&new_issues[0]), labels_of(&old_issues[0]));
+    assert_eq!(
+        new_issues[0]["fields"]["summary"],
+        old_issues[0]["fields"]["summary"]
+    );
+    assert_eq!(
+        old_issues[0]["fields"]["description"],
+        adf("no rescan was compared, so the repair is unproved")
+    );
+    assert_eq!(
+        new_issues[0]["fields"]["description"],
+        adf(&rationale(DECLINED_NOTE))
+    );
+    assert!(legacy.remediation_branches().is_empty());
+    assert!(observed.remediation_branches().is_empty());
+    assert!(legacy.record_refs().is_empty());
+}
+
+#[test]
+fn unsettled_or_unreadable_checks_stop_both_routes_before_paid_work() {
+    for checks in [Checks::Pending, Checks::Unreadable] {
+        let legacy = World::new(vec![], Shared::Under, checks);
+        let observed = World::new(vec![], Shared::Under, checks);
+        let before = legacy.legacy();
+        let after = observed.observed("run", CAPABILITY, &selected());
+        let (legacy_exit, legacy_reason) = match checks {
+            Checks::Pending => (0, "nothing_to_do"),
+            Checks::Unreadable => (11, "checks_unreadable"),
+            Checks::Failing => unreachable!(),
+        };
+        assert_eq!(before.code, Some(legacy_exit), "{:?}", before.summary());
+        assert_eq!(
+            before.payload()["disposition"]["reason"],
+            json!(legacy_reason)
+        );
+        assert_eq!(after.code, Some(11), "{:?}", after.summary());
+        assert!(after.stderr.contains("facts_unavailable"));
+        assert_eq!(legacy.gateway.served(), 0);
+        assert_eq!(observed.gateway.served(), 0);
+        assert!(legacy.tracker.created().is_empty());
+        assert!(observed.tracker.created().is_empty());
+        assert_eq!(legacy.shared_commits(), "0");
+        assert_eq!(observed.shared_commits(), "0");
+        assert!(observed.record_refs().is_empty());
+    }
 }

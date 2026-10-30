@@ -68,7 +68,6 @@ const OUTPUT_FILE: &str = "output.json";
 const ACCEPTANCE: &str = "acceptance";
 const CONTROLLER: &str = "controller";
 const NOTHING: &str = "none";
-const ACCEPTED: &str = "accepted";
 const ADMISSION_ATTEMPTS: usize = 3;
 pub(crate) const RUN_ENVELOPE: &str = "run";
 pub(crate) const VERIFY_ENVELOPE: &str = "verify";
@@ -108,6 +107,7 @@ pub struct Delivered<'a> {
     pub invocation_ref: &'a str,
     pub checkout: Option<&'a CandidateTree>,
     pub receipts: &'a [Receipt],
+    pub findings: &'a [String],
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -171,7 +171,15 @@ pub struct Tail<'a> {
     pub context: &'a EffectContext,
     pub trace: &'a dyn EffectTrace,
     pub steps: &'a [TailStep<'a>],
+    pub rejected: &'a [TailStep<'a>],
+    pub no_change: &'a [TailStep<'a>],
     pub admission: Admission<'a>,
+}
+
+impl<'a> Tail<'a> {
+    fn every(&self) -> impl Iterator<Item = &TailStep<'a>> {
+        self.steps.iter().chain(self.rejected).chain(self.no_change)
+    }
 }
 
 pub struct Budget<'a> {
@@ -1546,27 +1554,32 @@ async fn proceed(
         })?;
 
     let concluded = TerminalKind::of(&output);
-    if let Some(kind) = concluded.filter(|kind| *kind != TerminalKind::Finished) {
-        return unfinished(session, executed, reused, outputs, terminal, kind).await;
-    }
     let reached = Reached {
         terminal,
         output,
         candidate,
         binding,
     };
+    if let Some(kind) = concluded.filter(|kind| *kind != TerminalKind::Finished) {
+        return unfinished(
+            session,
+            work,
+            nodes,
+            Unfinished {
+                executed,
+                reused,
+                outputs,
+                reached,
+                kind,
+            },
+        )
+        .await;
+    }
     let (evaluation, accepted) = match &work.acceptance {
         None => (None, None),
         Some(acceptance) => {
-            let (stage, binding) = evaluated(
-                session,
-                repository,
-                &reached,
-                &work.request,
-                acceptance,
-                work.budget.as_ref(),
-            )
-            .await?;
+            let (stage, binding) =
+                evaluated(session, repository, &reached, work, nodes, acceptance).await?;
             (Some(stage), Some(binding))
         }
     };
@@ -1632,6 +1645,7 @@ async fn finish(
                 declared: &declared,
                 checkout: Some(&checkout),
                 receipts: &receipts,
+                findings: &[],
             };
             let (stage, suspension, receipt) = delivered(session, &delivery).await?;
             effects.push(stage);
@@ -1881,7 +1895,7 @@ fn json_of(writer: &ObjectWriter, value: &Value) -> Result<ArtifactRef, RunError
     Ok(writer.blob(ArtifactKind::Json, &output)?)
 }
 
-pub(crate) fn candidate_message(generation: GenerationId, node: &NodeId) -> String {
+fn candidate_message(generation: GenerationId, node: &NodeId) -> String {
     format!("fiddle candidate {} {}", generation.0, node.as_str())
 }
 
@@ -1929,19 +1943,28 @@ async fn developed(
                 })
             }
         };
+        let candidate = candidate_of(&binding, &node.path)?;
         if let Some(kind) = TerminalKind::of(&output).filter(|kind| *kind != TerminalKind::Finished)
         {
             return unfinished(
                 session,
-                vec![],
-                vec![node.path.clone()],
-                vec![binding],
-                node.path.clone(),
-                kind,
+                work,
+                nodes,
+                Unfinished {
+                    executed: vec![],
+                    reused: vec![node.path.clone()],
+                    outputs: vec![binding.clone()],
+                    reached: Reached {
+                        terminal: node.path.clone(),
+                        output,
+                        candidate,
+                        binding,
+                    },
+                    kind,
+                },
             )
             .await;
         }
-        let candidate = candidate_of(&binding, &node.path)?;
         let reached = Reached {
             terminal: node.path.clone(),
             output,
@@ -1959,15 +1982,8 @@ async fn developed(
             candidate,
             binding: binding.clone(),
         };
-        let (stage, accepted) = evaluated(
-            session,
-            repository,
-            &reached,
-            &work.request,
-            acceptance,
-            work.budget.as_ref(),
-        )
-        .await?;
+        let (stage, accepted) =
+            evaluated(session, repository, &reached, work, nodes, acceptance).await?;
         let terminal = TerminalKind::of(&reached.output);
         return finish(
             session,
@@ -2077,19 +2093,48 @@ async fn developed(
         session
             .publish(&[evaluation], settles_last && index + 1 == attempts.len())
             .await?;
-        last = Some((value, candidate, binding, id, evaluated.verdict.clone()));
+        last = Some((
+            value,
+            candidate,
+            binding,
+            id,
+            evaluated.verdict.clone(),
+            findings_of(
+                &evaluated.verdict,
+                evaluated
+                    .judgment
+                    .as_ref()
+                    .map(|judgment| judgment.rationale.as_str()),
+            ),
+        ));
     }
     match stop {
-        Some(Stop::Concluded(kind, (_, json, candidate))) => {
-            let binding = drafted(session, work.descriptor, node, &key, json, candidate)?;
+        Some(Stop::Concluded(kind, (output, json, candidate))) => {
+            let binding = drafted(
+                session,
+                work.descriptor,
+                node,
+                &key,
+                json,
+                candidate.clone(),
+            )?;
             session.keep(std::slice::from_ref(&binding)).await?;
             return unfinished(
                 session,
-                vec![node.path.clone()],
-                vec![],
-                vec![binding],
-                node.path.clone(),
-                kind,
+                work,
+                nodes,
+                Unfinished {
+                    executed: vec![node.path.clone()],
+                    reused: vec![],
+                    outputs: vec![binding.clone()],
+                    reached: Reached {
+                        terminal: node.path.clone(),
+                        output,
+                        candidate,
+                        binding,
+                    },
+                    kind,
+                },
             )
             .await;
         }
@@ -2107,8 +2152,15 @@ async fn developed(
     if let Some(reason) = abandoned {
         return Err(RunError::Development(counted(reason, session.measured)));
     }
-    let (output, candidate, binding, accepted, verdict) = last.ok_or(RunError::Empty)?;
+    let (output, candidate, binding, accepted, verdict, findings) = last.ok_or(RunError::Empty)?;
     if verdict != Verdict::Accepted {
+        let reached = Reached {
+            terminal: node.path.clone(),
+            output,
+            candidate,
+            binding,
+        };
+        told(session, work, nodes, &reached, Some(&accepted), &findings).await?;
         let verdict = serde_json::to_value(&verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
         return Err(RunError::Rejected(verdict.to_string()));
@@ -2140,14 +2192,91 @@ async fn developed(
     .await
 }
 
-async fn unfinished(
+struct Told {
+    effects: Vec<Stage>,
+    suspended: Option<Suspension>,
+}
+
+async fn told(
     session: &mut Session<'_, '_>,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+    reached: &Reached,
+    evaluation: Option<&Digest>,
+    findings: &[String],
+) -> Result<Told, RunError> {
+    let mut told = Told {
+        effects: Vec::new(),
+        suspended: None,
+    };
+    let Some(tail) = &work.tail else {
+        return Ok(told);
+    };
+    let declared = declared(work, nodes);
+    let steps = match (evaluation, TerminalKind::of(&reached.output)) {
+        (None, Some(TerminalKind::NoChange)) => tail.no_change,
+        _ => tail.rejected,
+    };
+    for step in steps {
+        let delivery = Delivering {
+            tail,
+            step,
+            reached,
+            evaluation,
+            declared: &declared,
+            checkout: None,
+            receipts: &[],
+            findings,
+        };
+        let (stage, suspension, _) = delivered(session, &delivery).await?;
+        told.effects.push(stage);
+        if suspension.is_some() {
+            told.suspended = suspension;
+            break;
+        }
+    }
+    Ok(told)
+}
+
+struct Unfinished {
     executed: Vec<NodeId>,
     reused: Vec<NodeId>,
     outputs: Vec<OutputBinding>,
-    terminal: NodeId,
+    reached: Reached,
     kind: TerminalKind,
+}
+
+fn findings_of(verdict: &Verdict, rationale: Option<&str>) -> Vec<String> {
+    match verdict {
+        Verdict::Accepted => vec![],
+        Verdict::Rejected { failed } => failed.clone(),
+        Verdict::Unsatisfied => rationale.into_iter().map(str::to_string).collect(),
+    }
+}
+
+async fn unfinished(
+    session: &mut Session<'_, '_>,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+    unfinished: Unfinished,
 ) -> Result<Ran, RunError> {
+    let Unfinished {
+        executed,
+        reused,
+        outputs,
+        reached,
+        kind,
+    } = unfinished;
+    let told = match kind {
+        TerminalKind::Rejected | TerminalKind::NoChange => {
+            told(session, work, nodes, &reached, None, &[]).await?
+        }
+        _ => Told {
+            effects: vec![],
+            suspended: None,
+        },
+    };
+    let terminal = reached.terminal;
     session.settle_envelope().await?;
     session.release().await?;
     let revision = session
@@ -2162,14 +2291,17 @@ async fn unfinished(
         reused,
         outputs,
         evaluation: None,
-        effects: vec![],
-        suspended: (kind == TerminalKind::NeedsInput).then(|| Suspension {
-            node: terminal,
-            reason: NEEDS_INPUT,
-            detail: "the agent step asks for input before it can finish".to_string(),
-            inspection: vec![],
-            refusal: None,
-        }),
+        effects: told.effects,
+        suspended: match kind {
+            TerminalKind::NeedsInput => Some(Suspension {
+                node: terminal,
+                reason: NEEDS_INPUT,
+                detail: "the agent step asks for input before it can finish".to_string(),
+                inspection: vec![],
+                refusal: None,
+            }),
+            _ => told.suspended,
+        },
         terminal: Some(kind),
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
@@ -2316,7 +2448,7 @@ fn supported(work: &Work<'_>, nodes: &[NodeDescriptor], editing: bool) -> Result
         }
     }
     let mut segments = BTreeSet::from([ACCEPTANCE]);
-    for step in work.tail.iter().flat_map(|tail| tail.steps) {
+    for step in work.tail.iter().flat_map(Tail::every) {
         let legal = !step.segment.contains('/') && NodeId::parse(step.segment).is_ok();
         if !legal || !segments.insert(step.segment) {
             return Err(RunError::Segment(step.segment.to_string()));
@@ -2366,13 +2498,12 @@ fn admitted(
     record: &WorkRecord,
     generation: GenerationId,
 ) -> Result<(), RunError> {
-    let steps = work.tail.iter().flat_map(|tail| tail.steps);
+    let steps = work.tail.iter().flat_map(Tail::every);
     let admission = work
         .tail
         .as_ref()
         .filter(|tail| {
-            tail.steps
-                .iter()
+            tail.every()
                 .any(|step| step.delivery == DeliveryClass::Claimed)
         })
         .map(|tail| &tail.admission);
@@ -2799,30 +2930,44 @@ async fn evaluated(
     session: &mut Session<'_, '_>,
     repository: &Path,
     reached: &Reached,
-    request: &RequestKey,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
     acceptance: &Acceptance<'_>,
-    budget: Option<&Budget<'_>>,
 ) -> Result<(Stage, Digest), RunError> {
     let candidate = &reached.candidate;
     let node = stage(&reached.terminal, ACCEPTANCE)?;
-    let expected = expected_evaluation(session, repository, reached, request, acceptance)?;
+    let expected = expected_evaluation(session, repository, reached, &work.request, acceptance)?;
     if let Some(binding) = session.intact(&expected) {
-        match verdict(&session.reader, binding) {
-            Some(verdict) if verdict == ACCEPTED => {
+        let id = binding.id();
+        match retained_evaluation(&session.reader, binding) {
+            Some(evaluated) if evaluated.verdict == Verdict::Accepted => {
                 return Ok((
                     Stage {
                         node,
                         reused: true,
                         claim: None,
                     },
-                    binding.id(),
+                    id,
                 ))
             }
-            Some(verdict) => return Err(RunError::Rejected(verdict.to_string())),
+            Some(evaluated) => {
+                let findings = findings_of(
+                    &evaluated.verdict,
+                    evaluated
+                        .judged
+                        .as_ref()
+                        .map(|judgment| judgment.rationale.as_str()),
+                );
+                told(session, work, nodes, reached, Some(&id), &findings).await?;
+                let verdict = serde_json::to_value(&evaluated.verdict)
+                    .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
+                return Err(RunError::Rejected(verdict.to_string()));
+            }
             None => {}
         }
     }
-    if let (Some(budget), SemanticReview::Required { .. }) = (budget, &acceptance.validator.review)
+    if let (Some(budget), SemanticReview::Required { .. }) =
+        (work.budget.as_ref(), &acceptance.validator.review)
     {
         session.settle_envelope().await?;
         session
@@ -2840,7 +2985,7 @@ async fn evaluated(
             &Request {
                 repository,
                 candidate,
-                requirements: request,
+                requirements: &work.request,
                 oracle: acceptance.oracle,
                 validator: acceptance.validator,
                 account: account.as_ref(),
@@ -2861,6 +3006,14 @@ async fn evaluated(
     let id = binding.id();
     session.publish(&[binding], true).await?;
     if evaluated.verdict != Verdict::Accepted {
+        let findings = findings_of(
+            &evaluated.verdict,
+            evaluated
+                .judgment
+                .as_ref()
+                .map(|judgment| judgment.rationale.as_str()),
+        );
+        told(session, work, nodes, reached, Some(&id), &findings).await?;
         let verdict = serde_json::to_value(&evaluated.verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
         return Err(RunError::Rejected(verdict.to_string()));
@@ -2875,16 +3028,27 @@ async fn evaluated(
     ))
 }
 
-fn verdict(reader: &ObjectReader, binding: &OutputBinding) -> Option<Value> {
+#[derive(serde::Deserialize)]
+struct RetainedEvaluation {
+    verdict: Verdict,
+    judged: Option<RetainedJudgment>,
+}
+
+#[derive(serde::Deserialize)]
+struct RetainedJudgment {
+    rationale: String,
+}
+
+fn retained_evaluation(
+    reader: &ObjectReader,
+    binding: &OutputBinding,
+) -> Option<RetainedEvaluation> {
     binding
         .artifacts
         .iter()
         .filter(|artifact| artifact.kind == ArtifactKind::Evidence)
         .find_map(|artifact| match reader.resolve(artifact) {
-            Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .map(|evidence| evidence["verdict"].clone())
-                .filter(|verdict| !verdict.is_null()),
+            Ok(ResolvedArtifact::Evidence(bytes)) => serde_json::from_slice(&bytes).ok(),
             _ => None,
         })
 }
@@ -3002,6 +3166,7 @@ struct Delivering<'d> {
     declared: &'d [EffectAuthority],
     checkout: Option<&'d CandidateTree>,
     receipts: &'d [Receipt],
+    findings: &'d [String],
 }
 
 async fn delivered(
@@ -3016,6 +3181,7 @@ async fn delivered(
         declared,
         checkout,
         receipts,
+        findings,
     } = *delivery;
     let Reached {
         terminal,
@@ -3037,6 +3203,7 @@ async fn delivered(
         invocation_ref: session.scope.invocation_ref,
         checkout,
         receipts,
+        findings,
     };
     let spelled = output.to_string();
     let mut fields: Vec<&[u8]> = vec![
