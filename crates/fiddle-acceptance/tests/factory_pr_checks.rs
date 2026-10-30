@@ -156,6 +156,8 @@ fn answer(
 enum Ci {
     Passed,
     Pending,
+    ActionRequired,
+    Failed,
     Unreadable,
     PassedAtAnEarlierHead,
     RunsOnlyAtAnEarlierHead,
@@ -264,6 +266,12 @@ impl World {
                 vec![check_run(PUBLISHED_HEAD, "completed", Some("success"))]
             }
             Ci::Pending => vec![check_run(PUBLISHED_HEAD, "in_progress", None)],
+            Ci::ActionRequired => vec![check_run(
+                PUBLISHED_HEAD,
+                "completed",
+                Some("action_required"),
+            )],
+            Ci::Failed => vec![check_run(PUBLISHED_HEAD, "completed", Some("failure"))],
             Ci::PassedAtAnEarlierHead => {
                 std::fs::write(stub.join("checks_unfiltered"), "").unwrap();
                 vec![check_run(EARLIER_HEAD, "completed", Some("success"))]
@@ -870,6 +878,49 @@ fn exercise(input: Value) -> Value {
     measured.insert("secrets_printed".to_string(), json!(printed(&all)));
     measured.insert("evidence".to_string(), Value::Object(evidence));
     Value::Object(measured)
+}
+
+#[test]
+fn human_blocked_checks_suspend_without_repeating_paid_work() {
+    let measured: Vec<_> = [("human", Ci::ActionRequired), ("failed", Ci::Failed)]
+        .into_iter()
+        .map(|(case, ci)| {
+            let world = World::new(ci);
+            let first = world.run();
+            let served = world.gateway.served();
+            let retry = world.run();
+            json!({
+                "case": case,
+                "exits": [first.code, retry.code],
+                "outcomes": [first.payload()["outcome"], retry.payload()["outcome"]],
+                "reasons": [reason(&first), reason(&retry)],
+                "reached": [first.completion()["reached"], retry.completion()["reached"]],
+                "initial_paid_work": served > 0,
+                "retry_calls": world.gateway.served() - served,
+                "posts": world.posted().len(),
+                "claimed": claim_committed(&first),
+            })
+        })
+        .collect();
+    assert_eq!(
+        measured,
+        vec![
+            json!({
+                "case": "human", "exits": [10, 10],
+                "outcomes": ["suspended", "suspended"],
+                "reasons": ["awaiting_checks", "awaiting_checks"],
+                "reached": ["published", "published"],
+                "initial_paid_work": true, "retry_calls": 0, "posts": 1, "claimed": true,
+            }),
+            json!({
+                "case": "failed", "exits": [12, 12],
+                "outcomes": ["rejected", "rejected"],
+                "reasons": ["checks_failed", "checks_failed"],
+                "reached": ["published", "published"],
+                "initial_paid_work": true, "retry_calls": 0, "posts": 1, "claimed": true,
+            }),
+        ]
+    );
 }
 
 #[test]
