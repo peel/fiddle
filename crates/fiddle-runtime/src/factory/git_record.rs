@@ -65,6 +65,7 @@ pub enum RemoteRule {
     UserName,
     Host,
     RelativePath,
+    NetworkPath,
     ScpPath,
     ScpPathWithoutSlash,
     QueryOrFragment,
@@ -87,6 +88,7 @@ impl std::fmt::Display for RemoteRule {
             RemoteRule::UserName => "a user name holds only ASCII letters, digits, `.`, `_` and `-`",
             RemoteRule::Host => "a host holds only ASCII letters, digits, `.` and `-`, with an optional numeric port in a URL",
             RemoteRule::RelativePath => "a local repository path is absolute",
+            RemoteRule::NetworkPath => "a network-path reference is ambiguous; use an explicit supported URL",
             RemoteRule::ScpPath => "an scp-like path is not empty and holds no `@`",
             RemoteRule::ScpPathWithoutSlash => {
                 "an scp-like path holds a `/`, so the remote cannot also be read as a remote name"
@@ -959,6 +961,14 @@ fn linked_worktree(own: &Path, git_dir: &Path, common_dir: &Path) -> bool {
 fn userinfo(remote: &str) -> Option<&str> {
     let userinfo = match remote.split_once("://") {
         Some((_, rest)) => rest.split(['/', '?', '#']).next()?.rsplit_once('@')?.0,
+        None if remote.starts_with("//") => {
+            remote
+                .trim_start_matches('/')
+                .split(['/', '?', '#'])
+                .next()?
+                .rsplit_once('@')?
+                .0
+        }
         None if remote.starts_with(['/', '.']) => return None,
         None => remote.split('/').next()?.split_once('@')?.0,
     };
@@ -971,6 +981,9 @@ pub fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
     }
     if remote_helper(remote) {
         return Err(RemoteRule::RemoteHelper);
+    }
+    if remote.starts_with("//") {
+        return Err(RemoteRule::NetworkPath);
     }
     if remote.starts_with('/') {
         return Ok(());
@@ -1014,6 +1027,9 @@ pub fn allowed_remote(remote: &str) -> Result<(), RemoteRule> {
     }
     if path.is_empty() || path.contains('@') {
         return Err(RemoteRule::ScpPath);
+    }
+    if path.contains(['?', '#']) {
+        return Err(RemoteRule::QueryOrFragment);
     }
     match path.contains('/') {
         true => Ok(()),

@@ -602,7 +602,32 @@ fn exercise_redirects() -> Value {
 const HANG: Duration = Duration::from_secs(20);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const TIMEOUT_SLACK: Duration = Duration::from_secs(3);
-const REFUSED_REMOTES: [(&str, &str, &str); 25] = [
+const REFUSED_REMOTES: [(&str, &str, &str); 30] = [
+    (
+        "network_path_userinfo",
+        "//user:secret@example.invalid/record.git",
+        "NetworkPath",
+    ),
+    (
+        "network_path_extra_slash",
+        "///user:secret@example.invalid/record.git",
+        "NetworkPath",
+    ),
+    (
+        "network_path",
+        "//example.invalid/record.git",
+        "NetworkPath",
+    ),
+    (
+        "scp_query_token",
+        "git@example.invalid:o/record.git?tk9xq7",
+        "QueryOrFragment",
+    ),
+    (
+        "scp_fragment_token",
+        "git@example.invalid:o/record.git#tk9xq7",
+        "QueryOrFragment",
+    ),
     (
         "https_password",
         "https://user:secret@127.0.0.1:1/record.git",
