@@ -1453,7 +1453,9 @@ async fn proceed(
         }
         let retained = hydrated(session, &keys, assessment.nodes(), &settled)?;
         let changes = |fresh: &[(NodeId, Value)]| {
-            changes_the_record(nodes, generation, &boundary, &outputs, fresh, &slotted)
+            changes_the_record(
+                nodes, generation, &boundary, &outputs, fresh, &slotted, work.facts,
+            )
         };
         let account = session.account.clone();
         let delegating = session.envelope.is_some();
@@ -2755,6 +2757,7 @@ fn changes_the_record(
     outputs: &[OutputBinding],
     fresh: &[(NodeId, Value)],
     slotted: &BTreeMap<NodeId, Digest>,
+    facts: &[FactBinding],
 ) -> bool {
     let Some((node, value)) = fresh.last() else {
         return false;
@@ -2765,6 +2768,18 @@ fn changes_the_record(
     let Ok(bytes) = serde_json::to_vec(value) else {
         return true;
     };
+    let Some(descriptor) = nodes.iter().find(|descriptor| descriptor.path == *node) else {
+        return true;
+    };
+    let Some(held) = outputs.iter().find(|output| output.key == keys[node]) else {
+        return true;
+    };
+    if held.facts.iter().ne(facts
+        .iter()
+        .filter(|fact| descriptor.requirements.facts.contains(&fact.source)))
+    {
+        return true;
+    }
     json_under(outputs, &keys[node]).map(|json| json.digest)
         != Some(artifact_digest(ArtifactKind::Json, &bytes))
 }

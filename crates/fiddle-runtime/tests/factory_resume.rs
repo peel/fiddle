@@ -459,6 +459,102 @@ fn rerun_a_dependent_node_when_its_upstream_output_changes() {
     );
 }
 
+#[test]
+fn refreshing_only_a_fact_binding_reassesses_before_the_downstream_agent() {
+    let world = World::new();
+    let observed = |revision: &str, text: &str, note: &str| {
+        let content = json!({"text": text, "note": note});
+        Observed {
+            binding: FactBinding::observe(ISSUE, revision, &serde_json::to_vec(&content).unwrap())
+                .unwrap(),
+            content,
+            directions: vec![],
+        }
+    };
+    let run = |attempt: &Attempt, mode: Mode, fact: &Observed| {
+        let plan = step("read", ReadBrief).and_then(|read| {
+            read.then("implement", Implement(world.model(attempt, mode)))
+                .map(|flow| Plan::new(brief(), flow).erase())
+        });
+        go_observing(
+            Order {
+                world: &world,
+                attempt,
+                requirement: REQUIREMENT,
+                plan,
+                accepted: true,
+                tail: vec![],
+                declared: vec![],
+                labelled: None,
+                facts: vec![fact.binding.clone()],
+                budget: None,
+            },
+            AgentProfile::current,
+            None,
+            std::slice::from_ref(fact),
+        )
+    };
+    let first_attempt = world.attempt("first");
+    let first = run(
+        &first_attempt,
+        Mode::Answer,
+        &observed("r1", ANSWER, "first note"),
+    );
+    assert_eq!(outcome(&first), "ran", "{first:?}");
+    let calls = world.calls().model;
+    let retry_attempt = world.attempt("fact-only");
+    let refreshed = observed("r2", ANSWER, "changed note, same answer");
+    let retry = run(&retry_attempt, Mode::Interrupt, &refreshed);
+    assert_eq!(outcome(&retry), "ran", "{retry:?}");
+    assert_eq!(world.calls().model - calls, 0);
+    let retry = retry.unwrap();
+    assert_eq!(names(&retry.executed), vec!["read"]);
+    assert_eq!(names(&retry.reused), vec!["implement"]);
+    assert_eq!(retry.generation, first.unwrap().generation);
+    let read = retry
+        .outputs
+        .iter()
+        .find(|output| output.key.node.as_str() == "read")
+        .unwrap();
+    assert_eq!(read.facts, vec![refreshed.binding]);
+
+    let changed_attempt = world.attempt("changed-answer");
+    let changed = run(
+        &changed_attempt,
+        Mode::Answer,
+        &observed("r3", "43", "new answer"),
+    );
+    assert_eq!(world.calls().model - calls, 1, "{changed:?}");
+    assert_eq!(
+        read_lines(&world.model(&changed_attempt, Mode::Answer).log)
+            .last()
+            .map(String::as_str),
+        Some("43")
+    );
+}
+
+struct ReadBrief;
+
+impl PureStep for ReadBrief {
+    type Input = Brief;
+    type Output = Brief;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![ISSUE.to_string()],
+            ..requirements("read the answer from the observed issue")
+        }
+    }
+
+    fn run(&self, _input: Brief) -> Result<Brief, StepFailure> {
+        Err(StepFailure("the read needs its observed issue".to_string()))
+    }
+
+    fn run_given(&self, _input: Brief, given: &Given<'_>) -> Result<Brief, StepFailure> {
+        given.typed(ISSUE)
+    }
+}
+
 fn retried_after_a_fact_change(plan: &dyn Fn(&Model) -> Result<Plan<Value>, PlanError>) -> Value {
     let world = World::new();
     let order = |attempt, fact: FactBinding| Order {
