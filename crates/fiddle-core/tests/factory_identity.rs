@@ -254,6 +254,37 @@ fn a_direction_outside_the_authorized_observation_is_refused() {
 }
 
 #[test]
+fn duplicate_observed_directions_are_refused_in_every_authority_order() {
+    let outcomes: Vec<_> = [[true, false], [false, true], [true, true], [false, false]]
+        .into_iter()
+        .map(|authorities| {
+            let observed: Vec<_> = authorities
+                .into_iter()
+                .map(|authorized| Direction {
+                    id: "17".to_string(),
+                    authorized,
+                })
+                .collect();
+            RequestKey::derive(&work(), "repair A", &observed, &["17"])
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            Err(IdentityError::DuplicateEntry {
+                field: "observed direction",
+                entry: "17".to_string(),
+            });
+            4
+        ]
+    );
+    assert_eq!(
+        generation("repair A", &authorized(&["17", "31"]), &["17", "31"]),
+        generation("repair A", &authorized(&["31", "17"]), &["31", "17"])
+    );
+}
+
+#[test]
 fn work_identity_binds_project_and_invocation() {
     let base = work();
     let other_project =

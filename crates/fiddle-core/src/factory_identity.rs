@@ -161,6 +161,10 @@ impl RequestKey {
         observed: &[Direction],
         selected: &[&str],
     ) -> Result<RequestKey, IdentityError> {
+        set(
+            "observed direction",
+            observed.iter().map(|direction| direction.id.as_str()),
+        )?;
         let selected = set("selected direction", selected.iter().copied())?;
         for id in &selected {
             match observed.iter().find(|direction| direction.id == *id) {
