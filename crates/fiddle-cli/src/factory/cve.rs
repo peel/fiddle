@@ -1,24 +1,17 @@
 use std::sync::Arc;
 
-use fiddle_core::{CapabilityId, DeploymentRule, EffectName, WorkKey, JIRA_ISSUE_FILED};
+use fiddle_core::WorkKey;
 use fiddle_runtime::cve::factory::{
-    self as cve, CveEditor, CveRequest, Declined, DeclinedFiling, Mitigate, Repaired, SharedSource,
-    SharedWork, LEGACY_REFERENCE, SHARED,
+    self as cve, CveEditor, CveRequest, Mitigate, SharedSource, SharedWork, LEGACY_REFERENCE,
+    SHARED,
 };
-use fiddle_runtime::effect::{Executor, ReadRetry, Recurrence};
-use fiddle_runtime::factory::agent_profile::TerminalKind;
-use fiddle_runtime::factory::artifact::{ArtifactKind, ObjectReader, ResolvedArtifact};
-use fiddle_runtime::factory::record::RecordHead;
 use fiddle_runtime::factory::registry::Registration;
-use fiddle_runtime::factory::runner::{Editor, Ran};
+use fiddle_runtime::factory::runner::Editor;
 use fiddle_runtime::factory::sources::{FactSource, Facts};
 use tokio_util::sync::CancellationToken;
 
 use super::clients::{ClientRefusal, Clients};
-use super::{
-    built_in, forge_work, strictest, Completed, FactoryError, Gate, Observation, Observing,
-    RunPolicy, Untraced,
-};
+use super::{built_in, FactoryError, Gate, Observation, Observing};
 
 pub const GATE: Gate = Gate {
     capability: cve::MITIGATE,
@@ -35,9 +28,12 @@ pub const OBSERVING: Observing = Observing {
     capability: cve::MITIGATE,
     sources,
     admit: Some(admit),
+    refused: None,
     editor: Some(editor),
     reviewer: None,
-    completion: Some(completing),
+    rejected: None,
+    no_change: Some(cve::declined_tail),
+    completion: None,
 };
 
 const SELECTION_REMEDY: &str = "name an advisory that the scan reports at a grade \
@@ -94,12 +90,14 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
             .to_string(),
         work: WorkKey::derive(&config.project.name, observation.reference)?,
         requirements: observation.input.to_string(),
-        repository: observation.repository.map(std::path::Path::to_path_buf),
-        approved_base: config
-            .factory
-            .as_ref()
-            .and_then(|factory| factory.acceptance.as_ref())
-            .map(|acceptance| acceptance.base.as_str().to_string()),
+        record: config.factory.as_ref().and_then(|factory| {
+            factory.record.as_ref().map(|record| cve::SharedRecord {
+                repository: record.repository.clone(),
+                remote: record.remote.clone(),
+                namespace: factory.record_prefix.clone(),
+                git: super::record_git(),
+            })
+        }),
     })])
 }
 
@@ -157,73 +155,4 @@ fn editor(
     CveEditor::new(deployment.clone(), gateway, shared)
         .map(|editor| Box::new(editor) as Box<dyn Editor + Send>)
         .map_err(|reason| FactoryError::Unobservable { reason })
-}
-
-fn declined(repository: &std::path::Path, ran: &Ran) -> Option<Declined> {
-    let reader = ObjectReader::new(repository).ok()?;
-    ran.outputs
-        .iter()
-        .filter(|output| output.key.node.as_str() == cve::REPAIR)
-        .flat_map(|output| output.artifacts.iter())
-        .filter(|artifact| artifact.kind == ArtifactKind::Json)
-        .find_map(|artifact| match reader.resolve(artifact) {
-            Ok(ResolvedArtifact::Json(value)) => match serde_json::from_value(value) {
-                Ok(Repaired::NoChange(declined)) => Some(*declined),
-                _ => None,
-            },
-            _ => None,
-        })
-}
-
-fn completing<'a>(
-    observation: &'a Observation<'a>,
-    ran: &'a Ran,
-    _head: Option<&'a RecordHead>,
-    cancel: &'a CancellationToken,
-) -> Completed<'a> {
-    Box::pin(async move {
-        if ran.terminal != Some(TerminalKind::NoChange) {
-            return Ok(None);
-        }
-        let repository = observation
-            .repository
-            .ok_or(FactoryError::RecordUnconfigured)?;
-        let Some(declined) = declined(repository, ran) else {
-            return Ok(None);
-        };
-        let context = observation
-            .clients
-            .effects(forge_work(observation.config), cancel)
-            .map_err(FactoryError::ClientUnresolved)?;
-        let kind = EffectName::shipped(JIRA_ISSUE_FILED);
-        let policy = RunPolicy {
-            record: DeploymentRule::Deny,
-            tail: vec![(kind.clone(), strictest(observation.config, None, &kind))],
-        };
-        let executor = Executor::new(
-            CapabilityId(cve::MITIGATE),
-            observation.config.project.name.clone(),
-            observation.reference.as_str(),
-            &policy,
-            &context,
-            &Untraced,
-            ReadRetry::none(),
-        );
-        match cve::file_declined(&executor, &context, &declined).await {
-            Ok(()) => Ok(None),
-            Err(refused) => {
-                let reason = format!("the declined advisory was not filed: {refused}");
-                Err(match refused {
-                    DeclinedFiling::Refused(_) => FactoryError::TailAwaiting { reason },
-                    DeclinedFiling::Unread(_) => FactoryError::TailIncomplete { reason },
-                    DeclinedFiling::Unbuilt(_) => FactoryError::Failed { reason },
-                    DeclinedFiling::Effect(error) => match error.recurrence() {
-                        Recurrence::Correctable => FactoryError::TailIncomplete { reason },
-                        Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
-                        Recurrence::Permanent => FactoryError::Failed { reason },
-                    },
-                })
-            }
-        }
-    })
 }

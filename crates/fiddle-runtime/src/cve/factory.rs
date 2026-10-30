@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use fiddle_core::{
     AdvisoryId, AttemptId, Digest, Direction as Directed, EffectName, FactBinding, GenerationId,
-    HumanDecisionRequirement, NodeId, Observation, ProducerProfile, ProjectedFinding,
-    ProposedEffect, RequestKey, Severities, Severity, WorkKey, ENSURE_PULL_REQUEST_BODY,
-    JIRA_ISSUE_FILED,
+    HumanDecisionRequirement, Observation, ProducerProfile, ProjectedFinding, RequestKey,
+    Severities, Severity, WorkKey, ENSURE_PULL_REQUEST_BODY, JIRA_ISSUE_FILED,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -24,20 +23,17 @@ use crate::cve::verdict::{
     ticket_proposals, Attempted, Disposed, Judgement, Row, TicketFiling, TicketProposal, Verdict,
 };
 use crate::effect::{
-    AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, Executor,
-    IntegrationOperation,
+    AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, IntegrationOperation,
 };
 use crate::evaluate::{Baseline, Check, Success};
-use crate::factory::artifact::ObjectId;
+use crate::factory::artifact::{ArtifactKind, ObjectId};
 use crate::factory::claim::{Delivery, Inspection};
 use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use crate::factory::evaluation::{SemanticReview, Validator};
-use crate::factory::legacy::{
-    assess, Adoption, DestinationFacts, Held, Legacy, LegacyIdentity, Proposed, Refusal as Refused,
-    ShortRef,
-};
+use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
 use crate::factory::publication::{self, Publication, Publishes};
+use crate::factory::record_authority::RecordAuthority;
 use crate::factory::registry::{Capability, ContractRequirements, EffectAuthority};
 use crate::factory::runner::{
     ClaimedDestination, Delivered, DeliveryClass, Edit, Editor, TailEffect, TailStep,
@@ -513,8 +509,14 @@ pub struct SharedSource {
     pub repo: String,
     pub work: WorkKey,
     pub requirements: String,
-    pub repository: Option<PathBuf>,
-    pub approved_base: Option<String>,
+    pub record: Option<SharedRecord>,
+}
+
+pub struct SharedRecord {
+    pub repository: PathBuf,
+    pub remote: String,
+    pub namespace: String,
+    pub git: GitCli,
 }
 
 fn direction(kind: &str, id: &str, body: &str, authorized: bool) -> Directed {
@@ -523,12 +525,6 @@ fn direction(kind: &str, id: &str, body: &str, authorized: bool) -> Directed {
         id: format!("{SHARED}:{kind}/{id}/{digest}"),
         authorized,
     }
-}
-
-enum Resolved {
-    Theirs(String),
-    Extended(String),
-    Opened,
 }
 
 impl SharedSource {
@@ -573,43 +569,64 @@ impl SharedSource {
         })
     }
 
-    async fn resolved(&self, head_sha: &str, generation: GenerationId) -> Resolved {
-        let Some(repository) = &self.repository else {
-            return Resolved::Theirs(head_sha.to_string());
+    async fn resolved(
+        &self,
+        head: &mut SharedHead,
+        generation: GenerationId,
+        cancel: &CancellationToken,
+    ) -> Result<bool, Unavailable> {
+        let Some(record) = &self.record else {
+            return Ok(false);
         };
-        let read = tokio::process::Command::new("git")
-            .current_dir(repository)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .args(["cat-file", "commit", head_sha])
-            .output()
-            .await;
-        let Some(read) = read.ok().filter(|read| read.status.success()) else {
-            return Resolved::Theirs(head_sha.to_string());
+        let unread = |_| self.unavailable("the retained CVE work could not be read".to_string());
+        let authority = RecordAuthority::open(
+            &record.repository,
+            &record.remote,
+            &record.namespace,
+            self.work.clone(),
+            record.git.clone(),
+            cancel,
+        )
+        .await
+        .map_err(unread)?;
+        let Some(peeked) = authority.peek(cancel).await.map_err(unread)? else {
+            return Ok(false);
         };
-        let commit = String::from_utf8_lossy(&read.stdout);
-        let Some((header, message)) = commit.split_once("\n\n") else {
-            return Resolved::Theirs(head_sha.to_string());
+        let retained = peeked.outputs.into_iter().find(|checked| {
+            checked.invalid.is_none()
+                && checked.binding.key.generation == generation
+                && checked.binding.key.node.as_str() == REPAIR
+                && checked.binding.artifacts.iter().any(|artifact| {
+                    artifact.kind == ArtifactKind::Candidate
+                        && artifact.object.as_str() == head.head_sha
+                })
+        });
+        let Some(retained) = retained else {
+            return Ok(false);
         };
-        let ours = message.lines().next() == Some(own_candidate(generation).as_str());
-        let parent = header
-            .lines()
-            .find_map(|line| line.strip_prefix("parent "))
-            .map(str::to_string);
-        match (ours, parent) {
-            (true, Some(parent)) if Some(&parent) == self.approved_base.as_ref() => {
-                Resolved::Opened
-            }
-            (true, Some(parent)) => Resolved::Extended(parent),
-            _ => Resolved::Theirs(head_sha.to_string()),
+        let Some(output) = retained.output else {
+            return Err(
+                self.unavailable("the retained CVE repair has no readable output".to_string())
+            );
+        };
+        let Repaired::Finished(mitigation) = serde_json::from_value(output)
+            .map_err(|_| self.unavailable("the retained CVE repair is malformed".to_string()))?
+        else {
+            return Ok(false);
+        };
+        let publishing = mitigation.publishing;
+        if publishing.branch != head.branch {
+            return Ok(false);
         }
-    }
-}
-
-fn own_candidate(generation: GenerationId) -> String {
-    match NodeId::parse(REPAIR) {
-        Ok(node) => crate::factory::runner::candidate_message(generation, &node),
-        Err(_) => String::new(),
+        let Some(parent) = publishing.extends else {
+            return Ok(true);
+        };
+        head.head_sha = parent;
+        if head.body == publishing.described {
+            head.body = publishing.body;
+            head.attempts = attempts::read(&head.body).ok();
+        }
+        Ok(false)
     }
 }
 
@@ -691,15 +708,12 @@ impl FactSource for SharedSource {
                     "the directions of pull request #{number} name no request: {error}"
                 ))
             })?;
-        match self
-            .resolved(&head.head_sha, GenerationId::of(&request))
-            .await
+        if self
+            .resolved(&mut head, GenerationId::of(&request), cancel)
+            .await?
         {
-            Resolved::Opened => {
-                return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
-                    .map_err(|reason| self.unavailable(reason))
-            }
-            Resolved::Extended(parent) | Resolved::Theirs(parent) => head.head_sha = parent,
+            return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
+                .map_err(|reason| self.unavailable(reason));
         }
         let settlement =
             match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
@@ -1183,68 +1197,31 @@ pub fn declined_ticket(declined: &Declined, project: &str) -> Result<TicketPropo
     )
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum DeclinedFiling {
-    #[error("{0}")]
-    Unbuilt(String),
-
-    #[error("the tracker could not be read before the declined filing: {0}")]
-    Unread(Fault),
-
-    #[error("{0}")]
-    Refused(Refused),
-
-    #[error(transparent)]
-    Effect(#[from] EffectError),
+pub fn declined_tail() -> Vec<TailStep<'static>> {
+    vec![TailStep {
+        segment: "declined-filing",
+        kind: EffectName::shipped(JIRA_ISSUE_FILED),
+        delivery: DeliveryClass::Claimed,
+        effect: TailEffect::Claimed(&declined_filing),
+    }]
 }
 
-pub async fn file_declined(
-    executor: &Executor<'_>,
-    context: &EffectContext,
-    declined: &Declined,
-) -> Result<(), DeclinedFiling> {
-    let proposal =
-        declined_ticket(declined, executor.project()).map_err(DeclinedFiling::Unbuilt)?;
-    let filing = Filing::new(proposal.clone(), context.clone(), executor.project());
-    let operation = proposal.operation();
-    let resource = operation.target();
-    let payload = operation.payload();
-    let identity = filing.identity.clone();
-    let effect = identity.effect_id();
-    let held = filing
-        .held(&identity)
-        .await
-        .map_err(DeclinedFiling::Unread)?;
-    let legacy = Legacy {
-        identity,
-        postcondition: FILED.to_string(),
-        head: String::new(),
-        approval: None,
-        facts: &filing,
+fn declined_filing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    let refused = |reason: String| EffectError::Unbuildable {
+        kind: EffectName::shipped(JIRA_ISSUE_FILED),
+        reason,
     };
-    let proposed = Proposed {
-        effect_id: &effect,
-        resource: &resource,
-        payload: &payload,
+    let output = serde_json::from_value::<Repaired>(delivered.output.clone())
+        .map_err(|_| refused("the output is not a CVE disposition".to_string()))?;
+    let Repaired::NoChange(declined) = output else {
+        return Err(refused("the output is not a declined advisory".to_string()));
     };
-    match assess(&legacy, &proposed, &held) {
-        Adoption::Adopted(_) => Ok(()),
-        Adoption::Refused(refusal) => Err(DeclinedFiling::Refused(refusal)),
-        Adoption::Absent => {
-            executor
-                .execute(
-                    ProposedEffect {
-                        capability: fiddle_core::CapabilityId(MITIGATE),
-                        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-                        target: resource,
-                        payload,
-                    },
-                    operation,
-                )
-                .await?;
-            Ok(())
-        }
-    }
+    let proposal = declined_ticket(&declined, delivered.project).map_err(refused)?;
+    Ok(Box::new(Filing::new(
+        proposal,
+        delivered.context.clone(),
+        delivered.project,
+    )))
 }
 
 fn filed(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {

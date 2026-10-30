@@ -5,7 +5,9 @@ use std::process::Output;
 use fiddle_core::{Digest, WorkKey};
 use tokio_util::sync::CancellationToken;
 
-use super::artifact::{ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader};
+use super::artifact::{
+    ArtifactError, ArtifactKind, ArtifactRef, ObjectId, ObjectReader, ResolvedArtifact,
+};
 use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, SlotEntry, WorkRecord};
 use crate::git::publish::{rejected_reason, validate_branch};
 use crate::git::GitCli;
@@ -161,6 +163,7 @@ pub enum StoreError {
 pub struct CheckedOutput {
     pub binding: OutputBinding,
     pub invalid: Option<String>,
+    pub output: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -334,6 +337,19 @@ impl RecordStore {
                     .map(|error| error.to_string()),
             };
             outputs.push(CheckedOutput {
+                output: if invalid.is_none() {
+                    binding.artifacts.iter().find_map(|artifact| {
+                        if artifact.kind != ArtifactKind::Json {
+                            return None;
+                        }
+                        match peek.reader.resolve(artifact) {
+                            Ok(ResolvedArtifact::Json(value)) => Some(value),
+                            _ => None,
+                        }
+                    })
+                } else {
+                    None
+                },
                 binding: binding.clone(),
                 invalid,
             });

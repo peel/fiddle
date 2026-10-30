@@ -118,32 +118,39 @@ fn exercise(input: Value) -> Value {
         .iter()
         .map(|case| case.as_str().expect("a case is named").to_string())
         .collect();
-    let running: Vec<std::thread::JoinHandle<serde_json::Map<String, Value>>> = cases
-        .into_iter()
-        .map(|case| {
-            std::thread::spawn(move || {
-                let mut measured = serde_json::Map::new();
-                match case.as_str() {
-                    "publish" => published(&mut measured),
-                    "retry-after-each-step" => retried(&mut measured),
-                    "legacy-present" => adopted(&mut measured, BODY),
-                    "legacy-mismatch" => {
-                        adopted(&mut measured, "a body the legacy run wrote");
-                        mismatched(&mut measured);
-                    }
-                    "fact-revision-only" => {
-                        revised(&mut measured);
-                        unpublishable_reuse(&mut measured);
-                    }
-                    other => panic!("no case is named {other}"),
-                }
-                measured
-            })
-        })
-        .collect();
+    let mut pending = cases.into_iter();
     let mut measured = serde_json::Map::new();
-    for case in running {
-        measured.extend(case.join().expect("a case runs to its end"));
+    loop {
+        let running: Vec<_> = pending
+            .by_ref()
+            .take(2)
+            .map(|case| {
+                std::thread::spawn(move || {
+                    let mut measured = serde_json::Map::new();
+                    match case.as_str() {
+                        "publish" => published(&mut measured),
+                        "retry-after-each-step" => retried(&mut measured),
+                        "legacy-present" => adopted(&mut measured, BODY),
+                        "legacy-mismatch" => {
+                            adopted(&mut measured, "a body the legacy run wrote");
+                            mismatched(&mut measured);
+                        }
+                        "fact-revision-only" => {
+                            revised(&mut measured);
+                            unpublishable_reuse(&mut measured);
+                        }
+                        other => panic!("no case is named {other}"),
+                    }
+                    measured
+                })
+            })
+            .collect();
+        if running.is_empty() {
+            break;
+        }
+        for case in running {
+            measured.extend(case.join().expect("a case runs to its end"));
+        }
     }
     Value::Object(measured)
 }
@@ -225,14 +232,10 @@ fn published(measured: &mut serde_json::Map<String, Value>) {
 }
 
 fn retried(measured: &mut serde_json::Map<String, Value>) {
-    let running: Vec<(&str, std::thread::JoinHandle<(bool, Value)>)> = STEPS
-        .into_iter()
-        .map(|failing| (failing, std::thread::spawn(move || retried_after(failing))))
-        .collect();
     let mut held = true;
     let mut detail = serde_json::Map::new();
-    for (failing, step) in running {
-        let (step_held, step_detail) = step.join().expect("a retry runs to its end");
+    for failing in STEPS {
+        let (step_held, step_detail) = retried_after(failing);
         held &= step_held;
         detail.insert(failing.to_string(), step_detail);
     }
@@ -860,6 +863,8 @@ impl World {
                     context: &context,
                     trace: &Untraced,
                     steps: &steps,
+                    rejected: &[],
+                    no_change: &[],
                     admission: Admission {
                         clock: Arc::new(WallClock),
                         owner: "publication-test",
