@@ -119,6 +119,53 @@ fn release_removes_only_worktrees_of_retained_candidates() {
 }
 
 #[test]
+fn release_preserves_a_linked_record_repository_and_every_refused_batch_member() {
+    let measured: Vec<_> = ["direct", "alias", "mixed"]
+        .into_iter()
+        .map(|case| {
+            let world = World::new(2);
+            let own = &world.worktrees[0];
+            let other = &world.worktrees[1];
+            let authority = open(own, path(&world.remote)).unwrap();
+            let Ok(Retention::Retained(retained)) = attempt(&authority, None, &world.outputs) else {
+                panic!("both candidates are retained");
+            };
+            let alias = world.dir.path().join("authority-alias");
+            std::os::unix::fs::symlink(own, &alias).unwrap();
+            let paths = match case {
+                "direct" => vec![own.clone()],
+                "alias" => vec![alias.clone()],
+                "mixed" => vec![other.clone(), alias.clone()],
+                _ => unreachable!(),
+            };
+            let result = release(&authority, &retained, &paths);
+            json!({
+                "case": case,
+                "refused": matches!(&result, Err(ReleaseError::NotRetainedWorktree { path, .. }) if paths.contains(path)),
+                "own_exists": own.exists(),
+                "other_exists": other.exists(),
+            })
+        })
+        .collect();
+    assert_eq!(
+        measured,
+        ["direct", "alias", "mixed"].map(|case| json!({
+            "case": case, "refused": true, "own_exists": true, "other_exists": true,
+        }))
+    );
+
+    let world = World::new(2);
+    let authority = open(&world.worktrees[0], path(&world.remote)).unwrap();
+    let Ok(Retention::Retained(retained)) = attempt(&authority, None, &world.outputs) else {
+        panic!("both candidates are retained");
+    };
+    release(&authority, &retained, &world.worktrees[1..]).unwrap();
+    assert!(world.worktrees[0].exists());
+    assert!(!world.worktrees[1].exists());
+    assert_eq!(observe(&authority).unwrap().record().outputs, world.outputs);
+}
+
+#[test]
 #[ignore = "runs only as a worker process that retain_accepted_candidate_and_evidence_before_suspension spawns"]
 fn retention_worker() {
     let order: Value = serde_json::from_str(

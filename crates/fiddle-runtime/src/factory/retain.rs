@@ -109,6 +109,12 @@ impl Retained {
         worktrees: &[P],
         cancel: &CancellationToken,
     ) -> Result<(), ReleaseError> {
+        let repository = authority.repository().canonicalize().map_err(|_| {
+            ReleaseError::NotRetainedWorktree {
+                path: authority.repository().to_path_buf(),
+                reason: "the record repository cannot be resolved",
+            }
+        })?;
         let linked = authority.linked_worktrees(cancel).await?;
         let candidates: BTreeSet<&str> = self
             .outputs
@@ -127,6 +133,9 @@ impl Retained {
             let canonical = worktree
                 .canonicalize()
                 .map_err(|_| refuse("the path does not exist"))?;
+            if canonical == repository {
+                return Err(refuse("it is the record repository"));
+            }
             let Some((listed, head)) = linked
                 .iter()
                 .find(|(listed, _)| listed.canonicalize().ok().as_ref() == Some(&canonical))

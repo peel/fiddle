@@ -333,6 +333,10 @@ impl RecordAuthority {
         &self.work
     }
 
+    pub(crate) fn repository(&self) -> &Path {
+        self.store.repository()
+    }
+
     pub async fn unretained(
         &self,
         revision: &str,
