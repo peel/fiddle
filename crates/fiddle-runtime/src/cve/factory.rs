@@ -30,6 +30,7 @@ use crate::factory::artifact::{ArtifactKind, ObjectId};
 use crate::factory::claim::{Delivery, Inspection};
 use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use crate::factory::evaluation::{SemanticReview, Validator};
+use crate::factory::git_record::CheckedOutput;
 use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
 use crate::factory::publication::{self, Publication, Publishes};
@@ -188,6 +189,15 @@ pub struct Declined {
 pub enum Repaired {
     Finished(Box<Mitigation>),
     NoChange(Box<Declined>),
+    Rejected(Box<Refused>),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Refused {
+    pub finding: Finding,
+    pub breach: String,
+    pub counted: Option<Counted>,
 }
 
 impl Repaired {
@@ -195,6 +205,7 @@ impl Repaired {
         match self {
             Repaired::Finished(mitigation) => mitigation.counted.as_ref(),
             Repaired::NoChange(declined) => declined.counted.as_ref(),
+            Repaired::Rejected(refused) => refused.counted.as_ref(),
         }
     }
 }
@@ -593,14 +604,13 @@ impl SharedSource {
         })
     }
 
-    async fn resolved(
+    async fn retained(
         &self,
-        head: &mut SharedHead,
         generation: GenerationId,
         cancel: &CancellationToken,
-    ) -> Result<bool, Unavailable> {
+    ) -> Result<Vec<CheckedOutput>, Unavailable> {
         let Some(record) = &self.record else {
-            return Ok(false);
+            return Ok(vec![]);
         };
         let unread = |_| self.unavailable("the retained CVE work could not be read".to_string());
         let authority = RecordAuthority::open(
@@ -614,40 +624,41 @@ impl SharedSource {
         .await
         .map_err(unread)?;
         let Some(peeked) = authority.peek(cancel).await.map_err(unread)? else {
-            return Ok(false);
+            return Ok(vec![]);
         };
-        let Some(retained) = peeked.outputs.into_iter().find(|checked| {
-            checked.invalid.is_none()
-                && checked.binding.key.generation == generation
-                && checked.binding.key.node.as_str() == REPAIR
+        Ok(peeked
+            .outputs
+            .into_iter()
+            .filter(|checked| {
+                checked.invalid.is_none()
+                    && checked.binding.key.generation == generation
+                    && checked.binding.key.node.as_str() == REPAIR
+            })
+            .collect())
+    }
+
+    fn repaired(&self, checked: &CheckedOutput) -> Result<Repaired, Unavailable> {
+        let output = checked.output.clone().ok_or_else(|| {
+            self.unavailable("the retained CVE repair has no readable output".to_string())
+        })?;
+        serde_json::from_value(output)
+            .map_err(|_| self.unavailable("the retained CVE repair is malformed".to_string()))
+    }
+
+    fn extended(
+        &self,
+        retained: &[CheckedOutput],
+        head: &mut SharedHead,
+    ) -> Result<bool, Unavailable> {
+        let Some(pushed) = retained.iter().find(|checked| {
+            checked.binding.artifacts.iter().any(|artifact| {
+                artifact.kind == ArtifactKind::Candidate
+                    && artifact.object.as_str() == head.head_sha
+            })
         }) else {
             return Ok(false);
         };
-        let pushed = retained.binding.artifacts.iter().any(|artifact| {
-            artifact.kind == ArtifactKind::Candidate && artifact.object.as_str() == head.head_sha
-        });
-        let repaired = match (retained.output, pushed) {
-            (Some(output), _) => serde_json::from_value::<Repaired>(output).map_err(|_| {
-                self.unavailable("the retained CVE repair is malformed".to_string())
-            })?,
-            (None, true) => {
-                return Err(
-                    self.unavailable("the retained CVE repair has no readable output".to_string())
-                )
-            }
-            (None, false) => return Ok(false),
-        };
-        if !pushed {
-            if let Some(counted) = repaired
-                .counted()
-                .filter(|counted| counted.pull_request == head.number && counted.body == head.body)
-            {
-                head.body = counted.held.clone();
-                head.attempts = attempts::read(&head.body).ok();
-            }
-            return Ok(false);
-        }
-        let Repaired::Finished(mitigation) = repaired else {
+        let Repaired::Finished(mitigation) = self.repaired(pushed)? else {
             return Ok(false);
         };
         let publishing = mitigation.publishing;
@@ -663,6 +674,43 @@ impl SharedSource {
             head.attempts = attempts::read(&head.body).ok();
         }
         Ok(false)
+    }
+
+    fn uncounted(
+        &self,
+        retained: &[CheckedOutput],
+        work: SharedWork,
+    ) -> Result<SharedWork, Unavailable> {
+        let Some(head) = &work.pull_request else {
+            return Ok(work);
+        };
+        for checked in retained {
+            let repaired = self.repaired(checked)?;
+            let Some(counted) = repaired
+                .counted()
+                .filter(|counted| counted.pull_request == head.number && counted.body == head.body)
+            else {
+                continue;
+            };
+            let mut held = work.clone();
+            if let Some(head) = held.pull_request.as_mut() {
+                head.body = counted.held.clone();
+                head.attempts = attempts::read(&head.body).ok();
+            }
+            let rebound = bound(NO_SHARED_WORK, &held, vec![])
+                .map_err(|reason| self.unavailable(reason))?
+                .binding;
+            let same = checked
+                .binding
+                .facts
+                .iter()
+                .filter(|fact| fact.source == SHARED)
+                .any(|fact| fact.retains(&rebound).unwrap_or(false));
+            if same {
+                return Ok(held);
+            }
+        }
+        Ok(work)
     }
 }
 
@@ -744,10 +792,8 @@ impl FactSource for SharedSource {
                     "the directions of pull request #{number} name no request: {error}"
                 ))
             })?;
-        if self
-            .resolved(&mut head, GenerationId::of(&request), cancel)
-            .await?
-        {
+        let retained = self.retained(GenerationId::of(&request), cancel).await?;
+        if self.extended(&retained, &mut head)? {
             return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
                 .map_err(|reason| self.unavailable(reason));
         }
@@ -811,6 +857,7 @@ impl FactSource for SharedSource {
                 .unwrap_or_default(),
             pull_request: Some(head),
         };
+        let work = self.uncounted(&retained, work)?;
         let sha = work
             .pull_request
             .as_ref()
@@ -857,9 +904,6 @@ pub enum RepairError {
 
     #[error("the repair attempt failed before it reported")]
     Failed,
-
-    #[error("the repair attempt {0}, and an undeclared change refuses the whole attempt")]
-    Undeclared(String),
 
     #[error("the repair attempt did not account for {0}")]
     Unaccounted(String),
@@ -1029,7 +1073,15 @@ impl CveEditor {
                 _ => RepairError::Failed,
             })?;
         if let Some(breach) = &attempt.undeclared {
-            return Err(RepairError::Undeclared(breach.to_string()));
+            let refused = Repaired::Rejected(Box::new(Refused {
+                finding: Finding::of(&finding),
+                breach: format!(
+                    "the repair attempt {breach}, and an undeclared change refuses the whole \
+                     attempt"
+                ),
+                counted: self.counted()?,
+            }));
+            return serde_json::to_value(&refused).map_err(|_| RepairError::Unserializable);
         }
         let disposed = attempt
             .report
@@ -1173,7 +1225,7 @@ impl Publishes for Published {
 fn finished(output: &Value) -> Result<Mitigation, String> {
     match serde_json::from_value::<Repaired>(output.clone()) {
         Ok(Repaired::Finished(mitigation)) => Ok(*mitigation),
-        Ok(Repaired::NoChange(_)) | Err(_) => Err(
+        Ok(Repaired::NoChange(_) | Repaired::Rejected(_)) | Err(_) => Err(
             "the accepted output is not a finished mitigation, so it names nothing to publish"
                 .to_string(),
         ),

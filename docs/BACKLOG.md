@@ -3170,6 +3170,8 @@ compares resource, payload and state before a marker hit counts as filed. A decl
   text of the reason tells them apart. Pending checks return exit 11 in the observed route;
   legacy returns exit 0 with `nothing_to_do`. Unreadable checks return exit 11 in both routes.
 - `inspect` reads the shared pull request on the forge to bind `cve.shared`.
+- An undeclared edit ends with the terminal `rejected` and exit 12. The legacy route publishes it
+  as an unproved draft for judgement and exits 0.
 - The legacy route publishes work whose checks fail as a draft pull request labelled unproved, for a
   person to judge (`publish_for_judgement`). The observed route does not build it. Its evaluation is
   mandatory, so the gate rejects that work with exit 12 and publishes nothing. The attempt still
@@ -3190,12 +3192,18 @@ fact binding. The paired legacy/observed decline case measures equal exit, call 
 marker and summary, and pins the differing rationale texts. The pending and unreadable check
 comparison records the exit difference above; neither route makes a paid request in those cases.
 
-Status: Further resolved 2026-11-02 in 9.d iteration 4. Every attempt on a shared pull request now
-counts once, as legacy `record_attempt` counts it. A rejected candidate and a declined advisory
-write the held body with the attempt count one higher, through a claimed `ensure_pull_request_body`
-step under the legacy identity. The source binds the held body again when the body holds the count
-that its own generation wrote, so a retry after a lost answer does not count twice. The case
-`every_attempt_on_a_shared_pull_request_counts_once` in `factory_cve.rs` measures this.
+Status: Further resolved 2026-11-02 in 9.d iterations 4 and 8. On a shared pull request, a
+candidate the gate rejects, an undeclared edit and a declined advisory each write the held body with
+the attempt count one higher, through a claimed `ensure_pull_request_body` step under the legacy
+identity. This is where legacy `record_attempt` counts. The source binds the held body again only
+when the body holds the count of a retained repair of this generation and the rebound work is the
+work that repair was bound to. So a retry, or a restart from an unknown count claim, does not count
+twice, and an attempt after the head moves counts one higher. The case
+`every_attempt_on_a_shared_pull_request_counts_once` in `factory_cve.rs` measures each path. Two
+paths stay uncounted: an attempt that the editor stops with an error runs no tail (legacy does not
+count an agent error either), and a development abandoned or out of budget runs no tail. A rejected
+run whose count step is left unknown still exits 12, and its payload does not name the unknown
+claim; the next run resolves it.
 
 ### 2026-10-27 — The tail publishes to the origin of the `[workspace] fixture`
 `runner::CandidateTree` builds the work tree at the accepted candidate from the record repository,

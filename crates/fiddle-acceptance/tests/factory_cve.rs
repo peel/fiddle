@@ -126,6 +126,22 @@ fn repaired_and_judged(verdict: &str) -> Vec<Answering> {
         .collect()
 }
 
+fn undeclared() -> Vec<Answering> {
+    let mut turns = repair_turns();
+    turns.insert(
+        1,
+        usage(calls(
+            "write_file",
+            json!({"path": "UNDECLARED.md", "contents": "an edit the report does not name\n"}),
+        )),
+    );
+    turns.extend([
+        reported(&["go.mod"], true, FIXED_NOTE),
+        reported(&["go.mod"], true, FIXED_NOTE),
+    ]);
+    turns.into_iter().map(Answering::Always).collect()
+}
+
 fn declining() -> Vec<Answering> {
     vec![Answering::Always(reported(&[], false, DECLINED_NOTE))]
 }
@@ -652,6 +668,46 @@ impl World {
         World::committed(&at, "the approved acceptance rule");
         git(&at, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
         said_by_git(&at, &["rev-parse", "HEAD"])
+    }
+
+    fn advanced(&self, branch: &str) -> String {
+        let (_seed, at) = self.seeded();
+        git(&at, &["fetch", "-q", "origin", branch]);
+        git(&at, &["checkout", "-q", "FETCH_HEAD"]);
+        std::fs::write(at.join("NOTES.md"), "a person moved this branch\n").unwrap();
+        World::committed(&at, "a person moved the shared branch");
+        git(
+            &at,
+            &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+        );
+        let head = said_by_git(&at, &["rev-parse", "HEAD"]);
+        std::fs::write(
+            self.stub.join("checks_seed"),
+            json!([{
+                "name": FAILED_CHECK,
+                "status": "completed",
+                "conclusion": "failure",
+                "head_sha": head,
+                "details_url": "https://ci.example/runs/8",
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        head
+    }
+
+    fn claims(&self) -> Vec<Value> {
+        self.record_refs()
+            .iter()
+            .filter_map(|at| {
+                serde_json::from_str::<Value>(&said_by_git(
+                    &self.remote(),
+                    &["show", &format!("{at}:record.json")],
+                ))
+                .ok()
+            })
+            .flat_map(|record| record["claims"].as_array().cloned().unwrap_or_default())
+            .collect()
     }
 
     fn committed_on(&self, branch: &str) -> String {
@@ -1445,6 +1501,10 @@ fn exercise(input: Value) -> Value {
         let (retried, retried_held) = world.after_the_lease(&selected());
         let once = paid == 3
             && retried.code == Some(12)
+            && world
+                .forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"))
+                .len()
+                == 1
             && world.gateway.served() == paid
             && counted_once(&world);
         measured.insert(
@@ -1467,6 +1527,103 @@ fn exercise(input: Value) -> Value {
         );
         launched.push(lost);
         launched.push(retried);
+
+        let world = World::new(undeclared(), Shared::Under, Checks::Failing);
+        let refused = world.observed("run", CAPABILITY, &selected());
+        let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        let held = refused.code == Some(12)
+            && described.len() == 1
+            && counted_once(&world)
+            && world.shared_commits() == "0"
+            && world.tracker.created().is_empty();
+        qualification.push(("undeclared_edit_on_a_shared_pull_request_counts", held));
+        measured.insert(
+            "undeclared_shared".to_string(),
+            json!({
+                "run": refused.summary(),
+                "described": described,
+                "paid": world.gateway.served(),
+            }),
+        );
+        launched.push(refused);
+
+        let script: Vec<Answering> = repaired_and_judged("unsatisfied")
+            .into_iter()
+            .chain(repaired_and_judged("unsatisfied"))
+            .collect();
+        let world = World::new(script, Shared::Under, Checks::Failing);
+        let first = world.observed("run", CAPABILITY, &selected());
+        let moved = world.advanced(SHARED_BRANCH);
+        let second = world.observed("run", CAPABILITY, &selected());
+        let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        let rose = first.code == Some(12)
+            && second.code == Some(12)
+            && world.gateway.served() == 6
+            && described.len() == 2
+            && described[0].contains(&format!("{ATTEMPTS_START}\nAttempts: 1\n"))
+            && described[1].contains(&format!("{ATTEMPTS_START}\nAttempts: 2\n"));
+        qualification.push(("a_moved_shared_head_counts_the_next_attempt", rose));
+        measured.insert(
+            "moved_head".to_string(),
+            json!({
+                "first": first.summary(),
+                "second": second.summary(),
+                "moved": moved,
+                "paid": world.gateway.served(),
+                "described": described,
+            }),
+        );
+        launched.push(first);
+        launched.push(second);
+
+        let mut unknown = Vec::new();
+        for (script, settled) in [(repaired_and_judged("unsatisfied"), 12), (declining(), 0)] {
+            let world = World::new(script, Shared::Under, Checks::Failing);
+            world.leased(SHORT_LEASE);
+            let unreadable = world.stub.join("pulls_unreadable_after_a_patch");
+            std::fs::write(&unreadable, "502").unwrap();
+            let broke = world.observed("run", CAPABILITY, &selected());
+            let paid = world.gateway.served();
+            let left = world
+                .claims()
+                .iter()
+                .filter(|claim| claim["phase"] == json!("unknown"))
+                .count();
+            std::fs::remove_file(&unreadable).unwrap();
+            let (resumed, resumed_held) = world.after_the_lease(&selected());
+            let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+            let unresolved = world
+                .claims()
+                .iter()
+                .filter(|claim| claim["phase"] == json!("unknown"))
+                .count();
+            let once = left == 1
+                && unresolved == 0
+                && resumed.code == Some(settled)
+                && world.gateway.served() == paid
+                && described.len() == 1
+                && counted_once(&world);
+            unknown.push(match once {
+                true => world.gateway.served().saturating_sub(paid),
+                false => usize::MAX,
+            });
+            measured.insert(
+                format!("unknown_count_{settled}"),
+                json!({
+                    "broke": broke.summary(),
+                    "resumed": resumed.summary(),
+                    "admission_held_retries": resumed_held,
+                    "unknown_claims_after_break": left,
+                    "unknown_claims_after_resume": unresolved,
+                    "paid_before": paid,
+                    "paid_after": world.gateway.served(),
+                    "described": described,
+                }),
+            );
+            launched.push(broke);
+            launched.push(resumed);
+        }
+        measured.insert("unknown_count_repeated".to_string(), json!(unknown));
     }
 
     if cases.contains(&"tracker-tail-failure") {
@@ -1841,6 +1998,11 @@ fn every_attempt_on_a_shared_pull_request_counts_once() {
         "{measured:#}"
     );
     assert_eq!(measured["lost_count_repeated"], json!(0), "{measured:#}");
+    assert_eq!(
+        measured["unknown_count_repeated"],
+        json!([0, 0]),
+        "{measured:#}"
+    );
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
 }
 
