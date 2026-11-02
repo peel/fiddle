@@ -1141,6 +1141,7 @@ impl<'ast> syn::visit::Visit<'ast> for CoreShape {
             .segments
             .last()
             .is_some_and(|segment| segment.ident == "matches")
+            && names_a_name(mac.tokens.clone())
         {
             let shape = format!("matches! in {}: {}", self.within(), mac.tokens);
             self.count(shape);
@@ -1171,7 +1172,11 @@ impl<'ast> syn::visit::Visit<'ast> for CoreShape {
             let shape = format!("match arm in {} on {name}", self.within());
             self.count(shape);
         }
-        if let Some((_, guard)) = &arm.guard {
+        if let Some((_, guard)) = arm
+            .guard
+            .as_ref()
+            .filter(|(_, guard)| names_a_name(quote::ToTokens::to_token_stream(&**guard)))
+        {
             let shape = format!("match guard in {}: if {}", self.within(), rendered(guard));
             self.count(shape);
         }
@@ -1181,6 +1186,18 @@ impl<'ast> syn::visit::Visit<'ast> for CoreShape {
 
 fn rendered(tokens: &impl quote::ToTokens) -> String {
     tokens.to_token_stream().to_string()
+}
+
+fn names_a_name(tokens: proc_macro2::TokenStream) -> bool {
+    tokens.into_iter().any(|token| match token {
+        proc_macro2::TokenTree::Group(group) => names_a_name(group.stream()),
+        proc_macro2::TokenTree::Ident(ident) => const_name(&ident),
+        proc_macro2::TokenTree::Literal(literal) => {
+            let text = literal.to_string();
+            text.starts_with('"') || text.starts_with("r\"") || text.starts_with("r#")
+        }
+        proc_macro2::TokenTree::Punct(_) => false,
+    })
 }
 
 fn const_path(path: &syn::Path) -> bool {
