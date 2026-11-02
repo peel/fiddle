@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod core_shape;
 pub mod rules;
 
 use assert_cmd::Command;
