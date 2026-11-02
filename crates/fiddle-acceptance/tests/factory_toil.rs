@@ -1020,15 +1020,32 @@ fn core_shape(file: &str, source: &str) -> std::collections::BTreeMap<String, us
     });
     let mut shape = CoreShape::default();
     syn::visit::visit_file(&mut shape, &parsed);
-    shape.0
+    shape.counts
 }
 
 #[derive(Default)]
-struct CoreShape(std::collections::BTreeMap<String, usize>);
+struct CoreShape {
+    counts: std::collections::BTreeMap<String, usize>,
+    scope: Vec<String>,
+}
 
 impl CoreShape {
     fn count(&mut self, shape: String) {
-        *self.0.entry(shape).or_default() += 1;
+        *self.counts.entry(shape).or_default() += 1;
+    }
+
+    fn within(&self) -> String {
+        if self.scope.is_empty() {
+            "file scope".to_string()
+        } else {
+            format!("fn {}", self.scope.join("::"))
+        }
+    }
+
+    fn scoped(&mut self, name: String, visit: impl FnOnce(&mut Self)) {
+        self.scope.push(name);
+        visit(self);
+        self.scope.pop();
     }
 }
 
@@ -1041,33 +1058,125 @@ impl<'ast> syn::visit::Visit<'ast> for CoreShape {
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        if matches!(item.vis, syn::Visibility::Public(_)) {
-            self.count(format!("pub const {}", item.ident));
-        }
+        self.count(format!("const {}", item.ident));
         syn::visit::visit_item_const(self, item);
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        if matches!(item.vis, syn::Visibility::Public(_)) {
-            self.count(format!("pub const {}", item.ident));
-        }
+        self.count(format!("const {}", item.ident));
         syn::visit::visit_impl_item_const(self, item);
     }
 
+    fn visit_trait_item_const(&mut self, item: &'ast syn::TraitItemConst) {
+        self.count(format!("const {}", item.ident));
+        syn::visit::visit_trait_item_const(self, item);
+    }
+
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
-        if matches!(item.vis, syn::Visibility::Public(_)) {
-            self.count(format!("pub static {}", item.ident));
-        }
+        self.count(format!("static {}", item.ident));
         syn::visit::visit_item_static(self, item);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.scoped(item.sig.ident.to_string(), |shape| {
+            syn::visit::visit_item_fn(shape, item)
+        });
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        self.scoped(rendered(&item.self_ty), |shape| {
+            syn::visit::visit_item_impl(shape, item)
+        });
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast syn::ItemTrait) {
+        self.scoped(item.ident.to_string(), |shape| {
+            syn::visit::visit_item_trait(shape, item)
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        self.scoped(item.sig.ident.to_string(), |shape| {
+            syn::visit::visit_impl_item_fn(shape, item)
+        });
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        self.scoped(item.sig.ident.to_string(), |shape| {
+            syn::visit::visit_trait_item_fn(shape, item)
+        });
+    }
+
+    fn visit_expr_binary(&mut self, expr: &'ast syn::ExprBinary) {
+        if matches!(expr.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            let mut names: Vec<String> = [&*expr.left, &*expr.right]
+                .into_iter()
+                .filter_map(named_operand)
+                .collect();
+            names.sort();
+            if !names.is_empty() {
+                let shape = format!(
+                    "name comparison in {} against {}",
+                    self.within(),
+                    names.join(" and ")
+                );
+                self.count(shape);
+            }
+        }
+        syn::visit::visit_expr_binary(self, expr);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if mac.path.is_ident("matches") {
+            let shape = format!("matches! in {}: {}", self.within(), mac.tokens);
+            self.count(shape);
+        }
+        syn::visit::visit_macro(self, mac);
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         let mut names = Vec::new();
         named_patterns(&arm.pat, &mut names);
         for name in names {
-            self.count(format!("match arm {name:?}"));
+            let shape = format!("match arm in {} on {name}", self.within());
+            self.count(shape);
+        }
+        if let Some((_, guard)) = &arm.guard {
+            let shape = format!("match guard in {}: if {}", self.within(), rendered(guard));
+            self.count(shape);
         }
         syn::visit::visit_arm(self, arm);
+    }
+}
+
+fn rendered(tokens: &impl quote::ToTokens) -> String {
+    tokens.to_token_stream().to_string()
+}
+
+fn const_path(path: &syn::Path) -> bool {
+    path.segments.last().is_some_and(|segment| {
+        let name = segment.ident.to_string();
+        name.chars().any(|c| c.is_ascii_uppercase())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+fn named_operand(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(name),
+            ..
+        }) => Some(format!("{:?}", name.value())),
+        syn::Expr::Path(path) if const_path(&path.path) => Some(rendered(path).replace(' ', "")),
+        syn::Expr::Field(field) => {
+            named_operand(&field.base).map(|base| format!("{base}.{}", rendered(&field.member)))
+        }
+        syn::Expr::MethodCall(call) => named_operand(&call.receiver),
+        syn::Expr::Reference(inner) => named_operand(&inner.expr),
+        syn::Expr::Paren(inner) => named_operand(&inner.expr),
+        _ => None,
     }
 }
 
@@ -1076,7 +1185,10 @@ fn named_patterns(pattern: &syn::Pat, names: &mut Vec<String>) {
         syn::Pat::Lit(syn::PatLit {
             lit: syn::Lit::Str(name),
             ..
-        }) => names.push(name.value()),
+        }) => names.push(format!("{:?}", name.value())),
+        syn::Pat::Path(path) if const_path(&path.path) => {
+            names.push(rendered(path).replace(' ', ""))
+        }
         syn::Pat::Or(alternatives) => alternatives
             .cases
             .iter()
@@ -1084,6 +1196,10 @@ fn named_patterns(pattern: &syn::Pat, names: &mut Vec<String>) {
         syn::Pat::Paren(inner) => named_patterns(&inner.pat, names),
         syn::Pat::Reference(inner) => named_patterns(&inner.pat, names),
         syn::Pat::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .for_each(|element| named_patterns(element, names)),
+        syn::Pat::TupleStruct(tuple) => tuple
             .elems
             .iter()
             .for_each(|element| named_patterns(element, names)),

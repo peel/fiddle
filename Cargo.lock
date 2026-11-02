@@ -588,6 +588,7 @@ version = "0.1.0"
 dependencies = [
  "assert_cmd",
  "blake3",
+ "quote",
  "regex",
  "serde_json",
  "syn 2.0.119",
