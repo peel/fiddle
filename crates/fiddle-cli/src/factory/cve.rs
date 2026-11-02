@@ -6,7 +6,7 @@ use fiddle_runtime::cve::factory::{
     SHARED,
 };
 use fiddle_runtime::factory::registry::Registration;
-use fiddle_runtime::factory::runner::Editor;
+use fiddle_runtime::factory::runner::{Editor, TailStep};
 use fiddle_runtime::factory::sources::{FactSource, Facts};
 use tokio_util::sync::CancellationToken;
 
@@ -31,8 +31,8 @@ pub const OBSERVING: Observing = Observing {
     refused: None,
     editor: Some(editor),
     reviewer: None,
-    rejected: None,
-    no_change: Some(cve::declined_tail),
+    rejected: Some(rejected),
+    no_change: Some(no_change),
     completion: None,
 };
 
@@ -108,6 +108,14 @@ fn shared(facts: &Facts) -> Result<SharedWork, FactoryError> {
             reasons: vec![format!("the fact `{SHARED}` was not observed")],
         })?;
     SharedWork::read(&observed.content).map_err(|reason| FactoryError::Unobservable { reason })
+}
+
+fn rejected(facts: &Facts) -> Result<Vec<TailStep<'static>>, FactoryError> {
+    Ok(cve::rejected_tail(&shared(facts)?))
+}
+
+fn no_change(facts: &Facts) -> Result<Vec<TailStep<'static>>, FactoryError> {
+    Ok(cve::declined_tail(&shared(facts)?))
 }
 
 fn admit(observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryError> {

@@ -1382,6 +1382,93 @@ fn exercise(input: Value) -> Value {
         }
     }
 
+    if cases.contains(&"counted") {
+        let counted_once = |world: &World| {
+            let bodies = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+            !bodies.is_empty()
+                && bodies.iter().all(|body| {
+                    body.starts_with(SHARED_BODY)
+                        && body.contains(&format!("{ATTEMPTS_START}\nAttempts: 1\n"))
+                        && !body.contains(LEGACY_SUMMARY)
+                })
+        };
+        let world = World::new(
+            repaired_and_judged("unsatisfied"),
+            Shared::Under,
+            Checks::Failing,
+        );
+        let rejected = world.observed("run", CAPABILITY, &selected());
+        let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        let held = rejected.code == Some(12)
+            && described.len() == 1
+            && counted_once(&world)
+            && world.shared_commits() == "0"
+            && world.tracker.created().is_empty()
+            && world.gateway.served() == 3;
+        qualification.push(("rejected_attempt_on_a_shared_pull_request_counts", held));
+        measured.insert(
+            "rejected_shared".to_string(),
+            json!({"run": rejected.summary(), "described": described}),
+        );
+        launched.push(rejected);
+
+        let world = World::new(declining(), Shared::Under, Checks::Failing);
+        let declined = world.observed("run", CAPABILITY, &selected());
+        let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        let held = declined.code == Some(0)
+            && declined.payload()["terminal"] == json!("no_change")
+            && described.len() == 1
+            && counted_once(&world)
+            && world.shared_commits() == "0"
+            && world.tracker.created().len() == 1;
+        qualification.push(("declined_attempt_on_a_shared_pull_request_counts", held));
+        measured.insert(
+            "declined_shared".to_string(),
+            json!({"run": declined.summary(), "described": described}),
+        );
+        launched.push(declined);
+
+        let world = World::new(
+            repaired_and_judged("unsatisfied"),
+            Shared::Under,
+            Checks::Failing,
+        );
+        world.leased(SHORT_LEASE);
+        let describe = world.stub.join("script").join(format!(
+            "PATCH_repos_{}_pulls_{SHARED_PR}",
+            REPOSITORY.replace('/', "_")
+        ));
+        std::fs::write(&describe, "200 1 commit_then_die").unwrap();
+        let lost = world.observed("run", CAPABILITY, &selected());
+        let paid = world.gateway.served();
+        std::fs::remove_file(&describe).unwrap();
+        let (retried, retried_held) = world.after_the_lease(&selected());
+        let once = paid == 3
+            && retried.code == Some(12)
+            && world.gateway.served() == paid
+            && counted_once(&world);
+        measured.insert(
+            "lost_count_repeated".to_string(),
+            json!(match once {
+                true => world.gateway.served().saturating_sub(paid),
+                false => usize::MAX,
+            }),
+        );
+        measured.insert(
+            "lost_count".to_string(),
+            json!({
+                "lost": lost.summary(),
+                "retried": retried.summary(),
+                "admission_held_retries": retried_held,
+                "paid_before": paid,
+                "paid_after": world.gateway.served(),
+                "described": world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}")),
+            }),
+        );
+        launched.push(lost);
+        launched.push(retried);
+    }
+
     if cases.contains(&"tracker-tail-failure") {
         let world = World::new(
             repaired_and_judged("satisfied"),
@@ -1741,6 +1828,19 @@ fn compose_cve_mitigation_without_absorbing_later_milestones() {
         json!(true),
         "{measured:#}"
     );
+    assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+}
+
+#[test]
+fn every_attempt_on_a_shared_pull_request_counts_once() {
+    let measured = exercise(json!({"cases":["counted"]}));
+    println!("{measured:#}");
+    assert_eq!(
+        measured["qualification_and_review_preserved"],
+        json!(true),
+        "{measured:#}"
+    );
+    assert_eq!(measured["lost_count_repeated"], json!(0), "{measured:#}");
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
 }
 

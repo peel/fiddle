@@ -3170,6 +3170,11 @@ compares resource, payload and state before a marker hit counts as filed. A decl
   text of the reason tells them apart. Pending checks return exit 11 in the observed route;
   legacy returns exit 0 with `nothing_to_do`. Unreadable checks return exit 11 in both routes.
 - `inspect` reads the shared pull request on the forge to bind `cve.shared`.
+- The legacy route publishes work whose checks fail as a draft pull request labelled unproved, for a
+  person to judge (`publish_for_judgement`). The observed route does not build it. Its evaluation is
+  mandatory, so the gate rejects that work with exit 12 and publishes nothing. The attempt still
+  counts on a shared pull request.
+
 Status: Partly unblocked 2026-10-27 by 9.0c (bean `fiddle-1hmy`). A claimed destination now
 reaches the configured clients through `Delivered::context`, and `factory::publication::forge_tail`
 publishes a branch and a pull request from the accepted candidate. `fiddle.cve` links both since 9.d
@@ -3184,6 +3189,13 @@ recognizes its own pull-request body update and restores the original body and a
 fact binding. The paired legacy/observed decline case measures equal exit, call count, label,
 marker and summary, and pins the differing rationale texts. The pending and unreadable check
 comparison records the exit difference above; neither route makes a paid request in those cases.
+
+Status: Further resolved 2026-11-02 in 9.d iteration 4. Every attempt on a shared pull request now
+counts once, as legacy `record_attempt` counts it. A rejected candidate and a declined advisory
+write the held body with the attempt count one higher, through a claimed `ensure_pull_request_body`
+step under the legacy identity. The source binds the held body again when the body holds the count
+that its own generation wrote, so a retry after a lost answer does not count twice. The case
+`every_attempt_on_a_shared_pull_request_counts_once` in `factory_cve.rs` measures this.
 
 ### 2026-10-27 — The tail publishes to the origin of the `[workspace] fixture`
 `runner::CandidateTree` builds the work tree at the accepted candidate from the record repository,
