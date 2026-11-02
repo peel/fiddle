@@ -933,7 +933,12 @@ fn printed(launched: &[Launched]) -> bool {
     })
 }
 
-fn core_files_changed_since_toil() -> Vec<String> {
+struct CoreChanges {
+    files: Vec<String>,
+    additions: Vec<String>,
+}
+
+fn core_changes_since_toil() -> CoreChanges {
     let root = support::repo_root();
     let introduced = support::git_says(
         &root,
@@ -945,22 +950,149 @@ fn core_files_changed_since_toil() -> Vec<String> {
             "crates/fiddle-runtime/src/toil/factory.rs",
         ],
     );
-    let since = match introduced.lines().last() {
-        Some(commit) => format!("{commit}^"),
-        None => "HEAD".to_string(),
-    };
+    let commit = introduced.lines().last().unwrap_or_else(|| {
+        panic!("refusing to measure core additions: no commit added crates/fiddle-runtime/src/toil/factory.rs")
+    });
+    let since = support::git_says(&root, &["rev-parse", "--verify", &format!("{commit}^")]);
     let changed = support::git_says(
         &root,
         &[
             "diff",
             "--no-ext-diff",
-            "--name-only",
+            "--no-renames",
+            "--name-status",
             &since,
             "--",
             "crates/fiddle-core",
         ],
     );
-    changed.lines().map(str::to_string).collect()
+    let mut files = Vec::new();
+    let mut additions = Vec::new();
+    for line in changed.lines() {
+        let (status, file) = line.split_once('\t').unwrap_or_else(|| {
+            panic!("refusing to measure core additions: unreadable diff line {line:?}")
+        });
+        files.push(file.to_string());
+        match status {
+            "A" => additions.push(format!("{file}: new file")),
+            "M" if file.ends_with(".rs") => {
+                let before = core_shape(
+                    file,
+                    &support::git_says(&root, &["show", &format!("{since}:{file}")]),
+                );
+                let after = core_shape(
+                    file,
+                    &std::fs::read_to_string(root.join(file)).unwrap_or_else(|source| {
+                        panic!("refusing to measure core additions: cannot read {file}: {source}")
+                    }),
+                );
+                for (shape, count) in after {
+                    let added = count.saturating_sub(before.get(&shape).copied().unwrap_or(0));
+                    additions.extend((0..added).map(|_| format!("{file}: {shape}")));
+                }
+            }
+            "M" | "D" => {}
+            other => {
+                panic!("refusing to measure core additions: unexpected status {other} for {file}")
+            }
+        }
+    }
+    let untracked = support::git_says(
+        &root,
+        &[
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "crates/fiddle-core",
+        ],
+    );
+    for file in untracked.lines() {
+        files.push(file.to_string());
+        additions.push(format!("{file}: new file"));
+    }
+    CoreChanges { files, additions }
+}
+
+fn core_shape(file: &str, source: &str) -> std::collections::BTreeMap<String, usize> {
+    let parsed = syn::parse_file(source).unwrap_or_else(|error| {
+        panic!("refusing to measure core additions: cannot parse {file}: {error}")
+    });
+    let mut shape = CoreShape::default();
+    syn::visit::visit_file(&mut shape, &parsed);
+    shape.0
+}
+
+#[derive(Default)]
+struct CoreShape(std::collections::BTreeMap<String, usize>);
+
+impl CoreShape {
+    fn count(&mut self, shape: String) {
+        *self.0.entry(shape).or_default() += 1;
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for CoreShape {
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        for variant in &item.variants {
+            self.count(format!("enum variant {}::{}", item.ident, variant.ident));
+        }
+        syn::visit::visit_item_enum(self, item);
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            self.count(format!("pub const {}", item.ident));
+        }
+        syn::visit::visit_item_const(self, item);
+    }
+
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            self.count(format!("pub const {}", item.ident));
+        }
+        syn::visit::visit_impl_item_const(self, item);
+    }
+
+    fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+        if matches!(item.vis, syn::Visibility::Public(_)) {
+            self.count(format!("pub static {}", item.ident));
+        }
+        syn::visit::visit_item_static(self, item);
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        let mut names = Vec::new();
+        named_patterns(&arm.pat, &mut names);
+        for name in names {
+            self.count(format!("match arm {name:?}"));
+        }
+        syn::visit::visit_arm(self, arm);
+    }
+}
+
+fn named_patterns(pattern: &syn::Pat, names: &mut Vec<String>) {
+    match pattern {
+        syn::Pat::Lit(syn::PatLit {
+            lit: syn::Lit::Str(name),
+            ..
+        }) => names.push(name.value()),
+        syn::Pat::Or(alternatives) => alternatives
+            .cases
+            .iter()
+            .for_each(|case| named_patterns(case, names)),
+        syn::Pat::Paren(inner) => named_patterns(&inner.pat, names),
+        syn::Pat::Reference(inner) => named_patterns(&inner.pat, names),
+        syn::Pat::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .for_each(|element| named_patterns(element, names)),
+        syn::Pat::Slice(slice) => slice
+            .elems
+            .iter()
+            .for_each(|element| named_patterns(element, names)),
+        _ => {}
+    }
 }
 
 fn differences(legacy: &Value, observed: &Value) -> Value {
@@ -1419,9 +1551,13 @@ fn exercise(input: Value) -> Value {
             .fold(0u64, u64::saturating_add);
         measured.insert("tail_repeat_model_calls".to_string(), json!(repeated));
     }
-    let core = core_files_changed_since_toil();
-    measured.insert("core_files".to_string(), json!(core));
-    measured.insert("core_domain_additions".to_string(), json!(core.len()));
+    let core = core_changes_since_toil();
+    measured.insert("core_files".to_string(), json!(core.files));
+    measured.insert("core_additions".to_string(), json!(core.additions));
+    measured.insert(
+        "core_domain_additions".to_string(),
+        json!(core.additions.len()),
+    );
     measured.insert("secrets_printed".to_string(), json!(printed(&launched)));
     Value::Object(measured)
 }
