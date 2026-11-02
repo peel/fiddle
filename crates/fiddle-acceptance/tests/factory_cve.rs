@@ -1531,7 +1531,12 @@ fn exercise(input: Value) -> Value {
         let world = World::new(undeclared(), Shared::Under, Checks::Failing);
         let refused = world.observed("run", CAPABILITY, &selected());
         let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        let named =
+            |text: &str| text.contains("without declaring") && text.contains("UNDECLARED.md");
+        let explained =
+            named(&refused.stderr) && refused.payload()["rejection"].as_str().is_some_and(named);
         let held = refused.code == Some(12)
+            && explained
             && described.len() == 1
             && counted_once(&world)
             && world.shared_commits() == "0"

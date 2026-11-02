@@ -337,6 +337,7 @@ pub struct Ran {
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
+    pub rejection: Option<String>,
     pub lapses: Vec<Lapse>,
     pub context: Option<ContextMeasure>,
     pub fan_outs: Vec<FanOutView>,
@@ -1676,6 +1677,7 @@ async fn finish(
         effects,
         suspended,
         terminal,
+        rejection: None,
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
         fan_outs: std::mem::take(&mut session.fan_outs),
@@ -2276,6 +2278,7 @@ async fn unfinished(
             suspended: None,
         },
     };
+    let rejection = TerminalKind::reason(&reached.output);
     let terminal = reached.terminal;
     session.settle_envelope().await?;
     session.release().await?;
@@ -2303,6 +2306,7 @@ async fn unfinished(
             _ => told.suspended,
         },
         terminal: Some(kind),
+        rejection,
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
         fan_outs: std::mem::take(&mut session.fan_outs),

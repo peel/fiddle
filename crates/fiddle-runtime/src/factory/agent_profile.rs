@@ -19,6 +19,8 @@ pub const TERMINAL: &str = "terminal";
 
 pub const PAYLOAD: &str = "payload";
 
+pub const REASON: &str = "reason";
+
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -59,6 +61,13 @@ impl TerminalKind {
             return None;
         }
         TerminalKind::named(fields.get(TERMINAL)?.as_str()?)
+    }
+
+    pub fn reason(value: &Value) -> Option<String> {
+        match TerminalKind::of(value)? {
+            TerminalKind::Rejected => value[PAYLOAD][REASON].as_str().map(str::to_string),
+            _ => None,
+        }
     }
 }
 

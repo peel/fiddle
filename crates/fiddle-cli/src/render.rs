@@ -1227,6 +1227,10 @@ pub fn factory_run_json(report: &RunReport) -> String {
                 })),
             },
             "terminal": report.terminal.map(|kind| kind.as_str()),
+            "rejection": match report.outcome() {
+                fiddle_core::RunOutcome::Rejected { findings } => Some(fiddle_core::joined(&findings)),
+                _ => None,
+            },
             "budget": report.budget.as_ref().map(account_json),
             "profiles": {
                 "producer": producer_json(report.producer.as_ref()),
@@ -1239,6 +1243,12 @@ pub fn factory_run_json(report: &RunReport) -> String {
             }),
         }),
     )
+}
+
+pub fn rejection(outcome: &fiddle_core::RunOutcome) {
+    if matches!(outcome, fiddle_core::RunOutcome::Rejected { .. }) {
+        eprintln!("{}", outcome_line(outcome));
+    }
 }
 
 fn run_outcome(report: &RunReport) -> &'static str {

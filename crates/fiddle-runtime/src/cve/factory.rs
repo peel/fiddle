@@ -196,7 +196,7 @@ pub enum Repaired {
 #[serde(deny_unknown_fields)]
 pub struct Refused {
     pub finding: Finding,
-    pub breach: String,
+    pub reason: String,
     pub counted: Option<Counted>,
 }
 
@@ -1075,7 +1075,7 @@ impl CveEditor {
         if let Some(breach) = &attempt.undeclared {
             let refused = Repaired::Rejected(Box::new(Refused {
                 finding: Finding::of(&finding),
-                breach: format!(
+                reason: format!(
                     "the repair attempt {breach}, and an undeclared change refuses the whole \
                      attempt"
                 ),

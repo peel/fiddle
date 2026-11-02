@@ -1729,6 +1729,7 @@ pub struct RunReport {
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
+    pub rejection: Option<String>,
     pub exhausted: Option<String>,
     pub budget: Option<BudgetView>,
     pub producer: Option<ProducerView>,
@@ -1763,7 +1764,9 @@ impl RunReport {
         }
         if self.terminal == Some(TerminalKind::Rejected) {
             return RunOutcome::Rejected {
-                findings: vec![Published::of(AGENT_REJECTED)],
+                findings: vec![Published::of(
+                    self.rejection.as_deref().unwrap_or(AGENT_REJECTED),
+                )],
             };
         }
         match (&self.suspended, &self.completion) {
@@ -2613,6 +2616,7 @@ pub async fn run(
             effects: ran.effects,
             suspended: ran.suspended,
             terminal: ran.terminal,
+            rejection: ran.rejection.clone(),
             exhausted: None,
             budget,
             producer,
@@ -2644,6 +2648,7 @@ pub async fn run(
             effects: vec![],
             suspended: None,
             terminal: None,
+            rejection: None,
             exhausted,
             budget,
             producer,
@@ -3033,6 +3038,7 @@ pub fn main(application: &Application) -> ExitCode {
     match served {
         Ok((answer, outcome)) => {
             println!("{answer}");
+            render::rejection(&outcome);
             ExitCode::from(crate::exit::code(Exit::Ran(&outcome)))
         }
         Err(error) => {
