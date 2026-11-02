@@ -1144,6 +1144,10 @@ impl Editor for CveEditor {
         self.extends.as_ref()
     }
 
+    fn writes_its_rejection(&self) -> bool {
+        true
+    }
+
     async fn edit(&self, edit: &Edit<'_>) -> Result<Value, String> {
         self.repaired(edit)
             .await

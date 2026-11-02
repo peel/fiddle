@@ -222,6 +222,10 @@ pub trait Editor: Sync {
     fn extends(&self) -> Option<&ObjectId> {
         None
     }
+
+    fn writes_its_rejection(&self) -> bool {
+        false
+    }
 }
 
 pub struct Editing<'a> {
@@ -1385,7 +1389,12 @@ async fn run_with(
                 Err(release) => Err(release),
             }
         }
-        ran => ran,
+        ran => ran.map(|ran| Ran {
+            rejection: ran
+                .rejection
+                .filter(|_| editing.is_some_and(|editing| editing.editor.writes_its_rejection())),
+            ..ran
+        }),
     }
 }
 
