@@ -1042,6 +1042,15 @@ impl CoreShape {
         }
     }
 
+    fn count_let(&mut self, pattern: &syn::Pat) {
+        let mut names = Vec::new();
+        named_patterns(pattern, &mut names);
+        for name in names {
+            let shape = format!("let pattern in {} on {name}", self.within());
+            self.count(shape);
+        }
+    }
+
     fn scoped(&mut self, name: String, visit: impl FnOnce(&mut Self)) {
         self.scope.push(name);
         visit(self);
@@ -1127,11 +1136,32 @@ impl<'ast> syn::visit::Visit<'ast> for CoreShape {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if mac.path.is_ident("matches") {
+        if mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "matches")
+        {
             let shape = format!("matches! in {}: {}", self.within(), mac.tokens);
             self.count(shape);
         }
         syn::visit::visit_macro(self, mac);
+    }
+
+    fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
+        self.count_let(&expr.pat);
+        syn::visit::visit_expr_let(self, expr);
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if local
+            .init
+            .as_ref()
+            .is_some_and(|init| init.diverge.is_some())
+        {
+            self.count_let(&local.pat);
+        }
+        syn::visit::visit_local(self, local);
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
@@ -1154,13 +1184,17 @@ fn rendered(tokens: &impl quote::ToTokens) -> String {
 }
 
 fn const_path(path: &syn::Path) -> bool {
-    path.segments.last().is_some_and(|segment| {
-        let name = segment.ident.to_string();
-        name.chars().any(|c| c.is_ascii_uppercase())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-    })
+    path.segments
+        .last()
+        .is_some_and(|segment| const_name(&segment.ident))
+}
+
+fn const_name(ident: &syn::Ident) -> bool {
+    let name = ident.to_string();
+    name.chars().any(|c| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 fn named_operand(expr: &syn::Expr) -> Option<String> {
@@ -1189,6 +1223,15 @@ fn named_patterns(pattern: &syn::Pat, names: &mut Vec<String>) {
         syn::Pat::Path(path) if const_path(&path.path) => {
             names.push(rendered(path).replace(' ', ""))
         }
+        syn::Pat::Ident(binding) => match &binding.subpat {
+            Some((_, inner)) => named_patterns(inner, names),
+            None if const_name(&binding.ident) => names.push(binding.ident.to_string()),
+            None => {}
+        },
+        syn::Pat::Struct(structure) => structure
+            .fields
+            .iter()
+            .for_each(|field| named_patterns(&field.pat, names)),
         syn::Pat::Or(alternatives) => alternatives
             .cases
             .iter()
