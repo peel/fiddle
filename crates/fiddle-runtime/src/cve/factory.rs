@@ -247,6 +247,20 @@ pub struct Blamed {
     pub details_url: Option<String>,
 }
 
+const PREFIX_REMEDY: &str = "close the shared pull request, or move its head branch under \
+     security/";
+
+const FRESH_REMEDY: &str = "close the shared pull request, so that the next run opens a fresh one";
+
+const UNASKED_REMEDY: &str = "review the shared pull request: merge it, or request changes on its \
+     head so that the next run answers them";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unadmitted {
+    pub stated: String,
+    pub remedy: &'static str,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedWork {
@@ -262,29 +276,47 @@ impl SharedWork {
             .map_err(|_| format!("the fact `{SHARED}` does not hold shared work"))
     }
 
-    pub fn admitted(&self, bound: u32) -> Result<(), String> {
+    pub fn admitted(&self, bound: u32) -> Result<(), Unadmitted> {
         let Some(head) = &self.pull_request else {
             return Ok(());
         };
+        let refused = |stated: String, remedy: &'static str| Err(Unadmitted { stated, remedy });
         if !head.branch.starts_with(PUSHABLE_PREFIX) {
-            return Err(Refusal::HeadOutsideThePushablePrefix {
-                number: head.number,
-                head: head.branch.clone(),
-                prefix: PUSHABLE_PREFIX,
-            }
-            .to_string());
+            return refused(
+                Refusal::HeadOutsideThePushablePrefix {
+                    number: head.number,
+                    head: head.branch.clone(),
+                    prefix: PUSHABLE_PREFIX,
+                }
+                .to_string(),
+                PREFIX_REMEDY,
+            );
         }
         match head.attempts {
-            None => Err(format!(
-                "the body of pull request #{} holds no readable attempt count, so this run \
-                 carries no attempt bound and attempts nothing",
-                head.number
-            )),
-            Some(spent) if spent >= bound => Err(format!(
-                "pull request #{} has used {spent} of its {bound} attempts, so the attempt bound \
-                 is reached and nothing is attempted (ADR 037)",
-                head.number
-            )),
+            None => refused(
+                format!(
+                    "the body of pull request #{} holds no readable attempt count, so this run \
+                     carries no attempt bound and attempts nothing",
+                    head.number
+                ),
+                FRESH_REMEDY,
+            ),
+            Some(spent) if spent >= bound => refused(
+                format!(
+                    "pull request #{} has used {spent} of its {bound} attempts, so the attempt \
+                     bound is reached and nothing is attempted (ADR 037)",
+                    head.number
+                ),
+                FRESH_REMEDY,
+            ),
+            Some(_) if self.blamed.is_empty() && self.asked.is_empty() => refused(
+                format!(
+                    "the checks on the head of pull request #{} have settled and blame nothing, \
+                     and no change request asks for work, so nothing is attempted",
+                    head.number
+                ),
+                UNASKED_REMEDY,
+            ),
             Some(_) => Ok(()),
         }
     }
@@ -1858,6 +1890,10 @@ mod tests {
                 attempts,
                 duplicates: vec![],
             }),
+            blamed: vec![Blamed {
+                name: "integration-build".to_string(),
+                details_url: None,
+            }],
             ..SharedWork::default()
         }
     }
@@ -1865,17 +1901,36 @@ mod tests {
     #[test]
     fn a_shared_head_outside_the_prefix_or_past_its_attempts_is_refused() {
         let under = "security/cve-remediation-2026-10-01";
+        let refuses = |work: SharedWork, said: &str| {
+            work.admitted(3)
+                .is_err_and(|refused| refused.stated.contains(said))
+        };
         assert_eq!(shared(under, Some(2)).admitted(3), Ok(()));
         assert_eq!(SharedWork::default().admitted(3), Ok(()));
-        assert!(shared("feature/cve", Some(0))
+        assert!(refuses(shared("feature/cve", Some(0)), "security/"));
+        assert!(refuses(shared(under, Some(3)), "3 of its 3 attempts"));
+        assert!(refuses(shared(under, None), "no readable attempt count"));
+    }
+
+    #[test]
+    fn a_shared_head_whose_checks_blame_nothing_is_attempted_only_when_asked() {
+        let under = "security/cve-remediation-2026-10-01";
+        let passing = SharedWork {
+            blamed: vec![],
+            ..shared(under, Some(1))
+        };
+        assert!(passing
             .admitted(3)
-            .is_err_and(|refused| refused.contains("security/")));
-        assert!(shared(under, Some(3))
-            .admitted(3)
-            .is_err_and(|refused| refused.contains("3 of its 3 attempts")));
-        assert!(shared(under, None)
-            .admitted(3)
-            .is_err_and(|refused| refused.contains("no readable attempt count")));
+            .is_err_and(|refused| refused.stated.contains("blame nothing")));
+        let asked = SharedWork {
+            asked: vec![Asked {
+                author: "a-reviewer".to_string(),
+                body: "pin the toolchain line".to_string(),
+                blocking: true,
+            }],
+            ..passing
+        };
+        assert_eq!(asked.admitted(3), Ok(()));
     }
 
     #[test]

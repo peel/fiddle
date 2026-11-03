@@ -3166,6 +3166,13 @@ compares resource, payload and state before a marker hit counts as filed. A decl
   second issue.
 - At the attempt bound the route exits 2 with `fiddle::factory::ineligible`. The legacy route
   completes with exit 0 and the row `attempt_bound_reached`.
+- On a shared pull request whose checks have settled and blame nothing, with no change request,
+  the route exits 2 with `fiddle::factory::ineligible`. The legacy route exits 0 with the row
+  `nothing_to_do`. Neither route makes a model request, writes a count or files an issue. An
+  admission refusal is a `FactoryError`, and no `FactoryError` exits 0 (`FactoryError::exit`), so the
+  observed route cannot give legacy's exit there. The case
+  `a_passing_shared_pull_request_with_nothing_asked_is_not_attempted` in `factory_cve.rs` measures
+  both routes.
 - A check that has not settled and a read that fails share the reason `facts_unavailable`. Only the
   text of the reason tells them apart. Pending checks return exit 11 in the observed route;
   legacy returns exit 0 with `nothing_to_do`. Unreadable checks return exit 11 in both routes.

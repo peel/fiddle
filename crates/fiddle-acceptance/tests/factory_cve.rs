@@ -185,6 +185,7 @@ enum Shared {
 #[derive(Clone, Copy, PartialEq)]
 enum Checks {
     Failing,
+    Passing,
     Pending,
     Unreadable,
 }
@@ -592,6 +593,13 @@ impl World {
                 "head_sha": head,
                 "details_url": "https://ci.example/runs/7",
             }),
+            Checks::Passing => json!({
+                "name": FAILED_CHECK,
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": head,
+                "details_url": "https://ci.example/runs/9",
+            }),
             Checks::Pending | Checks::Unreadable => json!({
                 "name": FAILED_CHECK,
                 "status": "in_progress",
@@ -604,6 +612,24 @@ impl World {
             std::fs::write(self.stub.join("checks_unreadable"), "502").unwrap();
         }
         head
+    }
+
+    fn request_changes(&self, body: &str) {
+        let at = self.stub.join("reviews").join(format!("pr-{SHARED_PR}"));
+        std::fs::write(
+            at.join("page-1.json"),
+            json!([{
+                "id": 9001,
+                "state": "CHANGES_REQUESTED",
+                "body": body,
+                "author_association": "MEMBER",
+                "commit_id": self.shared_head,
+                "submitted_at": "2026-10-21T00:00:00Z",
+                "user": {"id": 9001, "login": "a-reviewer", "type": "User"},
+            }])
+            .to_string(),
+        )
+        .unwrap();
     }
 
     fn converse(&self, comments: &[(u64, &str, &str, &str)]) {
@@ -2127,6 +2153,55 @@ fn declined_advisories_preserve_the_legacy_disposition_and_filing_identity() {
 }
 
 #[test]
+fn a_passing_shared_pull_request_with_nothing_asked_is_not_attempted() {
+    let legacy = World::new(vec![], Shared::Under, Checks::Passing);
+    let observed = World::new(vec![], Shared::Under, Checks::Passing);
+    let before = legacy.legacy();
+    let after = observed.observed("run", CAPABILITY, &selected());
+    let legacy_quiet = before.code == Some(0)
+        && legacy.gateway.served() == 0
+        && legacy
+            .forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"))
+            .is_empty()
+        && legacy.tracker.created().is_empty();
+    let observed_quiet = after.code == Some(2)
+        && after.stderr.contains("fiddle::factory::ineligible")
+        && after.stderr.contains("blame nothing")
+        && observed.gateway.served() == 0
+        && observed
+            .forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"))
+            .is_empty()
+        && observed.tracker.created().is_empty()
+        && observed.record_refs().is_empty();
+    let script: Vec<Answering> = repaired_and_judged("unsatisfied");
+    let world = World::new(script, Shared::Under, Checks::Passing);
+    world.request_changes(ENTITLED_SAYS);
+    let asked = world.observed("run", CAPABILITY, &selected());
+    let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+    let answered = asked.code == Some(12)
+        && world.gateway.served() == 3
+        && described.len() == 1
+        && described[0].contains(&format!("{ATTEMPTS_START}\nAttempts: 1\n"));
+    let measured = json!({
+        "legacy": before.summary(),
+        "legacy_reason": before.payload()["disposition"]["reason"],
+        "observed": after.summary(),
+        "asked": asked.summary(),
+        "asked_paid": world.gateway.served(),
+        "asked_described": described,
+        "legacy_quiet": legacy_quiet,
+        "observed_quiet": observed_quiet,
+        "asked_answered": answered,
+    });
+    println!("{measured:#}");
+    assert_eq!(
+        [legacy_quiet, observed_quiet, answered],
+        [true, true, true],
+        "{measured:#}"
+    );
+}
+
+#[test]
 fn unsettled_or_unreadable_checks_stop_both_routes_before_paid_work() {
     for checks in [Checks::Pending, Checks::Unreadable] {
         let legacy = World::new(vec![], Shared::Under, checks);
@@ -2136,7 +2211,7 @@ fn unsettled_or_unreadable_checks_stop_both_routes_before_paid_work() {
         let (legacy_exit, legacy_reason) = match checks {
             Checks::Pending => (0, "nothing_to_do"),
             Checks::Unreadable => (11, "checks_unreadable"),
-            Checks::Failing => unreachable!(),
+            Checks::Failing | Checks::Passing => unreachable!(),
         };
         assert_eq!(before.code, Some(legacy_exit), "{:?}", before.summary());
         assert_eq!(
