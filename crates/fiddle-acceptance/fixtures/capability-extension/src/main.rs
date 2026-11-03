@@ -156,6 +156,16 @@ static GATES: &[Gate] = &[
         profiles: None,
         developer: None,
     },
+    Gate {
+        capability: capability_extension::OVERREACH,
+        root: capability_extension::ORACLE_ROOT,
+        validator: capability_extension::validator,
+        reviewer: metered_reviewer,
+        tail: capability_extension::no_tail,
+        transport: chat_completions,
+        profiles: None,
+        developer: None,
+    },
 ];
 
 static APPLICATION: Application = Application {

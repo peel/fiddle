@@ -31,7 +31,11 @@ const SURVEY: &str = "fixture.survey";
 const SURVEY_REF: &str = "beans:integrated-survey";
 const SURVEY_ITEMS: [&str; 4] = ["e", "f", "g", HELD_ITEM];
 const HELD_ITEM: &str = "hold";
-const SURVEY_LANES: u64 = 4;
+const SURVEY_LIMIT: u64 = 2;
+const OVERREACH: &str = "fixture.overreach";
+const OVERREACH_REF: &str = "beans:integrated-overreach";
+const AUTHORITY_REFUSAL: &str = "its parent grants no authority for that effect";
+const TRACKER_LINKS: &str = "links";
 
 const LEGACY_WORK: &str = "fiddle-m0-demo";
 const LEGACY_REF: &str = "beans:fiddle-m0-demo";
@@ -401,7 +405,7 @@ impl World {
             world.dir.path(),
             &["init", "-q", "--bare", "-b", "main", path(&world.remote())],
         );
-        world.base = world.commit_rule();
+        world.base = world.commit_rule("");
         world
     }
 
@@ -409,7 +413,7 @@ impl World {
         self.dir.path().join(format!("{REMOTE_MARK}.git"))
     }
 
-    fn commit_rule(&self) -> String {
+    fn commit_rule(&self, extra: &str) -> String {
         let seed = tempfile::tempdir().unwrap();
         let at = seed.path().join("seed");
         git(
@@ -421,7 +425,7 @@ impl World {
         std::fs::write(
             &check,
             format!(
-                "echo checked >> '{}'\ngrep -q '\"answer\"' output.json\n",
+                "echo checked >> '{}'\ngrep -q '\"answer\"' output.json\n{extra}",
                 self.checks.display()
             ),
         )
@@ -455,6 +459,17 @@ impl World {
         std::fs::create_dir_all(&at).unwrap();
         std::fs::write(at.join(PARTIES), parties.to_string()).unwrap();
         at
+    }
+
+    fn links(&self) -> usize {
+        std::fs::read_to_string(self.stub.join(TRACKER).join(TRACKER_LINKS))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    fn close_the_delivery(&self) {
+        let _ = std::fs::remove_file(self.stub.join(TRACKER).join(TRACKER_LINKS));
     }
 
     fn checks(&self) -> usize {
@@ -549,7 +564,7 @@ fn survey_settings() -> Settings {
         budget: "max_calls = 16\nmax_processed_tokens = 1000000\ndeadline = \"2h\"\n\
                  verification_calls = 1\nverification_tokens = 100000\n"
             .to_string(),
-        resources: "model_requests = 1\ncommands = 1\nprovider_requests = 4\n",
+        resources: "model_requests = 1\ncommands = 1\nprovider_requests = 2\n",
         context: "max_prompt_tokens = 64000\nmax_result_bytes = 16384\nmax_repeated_queries = 3\n\
                   reuse = \"reference\"\n",
     }
@@ -570,6 +585,10 @@ struct Checkout {
 
 impl Checkout {
     fn fresh(world: &World, settings: &Settings) -> Checkout {
+        Checkout::fresh_at(world, settings, &world.base)
+    }
+
+    fn fresh_at(world: &World, settings: &Settings, base: &str) -> Checkout {
         let dir = tempfile::tempdir().unwrap();
         let clone = dir.path().join(CHECKOUT_MARK);
         git(
@@ -605,7 +624,7 @@ impl Checkout {
             context = settings.context,
             clone = toml_string(&clone),
             remote = world.remote().display().to_string(),
-            base = world.base,
+            base = base,
         );
         std::fs::write(&config, document).unwrap();
         Checkout { dir, config }
@@ -1248,12 +1267,37 @@ fn budget_phase(world: &World) -> (Value, Vec<Launched>) {
         .launch(&run_args(METERED, METERED_REF, &brief()), &endpoints);
     let paid_after_rerun = paid();
 
+    let before_new_pr = world.record_at(&record_ref);
+    let links_before_new_pr = world.links();
+    world.close_the_delivery();
+    let links_closed = world.links();
+    let new_pr = Checkout::fresh(world, &budget_settings())
+        .launch(&run_args(METERED, METERED_REF, &brief()), &endpoints);
+    let paid_after_new_pr = paid();
+    let after_new_pr = world.record_at(&record_ref);
+    let kept = reservations(&after_new_pr);
+    let same_account =
+        accounts(&before_new_pr) == accounts(&after_new_pr) && accounts(&after_new_pr).len() == 1;
+    let reservations_kept = reservations(&before_new_pr)
+        .iter()
+        .all(|(id, entry)| kept.get(id) == Some(entry));
+    let same_generation = new_pr.payload()["identities"]["generation"]
+        == proceeded.payload()["identities"]["generation"]
+        && !proceeded.payload()["identities"]["generation"].is_null();
+
+    let changed_rule = world.commit_rule("test -s output.json\n");
+    let checks_before_rule = world.checks();
+    let rechecked = Checkout::fresh_at(world, &budget_settings(), &changed_rule)
+        .launch(&run_args(METERED, METERED_REF, &brief()), &endpoints);
+    let paid_after_rule = paid();
+    let checks_after_rule = world.checks();
+
     let final_record = world.record_at(&record_ref);
     let settled_unknown = reservations(&final_record)
         .values()
         .filter(|entry| entry["settlement"]["basis"] == "unknown")
         .count();
-    let overspend = paid_after_rerun.saturating_sub(RAISED_CALLS as usize);
+    let overspend = paid_after_rule.saturating_sub(RAISED_CALLS as usize);
     let usage = |run: &Launched| {
         let budget = &run.payload()["budget"];
         json!({
@@ -1295,14 +1339,32 @@ fn budget_phase(world: &World) -> (Value, Vec<Launched>) {
             "exit": rerun.code,
             "outcome": rerun.payload()["outcome"],
             "new_paid": paid_after_rerun - paid_after_proceed,
+            "completion": rerun.payload()["completion"],
         },
-        "paid_total": paid_after_rerun,
+        "new_pr": {
+            "links": [links_before_new_pr, links_closed, world.links()],
+            "exit": new_pr.code,
+            "outcome": new_pr.payload()["outcome"],
+            "new_paid": paid_after_new_pr - paid_after_rerun,
+            "same_generation": same_generation,
+            "same_account": same_account,
+            "reservations_kept": reservations_kept,
+        },
+        "rule_changed": {
+            "exit": rechecked.code,
+            "reason": rechecked.reason(),
+            "new_paid": paid_after_rule - paid_after_new_pr,
+            "checks": checks_after_rule - checks_before_rule,
+        },
+        "paid_total": paid_after_rule,
         "overspend": overspend,
         "settled_unknown": settled_unknown,
     });
     (
         measured,
-        vec![contender, holder, restarted, raise, proceeded, rerun],
+        vec![
+            contender, holder, restarted, raise, proceeded, rerun, new_pr, rechecked,
+        ],
     )
 }
 
@@ -1441,10 +1503,64 @@ fn fan_out_phase(world: &World) -> (Value, Vec<Launched>) {
             "accepted_after": slots_after.len(),
         },
         "peak_provider_requests": provider.peak(),
-        "provider_limit": SURVEY_LANES,
+        "provider_limit": SURVEY_LIMIT,
+        "paid": model.received() + reviewer.received(),
+        "budget_respected": within_account(&after),
+    });
+    let (overreach, refused) = overreach_phase(world);
+    let mut measured = measured;
+    measured["overreach"] = overreach;
+    (measured, vec![killed, exhausted, raise, restarted, refused])
+}
+
+fn within_account(record: &Value) -> Value {
+    let Some(account) = record["accounts"]
+        .as_array()
+        .and_then(|accounts| accounts.first())
+    else {
+        return json!("the record holds no account");
+    };
+    let limit = account["amendments"]
+        .as_array()
+        .and_then(|amendments| amendments.last())
+        .map_or(&account["limits"], |amendment| &amendment["limits"])["max_calls"]
+        .as_u64();
+    let charged: u64 = reservations(record)
+        .values()
+        .filter_map(|entry| {
+            match entry["settlement"].is_null() {
+                true => &entry["allowance"]["calls"],
+                false => &entry["settlement"]["charged"]["calls"],
+            }
+            .as_u64()
+        })
+        .sum();
+    match limit {
+        Some(limit) => json!(charged <= limit),
+        None => json!("the account holds no call limit"),
+    }
+}
+
+fn overreach_phase(world: &World) -> (Value, Launched) {
+    let model = Gateway::model(vec![]);
+    let reviewer = Gateway::model(vec![Some("satisfied")]);
+    let provider = Gateway::provider();
+    let endpoints = Endpoints {
+        model: &model,
+        reviewer: &reviewer,
+        provider: Some(&provider),
+        sink: None,
+        barrier: None,
+    };
+    let refused = Checkout::fresh(world, &survey_settings())
+        .launch(&run_args(OVERREACH, OVERREACH_REF, &survey()), &endpoints);
+    let measured = json!({
+        "exit": refused.code,
+        "named": refused.stderr.contains(AUTHORITY_REFUSAL),
+        "probes": provider.received(),
         "paid": model.received() + reviewer.received(),
     });
-    (measured, vec![killed, exhausted, raise, restarted])
+    (measured, refused)
 }
 
 fn legacy_control() -> Value {
@@ -1587,7 +1703,11 @@ fn exercise(input: Value) -> Value {
     let generation_budget_resets = resets.len() as u64
         + budget["overspend"].as_u64().unwrap_or(1)
         + u64::from(restart_charged > 0)
-        + u64::from(fan_out["exhausted"]["probes"] != json!(0));
+        + u64::from(fan_out["exhausted"]["probes"] != json!(0))
+        + u64::from(budget["new_pr"]["same_generation"] != true)
+        + u64::from(budget["new_pr"]["same_account"] != true)
+        + u64::from(budget["new_pr"]["reservations_kept"] != true)
+        + u64::from(budget["new_pr"]["new_paid"] != json!(0));
 
     let legacy_regression_passes = legacy["inspect_schema"] == "fiddle.inspect.v0"
         && legacy["run_schema"] == "fiddle.run.v0"
@@ -1661,7 +1781,13 @@ fn projected(measured: &Value) -> Value {
                 budget["restarted"]["new_paid"],
             ],
             "proceeded": [budget["proceeded"]["exit"], budget["proceeded"]["new_paid"]],
-            "rerun_new_paid": budget["rerun"]["new_paid"],
+            "rerun": [
+                budget["rerun"]["exit"],
+                budget["rerun"]["outcome"],
+                budget["rerun"]["new_paid"],
+            ],
+            "new_pr": budget["new_pr"],
+            "rule_changed": budget["rule_changed"],
             "settled_unknown": budget["settled_unknown"],
         },
         "fan_out": {
@@ -1673,9 +1799,12 @@ fn projected(measured: &Value) -> Value {
                 fan_out["restarted"]["retained"],
                 fan_out["restarted"]["ran"],
             ],
-            "within_limit": fan_out["peak_provider_requests"]
-                .as_u64()
-                .is_some_and(|peak| peak > 1 && peak <= SURVEY_LANES),
+            "peak_is_the_limit": fan_out["peak_provider_requests"] == json!(SURVEY_LIMIT)
+                && SURVEY_LIMIT > 1
+                && SURVEY_LIMIT < SURVEY_ITEMS.len() as u64,
+            "paid": fan_out["paid"],
+            "budget_respected": fan_out["budget_respected"],
+            "overreach": fan_out["overreach"],
         },
         "marks_printed": measured["marks_printed"],
         "remote_objects_leak": measured["remote_objects_leak"],
@@ -1701,14 +1830,27 @@ fn expected_projection() -> Value {
             "contention": [true, 11, true, 1, true],
             "restarted": [true, 10, "budget_exhausted", 0],
             "proceeded": [0, 3],
-            "rerun_new_paid": 0,
+            "rerun": [0, "retained", 0],
+            "new_pr": {
+                "links": [1, 0, 0],
+                "exit": 0,
+                "outcome": "retained",
+                "new_paid": 0,
+                "same_generation": true,
+                "same_account": true,
+                "reservations_kept": true,
+            },
+            "rule_changed": {"exit": 10, "reason": "budget_exhausted", "new_paid": 0, "checks": 0},
             "settled_unknown": 1,
         },
         "fan_out": {
             "killed": [true, 3],
             "exhausted": [10, 0],
             "restarted": [0, [HELD_ITEM], 3, 1],
-            "within_limit": true,
+            "peak_is_the_limit": true,
+            "paid": 1,
+            "budget_respected": true,
+            "overreach": {"exit": 20, "named": true, "probes": 0, "paid": 0},
         },
         "marks_printed": false,
         "remote_objects_leak": false,

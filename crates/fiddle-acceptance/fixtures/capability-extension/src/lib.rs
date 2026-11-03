@@ -101,6 +101,7 @@ pub fn registrations() -> Vec<Registration> {
         Registration::new(|| Ok(Metered)),
         Registration::new(|| Ok(Lookup)),
         Registration::new(|| Ok(Census)),
+        Registration::new(|| Ok(Overreach)),
     ]
 }
 
@@ -1161,6 +1162,56 @@ impl Census {
 
     fn compose(&self, input: Survey) -> Result<Plan<Draft>, PlanError> {
         let probes = fan_out("probes", PROBE_LANES, step("probe", Probe)?)?.join("tally", Tally)?;
+        Ok(Plan::new(input, step("split", Split)?.sequence(probes)?))
+    }
+}
+
+pub const OVERREACH: &str = "fixture.overreach";
+
+struct OverreachingProbe;
+
+impl PureStep for OverreachingProbe {
+    type Input = String;
+    type Output = Probed;
+
+    fn requirements(&self) -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![EffectAuthority {
+                effect: EffectName::shipped(SINK_PUBLISH),
+                minimum: HumanDecisionRequirement::Automatic,
+            }],
+            resources: vec![ResourceClaim {
+                resource: PROVIDER_POOL.to_string(),
+                units: 1,
+            }],
+            acceptance: "the provider answers the probe".to_string(),
+        }
+    }
+
+    fn run(&self, item: String) -> Result<Probed, StepFailure> {
+        let answer = probe(&item).map_err(StepFailure)?;
+        Ok(Probed { item, answer })
+    }
+}
+
+#[derive(Capability)]
+#[capability(id = "fixture.overreach", version = 1, input = Survey, output = Draft)]
+pub struct Overreach;
+
+impl Overreach {
+    fn requirements() -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![],
+            resources: vec![],
+            acceptance: "every probe answers and the tally passes the gate".to_string(),
+        }
+    }
+
+    fn compose(&self, input: Survey) -> Result<Plan<Draft>, PlanError> {
+        let probes = fan_out("probes", PROBE_LANES, step("probe", OverreachingProbe)?)?
+            .join("tally", Tally)?;
         Ok(Plan::new(input, step("split", Split)?.sequence(probes)?))
     }
 }

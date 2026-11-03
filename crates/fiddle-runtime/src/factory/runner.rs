@@ -610,6 +610,7 @@ struct Session<'a, 'b> {
     lapses: Vec<Lapse>,
     measured: Option<ContextMeasure>,
     fan_outs: Vec<FanOutView>,
+    spent: Option<String>,
 }
 
 impl Session<'_, '_> {
@@ -1359,10 +1360,19 @@ async fn run_with(
         lapses: Vec::new(),
         measured: None,
         fan_outs: Vec::new(),
+        spent: None,
     };
     let ran = match &work.budget {
         Some(budget) => match session.budgeted(budget).await {
             Ok(()) => proceed(&mut session, repository, &work, &nodes, editing, contents).await,
+            Err(RunError::Exhausted { reason })
+                if editing.is_none()
+                    && !drafts(&work)
+                    && retained_whole(&session, &work, &nodes).unwrap_or(false) =>
+            {
+                session.spent = Some(reason);
+                proceed(&mut session, repository, &work, &nodes, editing, contents).await
+            }
             Err(refused) => Err(refused),
         },
         None => proceed(&mut session, repository, &work, &nodes, editing, contents).await,
@@ -1396,6 +1406,51 @@ async fn run_with(
             ..ran
         }),
     }
+}
+
+fn drafts(work: &Work<'_>) -> bool {
+    work.acceptance.as_ref().is_some_and(|acceptance| {
+        acceptance.developer.is_some()
+            && acceptance.profile.feedback() != DevelopmentFeedback::FinalGate
+    })
+}
+
+fn retained_whole(
+    session: &Session<'_, '_>,
+    work: &Work<'_>,
+    nodes: &[NodeDescriptor],
+) -> Result<bool, RunError> {
+    let outputs = session.outputs();
+    if nodes.is_empty() || outputs.is_empty() {
+        return Ok(false);
+    }
+    let boundary = work.input.to_string();
+    let keys = keyed(
+        nodes,
+        session.generation,
+        &boundary,
+        outputs,
+        &[],
+        &BTreeMap::new(),
+    )?;
+    let observed = Current {
+        generation: session.generation,
+        inputs: keys
+            .iter()
+            .map(|(node, key)| (node.clone(), key.input))
+            .collect(),
+        facts: work.facts.to_vec(),
+        producers: BTreeMap::new(),
+    };
+    let checks = ArtifactChecks::inspect(&session.reader, outputs);
+    let assessment = assess_settled(&work.plan, &observed, outputs, &checks, &BTreeSet::new())?;
+    Ok(assessment.permits_mutation()
+        && nodes.iter().all(|node| {
+            matches!(assessment.nodes().get(&node.path), Some(Reuse::Valid))
+                && keys
+                    .get(&node.path)
+                    .is_some_and(|key| session.intact(key).is_some())
+        }))
 }
 
 impl RunError {
@@ -2993,6 +3048,9 @@ async fn evaluated(
             }
             None => {}
         }
+    }
+    if let Some(reason) = session.spent.clone() {
+        return Err(RunError::Exhausted { reason });
     }
     if let (Some(budget), SemanticReview::Required { .. }) =
         (work.budget.as_ref(), &acceptance.validator.review)
