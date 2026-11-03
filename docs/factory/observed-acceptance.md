@@ -1,7 +1,7 @@
 # Observed-factory acceptance
 
 Status: the local lanes are measured. The live lanes are incomplete until an operator supplies their prerequisites.
-Cites: fiddle-ulnr, fiddle-uk8f, scripts/verify-factory-observed.sh, scripts/test-verify-factory-observed.sh, scripts/live-factory-confinement.sh, scripts/live-cve-steering.sh, scripts/gate-report-nextest.sh, crates/fiddle-acceptance/tests/factory_integrated.rs, .config/nextest.toml, run_integrated_restart_races_and_required_live_acceptance
+Cites: fiddle-ulnr, crates/fiddle-runtime/src/factory/runner.rs, retained_whole, crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs, OVERREACH, fiddle-uk8f, scripts/verify-factory-observed.sh, scripts/test-verify-factory-observed.sh, scripts/live-factory-confinement.sh, scripts/live-cve-steering.sh, scripts/gate-report-nextest.sh, crates/fiddle-acceptance/tests/factory_integrated.rs, .config/nextest.toml, run_integrated_restart_races_and_required_live_acceptance
 
 `scripts/verify-factory-observed.sh` is the one entry point for the acceptance of the observed factory.
 It runs every lane, keeps each raw outcome, and gives one verdict.
@@ -55,6 +55,7 @@ The script then puts each listed test in exactly one lane by its binary.
 A lane fails when a required binary is not in the listing.
 The `git-races` lane requires `factory_concurrent_effect` and `factory_integrated`.
 The `legacy-acceptance` lane requires `m0_skeleton`.
+The `integration` lane requires `fiddle-runtime::factory_lease`.
 
 Two proofs are outside this verdict, and the evidence names them under `attributed_elsewhere`:
 
@@ -69,11 +70,18 @@ Each returned field comes from process status, stub requests, Git objects or the
 
 | field | how it is measured |
 | --- | --- |
-| `retained_candidates_exact` | a killed process retains a candidate. Its digest is computed again from the Git commit. The sink payload, the claim payload digest and the later runs name the same candidate. The three accepted fan-out siblings keep the same slot and artifacts after a kill and a restart. |
+| `retained_candidates_exact` | a killed process retains a candidate. Its digest is computed again from the Git commit. The sink payload, the claim payload digest and the later runs name the same candidate. The three accepted fan-out siblings keep the same slot and artifacts after a kill and a restart, and the restart probes only the held item. |
 | `unknown_effect_redispatches` | two processes meet at a barrier, one dispatches and is killed, and later processes recover. The value counts sink requests after the kill. It is a refusal text if the race did not dispatch exactly once. |
-| `generation_budget_resets` | a held paid request is killed, and a contender and a fresh restart compete for the account. The value counts dropped or rewritten reservations and accounts in the record history. It adds paid requests above the amended limit, paid requests by the restart, and probes sent while exhausted. |
+| `generation_budget_resets` | a held paid request is killed, and a contender and a fresh restart compete for the account. Then the delivered tracker link is removed, as a closed pull request, and a new process runs the same work. The value counts dropped or rewritten reservations and accounts in the record history. It adds paid requests above the amended limit, paid requests by the restart, probes sent while exhausted, and a new-delivery run that changes the generation, the account or a reservation, or that sends a paid request. |
 | `legacy_regression_passes` | the M0 route through `fiddle` keeps its v0 schemas, executes once, and does not execute again in a second fresh process |
 | `unperformed_live_counted_as_pass` | the entry point runs with `--require-live --only live` and with the live variables removed. A zero exit, a `pass` verdict or a `pass` live lane counts as true. |
+
+The projection assertion of the same test also pins these results:
+
+- A rerun of a finished generation with a spent budget exits 0 as `retained` and sends no paid request. The runtime judges reuse before it refuses the budget, but only when every plan node is retained and valid. If the evaluation must run again, the run still stops as `budget_exhausted` before any check or paid request.
+- The survey fan-out holds `provider_requests = 2` for 4 items, and the peak concurrent provider requests equal 2.
+- The survey's paid requests stay within its account, read from the record.
+- `fixture.overreach` has a fan-out child that needs an effect its parent does not grant. The run exits 20 with the authority refusal and sends no probe and no paid request.
 
 The test is in its own serial nextest group, because it waits on lease expiry and holds stub requests.
 
@@ -85,12 +93,14 @@ Each incomplete lane gives its reason and keeps a log in the evidence directory.
 
 | verdict | exit | meaning |
 | --- | --- | --- |
-| `VERIFY: PASS` | 0 | every lane ran and passed, the live lanes included |
-| `VERIFY: LOCAL PASS, LIVE NOT RUN` | 0 | the local lanes passed; `--require-live` was not given, so no live lane ran |
+| `VERIFY: PASS` | 0 | all eight lanes ran and passed, the two live lanes included; only `--require-live` without `--only` can give it |
+| `VERIFY: LOCAL PASS (live lanes not run)` | 4 | the local lanes passed, and no live lane ran, because of `--only local` or because `--require-live` was not given |
+| `VERIFY: LIVE PASS (local lanes not run)` | 4 | the live lanes passed under `--only live`, and no local lane ran |
 | `VERIFY: INCOMPLETE` | 3 | no lane failed, and at least one required lane did not run |
 | `VERIFY: FAIL` | 1 | a lane ran and failed, or its result could not be counted |
 | `VERIFY: CANNOT RUN` | 2 | a precondition of the script itself failed, such as a missing tool or a used evidence directory |
 
+A subset run never prints `VERIFY: PASS`, and its exit code 4 differs from a full pass.
 A live lane that ran and failed is FAIL, not INCOMPLETE.
 Only a lane that did not run is INCOMPLETE.
 

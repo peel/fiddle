@@ -264,11 +264,16 @@ jq -n --slurpfile lanes "$LANES" --slurpfile revisions "$EVIDENCE/revisions.json
     ]
   }
   | .verdict = (
-      if ([.lanes[] | select(.status == "fail")] | length) > 0 then "fail"
-      elif ([.lanes[] | select(.status == "incomplete")] | length) > 0 then "incomplete"
-      elif ([.lanes[] | select(.status == "not_required")] | length) > 0 then "local_pass"
-      elif ([.lanes[] | select(.status == "pass")] | length) == (.lanes | length) and (.lanes | length) > 0 then "pass"
-      else "fail" end)' > "$EVIDENCE/evidence.json" || { echo "VERIFY: CANNOT RUN (the evidence could not be assembled)"; exit 2; }
+      ["workspace", "unit", "integration", "git-races", "observed-acceptance", "legacy-acceptance",
+       "live-confinement", "live-cve-steering"] as $every
+      | [.lanes[] | select(.status == "pass") | .name] as $passed
+      | if ([.lanes[] | select(.status == "fail")] | length) > 0 then "fail"
+        elif ([.lanes[] | select(.status == "incomplete")] | length) > 0 then "incomplete"
+        elif (.lanes | length) == 0 then "fail"
+        elif ([.lanes[] | select(.status != "pass" and .status != "not_required")] | length) > 0 then "fail"
+        elif ($every | all(. as $name | $passed | index($name) != null)) then "pass"
+        elif ([.lanes[] | select(.name | startswith("live-") | not)] | length) == 0 then "live_pass"
+        else "local_pass" end)' > "$EVIDENCE/evidence.json" || { echo "VERIFY: CANNOT RUN (the evidence could not be assembled)"; exit 2; }
 
 VERDICT=$(jq -r .verdict "$EVIDENCE/evidence.json")
 TOTAL=$(jq '.lanes | length' "$EVIDENCE/evidence.json")
@@ -281,7 +286,8 @@ echo "  not part of this verdict: ledger-live (F0), paid-profile-pilot (separate
 echo "evidence: $EVIDENCE/evidence.json"
 case "$VERDICT" in
   pass) echo "VERIFY: PASS ($PASSED of $TOTAL lanes passed, $LIVE_RAN of $LIVE_TOTAL live lanes ran)"; exit 0 ;;
-  local_pass) echo "VERIFY: LOCAL PASS, LIVE NOT RUN ($PASSED of $TOTAL lanes passed; $LIVE_RAN of $LIVE_TOTAL live lanes ran because --require-live was not given)"; exit 0 ;;
+  local_pass) echo "VERIFY: LOCAL PASS (live lanes not run; $PASSED of $TOTAL lanes passed, $LIVE_RAN of 2 live lanes ran)"; exit 4 ;;
+  live_pass) echo "VERIFY: LIVE PASS (local lanes not run; $PASSED of $TOTAL lanes passed)"; exit 4 ;;
   incomplete) echo "VERIFY: INCOMPLETE ($PASSED of $TOTAL lanes passed; incomplete: $INCOMPLETE)"; exit 3 ;;
   *) echo "VERIFY: FAIL ($PASSED of $TOTAL lanes passed)"; exit 1 ;;
 esac

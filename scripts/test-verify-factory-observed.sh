@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$ROOT/scripts/verify-factory-observed.sh"
 FAILED=0
 CHECKED=0
-EXPECTED=20
+EXPECTED=29
 PINNED="worker@sha256:$(printf 'a%.0s' $(seq 64))"
 TOKEN="ghp_sentinel_verify_factory_observed_never_printed_7c2d"
 
@@ -17,8 +17,8 @@ GIT=$(command -v git) || { echo "test-verify-factory-observed: CANNOT RUN: git i
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/test-verify-factory-observed-XXXXXX") || exit 2
 trap 'rm -rf "$DIR"' EXIT
 
-mkdir -p "$DIR/bare" "$DIR/no-server" "$DIR/docker" "$DIR/passing" "$DIR/gh-broken"
-for bin in bare no-server docker passing gh-broken; do
+mkdir -p "$DIR/bare" "$DIR/no-server" "$DIR/docker" "$DIR/passing" "$DIR/gh-broken" "$DIR/local"
+for bin in bare no-server docker passing gh-broken local; do
   ln -s "$JQ" "$DIR/$bin/jq"
   ln -s "$GIT" "$DIR/$bin/git"
 done
@@ -53,6 +53,41 @@ cat > "$DIR/gh-broken/gh" <<'EOF'
 #!/bin/sh
 echo "HTTP 401: Bad credentials" >&2
 exit 1
+EOF
+cat > "$DIR/local/cargo" <<'EOF'
+#!/bin/sh
+BINARIES="fiddle-core fiddle-runtime::factory_lease fiddle-acceptance::factory_concurrent_effect fiddle-acceptance::factory_integrated fiddle-acceptance::factory_budget_profiles fiddle-acceptance::m0_skeleton"
+case "$1 $2" in
+  "nextest --version") echo "cargo-nextest 0.0.0-fake" ;;
+  "-V "*) echo "cargo 0.0.0-fake" ;;
+  "metadata "*) printf '{"target_directory":"%s","packages":[{"targets":[{"name":"fiddle_core","doctest":true}]}]}\n' "$FAKE_TARGET" ;;
+  "nextest list")
+    printf '{"test-count":6,"rust-suites":{'
+    sep=""
+    for b in $BINARIES; do printf '%s"%s":{"binary-id":"%s","testcases":{"t":{"ignored":false}}}' "$sep" "$b" "$b"; sep=","; done
+    printf '}}\n' ;;
+  "nextest run")
+    mkdir -p "$FAKE_TARGET/nextest/gate"
+    failures=0; [ -n "${FAKE_FAIL:-}" ] && failures=1
+    {
+      printf '<testsuites tests="6" failures="%s" errors="0">\n' "$failures"
+      for b in $BINARIES; do
+        f=0; [ -n "${FAKE_FAIL:-}" ] && [ "$b" = fiddle-acceptance::m0_skeleton ] && f=1
+        printf '<testsuite name="%s" tests="1" failures="%s" errors="0">\n' "$b" "$f"
+        if [ "$f" -eq 1 ]; then
+          printf '<testcase name="t" classname="%s">\n<failure message="broken"/>\n</testcase>\n' "$b"
+        else
+          printf '<testcase name="t" classname="%s"/>\n' "$b"
+        fi
+        printf '</testsuite>\n'
+      done
+      printf '</testsuites>\n'
+    } > "$FAKE_TARGET/nextest/gate/junit.xml"
+    echo "Summary [ 0.1s] 6 tests run"
+    [ "$failures" -eq 0 ] || exit 100 ;;
+  "test --workspace") printf '   Doc-tests fiddle_core\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n' ;;
+  *) exit 99 ;;
+esac
 EOF
 chmod 755 "$DIR"/*/docker "$DIR"/*/cargo "$DIR"/gh-broken/gh
 
@@ -138,6 +173,28 @@ CHECKED=$((CHECKED + 1))
 if grep -rqF "$TOKEN" "$EVIDENCE" || printf '%s' "$OUT" | grep -qF "$TOKEN"; then
   fail "the token reached the output or the retained evidence of a lane that ran"
 fi
+
+expect_no_full_pass() {
+  CHECKED=$((CHECKED + 1))
+  case "$OUT" in *"VERIFY: PASS"*) fail "$1: a subset run printed the full PASS verdict: $OUT" ;; esac
+}
+
+run env PATH="$DIR/local:$BASE" FAKE_TARGET="$DIR/target-$((RUNS + 1))" bash "$SCRIPT" --only local --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a local-only run that passes names itself a subset" 4 "VERIFY: LOCAL PASS (live lanes not run"
+expect_no_full_pass "a local-only run"
+CHECKED=$((CHECKED + 1))
+"$JQ" -e '.verdict == "local_pass" and ([.lanes[] | select(.status != "pass")] | length) == 0 and ([.lanes[] | select(.name | startswith("live-"))] | length) == 0' \
+  "$EVIDENCE/evidence.json" >/dev/null || fail "a local-only pass must record local_pass with no live lane: $(cat "$EVIDENCE/evidence.json" 2>/dev/null)"
+expect_lane "the race lane of a local-only run" git-races pass
+
+run env PATH="$DIR/local:$BASE" FAKE_TARGET="$DIR/target-$((RUNS + 1))" bash "$SCRIPT" --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a run without --require-live that passes names itself a subset" 4 "VERIFY: LOCAL PASS (live lanes not run"
+expect_no_full_pass "a run without --require-live"
+expect_lane "a live lane that was not required" live-confinement not_required
+
+run env PATH="$DIR/local:$BASE" FAKE_TARGET="$DIR/target-$((RUNS + 1))" FAKE_FAIL=1 bash "$SCRIPT" --only local --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a local-only run with a failing test fails" 1 "VERIFY: FAIL"
+expect_lane "the legacy lane holding the failure" legacy-acceptance fail
 
 [ "$CHECKED" -eq "$EXPECTED" ] || { echo "test-verify-factory-observed: ran $CHECKED of $EXPECTED checks" >&2; exit 2; }
 [ "$FAILED" -eq 0 ] || exit 1
