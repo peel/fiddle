@@ -185,6 +185,7 @@ enum Shared {
 #[derive(Clone, Copy, PartialEq)]
 enum Checks {
     Failing,
+    FailingAndPending,
     Passing,
     Pending,
     Unreadable,
@@ -586,7 +587,7 @@ impl World {
         std::fs::create_dir_all(&at).unwrap();
         std::fs::write(at.join("page-1.json"), "[]").unwrap();
         let run = match checks {
-            Checks::Failing => json!({
+            Checks::Failing | Checks::FailingAndPending => json!({
                 "name": FAILED_CHECK,
                 "status": "completed",
                 "conclusion": "failure",
@@ -607,7 +608,19 @@ impl World {
                 "head_sha": head,
             }),
         };
-        std::fs::write(self.stub.join("checks_seed"), json!([run]).to_string()).unwrap();
+        let runs = match checks {
+            Checks::FailingAndPending => json!([
+                run,
+                {
+                    "name": "integration-deploy",
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "head_sha": head,
+                },
+            ]),
+            _ => json!([run]),
+        };
+        std::fs::write(self.stub.join("checks_seed"), runs.to_string()).unwrap();
         if checks == Checks::Unreadable {
             std::fs::write(self.stub.join("checks_unreadable"), "502").unwrap();
         }
@@ -2153,6 +2166,67 @@ fn declined_advisories_preserve_the_legacy_disposition_and_filing_identity() {
 }
 
 #[test]
+fn checks_are_read_in_the_legacy_order_on_a_shared_pull_request() {
+    let legacy = World::new(declining(), Shared::Under, Checks::FailingAndPending);
+    let observed = World::new(declining(), Shared::Under, Checks::FailingAndPending);
+    let before = legacy.legacy();
+    let after = observed.observed("run", CAPABILITY, &selected());
+    let counted = |world: &World| {
+        let bodies = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        bodies.len() == 1 && bodies[0].contains(&format!("{ATTEMPTS_START}\nAttempts: 1\n"))
+    };
+    let blamed_attempted = before.code == Some(0)
+        && after.code == Some(0)
+        && after.payload()["terminal"] == json!("no_change")
+        && legacy.gateway.served() == 1
+        && observed.gateway.served() == 1
+        && counted(&legacy)
+        && counted(&observed);
+    let bounded_body = format!(
+        "{SHARED_BODY}\n\n{ATTEMPTS_START}\nAttempts: {ATTEMPT_BOUND}\n<!-- fiddle-attempts:end -->"
+    );
+    let legacy_bound = World::new(vec![], Shared::Under, Checks::Pending);
+    let observed_bound = World::new(vec![], Shared::Under, Checks::Pending);
+    legacy_bound.seed(SHARED_BRANCH, &bounded_body);
+    observed_bound.seed(SHARED_BRANCH, &bounded_body);
+    let bound_before = legacy_bound.legacy();
+    let bound_after = observed_bound.observed("run", CAPABILITY, &selected());
+    let bound_first = bound_before.code == Some(0)
+        && bound_before.payload()["disposition"]["reason"] == json!("attempt_bound_reached")
+        && bound_after.code == Some(2)
+        && bound_after.stderr.contains("fiddle::factory::ineligible")
+        && bound_after.stderr.contains("attempt bound is reached")
+        && legacy_bound.gateway.served() == 0
+        && observed_bound.gateway.served() == 0
+        && legacy_bound
+            .forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"))
+            .is_empty()
+        && observed_bound
+            .forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"))
+            .is_empty()
+        && observed_bound.record_refs().is_empty();
+    let measured = json!({
+        "blamed_legacy": before.summary(),
+        "blamed_observed": after.summary(),
+        "blamed_paid": [legacy.gateway.served(), observed.gateway.served()],
+        "blamed_described": [
+            legacy.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}")),
+            observed.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}")),
+        ],
+        "bound_legacy": bound_before.summary(),
+        "bound_observed": bound_after.summary(),
+        "blamed_attempted": blamed_attempted,
+        "bound_first": bound_first,
+    });
+    println!("{measured:#}");
+    assert_eq!(
+        [blamed_attempted, bound_first],
+        [true, true],
+        "{measured:#}"
+    );
+}
+
+#[test]
 fn a_passing_shared_pull_request_with_nothing_asked_is_not_attempted() {
     let legacy = World::new(vec![], Shared::Under, Checks::Passing);
     let observed = World::new(vec![], Shared::Under, Checks::Passing);
@@ -2211,7 +2285,7 @@ fn unsettled_or_unreadable_checks_stop_both_routes_before_paid_work() {
         let (legacy_exit, legacy_reason) = match checks {
             Checks::Pending => (0, "nothing_to_do"),
             Checks::Unreadable => (11, "checks_unreadable"),
-            Checks::Failing | Checks::Passing => unreachable!(),
+            Checks::Failing | Checks::FailingAndPending | Checks::Passing => unreachable!(),
         };
         assert_eq!(before.code, Some(legacy_exit), "{:?}", before.summary());
         assert_eq!(

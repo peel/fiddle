@@ -81,6 +81,7 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
     let config = observation.config;
     Ok(vec![Box::new(SharedSource {
         gh: clients.github().map_err(FactoryError::ClientUnresolved)?,
+        attempt_bound: deployment.max_attempts,
         repo: clients
             .repository()
             .map_err(FactoryError::ClientUnresolved)?

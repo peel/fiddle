@@ -270,6 +270,42 @@ pub struct SharedWork {
     pub blamed: Vec<Blamed>,
 }
 
+impl SharedHead {
+    pub fn admitted(&self, bound: u32) -> Result<(), Unadmitted> {
+        let refused = |stated: String, remedy: &'static str| Err(Unadmitted { stated, remedy });
+        if !self.branch.starts_with(PUSHABLE_PREFIX) {
+            return refused(
+                Refusal::HeadOutsideThePushablePrefix {
+                    number: self.number,
+                    head: self.branch.clone(),
+                    prefix: PUSHABLE_PREFIX,
+                }
+                .to_string(),
+                PREFIX_REMEDY,
+            );
+        }
+        match self.attempts {
+            None => refused(
+                format!(
+                    "the body of pull request #{} holds no readable attempt count, so this run \
+                     carries no attempt bound and attempts nothing",
+                    self.number
+                ),
+                FRESH_REMEDY,
+            ),
+            Some(spent) if spent >= bound => refused(
+                format!(
+                    "pull request #{} has used {spent} of its {bound} attempts, so the attempt \
+                     bound is reached and nothing is attempted (ADR 037)",
+                    self.number
+                ),
+                FRESH_REMEDY,
+            ),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
 impl SharedWork {
     pub fn read(content: &Value) -> Result<SharedWork, String> {
         serde_json::from_value(content.clone())
@@ -280,44 +316,17 @@ impl SharedWork {
         let Some(head) = &self.pull_request else {
             return Ok(());
         };
-        let refused = |stated: String, remedy: &'static str| Err(Unadmitted { stated, remedy });
-        if !head.branch.starts_with(PUSHABLE_PREFIX) {
-            return refused(
-                Refusal::HeadOutsideThePushablePrefix {
-                    number: head.number,
-                    head: head.branch.clone(),
-                    prefix: PUSHABLE_PREFIX,
-                }
-                .to_string(),
-                PREFIX_REMEDY,
-            );
-        }
-        match head.attempts {
-            None => refused(
-                format!(
-                    "the body of pull request #{} holds no readable attempt count, so this run \
-                     carries no attempt bound and attempts nothing",
-                    head.number
-                ),
-                FRESH_REMEDY,
-            ),
-            Some(spent) if spent >= bound => refused(
-                format!(
-                    "pull request #{} has used {spent} of its {bound} attempts, so the attempt \
-                     bound is reached and nothing is attempted (ADR 037)",
-                    head.number
-                ),
-                FRESH_REMEDY,
-            ),
-            Some(_) if self.blamed.is_empty() && self.asked.is_empty() => refused(
-                format!(
+        head.admitted(bound)?;
+        match self.blamed.is_empty() && self.asked.is_empty() {
+            true => Err(Unadmitted {
+                stated: format!(
                     "the checks on the head of pull request #{} have settled and blame nothing, \
                      and no change request asks for work, so nothing is attempted",
                     head.number
                 ),
-                UNASKED_REMEDY,
-            ),
-            Some(_) => Ok(()),
+                remedy: UNASKED_REMEDY,
+            }),
+            false => Ok(()),
         }
     }
 
@@ -573,6 +582,7 @@ pub fn validator() -> Validator {
 
 pub struct SharedSource {
     pub gh: GhCli,
+    pub attempt_bound: u32,
     pub repo: String,
     pub work: WorkKey,
     pub requirements: String,
@@ -829,6 +839,15 @@ impl FactSource for SharedSource {
             return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
                 .map_err(|reason| self.unavailable(reason));
         }
+        if head.admitted(self.attempt_bound).is_err() {
+            let revision = head.head_sha.clone();
+            let refused = SharedWork {
+                pull_request: Some(head),
+                ..SharedWork::default()
+            };
+            return bound(&revision, &refused, directions)
+                .map_err(|reason| self.unavailable(reason));
+        }
         let settlement =
             match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
                 Observation::Available { value, .. } => value,
@@ -836,7 +855,7 @@ impl FactSource for SharedSource {
                     return Err(unread("checks on the head"))
                 }
             };
-        if !settlement.has_settled() {
+        if settlement.failure.is_none() && !settlement.has_settled() {
             return Err(self.unavailable(format!(
                 "{} of {} checks on the head of pull request #{number} have not settled; run \
                  again when they settle",
