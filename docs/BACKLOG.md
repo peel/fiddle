@@ -3168,7 +3168,12 @@ compares resource, payload and state before a marker hit counts as filed. A decl
   completes with exit 0 and the row `attempt_bound_reached`. Both routes check the bound before
   they read the checks on the head, so pending or unreadable checks do not change this.
   `checks_are_read_in_the_legacy_order_on_a_shared_pull_request` in `factory_cve.rs` measures it
-  with pending checks; neither route makes a model request or writes a count.
+  with pending checks; neither route makes a model request or writes a count. One exception: when
+  the count at the bound is one that this generation's own count step wrote on the same head and
+  body, the observed route restores the earlier count and reads the checks. Pending or unreadable
+  checks then exit 11 with `facts_unavailable`, while legacy exits 0 with `attempt_bound_reached`.
+  `a_count_lost_at_the_last_attempt_resolves_on_restart` measures it with pending checks: exit 11,
+  no model request, no new count write, and the count claim stays unknown.
 - On a shared pull request whose checks have settled and blame nothing, with no change request,
   the route exits 2 with `fiddle::factory::ineligible`. The legacy route exits 0 with the row
   `nothing_to_do`. Neither route makes a model request, writes a count or files an issue. An
@@ -3186,9 +3191,19 @@ compares resource, payload and state before a marker hit counts as filed. A decl
   attempts whenever a change request asks. The same case measures both heads.
 - A count that this generation's own `rejected-count` or `declined-count` step wrote is restored
   before the attempt bound is judged, when the pull request, its head and its body are the ones
-  that step counted. So a restart after a lost count answer at the last attempt resolves the claim
-  and reaches the terminal. `a_count_lost_at_the_last_attempt_resolves_on_restart` measures it for
-  both tails. A fresh attempt, or a head that moved, is judged on the count the forge holds.
+  that step counted. A restart after a lost count answer at the last attempt then resolves the
+  claim and reaches the terminal, when the checks on the head are the ones the attempt was bound
+  to. When they are pending, the restart exits 11 (see the bound bullet). When they have settled
+  to a different state, the shared work no longer matches the retained repair, so the source binds
+  the count the forge holds and the route refuses at the bound with exit 2; the count claim stays
+  unknown, no model request is made and no count is written. Legacy exits 0 with
+  `attempt_bound_reached` there. `a_count_lost_at_the_last_attempt_resolves_on_restart` measures
+  both tails and both changed states. A fresh attempt, or a head that moved, is judged on the count
+  the forge holds.
+- A retained repair recorded before 9.d commit fe65c34 has no `head` in its count, and this build
+  does not parse it. The source refuses it with "the retained CVE repair is malformed", which
+  stops the run with `fiddle::factory::facts_unavailable` and exit 11 (`SharedSource::repaired`,
+  `unsourced`). This is read off the code and not measured.
 - `inspect` reads the shared pull request on the forge to bind `cve.shared`.
 - An undeclared edit ends with the terminal `rejected` and exit 12. The legacy route publishes it
   as an unproved draft for judgement and exits 0.

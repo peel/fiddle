@@ -2293,9 +2293,82 @@ fn a_count_lost_at_the_last_attempt_resolves_on_restart() {
         );
     }
     measured.insert("resolved".to_string(), json!(resolved));
+    let mut changed = Vec::new();
+    for (state, conclusion, exit, said) in [
+        (
+            "in_progress",
+            Value::Null,
+            11,
+            "fiddle::factory::facts_unavailable",
+        ),
+        ("completed", json!("success"), 2, "attempt bound is reached"),
+    ] {
+        let world = World::new(
+            repaired_and_judged("unsatisfied"),
+            Shared::Under,
+            Checks::Failing,
+        );
+        world.seed(
+            SHARED_BRANCH,
+            &format!(
+                "{SHARED_BODY}\n\n{ATTEMPTS_START}\nAttempts: {}\n<!-- fiddle-attempts:end -->",
+                ATTEMPT_BOUND - 1
+            ),
+        );
+        world.leased(SHORT_LEASE);
+        let unreadable = world.stub.join("pulls_unreadable_after_a_patch");
+        std::fs::write(&unreadable, "502").unwrap();
+        let broke = world.observed("run", CAPABILITY, &selected());
+        let paid = world.gateway.served();
+        std::fs::remove_file(&unreadable).unwrap();
+        std::fs::write(
+            world.stub.join("checks_seed"),
+            json!([{
+                "name": FAILED_CHECK,
+                "status": state,
+                "conclusion": conclusion,
+                "head_sha": world.shared_head,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let (resumed, _) = world.after_the_lease(&selected());
+        let unknown = world
+            .claims()
+            .iter()
+            .filter(|claim| claim["phase"] == json!("unknown"))
+            .count();
+        let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+        let legacy = world.legacy();
+        let held = resumed.code == Some(exit)
+            && resumed.stderr.contains(said)
+            && unknown == 1
+            && world.gateway.served() == paid
+            && described.len() == 1
+            && legacy.code == Some(0)
+            && legacy.payload()["disposition"]["reason"] == json!("attempt_bound_reached");
+        changed.push(held);
+        measured.insert(
+            format!("changed_{state}"),
+            json!({
+                "broke": broke.summary(),
+                "resumed": resumed.summary(),
+                "legacy": legacy.summary(),
+                "unknown_after_resume": unknown,
+                "paid": [paid, world.gateway.served()],
+                "described": described,
+            }),
+        );
+    }
+    measured.insert("changed_checks_pinned".to_string(), json!(changed));
     let measured = Value::Object(measured);
     println!("{measured:#}");
     assert_eq!(measured["resolved"], json!([true, true]), "{measured:#}");
+    assert_eq!(
+        measured["changed_checks_pinned"],
+        json!([true, true]),
+        "{measured:#}"
+    );
 }
 
 #[test]
