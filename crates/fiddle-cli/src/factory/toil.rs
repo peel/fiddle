@@ -49,7 +49,7 @@ pub const OBSERVING: Observing = Observing {
     refused: Some(told_refusal),
     editor: Some(editor),
     reviewer: Some(reviewer),
-    rejected: Some(rejected),
+    rejected: Some(|_| Ok(rejected())),
     no_change: None,
     completion: None,
 };

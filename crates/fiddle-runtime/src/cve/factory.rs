@@ -30,6 +30,7 @@ use crate::factory::artifact::{ArtifactKind, ObjectId};
 use crate::factory::claim::{Delivery, Inspection};
 use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use crate::factory::evaluation::{SemanticReview, Validator};
+use crate::factory::git_record::CheckedOutput;
 use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
 use crate::factory::publication::{self, Publication, Publishes};
@@ -78,6 +79,10 @@ const DESCRIBED: &str = "described";
 const PULL_PREFIX: &str = "pull/";
 
 pub const BODY_SEGMENT: &str = "pull-request-body";
+
+const REJECTED_COUNT: &str = "rejected-count";
+
+const DECLINED_COUNT: &str = "declined-count";
 
 pub const LEGACY_REFERENCE: &str = "cve";
 
@@ -158,6 +163,17 @@ pub struct Mitigation {
     pub followed: Option<String>,
     pub tracker: Tracker,
     pub publishing: Publishing,
+    pub counted: Option<Counted>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Counted {
+    pub repo: String,
+    pub pull_request: u64,
+    pub head: String,
+    pub held: String,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -166,6 +182,7 @@ pub struct Declined {
     pub finding: Finding,
     pub note: String,
     pub tracker: Tracker,
+    pub counted: Option<Counted>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -173,6 +190,25 @@ pub struct Declined {
 pub enum Repaired {
     Finished(Box<Mitigation>),
     NoChange(Box<Declined>),
+    Rejected(Box<Refused>),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Refused {
+    pub finding: Finding,
+    pub reason: String,
+    pub counted: Option<Counted>,
+}
+
+impl Repaired {
+    fn counted(&self) -> Option<&Counted> {
+        match self {
+            Repaired::Finished(mitigation) => mitigation.counted.as_ref(),
+            Repaired::NoChange(declined) => declined.counted.as_ref(),
+            Repaired::Rejected(refused) => refused.counted.as_ref(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -212,6 +248,20 @@ pub struct Blamed {
     pub details_url: Option<String>,
 }
 
+const PREFIX_REMEDY: &str = "close the shared pull request, or move its head branch under \
+     security/";
+
+const FRESH_REMEDY: &str = "close the shared pull request, so that the next run opens a fresh one";
+
+const UNASKED_REMEDY: &str = "review the shared pull request: merge it, or request changes on its \
+     head so that the next run answers them";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unadmitted {
+    pub stated: String,
+    pub remedy: &'static str,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedWork {
@@ -221,36 +271,63 @@ pub struct SharedWork {
     pub blamed: Vec<Blamed>,
 }
 
+impl SharedHead {
+    pub fn admitted(&self, bound: u32) -> Result<(), Unadmitted> {
+        let refused = |stated: String, remedy: &'static str| Err(Unadmitted { stated, remedy });
+        if !self.branch.starts_with(PUSHABLE_PREFIX) {
+            return refused(
+                Refusal::HeadOutsideThePushablePrefix {
+                    number: self.number,
+                    head: self.branch.clone(),
+                    prefix: PUSHABLE_PREFIX,
+                }
+                .to_string(),
+                PREFIX_REMEDY,
+            );
+        }
+        match self.attempts {
+            None => refused(
+                format!(
+                    "the body of pull request #{} holds no readable attempt count, so this run \
+                     carries no attempt bound and attempts nothing",
+                    self.number
+                ),
+                FRESH_REMEDY,
+            ),
+            Some(spent) if spent >= bound => refused(
+                format!(
+                    "pull request #{} has used {spent} of its {bound} attempts, so the attempt \
+                     bound is reached and nothing is attempted (ADR 037)",
+                    self.number
+                ),
+                FRESH_REMEDY,
+            ),
+            Some(_) => Ok(()),
+        }
+    }
+}
+
 impl SharedWork {
     pub fn read(content: &Value) -> Result<SharedWork, String> {
         serde_json::from_value(content.clone())
             .map_err(|_| format!("the fact `{SHARED}` does not hold shared work"))
     }
 
-    pub fn admitted(&self, bound: u32) -> Result<(), String> {
+    pub fn admitted(&self, bound: u32) -> Result<(), Unadmitted> {
         let Some(head) = &self.pull_request else {
             return Ok(());
         };
-        if !head.branch.starts_with(PUSHABLE_PREFIX) {
-            return Err(Refusal::HeadOutsideThePushablePrefix {
-                number: head.number,
-                head: head.branch.clone(),
-                prefix: PUSHABLE_PREFIX,
-            }
-            .to_string());
-        }
-        match head.attempts {
-            None => Err(format!(
-                "the body of pull request #{} holds no readable attempt count, so this run \
-                 carries no attempt bound and attempts nothing",
-                head.number
-            )),
-            Some(spent) if spent >= bound => Err(format!(
-                "pull request #{} has used {spent} of its {bound} attempts, so the attempt bound \
-                 is reached and nothing is attempted (ADR 037)",
-                head.number
-            )),
-            Some(_) => Ok(()),
+        head.admitted(bound)?;
+        match self.blamed.is_empty() && self.asked.is_empty() {
+            true => Err(Unadmitted {
+                stated: format!(
+                    "the checks on the head of pull request #{} have settled and blame nothing, \
+                     and no change request asks for work, so nothing is attempted",
+                    head.number
+                ),
+                remedy: UNASKED_REMEDY,
+            }),
+            false => Ok(()),
         }
     }
 
@@ -506,6 +583,7 @@ pub fn validator() -> Validator {
 
 pub struct SharedSource {
     pub gh: GhCli,
+    pub attempt_bound: u32,
     pub repo: String,
     pub work: WorkKey,
     pub requirements: String,
@@ -569,14 +647,13 @@ impl SharedSource {
         })
     }
 
-    async fn resolved(
+    async fn retained(
         &self,
-        head: &mut SharedHead,
         generation: GenerationId,
         cancel: &CancellationToken,
-    ) -> Result<bool, Unavailable> {
+    ) -> Result<Vec<CheckedOutput>, Unavailable> {
         let Some(record) = &self.record else {
-            return Ok(false);
+            return Ok(vec![]);
         };
         let unread = |_| self.unavailable("the retained CVE work could not be read".to_string());
         let authority = RecordAuthority::open(
@@ -590,28 +667,41 @@ impl SharedSource {
         .await
         .map_err(unread)?;
         let Some(peeked) = authority.peek(cancel).await.map_err(unread)? else {
+            return Ok(vec![]);
+        };
+        Ok(peeked
+            .outputs
+            .into_iter()
+            .filter(|checked| {
+                checked.invalid.is_none()
+                    && checked.binding.key.generation == generation
+                    && checked.binding.key.node.as_str() == REPAIR
+            })
+            .collect())
+    }
+
+    fn repaired(&self, checked: &CheckedOutput) -> Result<Repaired, Unavailable> {
+        let output = checked.output.clone().ok_or_else(|| {
+            self.unavailable("the retained CVE repair has no readable output".to_string())
+        })?;
+        serde_json::from_value(output)
+            .map_err(|_| self.unavailable("the retained CVE repair is malformed".to_string()))
+    }
+
+    fn extended(
+        &self,
+        retained: &[CheckedOutput],
+        head: &mut SharedHead,
+    ) -> Result<bool, Unavailable> {
+        let Some(pushed) = retained.iter().find(|checked| {
+            checked.binding.artifacts.iter().any(|artifact| {
+                artifact.kind == ArtifactKind::Candidate
+                    && artifact.object.as_str() == head.head_sha
+            })
+        }) else {
             return Ok(false);
         };
-        let retained = peeked.outputs.into_iter().find(|checked| {
-            checked.invalid.is_none()
-                && checked.binding.key.generation == generation
-                && checked.binding.key.node.as_str() == REPAIR
-                && checked.binding.artifacts.iter().any(|artifact| {
-                    artifact.kind == ArtifactKind::Candidate
-                        && artifact.object.as_str() == head.head_sha
-                })
-        });
-        let Some(retained) = retained else {
-            return Ok(false);
-        };
-        let Some(output) = retained.output else {
-            return Err(
-                self.unavailable("the retained CVE repair has no readable output".to_string())
-            );
-        };
-        let Repaired::Finished(mitigation) = serde_json::from_value(output)
-            .map_err(|_| self.unavailable("the retained CVE repair is malformed".to_string()))?
-        else {
+        let Repaired::Finished(mitigation) = self.repaired(pushed)? else {
             return Ok(false);
         };
         let publishing = mitigation.publishing;
@@ -627,6 +717,64 @@ impl SharedSource {
             head.attempts = attempts::read(&head.body).ok();
         }
         Ok(false)
+    }
+
+    fn recounted(
+        &self,
+        retained: &[CheckedOutput],
+        head: &SharedHead,
+    ) -> Result<SharedHead, Unavailable> {
+        for checked in retained {
+            if let Some(counted) = self.repaired(checked)?.counted().filter(|counted| {
+                counted.pull_request == head.number
+                    && counted.head == head.head_sha
+                    && counted.body == head.body
+            }) {
+                return Ok(SharedHead {
+                    body: counted.held.clone(),
+                    attempts: attempts::read(&counted.held).ok(),
+                    ..head.clone()
+                });
+            }
+        }
+        Ok(head.clone())
+    }
+
+    fn uncounted(
+        &self,
+        retained: &[CheckedOutput],
+        work: SharedWork,
+    ) -> Result<SharedWork, Unavailable> {
+        let Some(head) = &work.pull_request else {
+            return Ok(work);
+        };
+        for checked in retained {
+            let repaired = self.repaired(checked)?;
+            let Some(counted) = repaired
+                .counted()
+                .filter(|counted| counted.pull_request == head.number && counted.body == head.body)
+            else {
+                continue;
+            };
+            let mut held = work.clone();
+            if let Some(head) = held.pull_request.as_mut() {
+                head.body = counted.held.clone();
+                head.attempts = attempts::read(&head.body).ok();
+            }
+            let rebound = bound(NO_SHARED_WORK, &held, vec![])
+                .map_err(|reason| self.unavailable(reason))?
+                .binding;
+            let same = checked
+                .binding
+                .facts
+                .iter()
+                .filter(|fact| fact.source == SHARED)
+                .any(|fact| fact.retains(&rebound).unwrap_or(false));
+            if same {
+                return Ok(held);
+            }
+        }
+        Ok(work)
     }
 }
 
@@ -708,27 +856,23 @@ impl FactSource for SharedSource {
                     "the directions of pull request #{number} name no request: {error}"
                 ))
             })?;
-        if self
-            .resolved(&mut head, GenerationId::of(&request), cancel)
-            .await?
-        {
+        let retained = self.retained(GenerationId::of(&request), cancel).await?;
+        if self.extended(&retained, &mut head)? {
             return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
                 .map_err(|reason| self.unavailable(reason));
         }
-        let settlement =
-            match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
-                Observation::Available { value, .. } => value,
-                Observation::Unavailable { .. } | Observation::NotApplicable { .. } => {
-                    return Err(unread("checks on the head"))
-                }
+        if self
+            .recounted(&retained, &head)?
+            .admitted(self.attempt_bound)
+            .is_err()
+        {
+            let revision = head.head_sha.clone();
+            let refused = SharedWork {
+                pull_request: Some(head),
+                ..SharedWork::default()
             };
-        if !settlement.has_settled() {
-            return Err(self.unavailable(format!(
-                "{} of {} checks on the head of pull request #{number} have not settled; run \
-                 again when they settle",
-                settlement.pending(),
-                settlement.read
-            )));
+            return bound(&revision, &refused, directions)
+                .map_err(|reason| self.unavailable(reason));
         }
         let latest = reviews
             .iter()
@@ -741,6 +885,21 @@ impl FactSource for SharedSource {
             .max()
             .unwrap_or_default();
         let read = Direction::read_from(reviews, conversation, &head.head_sha);
+        let settlement =
+            match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
+                Observation::Available { value, .. } => value,
+                Observation::Unavailable { .. } | Observation::NotApplicable { .. } => {
+                    return Err(unread("checks on the head"))
+                }
+            };
+        if settlement.failure.is_none() && !settlement.has_settled() && read.asked.is_empty() {
+            return Err(self.unavailable(format!(
+                "{} of {} checks on the head of pull request #{number} have not settled; run \
+                 again when they settle",
+                settlement.pending(),
+                settlement.read
+            )));
+        }
         let work = SharedWork {
             asked: read
                 .asked
@@ -775,6 +934,7 @@ impl FactSource for SharedSource {
                 .unwrap_or_default(),
             pull_request: Some(head),
         };
+        let work = self.uncounted(&retained, work)?;
         let sha = work
             .pull_request
             .as_ref()
@@ -821,9 +981,6 @@ pub enum RepairError {
 
     #[error("the repair attempt failed before it reported")]
     Failed,
-
-    #[error("the repair attempt {0}, and an undeclared change refuses the whole attempt")]
-    Undeclared(String),
 
     #[error("the repair attempt did not account for {0}")]
     Unaccounted(String),
@@ -888,6 +1045,24 @@ impl CveEditor {
                 base: deployment.base.clone(),
             },
         }
+    }
+
+    fn counted(&self) -> Result<Option<Counted>, RepairError> {
+        self.shared
+            .pull_request
+            .as_ref()
+            .map(|head| {
+                attempts::write(&head.body, head.attempts.unwrap_or(0) + 1)
+                    .map(|body| Counted {
+                        repo: self.deployment.repo.clone(),
+                        pull_request: head.number,
+                        head: head.head_sha.clone(),
+                        held: head.body.clone(),
+                        body,
+                    })
+                    .map_err(|refused| RepairError::Uncounted(refused.to_string()))
+            })
+            .transpose()
     }
 
     fn publishing(&self, summary: &str) -> Result<Publishing, RepairError> {
@@ -976,7 +1151,15 @@ impl CveEditor {
                 _ => RepairError::Failed,
             })?;
         if let Some(breach) = &attempt.undeclared {
-            return Err(RepairError::Undeclared(breach.to_string()));
+            let refused = Repaired::Rejected(Box::new(Refused {
+                finding: Finding::of(&finding),
+                reason: format!(
+                    "the repair attempt {breach}, and an undeclared change refuses the whole \
+                     attempt"
+                ),
+                counted: self.counted()?,
+            }));
+            return serde_json::to_value(&refused).map_err(|_| RepairError::Unserializable);
         }
         let disposed = attempt
             .report
@@ -991,6 +1174,7 @@ impl CveEditor {
                 finding: found,
                 note,
                 tracker: deployment.tracker(),
+                counted: self.counted()?,
             })),
             true => {
                 carried(&inner, edit.workspace)?;
@@ -1020,6 +1204,7 @@ impl CveEditor {
                     shared_pull_request: self.shared.pull_request.as_ref().map(|head| head.number),
                     followed,
                     tracker: deployment.tracker(),
+                    counted: self.counted()?,
                 }))
             }
         };
@@ -1035,6 +1220,10 @@ impl Editor for CveEditor {
 
     fn extends(&self) -> Option<&ObjectId> {
         self.extends.as_ref()
+    }
+
+    fn writes_its_rejection(&self) -> bool {
+        true
     }
 
     async fn edit(&self, edit: &Edit<'_>) -> Result<Value, String> {
@@ -1118,7 +1307,7 @@ impl Publishes for Published {
 fn finished(output: &Value) -> Result<Mitigation, String> {
     match serde_json::from_value::<Repaired>(output.clone()) {
         Ok(Repaired::Finished(mitigation)) => Ok(*mitigation),
-        Ok(Repaired::NoChange(_)) | Err(_) => Err(
+        Ok(Repaired::NoChange(_) | Repaired::Rejected(_)) | Err(_) => Err(
             "the accepted output is not a finished mitigation, so it names nothing to publish"
                 .to_string(),
         ),
@@ -1197,13 +1386,51 @@ pub fn declined_ticket(declined: &Declined, project: &str) -> Result<TicketPropo
     )
 }
 
-pub fn declined_tail() -> Vec<TailStep<'static>> {
-    vec![TailStep {
+pub fn declined_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
+    let mut steps = vec![TailStep {
         segment: "declined-filing",
         kind: EffectName::shipped(JIRA_ISSUE_FILED),
         delivery: DeliveryClass::Claimed,
         effect: TailEffect::Claimed(&declined_filing),
-    }]
+    }];
+    steps.extend(counted_tail(shared, DECLINED_COUNT));
+    steps
+}
+
+pub fn rejected_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
+    counted_tail(shared, REJECTED_COUNT)
+}
+
+fn counted_tail(shared: &SharedWork, segment: &'static str) -> Vec<TailStep<'static>> {
+    shared
+        .pull_request
+        .iter()
+        .map(|_| TailStep {
+            segment,
+            kind: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
+            delivery: DeliveryClass::Claimed,
+            effect: TailEffect::Claimed(&counting),
+        })
+        .collect()
+}
+
+fn counting(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    let unbuilt = |reason: &str| EffectError::Unbuildable {
+        kind: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
+        reason: reason.to_string(),
+    };
+    let repaired = serde_json::from_value::<Repaired>(delivered.output.clone())
+        .map_err(|_| unbuilt("the output is not a CVE disposition"))?;
+    let counted = repaired
+        .counted()
+        .cloned()
+        .ok_or_else(|| unbuilt("the output names no shared pull request to count against"))?;
+    Ok(Box::new(Describing::new(
+        counted.repo,
+        counted.pull_request,
+        counted.body,
+        delivered,
+    )))
 }
 
 fn declined_filing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
@@ -1474,18 +1701,12 @@ fn describing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, 
                 unbuilt("no earlier step of this tail names the pull request it opened")
             })?,
     };
-    let operation = EnsurePullRequestBody::new(
-        publishing.repo.clone(),
+    Ok(Box::new(Describing::new(
+        publishing.repo,
         number,
-        publishing.described.clone(),
-    );
-    Ok(Box::new(Describing {
-        identity: identity_of(&operation, delivered.project),
-        repo: publishing.repo,
-        number,
-        body: publishing.described,
-        context: delivered.context.clone(),
-    }))
+        publishing.described,
+        delivered,
+    )))
 }
 
 pub struct Describing {
@@ -1497,6 +1718,17 @@ pub struct Describing {
 }
 
 impl Describing {
+    fn new(repo: String, number: u64, body: String, delivered: &Delivered<'_>) -> Describing {
+        let operation = EnsurePullRequestBody::new(repo.clone(), number, body.clone());
+        Describing {
+            identity: identity_of(&operation, delivered.project),
+            repo,
+            number,
+            body,
+            context: delivered.context.clone(),
+        }
+    }
+
     fn operation(&self) -> EnsurePullRequestBody {
         EnsurePullRequestBody::new(self.repo.clone(), self.number, self.body.clone())
     }
@@ -1678,6 +1910,7 @@ mod tests {
             finding: finding(),
             note: "no release carries the fix".to_string(),
             tracker: tracker(),
+            counted: None,
         };
         let filed = declined_ticket(&declined, "icecube").unwrap().operation();
         assert_eq!(filed.marker(), marker());
@@ -1703,6 +1936,10 @@ mod tests {
                 attempts,
                 duplicates: vec![],
             }),
+            blamed: vec![Blamed {
+                name: "integration-build".to_string(),
+                details_url: None,
+            }],
             ..SharedWork::default()
         }
     }
@@ -1710,17 +1947,36 @@ mod tests {
     #[test]
     fn a_shared_head_outside_the_prefix_or_past_its_attempts_is_refused() {
         let under = "security/cve-remediation-2026-10-01";
+        let refuses = |work: SharedWork, said: &str| {
+            work.admitted(3)
+                .is_err_and(|refused| refused.stated.contains(said))
+        };
         assert_eq!(shared(under, Some(2)).admitted(3), Ok(()));
         assert_eq!(SharedWork::default().admitted(3), Ok(()));
-        assert!(shared("feature/cve", Some(0))
+        assert!(refuses(shared("feature/cve", Some(0)), "security/"));
+        assert!(refuses(shared(under, Some(3)), "3 of its 3 attempts"));
+        assert!(refuses(shared(under, None), "no readable attempt count"));
+    }
+
+    #[test]
+    fn a_shared_head_whose_checks_blame_nothing_is_attempted_only_when_asked() {
+        let under = "security/cve-remediation-2026-10-01";
+        let passing = SharedWork {
+            blamed: vec![],
+            ..shared(under, Some(1))
+        };
+        assert!(passing
             .admitted(3)
-            .is_err_and(|refused| refused.contains("security/")));
-        assert!(shared(under, Some(3))
-            .admitted(3)
-            .is_err_and(|refused| refused.contains("3 of its 3 attempts")));
-        assert!(shared(under, None)
-            .admitted(3)
-            .is_err_and(|refused| refused.contains("no readable attempt count")));
+            .is_err_and(|refused| refused.stated.contains("blame nothing")));
+        let asked = SharedWork {
+            asked: vec![Asked {
+                author: "a-reviewer".to_string(),
+                body: "pin the toolchain line".to_string(),
+                blocking: true,
+            }],
+            ..passing
+        };
+        assert_eq!(asked.admitted(3), Ok(()));
     }
 
     #[test]

@@ -623,6 +623,11 @@ fn pull_request_by_number(dir: &Path, path: &str) -> Option<(u16, String)> {
         return None;
     };
     number.parse::<u64>().ok()?;
+    if landed_body_rewrites(dir, number).is_some() {
+        if let Some(status) = unreadable(dir, "pulls_unreadable_after_a_patch") {
+            return Some((status, format!(r#"{{"message":"scripted {status}"}}"#)));
+        }
+    }
 
     let file = dir.join("pulls_by_number").join(format!("{number}.json"));
     let body = match std::fs::read_to_string(&file) {

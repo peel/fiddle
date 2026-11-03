@@ -222,6 +222,10 @@ pub trait Editor: Sync {
     fn extends(&self) -> Option<&ObjectId> {
         None
     }
+
+    fn writes_its_rejection(&self) -> bool {
+        false
+    }
 }
 
 pub struct Editing<'a> {
@@ -337,6 +341,7 @@ pub struct Ran {
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
+    pub rejection: Option<String>,
     pub lapses: Vec<Lapse>,
     pub context: Option<ContextMeasure>,
     pub fan_outs: Vec<FanOutView>,
@@ -1384,7 +1389,12 @@ async fn run_with(
                 Err(release) => Err(release),
             }
         }
-        ran => ran,
+        ran => ran.map(|ran| Ran {
+            rejection: ran
+                .rejection
+                .filter(|_| editing.is_some_and(|editing| editing.editor.writes_its_rejection())),
+            ..ran
+        }),
     }
 }
 
@@ -1678,6 +1688,7 @@ async fn finish(
         effects,
         suspended,
         terminal,
+        rejection: None,
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
         fan_outs: std::mem::take(&mut session.fan_outs),
@@ -2278,6 +2289,7 @@ async fn unfinished(
             suspended: None,
         },
     };
+    let rejection = TerminalKind::reason(&reached.output);
     let terminal = reached.terminal;
     session.settle_envelope().await?;
     session.release().await?;
@@ -2305,6 +2317,7 @@ async fn unfinished(
             _ => told.suspended,
         },
         terminal: Some(kind),
+        rejection,
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
         fan_outs: std::mem::take(&mut session.fan_outs),

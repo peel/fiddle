@@ -6,7 +6,7 @@ use fiddle_runtime::cve::factory::{
     SHARED,
 };
 use fiddle_runtime::factory::registry::Registration;
-use fiddle_runtime::factory::runner::Editor;
+use fiddle_runtime::factory::runner::{Editor, TailStep};
 use fiddle_runtime::factory::sources::{FactSource, Facts};
 use tokio_util::sync::CancellationToken;
 
@@ -31,8 +31,8 @@ pub const OBSERVING: Observing = Observing {
     refused: None,
     editor: Some(editor),
     reviewer: None,
-    rejected: None,
-    no_change: Some(cve::declined_tail),
+    rejected: Some(rejected),
+    no_change: Some(no_change),
     completion: None,
 };
 
@@ -41,9 +41,6 @@ const SELECTION_REMEDY: &str = "name an advisory that the scan reports at a grad
 
 const REFERENCE_REMEDY: &str = "run the CVE route as `cve`, the reference the legacy route \
      files and publishes under";
-
-const PREFIX_REMEDY: &str = "close the shared pull request, or move its head branch under \
-     security/";
 
 pub fn registration(clients: &Arc<Clients>) -> Registration {
     let clients = Arc::clone(clients);
@@ -84,6 +81,7 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
     let config = observation.config;
     Ok(vec![Box::new(SharedSource {
         gh: clients.github().map_err(FactoryError::ClientUnresolved)?,
+        attempt_bound: deployment.max_attempts,
         repo: clients
             .repository()
             .map_err(FactoryError::ClientUnresolved)?
@@ -110,6 +108,14 @@ fn shared(facts: &Facts) -> Result<SharedWork, FactoryError> {
     SharedWork::read(&observed.content).map_err(|reason| FactoryError::Unobservable { reason })
 }
 
+fn rejected(facts: &Facts) -> Result<Vec<TailStep<'static>>, FactoryError> {
+    Ok(cve::rejected_tail(&shared(facts)?))
+}
+
+fn no_change(facts: &Facts) -> Result<Vec<TailStep<'static>>, FactoryError> {
+    Ok(cve::declined_tail(&shared(facts)?))
+}
+
 fn admit(observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryError> {
     let bound = observation
         .clients
@@ -118,9 +124,9 @@ fn admit(observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryErro
         .max_attempts;
     shared(facts)?
         .admitted(bound)
-        .map_err(|stated| FactoryError::Ineligible {
-            stated,
-            remedy: PREFIX_REMEDY.to_string(),
+        .map_err(|refused| FactoryError::Ineligible {
+            stated: refused.stated,
+            remedy: refused.remedy.to_string(),
         })
 }
 

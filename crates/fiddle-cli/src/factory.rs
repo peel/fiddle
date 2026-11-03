@@ -1255,6 +1255,8 @@ pub type Told<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>
 
 pub type Telling = for<'a> fn(&'a Observation<'a>, &'a Facts) -> Told<'a>;
 
+pub type Tailing = fn(&Facts) -> Result<Vec<TailStep<'static>>, FactoryError>;
+
 pub struct Observing {
     pub capability: &'static str,
     pub sources: Sourcing,
@@ -1262,8 +1264,8 @@ pub struct Observing {
     pub refused: Option<Telling>,
     pub editor: Option<Composing>,
     pub reviewer: Option<Judging>,
-    pub rejected: Option<fn() -> Vec<TailStep<'static>>>,
-    pub no_change: Option<fn() -> Vec<TailStep<'static>>>,
+    pub rejected: Option<Tailing>,
+    pub no_change: Option<Tailing>,
     pub completion: Option<Completing>,
 }
 
@@ -1727,6 +1729,7 @@ pub struct RunReport {
     pub effects: Vec<Stage>,
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
+    pub rejection: Option<String>,
     pub exhausted: Option<String>,
     pub budget: Option<BudgetView>,
     pub producer: Option<ProducerView>,
@@ -1761,7 +1764,9 @@ impl RunReport {
         }
         if self.terminal == Some(TerminalKind::Rejected) {
             return RunOutcome::Rejected {
-                findings: vec![Published::of(AGENT_REJECTED)],
+                findings: vec![Published::of(
+                    self.rejection.as_deref().unwrap_or(AGENT_REJECTED),
+                )],
             };
         }
         match (&self.suspended, &self.completion) {
@@ -2451,17 +2456,13 @@ pub async fn run(
     if let (Some(reviewer), Some(gated)) = (reviewer, gated.as_mut()) {
         gated.reviewer = reviewer;
     }
-    if let (Some(rejected), Some(gated)) = (
-        observing.and_then(|observing| observing.rejected),
-        gated.as_mut(),
-    ) {
-        gated.rejected = rejected();
-    }
-    if let (Some(no_change), Some(gated)) = (
-        observing.and_then(|observing| observing.no_change),
-        gated.as_mut(),
-    ) {
-        gated.no_change = no_change();
+    if let (Some(observing), Some(routed), Some(gated)) = (observing, &routed, gated.as_mut()) {
+        if let Some(rejected) = observing.rejected {
+            gated.rejected = rejected(&routed.facts)?;
+        }
+        if let Some(no_change) = observing.no_change {
+            gated.no_change = no_change(&routed.facts)?;
+        }
     }
     let steps: Vec<&TailStep<'_>> = gated
         .as_ref()
@@ -2615,6 +2616,7 @@ pub async fn run(
             effects: ran.effects,
             suspended: ran.suspended,
             terminal: ran.terminal,
+            rejection: ran.rejection.clone(),
             exhausted: None,
             budget,
             producer,
@@ -2646,6 +2648,7 @@ pub async fn run(
             effects: vec![],
             suspended: None,
             terminal: None,
+            rejection: None,
             exhausted,
             budget,
             producer,
@@ -3035,6 +3038,7 @@ pub fn main(application: &Application) -> ExitCode {
     match served {
         Ok((answer, outcome)) => {
             println!("{answer}");
+            render::rejection(&outcome);
             ExitCode::from(crate::exit::code(Exit::Ran(&outcome)))
         }
         Err(error) => {

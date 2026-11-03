@@ -1993,7 +1993,9 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                     true => println!("{}", render::factory_run_json(&report)),
                     false => println!("{}", render::factory_run_human(&report)),
                 }
-                return Ok(report.outcome());
+                let outcome = report.outcome();
+                render::rejection(&outcome);
+                return Ok(outcome);
             }
             let selection = Selection::resolve(capability.as_deref(), &reference)?;
             only_pull_request_works_a_pull_request(selection, &reference)?;
