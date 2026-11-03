@@ -1,0 +1,107 @@
+# Observed-factory acceptance
+
+Status: the local lanes are measured. The live lanes are incomplete until an operator supplies their prerequisites.
+Cites: fiddle-ulnr, fiddle-uk8f, scripts/verify-factory-observed.sh, scripts/test-verify-factory-observed.sh, scripts/live-factory-confinement.sh, scripts/live-cve-steering.sh, scripts/gate-report-nextest.sh, crates/fiddle-acceptance/tests/factory_integrated.rs, .config/nextest.toml, run_integrated_restart_races_and_required_live_acceptance
+
+`scripts/verify-factory-observed.sh` is the one entry point for the acceptance of the observed factory.
+It runs every lane, keeps each raw outcome, and gives one verdict.
+
+## How to run it
+
+Run it inside the development shell, from any directory of the checkout:
+
+```bash
+nix develop -c scripts/verify-factory-observed.sh --require-live
+```
+
+| option | effect |
+| --- | --- |
+| `--require-live` | run the live lanes; a missing prerequisite makes the verdict INCOMPLETE |
+| `--only local` | run the local lanes only; it cannot be combined with `--require-live` |
+| `--only live` | run the live lanes only; it needs `--require-live` |
+| `--evidence DIR` | keep the evidence in `DIR`, which must be empty |
+
+The default evidence directory is `.fiddle/verify/<UTC time>-<short HEAD>-<pid>/`.
+The script refuses a directory that is not empty, so one directory holds one run.
+
+The live lanes need these prerequisites:
+
+| lane | prerequisite |
+| --- | --- |
+| `live-confinement` | a Docker server, and `FIDDLE_CONFINEMENT_IMAGE` set to an image pinned as `name@sha256:<64 hex digits>` and present on that server |
+| `live-cve-steering` | `FIDDLE_GITHUB_TOKEN`, `FIDDLE_CVE_TAG` and the `gh` program; `scripts/live-cve-steering.sh` names the testbed and the token scope |
+
+The steering lane writes to the testbed repository.
+It closes open pull requests, deletes `security/` branches and dispatches a workflow.
+Give `--require-live` only when that is intended.
+
+## What each lane proves
+
+The local lanes come from one `cargo nextest run --workspace --all-features --no-fail-fast --profile gate` and one `cargo test --doc`.
+`scripts/gate-report-nextest.sh` reads the listing and the JUnit result, and refuses a run where a listed binary or test did not report.
+The script then puts each listed test in exactly one lane by its binary.
+
+| lane | binaries | what it proves |
+| --- | --- | --- |
+| `workspace` | every listed binary and doc-test crate | the whole workspace passes, with the denominator `N of N binaries` |
+| `unit` | library and `bin/` unit tests | the pure types and the adapters behave as their contracts say |
+| `integration` | `fiddle-core`, `fiddle-runtime`, `fiddle-cli` and `fiddle-macros` test binaries | the record, lease, claim, reservation and scheduler protocols hold against real Git |
+| `git-races` | `factory_concurrent_effect`, `factory_integrated`, `factory_record_restart` | independent processes race on one bare remote, and killed processes recover from fresh clones |
+| `observed-acceptance` | the other `fiddle-acceptance` `factory_*` binaries, `ledger_optional`, `capability_selection`, `crate_boundary`, `core_shape` | each observed feature closes through a public CLI |
+| `legacy-acceptance` | every other `fiddle-acceptance` binary, M0 included | the legacy routes keep their v0 contract, unchanged |
+| `live-confinement` | `scripts/live-factory-confinement.sh --require-docker` | a real container enforces the filesystem, environment, process, network and resource bounds |
+| `live-cve-steering` | `scripts/live-cve-steering.sh` | a released binary opens a pull request on the testbed and a review steers it |
+
+A lane fails when a required binary is not in the listing.
+The `git-races` lane requires `factory_concurrent_effect` and `factory_integrated`.
+The `legacy-acceptance` lane requires `m0_skeleton`.
+
+Two proofs are outside this verdict, and the evidence names them under `attributed_elsewhere`:
+
+- The live ledger proof belongs to F0 (fiddle-kvb2). No domain lane needs a telemetry service.
+- Profile comparison runs only within a separately declared paid pilot budget. See `scripts/compare-factory-profiles.sh`.
+
+## The integrated test
+
+`crates/fiddle-acceptance/tests/factory_integrated.rs` drives the `capability-extension` and `fiddle` binaries against one bare remote.
+Each process gets a new `--no-local` clone, and the clone is deleted when the process ends.
+Each returned field comes from process status, stub requests, Git objects or the record branch.
+
+| field | how it is measured |
+| --- | --- |
+| `retained_candidates_exact` | a killed process retains a candidate. Its digest is computed again from the Git commit. The sink payload, the claim payload digest and the later runs name the same candidate. The three accepted fan-out siblings keep the same slot and artifacts after a kill and a restart. |
+| `unknown_effect_redispatches` | two processes meet at a barrier, one dispatches and is killed, and later processes recover. The value counts sink requests after the kill. It is a refusal text if the race did not dispatch exactly once. |
+| `generation_budget_resets` | a held paid request is killed, and a contender and a fresh restart compete for the account. The value counts dropped or rewritten reservations and accounts in the record history. It adds paid requests above the amended limit, paid requests by the restart, and probes sent while exhausted. |
+| `legacy_regression_passes` | the M0 route through `fiddle` keeps its v0 schemas, executes once, and does not execute again in a second fresh process |
+| `unperformed_live_counted_as_pass` | the entry point runs with `--require-live --only live` and with the live variables removed. A zero exit, a `pass` verdict or a `pass` live lane counts as true. |
+
+The test is in its own serial nextest group, because it waits on lease expiry and holds stub requests.
+
+## What INCOMPLETE means
+
+INCOMPLETE means that a required lane did not run, because a prerequisite is missing.
+It is not a pass, and the exit code is 3.
+Each incomplete lane gives its reason and keeps a log in the evidence directory.
+
+| verdict | exit | meaning |
+| --- | --- | --- |
+| `VERIFY: PASS` | 0 | every lane ran and passed, the live lanes included |
+| `VERIFY: LOCAL PASS, LIVE NOT RUN` | 0 | the local lanes passed; `--require-live` was not given, so no live lane ran |
+| `VERIFY: INCOMPLETE` | 3 | no lane failed, and at least one required lane did not run |
+| `VERIFY: FAIL` | 1 | a lane ran and failed, or its result could not be counted |
+| `VERIFY: CANNOT RUN` | 2 | a precondition of the script itself failed, such as a missing tool or a used evidence directory |
+
+A live lane that ran and failed is FAIL, not INCOMPLETE.
+Only a lane that did not run is INCOMPLETE.
+
+## The evidence
+
+| file | content |
+| --- | --- |
+| `evidence.json` | the schema `fiddle.verify-observed.v1`, the revisions, each lane with status, exit, reason, log and counts, and the verdict |
+| `revisions.json` | source: HEAD, branch, modified and untracked path counts, the SHA-256 of the diff against HEAD. build: rustc, cargo, nextest, the SHA-256 of `Cargo.lock` and `flake.lock`, the host. image: name, digest, local id and Docker server, or why none was recorded. schema: the count and SHA-256 of the `fiddle.*.vN` identifiers in the source, and the SHA-256 of the ledger schema. corpus: the Git tree of `tests/fixtures`, its modified paths, the SHA-256 of the pilot manifest. |
+| `workspace/` | the listing, the JUnit result, the test and doc-test logs, and the report of `scripts/gate-report-nextest.sh` |
+| `live-*.log` | the raw output of each live lane, or the reason it did not run |
+
+The script never prints or stores a token.
+`scripts/test-verify-factory-observed.sh` checks this, with a sentinel token, in the output and in every evidence file.

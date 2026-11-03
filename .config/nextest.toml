@@ -12,6 +12,7 @@ serial-concurrent-effect = { max-threads = 1 }
 serial-toil = { max-threads = 1 }
 serial-cve = { max-threads = 1 }
 serial-publication = { max-threads = 1 }
+serial-integrated = { max-threads = 1 }
 
 [profile.default]
 fail-fast = false
@@ -55,6 +56,11 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = "package(=fiddle-acceptance) & binary(=factory_cve)"
 test-group = "serial-cve"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+filter = "package(=fiddle-acceptance) & binary(=factory_integrated)"
+test-group = "serial-integrated"
 threads-required = "num-test-threads"
 
 [profile.gate]

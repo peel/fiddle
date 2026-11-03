@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT="$ROOT/scripts/verify-factory-observed.sh"
+FAILED=0
+CHECKED=0
+EXPECTED=20
+PINNED="worker@sha256:$(printf 'a%.0s' $(seq 64))"
+TOKEN="ghp_sentinel_verify_factory_observed_never_printed_7c2d"
+
+fail() { echo "test-verify-factory-observed: FAIL: $*" >&2; FAILED=$((FAILED + 1)); }
+
+JQ=$(command -v jq) || { echo "test-verify-factory-observed: CANNOT RUN: jq is not on the PATH" >&2; exit 2; }
+GIT=$(command -v git) || { echo "test-verify-factory-observed: CANNOT RUN: git is not on the PATH" >&2; exit 2; }
+
+DIR=$(mktemp -d "${TMPDIR:-/tmp}/test-verify-factory-observed-XXXXXX") || exit 2
+trap 'rm -rf "$DIR"' EXIT
+
+mkdir -p "$DIR/bare" "$DIR/no-server" "$DIR/docker" "$DIR/passing" "$DIR/gh-broken"
+for bin in bare no-server docker passing gh-broken; do
+  ln -s "$JQ" "$DIR/$bin/jq"
+  ln -s "$GIT" "$DIR/$bin/git"
+done
+
+cat > "$DIR/no-server/docker" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+
+cat > "$DIR/docker/docker" <<'EOF'
+#!/bin/sh
+case "$1" in
+  version) echo "29.0.0 linux/arm64" ;;
+  image) echo "sha256:$(printf 'b%.0s' $(seq 64))" ;;
+  info) echo '["name=seccomp,profile=builtin"]' ;;
+  ps) ;;
+  rm) ;;
+  *) exit 99 ;;
+esac
+EOF
+cp "$DIR/docker/docker" "$DIR/passing/docker"
+cp "$DIR/docker/docker" "$DIR/gh-broken/docker"
+
+GUARANTEES='{"a":true,"b":true,"c":true,"d":true,"e":true,"f":true,"g":true,"h":true,"i":true,"j":true}'
+cat > "$DIR/passing/cargo" <<EOF
+#!/bin/sh
+printf 'running 1 test\ntest prove_confinement_with_real_container_and_cli_probes ... confinement evidence: {"guarantees":$GUARANTEES,"evidence":{}}\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'
+EOF
+cp "$DIR/passing/cargo" "$DIR/gh-broken/cargo"
+
+cat > "$DIR/gh-broken/gh" <<'EOF'
+#!/bin/sh
+echo "HTTP 401: Bad credentials" >&2
+exit 1
+EOF
+chmod 755 "$DIR"/*/docker "$DIR"/*/cargo "$DIR"/gh-broken/gh
+
+BASE=/usr/bin:/bin
+RUNS=0
+
+run() {
+  RUNS=$((RUNS + 1))
+  EVIDENCE="$DIR/evidence-$RUNS"
+  OUT=$(env -u FIDDLE_GITHUB_TOKEN -u FIDDLE_CVE_TAG -u FIDDLE_CONFINEMENT_IMAGE -u FIDDLE_CVE_REPO "$@" 2>&1)
+  RC=$?
+}
+
+expect() {
+  CHECKED=$((CHECKED + 1))
+  local what="$1" code="$2" words="$3"
+  [ "$RC" -eq "$code" ] || fail "$what: exited $RC, expected $code: $OUT"
+  case "$OUT" in *"$words"*) ;; *) fail "$what: expected '$words' in: $OUT" ;; esac
+}
+
+lane_status() { "$JQ" -r --arg name "$1" '.lanes[] | select(.name == $name) | .status' "$EVIDENCE/evidence.json" 2>/dev/null; }
+
+expect_lane() {
+  CHECKED=$((CHECKED + 1))
+  local what="$1" name="$2" status="$3" got
+  got=$(lane_status "$name")
+  [ "$got" = "$status" ] || fail "$what: lane $name is '${got:-absent}', expected $status: $OUT"
+}
+
+run env PATH="$DIR/bare:$BASE" bash "$SCRIPT" --frobnicate --evidence "$DIR/evidence-unknown"
+expect "an unknown argument refuses" 2 "unknown argument --frobnicate"
+
+run env PATH="$DIR/bare:$BASE" bash "$SCRIPT" --only live
+expect "live lanes without --require-live refuse rather than run nothing" 2 "runs nothing without --require-live"
+
+run env PATH="$DIR/bare:$BASE" bash "$SCRIPT" --only local --require-live
+expect "a local-only run cannot satisfy --require-live" 2 "cannot satisfy --require-live"
+
+run env PATH="$DIR/bare:$BASE" bash "$SCRIPT" --only local --evidence "$DIR/evidence-local"
+expect "a local run with no cargo refuses" 2 "cargo is not on the PATH"
+
+mkdir -p "$DIR/used" && : > "$DIR/used/earlier"
+run env PATH="$DIR/bare:$BASE" bash "$SCRIPT" --require-live --only live --evidence "$DIR/used"
+expect "a non-empty evidence directory refuses" 2 "is not empty"
+
+run env PATH="$DIR/bare:$BASE" bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "no docker, no token: the run is incomplete, not a pass" 3 "VERIFY: INCOMPLETE"
+expect_lane "no docker program" live-confinement incomplete
+expect_lane "no token" live-cve-steering incomplete
+CHECKED=$((CHECKED + 1))
+"$JQ" -e '.verdict == "incomplete" and (.lanes | all(.reason != null and .log != null))' "$EVIDENCE/evidence.json" >/dev/null \
+  || fail "an incomplete lane must carry its reason and a retained log: $(cat "$EVIDENCE/evidence.json" 2>/dev/null)"
+CHECKED=$((CHECKED + 1))
+"$JQ" -e --arg head "$(cd "$ROOT" && git rev-parse HEAD)" \
+  '.revisions | (.source.head == $head) and has("build") and has("image") and has("schema") and has("corpus")' \
+  "$EVIDENCE/evidence.json" >/dev/null || fail "the evidence must record the source, build, image, schema and corpus revisions"
+
+run env PATH="$DIR/no-server:$BASE" bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a docker program with no server is incomplete" 3 "no Docker server answers"
+
+run env PATH="$DIR/docker:$BASE" bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "an unset image is incomplete" 3 "FIDDLE_CONFINEMENT_IMAGE is unset"
+
+run env PATH="$DIR/docker:$BASE" FIDDLE_GITHUB_TOKEN="$TOKEN" bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a token without a release tag is incomplete" 3 "FIDDLE_CVE_TAG"
+CHECKED=$((CHECKED + 1))
+if grep -rqF "$TOKEN" "$EVIDENCE" || printf '%s' "$OUT" | grep -qF "$TOKEN"; then
+  fail "the token reached the output or the retained evidence"
+fi
+
+run env PATH="$DIR/docker:$BASE" FIDDLE_GITHUB_TOKEN="$TOKEN" FIDDLE_CVE_TAG=v0.0.0-test bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a token and tag without gh is incomplete" 3 "the gh program"
+
+run env PATH="$DIR/passing:$BASE" FIDDLE_CONFINEMENT_IMAGE="$PINNED" bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "one passing live lane beside one incomplete lane is still incomplete" 3 "VERIFY: INCOMPLETE (1 of 2 lanes passed"
+expect_lane "the confinement lane that passed" live-confinement pass
+
+run env PATH="$DIR/gh-broken:$BASE" FIDDLE_CONFINEMENT_IMAGE="$PINNED" FIDDLE_GITHUB_TOKEN="$TOKEN" FIDDLE_CVE_TAG=v0.0.0-test \
+  bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a live lane that ran and failed is a failure, not incomplete" 1 "VERIFY: FAIL"
+expect_lane "the steering lane that ran" live-cve-steering fail
+CHECKED=$((CHECKED + 1))
+if grep -rqF "$TOKEN" "$EVIDENCE" || printf '%s' "$OUT" | grep -qF "$TOKEN"; then
+  fail "the token reached the output or the retained evidence of a lane that ran"
+fi
+
+[ "$CHECKED" -eq "$EXPECTED" ] || { echo "test-verify-factory-observed: ran $CHECKED of $EXPECTED checks" >&2; exit 2; }
+[ "$FAILED" -eq 0 ] || exit 1
+echo "test-verify-factory-observed: $EXPECTED of $EXPECTED checks passed"
