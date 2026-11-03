@@ -3176,12 +3176,19 @@ compares resource, payload and state before a marker hit counts as filed. A decl
   observed route cannot give legacy's exit there. The case
   `a_passing_shared_pull_request_with_nothing_asked_is_not_attempted` in `factory_cve.rs` measures
   both routes.
-- Below the attempt bound, when no check on the head has failed, a check that has not settled and
-  a read that fails share the reason `facts_unavailable`. Only the text of the reason tells them
-  apart. Pending checks return exit 11 in the observed route; legacy returns exit 0 with
-  `nothing_to_do`. Unreadable checks return exit 11 in both routes. When a check on the head has
-  failed, both routes attempt and count the attempt even while other checks are pending, as legacy
-  `feedback` returns the failure as soon as it is known. The same case measures this.
+- Below the attempt bound, a read of the checks that fails returns exit 11 in both routes, with the
+  reason `facts_unavailable` in the observed route. Pending checks, when no check on the head has
+  failed and no change request asks for work, also give `facts_unavailable` and exit 11 in the
+  observed route; legacy returns exit 0 with `nothing_to_do`. Only the text of the reason tells
+  the pending and the unreadable case apart. When a check on the head has failed, or a change
+  request asks for work, both routes attempt and count the attempt even while other checks are
+  pending: legacy `feedback` returns the failure as soon as it is known, and legacy `answering`
+  attempts whenever a change request asks. The same case measures both heads.
+- A count that this generation's own `rejected-count` or `declined-count` step wrote is restored
+  before the attempt bound is judged, when the pull request, its head and its body are the ones
+  that step counted. So a restart after a lost count answer at the last attempt resolves the claim
+  and reaches the terminal. `a_count_lost_at_the_last_attempt_resolves_on_restart` measures it for
+  both tails. A fresh attempt, or a head that moved, is judged on the count the forge holds.
 - `inspect` reads the shared pull request on the forge to bind `cve.shared`.
 - An undeclared edit ends with the terminal `rejected` and exit 12. The legacy route publishes it
   as an unproved draft for judgement and exits 0.

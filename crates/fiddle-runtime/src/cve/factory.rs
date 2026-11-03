@@ -171,6 +171,7 @@ pub struct Mitigation {
 pub struct Counted {
     pub repo: String,
     pub pull_request: u64,
+    pub head: String,
     pub held: String,
     pub body: String,
 }
@@ -718,6 +719,27 @@ impl SharedSource {
         Ok(false)
     }
 
+    fn recounted(
+        &self,
+        retained: &[CheckedOutput],
+        head: &SharedHead,
+    ) -> Result<SharedHead, Unavailable> {
+        for checked in retained {
+            if let Some(counted) = self.repaired(checked)?.counted().filter(|counted| {
+                counted.pull_request == head.number
+                    && counted.head == head.head_sha
+                    && counted.body == head.body
+            }) {
+                return Ok(SharedHead {
+                    body: counted.held.clone(),
+                    attempts: attempts::read(&counted.held).ok(),
+                    ..head.clone()
+                });
+            }
+        }
+        Ok(head.clone())
+    }
+
     fn uncounted(
         &self,
         retained: &[CheckedOutput],
@@ -839,7 +861,11 @@ impl FactSource for SharedSource {
             return bound(NO_SHARED_WORK, &SharedWork::default(), vec![])
                 .map_err(|reason| self.unavailable(reason));
         }
-        if head.admitted(self.attempt_bound).is_err() {
+        if self
+            .recounted(&retained, &head)?
+            .admitted(self.attempt_bound)
+            .is_err()
+        {
             let revision = head.head_sha.clone();
             let refused = SharedWork {
                 pull_request: Some(head),
@@ -847,21 +873,6 @@ impl FactSource for SharedSource {
             };
             return bound(&revision, &refused, directions)
                 .map_err(|reason| self.unavailable(reason));
-        }
-        let settlement =
-            match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
-                Observation::Available { value, .. } => value,
-                Observation::Unavailable { .. } | Observation::NotApplicable { .. } => {
-                    return Err(unread("checks on the head"))
-                }
-            };
-        if settlement.failure.is_none() && !settlement.has_settled() {
-            return Err(self.unavailable(format!(
-                "{} of {} checks on the head of pull request #{number} have not settled; run \
-                 again when they settle",
-                settlement.pending(),
-                settlement.read
-            )));
         }
         let latest = reviews
             .iter()
@@ -874,6 +885,21 @@ impl FactSource for SharedSource {
             .max()
             .unwrap_or_default();
         let read = Direction::read_from(reviews, conversation, &head.head_sha);
+        let settlement =
+            match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
+                Observation::Available { value, .. } => value,
+                Observation::Unavailable { .. } | Observation::NotApplicable { .. } => {
+                    return Err(unread("checks on the head"))
+                }
+            };
+        if settlement.failure.is_none() && !settlement.has_settled() && read.asked.is_empty() {
+            return Err(self.unavailable(format!(
+                "{} of {} checks on the head of pull request #{number} have not settled; run \
+                 again when they settle",
+                settlement.pending(),
+                settlement.read
+            )));
+        }
         let work = SharedWork {
             asked: read
                 .asked
@@ -1030,6 +1056,7 @@ impl CveEditor {
                     .map(|body| Counted {
                         repo: self.deployment.repo.clone(),
                         pull_request: head.number,
+                        head: head.head_sha.clone(),
                         held: head.body.clone(),
                         body,
                     })
