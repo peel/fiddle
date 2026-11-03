@@ -3164,16 +3164,17 @@ compares resource, payload and state before a marker hit counts as filed. A decl
 - An issue that the legacy route filed is not adopted, because its rationale text differs from the
   rationale of the observed proposal. The filing refuses it with `unresolved_effect` and writes no
   second issue.
-- At the attempt bound the route exits 2 with `fiddle::factory::ineligible`. The legacy route
-  completes with exit 0 and the row `attempt_bound_reached`. Both routes check the bound before
-  they read the checks on the head, so pending or unreadable checks do not change this.
-  `checks_are_read_in_the_legacy_order_on_a_shared_pull_request` in `factory_cve.rs` measures it
-  with pending checks; neither route makes a model request or writes a count. One exception: when
-  the count at the bound is one that this generation's own count step wrote on the same head and
-  body, the observed route restores the earlier count and reads the checks. Pending or unreadable
-  checks then exit 11 with `facts_unavailable`, while legacy exits 0 with `attempt_bound_reached`.
-  `a_count_lost_at_the_last_attempt_resolves_on_restart` measures it with pending checks: exit 11,
-  no model request, no new count write, and the count claim stays unknown.
+- The legacy route checks the attempt bound before it reads the checks, and at the bound it exits
+  0 with the row `attempt_bound_reached`. The observed route also judges the bound before it reads
+  the checks (`SharedHead::admitted` in `SharedSource::observe`), on the count that
+  `SharedSource::recounted` gives. That count is the held count of a retained repair of this
+  generation whose count names this pull request, this head and this body; otherwise it is the
+  count the forge holds. At the bound on that count, the route reads no check and exits 2 with
+  `fiddle::factory::ineligible`, and neither route makes a model request or writes a count;
+  `checks_are_read_in_the_legacy_order_on_a_shared_pull_request` in `factory_cve.rs` measures this
+  with pending checks. When the forge count is at the bound but the restored count is below it, the
+  route reads the checks and judges the bound again on the count the restore bullet below gives,
+  so its exit can differ from legacy's exit 0 (examples there).
 - On a shared pull request whose checks have settled and blame nothing, with no change request,
   the route exits 2 with `fiddle::factory::ineligible`. The legacy route exits 0 with the row
   `nothing_to_do`. Neither route makes a model request, writes a count or files an issue. An
@@ -3189,21 +3190,37 @@ compares resource, payload and state before a marker hit counts as filed. A decl
   request asks for work, both routes attempt and count the attempt even while other checks are
   pending: legacy `feedback` returns the failure as soon as it is known, and legacy `answering`
   attempts whenever a change request asks. The same case measures both heads.
-- A count that this generation's own `rejected-count` or `declined-count` step wrote is restored
-  before the attempt bound is judged, when the pull request, its head and its body are the ones
-  that step counted. A restart after a lost count answer at the last attempt then resolves the
-  claim and reaches the terminal, when the checks on the head are the ones the attempt was bound
-  to. When they are pending, the restart exits 11 (see the bound bullet). When they have settled
-  to a different state, the shared work no longer matches the retained repair, so the source binds
-  the count the forge holds and the route refuses at the bound with exit 2; the count claim stays
-  unknown, no model request is made and no count is written. Legacy exits 0 with
-  `attempt_bound_reached` there. `a_count_lost_at_the_last_attempt_resolves_on_restart` measures
-  both tails and both changed states. A fresh attempt, or a head that moved, is judged on the count
-  the forge holds.
-- A retained repair recorded before 9.d commit fe65c34 has no `head` in its count, and this build
-  does not parse it. The source refuses it with "the retained CVE repair is malformed", which
-  stops the run with `fiddle::factory::facts_unavailable` and exit 11 (`SharedSource::repaired`,
-  `unsourced`). This is read off the code and not measured.
+- After it reads the checks, the source binds the shared work. `SharedSource::uncounted` replaces
+  the forge body and count with the held ones only when a retained repair of this generation has a
+  count that names this pull request and this body, and the shared work rebound with the held body
+  has the digest that repair was bound to (`FactBinding::retains`). Otherwise the forge count
+  stands, and admission judges the bound on it. The shared work holds the pull request's number,
+  branch, head, base, title, body, draft state, count and duplicates, the checks it blames, the
+  change requests, and what people said, including people who do not speak for the project. Legacy checks the bound
+  first in every case. Examples, each measured by
+  `a_count_lost_at_the_last_attempt_resolves_on_restart` in `factory_cve.rs`; each starts one
+  attempt below the bound with the answer to the count write lost, so the count claim is unknown,
+  and each runs on the rejected tail unless it names the declined tail:
+  - Nothing changes before the restart: the restart resolves the claim and reaches the terminal,
+    with exit 12 on the rejected tail and exit 0 on the declined tail.
+  - The checks are pending at the start and stay pending, and a change request asks for work: the
+    restart resolves the claim with exit 12.
+  - The checks turn pending, no check has failed and no change request asks for work: the restart
+    exits 11 with `facts_unavailable` before the shared work is bound.
+  - The checks settle to success: the shared work differs, the forge count stands, and the restart
+    exits 2 at the bound.
+  - A comment arrives from someone who does not speak for the project: the generation stays the
+    same (`authorized_direction_enters_the_request`), the shared work differs, the forge count
+    stands, and the restart exits 2 at the bound.
+  In the last three, the count claim stays unknown, no model request is made and no count is
+  written, while legacy exits 0 with `attempt_bound_reached` in the same world.
+- `Counted` names the head it counted since 9.d commit fe65c34. The source parses retained repairs
+  of this generation only when a labelled pull request is open: `SharedSource::extended` parses the
+  one whose candidate is the head, and `SharedSource::recounted` and `SharedSource::uncounted` parse
+  them in turn until one matches. A retained repair whose count has no `head` does not parse. When
+  the source parses one, it refuses it as "the retained CVE repair is malformed", so the run stops
+  with `fiddle::factory::facts_unavailable` and exit 11 (`SharedSource::repaired`, `unsourced`). A
+  retained repair with no count still parses. This is read off the code and not measured.
 - `inspect` reads the shared pull request on the forge to bind `cve.shared`.
 - An undeclared edit ends with the terminal `rejected` and exit 12. The legacy route publishes it
   as an unproved draft for judgement and exits 0.

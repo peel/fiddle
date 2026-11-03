@@ -2361,12 +2361,102 @@ fn a_count_lost_at_the_last_attempt_resolves_on_restart() {
         );
     }
     measured.insert("changed_checks_pinned".to_string(), json!(changed));
+    let lost = |world: &World| {
+        world.seed(
+            SHARED_BRANCH,
+            &format!(
+                "{SHARED_BODY}\n\n{ATTEMPTS_START}\nAttempts: {}\n<!-- fiddle-attempts:end -->",
+                ATTEMPT_BOUND - 1
+            ),
+        );
+        world.leased(SHORT_LEASE);
+        let unreadable = world.stub.join("pulls_unreadable_after_a_patch");
+        std::fs::write(&unreadable, "502").unwrap();
+        let broke = world.observed("run", CAPABILITY, &selected());
+        std::fs::remove_file(&unreadable).unwrap();
+        (broke, world.gateway.served())
+    };
+    let unknown = |world: &World| {
+        world
+            .claims()
+            .iter()
+            .filter(|claim| claim["phase"] == json!("unknown"))
+            .count()
+    };
+    let world = World::new(
+        repaired_and_judged("unsatisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let (broke, paid) = lost(&world);
+    world.converse(&[
+        (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+        (5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
+        (5003, "another-passer-by", "NONE", LATER_UNENTITLED_SAYS),
+    ]);
+    let (resumed, _) = world.after_the_lease(&selected());
+    let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+    let left = unknown(&world);
+    let legacy = world.legacy();
+    let outsider_pinned = resumed.code == Some(2)
+        && resumed.stderr.contains("attempt bound is reached")
+        && left == 1
+        && world.gateway.served() == paid
+        && described.len() == 1
+        && legacy.code == Some(0)
+        && legacy.payload()["disposition"]["reason"] == json!("attempt_bound_reached");
+    measured.insert(
+        "outsider".to_string(),
+        json!({
+            "broke": broke.summary(),
+            "resumed": resumed.summary(),
+            "legacy": legacy.summary(),
+            "unknown_after_resume": left,
+            "paid": [paid, world.gateway.served()],
+            "described": described,
+        }),
+    );
+    measured.insert("outsider_pinned".to_string(), json!(outsider_pinned));
+    let world = World::new(
+        repaired_and_judged("unsatisfied"),
+        Shared::Under,
+        Checks::Pending,
+    );
+    world.request_changes(ENTITLED_SAYS);
+    let (broke, paid) = lost(&world);
+    let (resumed, _) = world.after_the_lease(&selected());
+    let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+    let asked_pending_resolved = broke.code != Some(2)
+        && resumed.code == Some(12)
+        && unknown(&world) == 0
+        && world.gateway.served() == paid
+        && described.len() == 1
+        && described[0].contains(&format!("{ATTEMPTS_START}\nAttempts: {ATTEMPT_BOUND}\n"));
+    measured.insert(
+        "asked_pending".to_string(),
+        json!({
+            "broke": broke.summary(),
+            "resumed": resumed.summary(),
+            "paid": [paid, world.gateway.served()],
+            "described": described,
+        }),
+    );
+    measured.insert(
+        "asked_pending_resolved".to_string(),
+        json!(asked_pending_resolved),
+    );
     let measured = Value::Object(measured);
     println!("{measured:#}");
     assert_eq!(measured["resolved"], json!([true, true]), "{measured:#}");
     assert_eq!(
         measured["changed_checks_pinned"],
         json!([true, true]),
+        "{measured:#}"
+    );
+    assert_eq!(measured["outsider_pinned"], json!(true), "{measured:#}");
+    assert_eq!(
+        measured["asked_pending_resolved"],
+        json!(true),
         "{measured:#}"
     );
 }
