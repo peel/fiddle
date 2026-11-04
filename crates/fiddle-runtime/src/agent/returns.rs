@@ -26,15 +26,19 @@ const MAKE_THE_DECLARED_CHANGE: &str = "Make the change you declared, then send 
                                          a question stops you, name it in \
                                          stopped_by_this_question.";
 
+fn declines_every_finding(report: &RepairReport) -> bool {
+    !report.findings.is_empty() && report.findings.iter().all(|finding| !finding.attempted)
+}
+
 pub fn unfinished(report: &RepairReport, unmet: &[String]) -> Option<String> {
     (!unmet.is_empty()
         && report.changed_files.is_empty()
         && report.question().is_none()
-        && report.findings.is_empty())
+        && !declines_every_finding(report))
     .then(|| {
         format!(
-            "it changes nothing after declaring {} without changing it, and names no stopping \
-             question and no finding",
+            "it changes nothing after declaring {} without changing it, names no stopping \
+             question, and does not decline every finding",
             unmet.join(", ")
         )
     })
