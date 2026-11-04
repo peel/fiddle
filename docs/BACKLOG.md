@@ -3374,3 +3374,18 @@ recurrence names its cause.
 Origin: implementation (bean `fiddle-e4ir`, 9.b iteration 3)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #observation #factory #toil
+
+
+### 2026-11-04 — A reused Convergent tail does not inspect its destination again
+When a generation's tail effect is recorded as delivered, a later run reuses that record and does not
+inspect the destination (`delivered` in `crates/fiddle-runtime/src/factory/runner.rs`). In
+`factory_integrated`, the fixture tracker link is removed after a finished run. The next run reports
+the effect as reused, and the link stays absent. The design describes a Convergent effect as an
+inspectable desired state (`converge` in `crates/fiddle-runtime/src/factory/effect_delivery.rs`).
+
+Action: decide whether a reused Convergent effect inspects its destination and re-applies a missing
+state, and under which budget.
+
+Origin: implementation (bean `fiddle-ulnr`, 9.e iteration 3)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #effects

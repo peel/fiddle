@@ -102,6 +102,7 @@ pub fn registrations() -> Vec<Registration> {
         Registration::new(|| Ok(Lookup)),
         Registration::new(|| Ok(Census)),
         Registration::new(|| Ok(Overreach)),
+        Registration::new(|| Ok(Checked)),
     ]
 }
 
@@ -769,6 +770,42 @@ impl Metered {
 
     fn compose(&self, input: Brief) -> Result<Plan<Concluded>, PlanError> {
         Ok(Plan::new(input, step("develop", Develop)?))
+    }
+}
+
+pub const CHECKED: &str = "fixture.checked";
+
+#[derive(Capability)]
+#[capability(id = "fixture.checked", version = 1, input = Brief, output = Concluded)]
+pub struct Checked;
+
+impl Checked {
+    fn requirements() -> ContractRequirements {
+        ContractRequirements {
+            facts: vec![],
+            authority: vec![EffectAuthority {
+                effect: EffectName::shipped(TRACKER_LINK),
+                minimum: HumanDecisionRequirement::Automatic,
+            }],
+            resources: vec![],
+            acceptance: "a finished draft passes the checks and the tracker links the candidate"
+                .to_string(),
+        }
+    }
+
+    fn compose(&self, input: Brief) -> Result<Plan<Concluded>, PlanError> {
+        Ok(Plan::new(input, step("develop", Develop)?))
+    }
+}
+
+pub fn checked_validator() -> Validator {
+    Validator {
+        checks: vec![Check {
+            program: "sh".to_string(),
+            args: vec![ORACLE_CHECK.to_string()],
+            success: Success::ExitZero,
+        }],
+        review: SemanticReview::NotDeclared,
     }
 }
 

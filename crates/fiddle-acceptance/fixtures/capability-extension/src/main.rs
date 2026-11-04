@@ -137,6 +137,16 @@ static GATES: &[Gate] = &[
         developer: Some(metered_drafter),
     },
     Gate {
+        capability: capability_extension::CHECKED,
+        root: capability_extension::ORACLE_ROOT,
+        validator: capability_extension::checked_validator,
+        reviewer: metered_reviewer,
+        tail: capability_extension::tail,
+        transport: chat_completions,
+        profiles: Some(capability_extension::metered_profiles),
+        developer: Some(metered_drafter),
+    },
+    Gate {
         capability: capability_extension::LOOKUP,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::validator,
