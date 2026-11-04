@@ -1,7 +1,7 @@
 # Observed-factory acceptance
 
 Status: the local lanes are measured. The live lanes are incomplete until an operator supplies their prerequisites.
-Cites: fiddle-ulnr, crates/fiddle-runtime/src/factory/runner.rs, retained_whole, crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs, OVERREACH, fiddle-uk8f, scripts/verify-factory-observed.sh, scripts/test-verify-factory-observed.sh, scripts/live-factory-confinement.sh, scripts/live-cve-steering.sh, scripts/gate-report-nextest.sh, crates/fiddle-acceptance/tests/factory_integrated.rs, .config/nextest.toml, run_integrated_restart_races_and_required_live_acceptance
+Cites: fiddle-ulnr, CHECKED, checked_validator, GenerationId, RequestKey, crates/fiddle-core/src/factory_identity.rs, docs/BACKLOG.md, crates/fiddle-runtime/src/factory/runner.rs, retained_whole, crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs, OVERREACH, fiddle-uk8f, scripts/verify-factory-observed.sh, scripts/test-verify-factory-observed.sh, scripts/live-factory-confinement.sh, scripts/live-cve-steering.sh, scripts/gate-report-nextest.sh, crates/fiddle-acceptance/tests/factory_integrated.rs, .config/nextest.toml, run_integrated_restart_races_and_required_live_acceptance
 
 `scripts/verify-factory-observed.sh` is the one entry point for the acceptance of the observed factory.
 It runs every lane, keeps each raw outcome, and gives one verdict.
@@ -72,13 +72,15 @@ Each returned field comes from process status, stub requests, Git objects or the
 | --- | --- |
 | `retained_candidates_exact` | a killed process retains a candidate. Its digest is computed again from the Git commit. The sink payload, the claim payload digest and the later runs name the same candidate. The three accepted fan-out siblings keep the same slot and artifacts after a kill and a restart, and the restart probes only the held item. |
 | `unknown_effect_redispatches` | two processes meet at a barrier, one dispatches and is killed, and later processes recover. The value counts sink requests after the kill. It is a refusal text if the race did not dispatch exactly once. |
-| `generation_budget_resets` | a held paid request is killed, and a contender and a fresh restart compete for the account. Then the delivered tracker link is removed, as a closed pull request, and a new process runs the same work. The value counts dropped or rewritten reservations and accounts in the record history. It adds paid requests above the amended limit, paid requests by the restart, probes sent while exhausted, and a new-delivery run that changes the generation, the account or a reservation, or that sends a paid request. |
+| `generation_budget_resets` | a held paid request is killed, and a contender and a fresh restart compete for the account. Then the delivered tracker link is removed and the same work runs again. The value counts dropped or rewritten reservations and accounts in the record history. It adds paid requests above the amended limit, paid requests by the restart, probes sent while exhausted, paid requests by the resumed tail and by the changed-rule run, and a rerun after the link is removed that changes the generation, the account or a reservation, or that sends a paid request. |
 | `legacy_regression_passes` | the M0 route through `fiddle` keeps its v0 schemas, executes once, and does not execute again in a second fresh process |
 | `unperformed_live_counted_as_pass` | the entry point runs with `--require-live --only live` and with the live variables removed. A zero exit, a `pass` verdict or a `pass` live lane counts as true. |
 
 The projection assertion of the same test also pins these results:
 
-- A rerun of a finished generation with a spent budget exits 0 as `retained` and sends no paid request. The runtime judges reuse before it refuses the budget, but only when every plan node is retained and valid. If the evaluation must run again, the run still stops as `budget_exhausted` before any check or paid request.
+- A rerun of a finished generation with a spent budget exits 0 as `retained` and sends no paid request. The runtime judges reuse before it refuses the budget, but only when every plan node is retained and valid.
+- A new pull request cannot change the generation. `GenerationId::of` hashes the `RequestKey`, and the key is built from the work, the requirements and the directions. It holds no pull request. The rerun after the link is removed keeps the generation, the account and every reservation. The test does not pin whether the removed link comes back; `docs/BACKLOG.md` records that the reused tail does not inspect its destination again.
+- `fixture.checked` runs the metered step under a validator with checks and no semantic review (`SemanticReview::NotDeclared`). A run is killed after its evaluation is retained, while the tracker effect is held. With the budget spent, a fresh process completes the tail: exit 0, the evaluation reused, nothing executed, 0 paid requests, 0 checks. When the acceptance rule then changes, the evaluation must run again. The run stops as `budget_exhausted` with 0 checks and 0 paid requests, before any check runs.
 - The survey fan-out holds `provider_requests = 2` for 4 items, and the peak concurrent provider requests equal 2.
 - The survey's paid requests stay within its account, read from the record.
 - `fixture.overreach` has a fan-out child that needs an effect its parent does not grant. The run exits 20 with the authority refusal and sends no probe and no paid request.
@@ -113,6 +115,7 @@ Only a lane that did not run is INCOMPLETE.
 | `workspace/` | the listing, the JUnit result, the test and doc-test logs, and the report of `scripts/gate-report-nextest.sh` |
 | `live-*.log` | the raw output of each live lane, or the reason it did not run |
 | `live-confinement-test.log` | the raw `cargo test` log that the confinement lane names; a lane that passes without it is FAIL |
+| `live-cve-steering-raw/` | the steering lane runs with this directory as its `TMPDIR`, so its before and after pull request diffs land here; the lane also records the opening and steering run ids; a lane that passes without both diffs and two run ids is FAIL |
 
 The script never prints or stores a token.
 `scripts/test-verify-factory-observed.sh` checks this, with a sentinel token, in the output and in every evidence file.

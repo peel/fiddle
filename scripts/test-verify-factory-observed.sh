@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$ROOT/scripts/verify-factory-observed.sh"
 FAILED=0
 CHECKED=0
-EXPECTED=33
+EXPECTED=40
 PINNED="worker@sha256:$(printf 'a%.0s' $(seq 64))"
 TOKEN="ghp_sentinel_verify_factory_observed_never_printed_7c2d"
 
@@ -17,8 +17,8 @@ GIT=$(command -v git) || { echo "test-verify-factory-observed: CANNOT RUN: git i
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/test-verify-factory-observed-XXXXXX") || exit 2
 trap 'rm -rf "$DIR"' EXIT
 
-mkdir -p "$DIR/bare" "$DIR/no-server" "$DIR/docker" "$DIR/passing" "$DIR/gh-broken" "$DIR/local" "$DIR/dropping"
-for bin in bare no-server docker passing gh-broken local; do
+mkdir -p "$DIR/bare" "$DIR/no-server" "$DIR/docker" "$DIR/passing" "$DIR/gh-broken" "$DIR/local" "$DIR/dropping" "$DIR/steering"
+for bin in bare no-server docker passing gh-broken local steering; do
   ln -s "$JQ" "$DIR/$bin/jq"
   ln -s "$GIT" "$DIR/$bin/git"
 done
@@ -61,6 +61,32 @@ esac
 exit \$rc
 EOF
 chmod 755 "$DIR/dropping/jq"
+
+cat > "$DIR/steering/gh" <<'EOF'
+#!/bin/sh
+S="$FAKE_GH_STATE"
+run=$(cat "$S/run" 2>/dev/null || echo 100)
+case "$*" in
+  "api repos/peel/fiddle-test --jq .default_branch") echo main ;;
+  "api repos/peel/fiddle-test/contents/"*) printf '  FIDDLE_TAG: %s\n' "$FIDDLE_CVE_TAG" | base64 ;;
+  "api repos/peel/fiddle-test/branches"*) ;;
+  "api user"*) echo operator ;;
+  "pr list"*"--jq .[].number") [ -f "$S/opened" ] && [ ! -f "$S/closed" ] && echo 7; exit 0 ;;
+  "pr list"*"--jq .[0].number") [ -f "$S/opened" ] && echo 7; exit 0 ;;
+  "pr close"*) : > "$S/closed"; [ -z "${FAKE_DROP_DIFF:-}" ] || rm -f "$TMPDIR"/live-cve-*.diff ;;
+  "run list"*) echo "$run" ;;
+  "workflow run"*) echo $((run + 1)) > "$S/run"; : > "$S/opened" ;;
+  "run view "*"--json status,conclusion"*) echo "completed success" ;;
+  "run view "*"--json event"*) echo pull_request_review ;;
+  "run view "*"--log") printf 'Verified %s binary\ndisposition = pull_request #7\n' "$FIDDLE_CVE_TAG" ;;
+  "pr view 7 "*"--json author"*) echo fiddle-app ;;
+  "pr view 7 "*"--json body"*) echo "Attempts: 2" ;;
+  "pr diff"*) if [ -f "$S/reviewed" ]; then echo '+// bumped to clear CVE-2025-30204 (golang-jwt/jwt/v4 before v4.5.2)'; else echo '+require example.com/x v1'; fi ;;
+  "pr review"*) : > "$S/reviewed"; echo $((run + 1)) > "$S/run" ;;
+  *) echo "fake gh: unexpected call: $*" >&2; exit 99 ;;
+esac
+EOF
+chmod 755 "$DIR/steering/gh"
 
 cat > "$DIR/gh-broken/gh" <<'EOF'
 #!/bin/sh
@@ -218,6 +244,31 @@ expect_lane "a live lane that was not required" live-confinement not_required
 run env PATH="$DIR/local:$BASE" FAKE_TARGET="$DIR/target-$((RUNS + 1))" FAKE_FAIL=1 bash "$SCRIPT" --only local --evidence "$DIR/evidence-$((RUNS + 1))"
 expect "a local-only run with a failing test fails" 1 "VERIFY: FAIL"
 expect_lane "the legacy lane holding the failure" legacy-acceptance fail
+
+mkdir -p "$DIR/gh-state-kept"
+run env PATH="$DIR/steering:$BASE" FAKE_GH_STATE="$DIR/gh-state-kept" FIDDLE_GITHUB_TOKEN="$TOKEN" FIDDLE_CVE_TAG=v0.0.0-test \
+  bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a steering lane that passes beside an incomplete confinement lane is incomplete" 3 "VERIFY: INCOMPLETE (1 of 2 lanes passed"
+expect_lane "the steering lane that kept its raw outcomes" live-cve-steering pass
+CHECKED=$((CHECKED + 1))
+grep -q '^+require' "$EVIDENCE/live-cve-steering-raw/live-cve-before.diff" 2>/dev/null \
+  && grep -q 'bumped to clear' "$EVIDENCE/live-cve-steering-raw/live-cve-after.diff" 2>/dev/null \
+  && "$JQ" -e '.lanes[] | select(.name == "live-cve-steering") | .counts
+      | .before_diff == "live-cve-steering-raw/live-cve-before.diff"
+        and .after_diff == "live-cve-steering-raw/live-cve-after.diff"
+        and .runs == ["101", "102"]' "$EVIDENCE/evidence.json" >/dev/null \
+  || fail "a passing steering lane must keep both diffs and both run ids: $(cat "$EVIDENCE/evidence.json" 2>/dev/null)"
+CHECKED=$((CHECKED + 1))
+if grep -rqF "$TOKEN" "$EVIDENCE" || printf '%s' "$OUT" | grep -qF "$TOKEN"; then
+  fail "the token reached the output or the retained steering evidence"
+fi
+
+mkdir -p "$DIR/gh-state-dropped"
+run env PATH="$DIR/steering:$BASE" FAKE_GH_STATE="$DIR/gh-state-dropped" FAKE_DROP_DIFF=1 FIDDLE_GITHUB_TOKEN="$TOKEN" FIDDLE_CVE_TAG=v0.0.0-test \
+  bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a steering lane that passes without its diffs is a failure" 1 "raw outcomes are not all retained"
+expect_lane "the steering lane whose diffs are gone" live-cve-steering fail
+expect_no_full_pass "a steering lane whose diffs are gone"
 
 [ "$CHECKED" -eq "$EXPECTED" ] || { echo "test-verify-factory-observed: ran $CHECKED of $EXPECTED checks" >&2; exit 2; }
 [ "$FAILED" -eq 0 ] || exit 1

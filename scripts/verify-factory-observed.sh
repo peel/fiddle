@@ -221,13 +221,26 @@ run_cve_steering() {
     lane live-cve-steering incomplete "" "missing$missing" "$log"
     return
   fi
-  bash scripts/live-cve-steering.sh > "$EVIDENCE/$log" 2>&1
+  local raw="$EVIDENCE/live-cve-steering-raw" runs before after counts
+  mkdir -p "$raw" || { lane live-cve-steering fail "" "the raw outcome directory $raw cannot be made" "$log"; return; }
+  TMPDIR="$raw" bash scripts/live-cve-steering.sh > "$EVIDENCE/$log" 2>&1
   rc=$?
+  runs=$(sed -n 's/^live-cve-steering: run \([0-9][0-9]*\) ran .*/\1/p' "$EVIDENCE/$log")
+  before=""; after=""
+  [ -f "$raw/live-cve-before.diff" ] && before="live-cve-steering-raw/live-cve-before.diff"
+  [ -f "$raw/live-cve-after.diff" ] && after="live-cve-steering-raw/live-cve-after.diff"
+  counts=$(jq -nc --arg before "$before" --arg after "$after" --arg runs "$runs" \
+    '{before_diff: (if $before == "" then null else $before end), after_diff: (if $after == "" then null else $after end),
+      runs: ($runs | split("\n") | map(select(. != "")))}')
   if [ "$rc" -eq 0 ]; then
-    lane live-cve-steering pass "$rc" "$(grep -E 'PASS' "$EVIDENCE/$log" | tail -1 | sed 's/^live-cve-steering: //')" "$log"
+    if [ -n "$before" ] && [ -n "$after" ] && [ "$(printf '%s\n' "$runs" | grep -c .)" -ge 2 ]; then
+      lane live-cve-steering pass "$rc" "$(grep -E 'PASS' "$EVIDENCE/$log" | tail -1 | sed 's/^live-cve-steering: //')" "$log" "$counts"
+    else
+      lane live-cve-steering fail "$rc" "the lane passed, but its raw outcomes are not all retained: before diff ${before:-missing}, after diff ${after:-missing}, $(printf '%s\n' "$runs" | grep -c .) of 2 run ids" "$log" "$counts"
+    fi
   else
     reason=$(sed -n 's/^live-cve-steering: FAIL: //p' "$EVIDENCE/$log" | tail -1)
-    lane live-cve-steering fail "$rc" "${reason:-the lane exited $rc}" "$log"
+    lane live-cve-steering fail "$rc" "${reason:-the lane exited $rc}" "$log" "$counts"
   fi
 }
 
