@@ -190,15 +190,24 @@ attribute() {
 }
 
 run_confinement() {
-  local log="live-confinement.log" rc reason
+  local log="live-confinement.log" kept="live-confinement-test.log" rc reason raw retained="" counts="null"
   bash scripts/live-factory-confinement.sh --require-docker > "$EVIDENCE/$log" 2>&1
   rc=$?
+  raw=$(sed -n 's/^live-factory-confinement: log //p' "$EVIDENCE/$log" | tail -1)
+  if [ -n "$raw" ] && [ -f "$raw" ] && cp "$raw" "$EVIDENCE/$kept"; then
+    retained="$kept"
+    counts=$(jq -nc --arg raw "$kept" '{raw_log: $raw}')
+  fi
   case "$rc" in
-    0) lane live-confinement pass "$rc" "$(grep -E 'PASS' "$EVIDENCE/$log" | tail -1 | sed 's/^live-factory-confinement: //')" "$log" ;;
+    0) if [ -n "$retained" ] && grep -q '^test result: ok\. 1 passed; 0 failed' "$EVIDENCE/$kept"; then
+         lane live-confinement pass "$rc" "$(grep -E 'PASS' "$EVIDENCE/$log" | tail -1 | sed 's/^live-factory-confinement: //')" "$log" "$counts"
+       else
+         lane live-confinement fail "$rc" "the lane passed, but the raw test log it names (${raw:-none}) is missing or holds no passing result, so its outcome cannot be retained" "$log" "$counts"
+       fi ;;
     2) reason=$(sed -n 's/^live-factory-confinement: CANNOT RUN: //p' "$EVIDENCE/$log" | tail -1)
-       lane live-confinement incomplete "$rc" "${reason:-the lane could not run and gave no reason}" "$log" ;;
+       lane live-confinement incomplete "$rc" "${reason:-the lane could not run and gave no reason}" "$log" "$counts" ;;
     *) reason=$(sed -n 's/^live-factory-confinement: FAIL: //p' "$EVIDENCE/$log" | tail -1)
-       lane live-confinement fail "$rc" "${reason:-the lane exited $rc}" "$log" ;;
+       lane live-confinement fail "$rc" "${reason:-the lane exited $rc}" "$log" "$counts" ;;
   esac
 }
 

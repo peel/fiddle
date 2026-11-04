@@ -112,6 +112,7 @@ Only a lane that did not run is INCOMPLETE.
 | `revisions.json` | source: HEAD, branch, modified and untracked path counts, the SHA-256 of the diff against HEAD. build: rustc, cargo, nextest, the SHA-256 of `Cargo.lock` and `flake.lock`, the host. image: name, digest, local id and Docker server, or why none was recorded. schema: the count and SHA-256 of the `fiddle.*.vN` identifiers in the source, and the SHA-256 of the ledger schema. corpus: the Git tree of `tests/fixtures`, its modified paths, the SHA-256 of the pilot manifest. |
 | `workspace/` | the listing, the JUnit result, the test and doc-test logs, and the report of `scripts/gate-report-nextest.sh` |
 | `live-*.log` | the raw output of each live lane, or the reason it did not run |
+| `live-confinement-test.log` | the raw `cargo test` log that the confinement lane names; a lane that passes without it is FAIL |
 
 The script never prints or stores a token.
 `scripts/test-verify-factory-observed.sh` checks this, with a sentinel token, in the output and in every evidence file.

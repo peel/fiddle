@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$ROOT/scripts/verify-factory-observed.sh"
 FAILED=0
 CHECKED=0
-EXPECTED=29
+EXPECTED=33
 PINNED="worker@sha256:$(printf 'a%.0s' $(seq 64))"
 TOKEN="ghp_sentinel_verify_factory_observed_never_printed_7c2d"
 
@@ -17,7 +17,7 @@ GIT=$(command -v git) || { echo "test-verify-factory-observed: CANNOT RUN: git i
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/test-verify-factory-observed-XXXXXX") || exit 2
 trap 'rm -rf "$DIR"' EXIT
 
-mkdir -p "$DIR/bare" "$DIR/no-server" "$DIR/docker" "$DIR/passing" "$DIR/gh-broken" "$DIR/local"
+mkdir -p "$DIR/bare" "$DIR/no-server" "$DIR/docker" "$DIR/passing" "$DIR/gh-broken" "$DIR/local" "$DIR/dropping"
 for bin in bare no-server docker passing gh-broken local; do
   ln -s "$JQ" "$DIR/$bin/jq"
   ln -s "$GIT" "$DIR/$bin/git"
@@ -48,6 +48,19 @@ cat > "$DIR/passing/cargo" <<EOF
 printf 'running 1 test\ntest prove_confinement_with_real_container_and_cli_probes ... confinement evidence: {"guarantees":$GUARANTEES,"evidence":{}}\nok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n'
 EOF
 cp "$DIR/passing/cargo" "$DIR/gh-broken/cargo"
+cp "$DIR/passing/cargo" "$DIR/dropping/cargo"
+cp "$DIR/docker/docker" "$DIR/dropping/docker"
+ln -s "$GIT" "$DIR/dropping/git"
+cat > "$DIR/dropping/jq" <<EOF
+#!/bin/sh
+"$JQ" "\$@"
+rc=\$?
+case "\$*" in
+  *"select(. == true)"*) rm -f "\$TMPDIR"/live-factory-confinement-*/test.log ;;
+esac
+exit \$rc
+EOF
+chmod 755 "$DIR/dropping/jq"
 
 cat > "$DIR/gh-broken/gh" <<'EOF'
 #!/bin/sh
@@ -108,6 +121,11 @@ expect() {
   case "$OUT" in *"$words"*) ;; *) fail "$what: expected '$words' in: $OUT" ;; esac
 }
 
+expect_no_full_pass() {
+  CHECKED=$((CHECKED + 1))
+  case "$OUT" in *"VERIFY: PASS"*) fail "$1: a subset run printed the full PASS verdict: $OUT" ;; esac
+}
+
 lane_status() { "$JQ" -r --arg name "$1" '.lanes[] | select(.name == $name) | .status' "$EVIDENCE/evidence.json" 2>/dev/null; }
 
 expect_lane() {
@@ -164,6 +182,16 @@ expect "a token and tag without gh is incomplete" 3 "the gh program"
 run env PATH="$DIR/passing:$BASE" FIDDLE_CONFINEMENT_IMAGE="$PINNED" bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
 expect "one passing live lane beside one incomplete lane is still incomplete" 3 "VERIFY: INCOMPLETE (1 of 2 lanes passed"
 expect_lane "the confinement lane that passed" live-confinement pass
+CHECKED=$((CHECKED + 1))
+grep -q '^test result: ok\. 1 passed; 0 failed' "$EVIDENCE/live-confinement-test.log" 2>/dev/null \
+  && "$JQ" -e '.lanes[] | select(.name == "live-confinement") | .counts.raw_log == "live-confinement-test.log"' "$EVIDENCE/evidence.json" >/dev/null \
+  || fail "a passing confinement lane must retain the raw test log it names in the evidence"
+
+mkdir -p "$DIR/lane-tmp"
+run env PATH="$DIR/dropping:$BASE" TMPDIR="$DIR/lane-tmp" FIDDLE_CONFINEMENT_IMAGE="$PINNED" bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
+expect "a passing confinement lane whose raw test log is gone is a failure" 1 "raw test log it names"
+expect_lane "the confinement lane with no raw test log" live-confinement fail
+expect_no_full_pass "a lane with no raw test log"
 
 run env PATH="$DIR/gh-broken:$BASE" FIDDLE_CONFINEMENT_IMAGE="$PINNED" FIDDLE_GITHUB_TOKEN="$TOKEN" FIDDLE_CVE_TAG=v0.0.0-test \
   bash "$SCRIPT" --require-live --only live --evidence "$DIR/evidence-$((RUNS + 1))"
@@ -173,11 +201,6 @@ CHECKED=$((CHECKED + 1))
 if grep -rqF "$TOKEN" "$EVIDENCE" || printf '%s' "$OUT" | grep -qF "$TOKEN"; then
   fail "the token reached the output or the retained evidence of a lane that ran"
 fi
-
-expect_no_full_pass() {
-  CHECKED=$((CHECKED + 1))
-  case "$OUT" in *"VERIFY: PASS"*) fail "$1: a subset run printed the full PASS verdict: $OUT" ;; esac
-}
 
 run env PATH="$DIR/local:$BASE" FAKE_TARGET="$DIR/target-$((RUNS + 1))" bash "$SCRIPT" --only local --evidence "$DIR/evidence-$((RUNS + 1))"
 expect "a local-only run that passes names itself a subset" 4 "VERIFY: LOCAL PASS (live lanes not run"
