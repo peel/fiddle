@@ -560,6 +560,14 @@ pub enum GroupStatus {
     NeedsWork { reason: NeedsWork },
 }
 
+pub const STOPPED_BY_THE_DIRECTION: &str =
+    "the attempt changed nothing and named a question the direction has to answer before the \
+     change can be made";
+
+pub fn stopped_by_the_direction(question: &str) -> String {
+    format!("{STOPPED_BY_THE_DIRECTION}: {question}")
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Followed {
     pub author: String,

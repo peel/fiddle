@@ -190,7 +190,16 @@ pub struct Declined {
 pub enum Repaired {
     Finished(Box<Mitigation>),
     NoChange(Box<Declined>),
+    NeedsInput(Box<Questioned>),
     Rejected(Box<Refused>),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Questioned {
+    pub finding: Finding,
+    pub question: String,
+    pub counted: Option<Counted>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -206,6 +215,7 @@ impl Repaired {
         match self {
             Repaired::Finished(mitigation) => mitigation.counted.as_ref(),
             Repaired::NoChange(declined) => declined.counted.as_ref(),
+            Repaired::NeedsInput(asked) => asked.counted.as_ref(),
             Repaired::Rejected(refused) => refused.counted.as_ref(),
         }
     }
@@ -1161,6 +1171,18 @@ impl CveEditor {
             }));
             return serde_json::to_value(&refused).map_err(|_| RepairError::Unserializable);
         }
+        if let Some(question) = attempt
+            .report
+            .question()
+            .filter(|_| attempt.changed.is_empty())
+        {
+            let asked = Repaired::NeedsInput(Box::new(Questioned {
+                finding: Finding::of(&finding),
+                question: question.to_string(),
+                counted: self.counted()?,
+            }));
+            return serde_json::to_value(&asked).map_err(|_| RepairError::Unserializable);
+        }
         let disposed = attempt
             .report
             .findings
@@ -1307,10 +1329,12 @@ impl Publishes for Published {
 fn finished(output: &Value) -> Result<Mitigation, String> {
     match serde_json::from_value::<Repaired>(output.clone()) {
         Ok(Repaired::Finished(mitigation)) => Ok(*mitigation),
-        Ok(Repaired::NoChange(_) | Repaired::Rejected(_)) | Err(_) => Err(
-            "the accepted output is not a finished mitigation, so it names nothing to publish"
-                .to_string(),
-        ),
+        Ok(Repaired::NoChange(_) | Repaired::NeedsInput(_) | Repaired::Rejected(_)) | Err(_) => {
+            Err(
+                "the accepted output is not a finished mitigation, so it names nothing to publish"
+                    .to_string(),
+            )
+        }
     }
 }
 

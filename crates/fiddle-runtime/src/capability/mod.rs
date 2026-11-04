@@ -13,6 +13,7 @@ pub use cve::{
     HumanSaid, InRepository, InWorktree, Landed, MigrationAttempt, MigrationConfig, NeedsWork,
     Referenced, Unproved,
 };
+pub use cve::{stopped_by_the_direction, STOPPED_BY_THE_DIRECTION};
 pub use mitigate::{CveMitigate, MitigateConfig};
 pub use propose::{attempt_worktree, ProposeChange, ProposeConfig};
 pub use publish::{PublishChange, PublishConfig};

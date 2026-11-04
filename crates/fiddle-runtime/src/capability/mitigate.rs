@@ -26,7 +26,7 @@ use crate::workspace::{Workspace, WorkspaceCommand, WorkspaceError};
 use fiddle_core::{
     correlation_key, AdvisoryId, AttemptId, CapabilityId, ChangeSetState, EffectName, EvidenceRef,
     Observation, ProjectedFinding, ProposedEffect, RunDisposition, Severities, TreeObservation,
-    ENSURE_PULL_REQUEST_BODY, JIRA_ISSUE_FILED,
+    ENSURE_PULL_REQUEST_BODY, JIRA_ISSUE_FILED, PULL_REQUEST_ANSWERED,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -304,6 +304,7 @@ where
 
         let spent = counted.as_ref().map_or(0, |it| it.spent);
         let mut ignored_citation: Option<String> = None;
+        let mut stopped_by_this_question: Option<String> = None;
         let mut settled: Vec<AdvisoryId> = Vec::new();
         let mut attempted: Vec<Attempted> = Vec::new();
         let mut judged = None;
@@ -320,9 +321,6 @@ where
                     &asked,
                 )
                 .await?;
-            let evaluation = self
-                .judge(&workspace, &taken, &projection, &report, &baseline.failed)
-                .await?;
             let cited = attempt.report.quoted_from_a_comment.as_deref();
             let followed = cited.and_then(|sentence| Followed::quoted(&said, sentence));
             if let (Some(claimed), None) = (cited, followed.as_ref()) {
@@ -331,49 +329,67 @@ where
                      wrote, so it was ignored and the attempt stands on its own: {claimed:?}"
                 ));
             }
-            let status =
-                GroupStatus::of(&evaluation, attempt.undeclared.as_ref(), followed.as_ref());
-            let advisories = advisories_of(&taken);
-            let group = Attempted {
-                findings: taken,
-                status,
-                attempt,
-            };
-            match group.settled() {
-                true => settled = advisories.clone(),
-                false => {
-                    let onto = unproved.reused_branch();
-                    let landing = land(
-                        &git,
-                        &advisories,
-                        &group.status,
-                        &group.attempt.changed,
-                        onto,
-                        self.config.author.as_ref(),
-                    )
-                    .await?;
-                    if landing == Landed::CommittedForJudgement {
-                        let summary = unproved_summary(&Unproved {
-                            advisories: &advisories,
-                            rationale: &refusal(&group.status).unwrap_or_default(),
-                            check: failed_check(&evaluation).as_ref(),
-                            declared: &group.attempt.report.changed_files,
-                            notes: &group.attempt.report.findings,
-                        });
-                        judged = Some(
-                            self.publish_for_judgement(
+            match attempt
+                .report
+                .question()
+                .filter(|_| attempt.changed.is_empty())
+            {
+                Some(question) => {
+                    self.ask_on_the_pull_request(&approved, question).await?;
+                    stopped_by_this_question = Some(question.to_string());
+                }
+                None => {
+                    let evaluation = self
+                        .judge(&workspace, &taken, &projection, &report, &baseline.failed)
+                        .await?;
+                    let status = GroupStatus::of(
+                        &evaluation,
+                        attempt.undeclared.as_ref(),
+                        followed.as_ref(),
+                    );
+                    let advisories = advisories_of(&taken);
+                    let group = Attempted {
+                        findings: taken,
+                        status,
+                        attempt,
+                    };
+                    match group.settled() {
+                        true => settled = advisories.clone(),
+                        false => {
+                            let onto = unproved.reused_branch();
+                            let landing = land(
                                 &git,
-                                &unproved,
-                                summary,
-                                spent + 1,
-                                advisories.len(),
+                                &advisories,
+                                &group.status,
+                                &group.attempt.changed,
+                                onto,
+                                self.config.author.as_ref(),
                             )
-                            .await?,
-                        );
+                            .await?;
+                            if landing == Landed::CommittedForJudgement {
+                                let summary = unproved_summary(&Unproved {
+                                    advisories: &advisories,
+                                    rationale: &refusal(&group.status).unwrap_or_default(),
+                                    check: failed_check(&evaluation).as_ref(),
+                                    declared: &group.attempt.report.changed_files,
+                                    notes: &group.attempt.report.findings,
+                                });
+                                judged = Some(
+                                    self.publish_for_judgement(
+                                        &git,
+                                        &unproved,
+                                        summary,
+                                        spent + 1,
+                                        advisories.len(),
+                                    )
+                                    .await?,
+                                );
+                            }
+                        }
                     }
+                    attempted.push(group);
                 }
             }
-            attempted.push(group);
         }
 
         let landed = match attempted.iter().any(Attempted::committed) {
@@ -406,6 +422,7 @@ where
         run.judged = judged;
         run.checks_unsettled = unsettled;
         run.ignored_citation = ignored_citation;
+        run.stopped_by_this_question = stopped_by_this_question;
         run.checks_already_failing = baseline.failed.clone();
         run.checks_already_passing = baseline.passed.clone();
         Ok((run, None))
@@ -601,6 +618,56 @@ where
                 }),
         );
         Ok((asked, said))
+    }
+
+    async fn ask_on_the_pull_request(
+        &self,
+        approved: &Approved,
+        question: &str,
+    ) -> Result<(), CapabilityError> {
+        let Some(number) = approved.reused() else {
+            return Ok(());
+        };
+        let gh = self.context.gh_client().map_err(CapabilityError::Forge)?;
+        let reviews = crate::github::read_reviews(
+            gh,
+            &self.config.repo,
+            number,
+            crate::human::CONVERSATION_PAGES,
+            &self.config.cancel,
+        )
+        .await
+        .unwrap_or_default();
+        let conversation = crate::github::read_conversation(
+            gh,
+            &self.config.repo,
+            number,
+            crate::human::CONVERSATION_PAGES,
+            &self.config.cancel,
+        )
+        .await
+        .unwrap_or_default();
+        let answered = crate::github::Answered::of(&reviews, &conversation);
+        if answered.is_empty() {
+            return Ok(());
+        }
+        let answer = crate::github::AnswerPullRequest::new(
+            self.config.repo.clone(),
+            number,
+            crate::github::answer::asked(question, &answered),
+        )?;
+        self.executor
+            .execute(
+                ProposedEffect {
+                    capability: self.id(),
+                    kind: EffectName::shipped(PULL_REQUEST_ANSWERED),
+                    target: answer.target(),
+                    payload: answer.payload(),
+                },
+                answer,
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn reviews(
@@ -913,6 +980,13 @@ where
         }
 
         self.record_change_set(work_id)?;
+        if let Some(question) = &run.stopped_by_this_question {
+            return Ok(Executed::Rejected {
+                findings: vec![fiddle_core::Published::of(
+                    super::cve::stopped_by_the_direction(question),
+                )],
+            });
+        }
         Ok(Executed::Earned(EvidenceRef(format!(
             "{CVE_ORIGIN}:{}:{}",
             concluded.verdicts().len(),

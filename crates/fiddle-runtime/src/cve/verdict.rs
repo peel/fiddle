@@ -34,6 +34,9 @@ pub enum CompleteFindings {
         #[serde(skip_serializing_if = "Option::is_none")]
         ignored_citation: Option<String>,
 
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stopped_by_this_question: Option<String>,
+
         #[serde(skip_serializing_if = "Vec::is_empty")]
         checks_already_failing: Vec<String>,
 
@@ -60,6 +63,7 @@ impl CompleteFindings {
             findings,
             checks_unsettled: run.checks_unsettled.clone(),
             ignored_citation: run.ignored_citation.clone(),
+            stopped_by_this_question: run.stopped_by_this_question.clone(),
             checks_already_failing: run.checks_already_failing.clone(),
             checks_already_passing: run.checks_already_passing.clone(),
         }
@@ -92,6 +96,8 @@ pub enum Row {
 
     UnsafeWithoutDirection,
 
+    NeedsInput,
+
     AttemptBoundReached,
 
     ScanUnusable { why: String },
@@ -107,6 +113,7 @@ impl Row {
             Row::AlreadyFixed => "already_fixed",
             Row::PullRequest => "pull_request",
             Row::UnsafeWithoutDirection => "unsafe_without_direction",
+            Row::NeedsInput => "needs_input",
             Row::AttemptBoundReached => "attempt_bound_reached",
             Row::ScanUnusable { .. } => "scan_unusable",
             Row::ChecksUnreadable { .. } => "checks_unreadable",
@@ -124,6 +131,8 @@ impl Row {
             Row::PullRequest => Some("needs-work"),
 
             Row::UnsafeWithoutDirection => Some("upstream-blocked"),
+
+            Row::NeedsInput => None,
 
             Row::AttemptBoundReached => None,
 
@@ -158,6 +167,8 @@ pub struct Run {
 
     pub ignored_citation: Option<String>,
 
+    pub stopped_by_this_question: Option<String>,
+
     pub checks_already_failing: Vec<String>,
 
     pub checks_already_passing: Vec<String>,
@@ -177,6 +188,7 @@ impl Run {
             checks_unreadable: None,
             checks_unsettled: None,
             ignored_citation: None,
+            stopped_by_this_question: None,
             checks_already_failing: Vec::new(),
             checks_already_passing: Vec::new(),
         }
@@ -195,6 +207,7 @@ impl Run {
             checks_unreadable: None,
             checks_unsettled: None,
             ignored_citation: None,
+            stopped_by_this_question: None,
             checks_already_failing: Vec::new(),
             checks_already_passing: Vec::new(),
         }
@@ -528,6 +541,17 @@ pub fn disposition(run: &Run) -> Disposition {
         attempt_bound: None,
         reason,
     };
+
+    if let Some(question) = &run.stopped_by_this_question {
+        return Disposition {
+            outcome: RunOutcome::Rejected {
+                findings: vec![Published::of(crate::capability::stopped_by_the_direction(
+                    question,
+                ))],
+            },
+            ..landed(Row::NeedsInput)
+        };
+    }
 
     if run.attempted.iter().any(Attempted::committed) {
         return Disposition {

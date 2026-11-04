@@ -112,6 +112,7 @@ fn every_row() -> [Row; Row::VARIANT_COUNT] {
         Row::AlreadyFixed,
         Row::PullRequest,
         Row::UnsafeWithoutDirection,
+        Row::NeedsInput,
         Row::AttemptBoundReached,
         Row::ScanUnusable { why: String::new() },
         Row::ChecksUnreadable { why: String::new() },
@@ -125,10 +126,19 @@ fn label_the_host_closes(row: &Row) -> Option<&'static str> {
         Row::NothingToDo
         | Row::AlreadyInProgress
         | Row::AlreadyFixed
+        | Row::NeedsInput
         | Row::AttemptBoundReached
         | Row::ScanUnusable { .. }
         | Row::ChecksUnreadable { .. } => None,
     }
+}
+
+const QUESTION: &str = "should the bump also cover the indirect requirement?";
+
+fn a_question_stopped_the_attempt() -> Run {
+    let mut run = one_fixable_finding();
+    run.stopped_by_this_question = Some(QUESTION.to_string());
+    run
 }
 
 fn the_check_read_was_refused() -> Run {
@@ -466,6 +476,16 @@ async fn every_cause_reaches_a_distinguishable_result() {
             Row::AttemptBoundReached,
         ),
         (
+            "the attempt changed nothing and asked a question",
+            a_question_stopped_the_attempt(),
+            RunOutcome::Rejected {
+                findings: vec![fiddle_core::Published::of(
+                    "ignored: the discriminant is the claim",
+                )],
+            },
+            Row::NeedsInput,
+        ),
+        (
             "the check runs could not be read",
             the_check_read_was_refused(),
             RunOutcome::Retryable {
@@ -512,7 +532,7 @@ async fn every_cause_reaches_a_distinguishable_result() {
         cases.len(),
         seen.len()
     );
-    assert_eq!(seen.len(), 8);
+    assert_eq!(seen.len(), 9);
 }
 
 #[tokio::test]
@@ -548,6 +568,11 @@ async fn every_cause_publishes_a_distinguishable_record() {
             "the reused pull request is at the bound",
             a_reused_pull_request_at_the_bound(),
             "attempt_bound_reached",
+        ),
+        (
+            "the attempt changed nothing and asked a question",
+            a_question_stopped_the_attempt(),
+            "needs_input",
         ),
         (
             "the check runs could not be read",
@@ -602,8 +627,8 @@ async fn every_cause_publishes_a_distinguishable_record() {
         cases.len(),
         published.len()
     );
-    assert_eq!(published.len(), 8);
-    assert_eq!(without_reason.len(), 6);
+    assert_eq!(published.len(), 9);
+    assert_eq!(without_reason.len(), 7);
 }
 
 #[tokio::test]
@@ -1613,6 +1638,7 @@ async fn a_run_reaching(row: &Row) -> Run {
         Row::AlreadyFixed => fixed_in_the_tree(),
         Row::PullRequest => one_group_clean().await,
         Row::UnsafeWithoutDirection => every_group_needs_work().await,
+        Row::NeedsInput => a_question_stopped_the_attempt(),
         Row::AttemptBoundReached => a_reused_pull_request_at_the_bound(),
         Row::ScanUnusable { .. } => scanner_unusable().await,
         Row::ChecksUnreadable { .. } => the_check_read_was_refused(),
@@ -1666,8 +1692,8 @@ fn a_row_without_a_legacy_label_files_no_ticket() {
 
     assert_eq!(
         silent.len(),
-        6,
-        "six of eight rows carry no label and file nothing, got {silent:?}"
+        7,
+        "seven of nine rows carry no label and file nothing, got {silent:?}"
     );
     assert_eq!(
         filed,

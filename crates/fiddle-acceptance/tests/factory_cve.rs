@@ -2538,3 +2538,55 @@ fn unsettled_or_unreadable_checks_stop_both_routes_before_paid_work() {
         assert!(observed.record_refs().is_empty());
     }
 }
+
+const QUESTION: &str =
+    "should the bump also cover the indirect requirement, or only the direct one?";
+
+fn asking() -> Vec<Answering> {
+    vec![Answering::Always(said(
+        &json!({
+            "changed_files": [],
+            "summary": "the advisory can be cleared two ways, and the request does not say which",
+            "claimed_complete": false,
+            "findings": [{"cve": SELECTED, "attempted": false, "note": "waiting on the question"}],
+            "stopped_by_this_question": QUESTION,
+        })
+        .to_string(),
+    ))]
+}
+
+#[test]
+fn a_stopping_question_suspends_the_observed_run_as_needs_input_and_pushes_nothing() {
+    let world = World::new(asking(), Shared::Under, Checks::Failing);
+    let branches_before = world.remediation_branches();
+    let run = world.observed("run", CAPABILITY, &selected());
+    let payload = run.payload();
+
+    assert_eq!(run.code, Some(10), "{:#}", run.summary());
+    assert_eq!(
+        payload["terminal"],
+        json!("needs_input"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(
+        payload["suspension"]["reason"],
+        json!("needs_input"),
+        "{:#}",
+        run.summary()
+    );
+    assert!(
+        world.stored_objects().contains(QUESTION),
+        "the retained output in the record carries the question: {:#}",
+        run.summary()
+    );
+    assert_eq!(world.forge_writes("/pulls"), 0, "no pull request is opened");
+    assert_eq!(
+        world.remediation_branches(),
+        branches_before,
+        "nothing is pushed"
+    );
+    assert!(world.tracker.created().is_empty(), "no ticket is filed");
+    assert_eq!(world.gateway.served(), 1);
+    assert!(!printed(&[&run]), "no secret is printed");
+}
