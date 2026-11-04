@@ -19,6 +19,24 @@ pub const DECLARATION: &str = "declaration";
 
 pub const DESCRIPTION: &str = "description";
 
+pub const UNFINISHED: &str = "unfinished";
+
+const FINISH_OR_SAY_WHY: &str = "Make the change, then send one report whose changed_files names \
+                                 every file you changed. If nothing needs changing, send \
+                                 claimed_complete true with no changed_files. If a question stops \
+                                 you, name it in stopped_by_this_question.";
+
+pub fn unfinished(report: &RepairReport) -> Option<String> {
+    (report.changed_files.is_empty()
+        && !report.claimed_complete
+        && report.question().is_none()
+        && report.findings.is_empty())
+    .then(|| {
+        "it claims no completion, changes nothing, and names no stopping question and no finding"
+            .to_string()
+    })
+}
+
 const DESCRIBE_THE_WORK: &str = "Send the same report again with a commit_message whose title is \
                                  an imperative phrase of at most 70 characters, whose previously \
                                  opens with Previously, and whose now opens with Now.";
@@ -389,6 +407,14 @@ impl ReturnHook {
                 rule: DECLARATION,
                 reason: breach.to_string(),
                 sentence: declaration_returned(&breach),
+            });
+        }
+        if let Some(reason) = unfinished(&report).filter(|_| self.locked().count > 0) {
+            let sentence = format!("{REFUSED} {reason}. {FINISH_OR_SAY_WHY}");
+            return Some(Refusal {
+                rule: UNFINISHED,
+                reason,
+                sentence,
             });
         }
         if !self.described {
