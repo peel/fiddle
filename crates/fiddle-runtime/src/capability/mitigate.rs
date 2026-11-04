@@ -323,6 +323,7 @@ where
                 .await?;
             let cited = attempt.report.quoted_from_a_comment.as_deref();
             let followed = cited.and_then(|sentence| Followed::quoted_in(&said, &asked, sentence));
+            let waiver = cited.and_then(|sentence| Followed::quoted(&said, sentence));
             if let (Some(claimed), None) = (cited, followed.as_ref()) {
                 ignored_citation = Some(format!(
                     "the report cited direction that nobody who speaks for this project \
@@ -342,11 +343,8 @@ where
                     let evaluation = self
                         .judge(&workspace, &taken, &projection, &report, &baseline.failed)
                         .await?;
-                    let status = GroupStatus::of(
-                        &evaluation,
-                        attempt.undeclared.as_ref(),
-                        followed.as_ref(),
-                    );
+                    let status =
+                        GroupStatus::of(&evaluation, attempt.undeclared.as_ref(), waiver.as_ref());
                     let advisories = advisories_of(&taken);
                     let group = Attempted {
                         findings: taken,

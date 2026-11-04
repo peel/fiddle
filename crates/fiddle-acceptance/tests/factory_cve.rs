@@ -2647,3 +2647,18 @@ fn a_quote_nobody_wrote_is_not_followed_on_the_observed_route() {
         run.summary()
     );
 }
+
+#[test]
+fn an_unentitled_commenter_s_quote_is_not_followed_on_the_observed_route() {
+    let world = World::new(quoting(UNENTITLED_SAYS), Shared::Under, Checks::Failing);
+    world.request_changes(ENTITLED_SAYS);
+    world.converse(&[(7101, "drive-by", "NONE", UNENTITLED_SAYS)]);
+    let run = world.observed("run", CAPABILITY, &selected());
+
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert!(
+        !world.stored_objects().contains("drive-by wrote:"),
+        "a quote of a commenter who is not entitled records no followed direction: {:#}",
+        run.summary()
+    );
+}
