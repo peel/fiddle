@@ -710,7 +710,7 @@ where
     };
     let Reported(report) = reported(&answered).map_err(refused)?;
     let spent = returns.spent();
-    if let Some(reason) = returns::unfinished(&report).filter(|_| spent.count > 0) {
+    if let Some(reason) = returns::unfinished(&report, &spent.unmet) {
         return Err(AgentError::Protocol {
             reason: returns::after_returns(
                 format!("the model ended its attempt without finishing: {reason}"),

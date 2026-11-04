@@ -21,19 +21,22 @@ pub const DESCRIPTION: &str = "description";
 
 pub const UNFINISHED: &str = "unfinished";
 
-const FINISH_OR_SAY_WHY: &str = "Make the change, then send one report whose changed_files names \
-                                 every file you changed. If nothing needs changing, send \
-                                 claimed_complete true with no changed_files. If a question stops \
-                                 you, name it in stopped_by_this_question.";
+const MAKE_THE_DECLARED_CHANGE: &str = "Make the change you declared, then send one report \
+                                         whose changed_files names every file you changed. If \
+                                         a question stops you, name it in \
+                                         stopped_by_this_question.";
 
-pub fn unfinished(report: &RepairReport) -> Option<String> {
-    (report.changed_files.is_empty()
-        && !report.claimed_complete
+pub fn unfinished(report: &RepairReport, unmet: &[String]) -> Option<String> {
+    (!unmet.is_empty()
+        && report.changed_files.is_empty()
         && report.question().is_none()
         && report.findings.is_empty())
     .then(|| {
-        "it claims no completion, changes nothing, and names no stopping question and no finding"
-            .to_string()
+        format!(
+            "it changes nothing after declaring {} without changing it, and names no stopping \
+             question and no finding",
+            unmet.join(", ")
+        )
     })
 }
 
@@ -237,6 +240,7 @@ struct Refusal {
     rule: &'static str,
     reason: String,
     sentence: String,
+    unmet: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -251,6 +255,8 @@ pub struct Spent {
     pub count: usize,
 
     pub last: Option<LastReturn>,
+
+    pub unmet: Vec<String>,
 }
 
 pub fn exhausted(max_turns: usize, spent: &Spent) -> String {
@@ -341,6 +347,7 @@ impl ReturnHook {
             rule: UNREADABLE,
             sentence: unreadable(self.answer, &refusal),
             reason: refusal,
+            unmet: Vec::new(),
         })
     }
 
@@ -400,6 +407,7 @@ impl ReturnHook {
                 rule: ACCOUNTING,
                 reason,
                 sentence,
+                unmet: Vec::new(),
             });
         }
         if let Some(breach) = self.declaration_failure(&report) {
@@ -407,14 +415,17 @@ impl ReturnHook {
                 rule: DECLARATION,
                 reason: breach.to_string(),
                 sentence: declaration_returned(&breach),
+                unmet: breach.unmet.clone(),
             });
         }
-        if let Some(reason) = unfinished(&report).filter(|_| self.locked().count > 0) {
-            let sentence = format!("{REFUSED} {reason}. {FINISH_OR_SAY_WHY}");
+        let unmet = self.locked().unmet.clone();
+        if let Some(reason) = unfinished(&report, &unmet) {
+            let sentence = format!("{REFUSED} {reason}. {MAKE_THE_DECLARED_CHANGE}");
             return Some(Refusal {
                 rule: UNFINISHED,
                 reason,
                 sentence,
+                unmet,
             });
         }
         if !self.described {
@@ -426,6 +437,7 @@ impl ReturnHook {
             rule: DESCRIPTION,
             reason,
             sentence,
+            unmet: Vec::new(),
         })
     }
 }
@@ -451,6 +463,9 @@ impl AgentHook for ReturnHook {
             rule: failure.rule,
             reason: failure.reason.clone(),
         });
+        if !failure.unmet.is_empty() {
+            spent.unmet = failure.unmet.clone();
+        }
         self.record(
             ctx.turn() as u64,
             spent.count,
@@ -730,6 +745,7 @@ mod tests {
                 rule,
                 reason: reason.to_string(),
             }),
+            unmet: Vec::new(),
         }
     }
 
