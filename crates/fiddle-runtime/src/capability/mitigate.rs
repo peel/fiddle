@@ -322,7 +322,7 @@ where
                 )
                 .await?;
             let cited = attempt.report.quoted_from_a_comment.as_deref();
-            let followed = cited.and_then(|sentence| Followed::quoted(&said, sentence));
+            let followed = cited.and_then(|sentence| Followed::quoted_in(&said, &asked, sentence));
             if let (Some(claimed), None) = (cited, followed.as_ref()) {
                 ignored_citation = Some(format!(
                     "the report cited direction that nobody who speaks for this project \

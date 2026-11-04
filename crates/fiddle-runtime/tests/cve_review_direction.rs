@@ -494,6 +494,25 @@ async fn a_stopping_question_on_a_reviewed_pull_request_is_needs_input_and_reach
 }
 
 #[tokio::test]
+async fn a_quote_of_the_steering_review_is_followed() {
+    let seed = seed();
+    let ran = run(
+        &seed.path().join("seed"),
+        json!([]),
+        follows(REVIEW_SENTENCE),
+    )
+    .await;
+
+    assert!(ran.evidence.is_ok(), "{:?}", ran.evidence);
+    assert_eq!(
+        ran.world.findings()["scanned"]["ignored_citation"],
+        Value::Null,
+        "a verbatim sentence of the entitled review is followed, not ignored: {}",
+        ran.world.findings()
+    );
+}
+
+#[tokio::test]
 async fn a_quote_nobody_entitled_wrote_is_ignored() {
     let seed = seed();
     let ran = run(

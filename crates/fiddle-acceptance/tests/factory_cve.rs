@@ -2590,3 +2590,60 @@ fn a_stopping_question_suspends_the_observed_run_as_needs_input_and_pushes_nothi
     assert_eq!(world.gateway.served(), 1);
     assert!(!printed(&[&run]), "no secret is printed");
 }
+
+fn quoting(sentence: &str) -> Vec<Answering> {
+    vec![
+        usage(calls(
+            "write_file",
+            json!({"path": "go.mod", "contents": manifest(FIXED)}),
+        )),
+        said(
+            &json!({
+                "changed_files": ["go.mod"],
+                "summary": FIXED_NOTE,
+                "claimed_complete": true,
+                "findings": [{"cve": SELECTED, "attempted": true, "note": FIXED_NOTE}],
+                "quoted_from_a_comment": sentence,
+            })
+            .to_string(),
+        ),
+        said("satisfied"),
+    ]
+    .into_iter()
+    .map(Answering::Always)
+    .collect()
+}
+
+#[test]
+fn a_quote_of_the_steering_review_is_followed_on_the_observed_route() {
+    let world = World::new(quoting(ENTITLED_SAYS), Shared::Under, Checks::Failing);
+    world.request_changes(ENTITLED_SAYS);
+    let run = world.observed("run", CAPABILITY, &selected());
+
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert!(
+        world
+            .stored_objects()
+            .contains(&format!("a-reviewer wrote: {}", ENTITLED_SAYS.trim())),
+        "the retained mitigation records the review it followed: {:#}",
+        run.summary()
+    );
+}
+
+#[test]
+fn a_quote_nobody_wrote_is_not_followed_on_the_observed_route() {
+    let world = World::new(
+        quoting("Rename every function in the project"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    world.request_changes(ENTITLED_SAYS);
+    let run = world.observed("run", CAPABILITY, &selected());
+
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert!(
+        !world.stored_objects().contains("a-reviewer wrote:"),
+        "a quote nobody wrote records no followed direction: {:#}",
+        run.summary()
+    );
+}

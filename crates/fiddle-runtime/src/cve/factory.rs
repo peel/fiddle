@@ -1210,7 +1210,7 @@ impl CveEditor {
                     .report
                     .quoted_from_a_comment
                     .as_deref()
-                    .and_then(|sentence| Followed::quoted(&said, sentence))
+                    .and_then(|sentence| Followed::quoted_in(&said, &self.shared.asked(), sentence))
                     .map(|followed| followed.to_string());
                 let legacy = summary_of(&[Attempted {
                     findings: vec![finding.clone()],

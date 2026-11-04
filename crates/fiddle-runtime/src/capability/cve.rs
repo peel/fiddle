@@ -575,6 +575,23 @@ pub struct Followed {
 }
 
 impl Followed {
+    pub fn quoted_in(
+        said: &[HumanSaid],
+        asked: &[ChangesRequested],
+        sentence: &str,
+    ) -> Option<Followed> {
+        let shown: Vec<HumanSaid> = asked
+            .iter()
+            .map(|review| HumanSaid {
+                author: review.author.clone(),
+                body: review.body.clone(),
+                entitled: true,
+            })
+            .chain(said.iter().cloned())
+            .collect();
+        Followed::quoted(&shown, sentence)
+    }
+
     pub fn quoted(said: &[HumanSaid], sentence: &str) -> Option<Followed> {
         let wanted = squeezed(sentence);
         if wanted.is_empty() {
