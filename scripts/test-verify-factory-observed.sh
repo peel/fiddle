@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$ROOT/scripts/verify-factory-observed.sh"
 FAILED=0
 CHECKED=0
-EXPECTED=40
+EXPECTED=43
 PINNED="worker@sha256:$(printf 'a%.0s' $(seq 64))"
 TOKEN="ghp_sentinel_verify_factory_observed_never_printed_7c2d"
 
@@ -269,6 +269,28 @@ run env PATH="$DIR/steering:$BASE" FAKE_GH_STATE="$DIR/gh-state-dropped" FAKE_DR
 expect "a steering lane that passes without its diffs is a failure" 1 "raw outcomes are not all retained"
 expect_lane "the steering lane whose diffs are gone" live-cve-steering fail
 expect_no_full_pass "a steering lane whose diffs are gone"
+
+LANE="$ROOT/scripts/live-cve-steering.sh"
+DEFAULTS=$(env -u FIDDLE_CVE_DIRECTION -u FIDDLE_CVE_EXPECT bash -c '
+  eval "$(sed -n "/^DIRECTION=/,/}\"\$/p; /^EXPECT_IN_DIFF=/p" "$1")"
+  printf "%s\n---\n%s\n" "$DIRECTION" "$EXPECT_IN_DIFF"
+' _ "$LANE")
+ASKED=${DEFAULTS%%$'\n---\n'*}
+WANTED=${DEFAULTS##*$'\n---\n'}
+CHECKED=$((CHECKED + 1))
+case "$ASKED" in
+  *'directly above the `require` line'*) ;;
+  *) fail "the default direction must name the single \`require\` line the testbed go.mod has: $ASKED" ;;
+esac
+CHECKED=$((CHECKED + 1))
+case "$ASKED" in
+  *'`require` block'*) fail "the default direction still names a \`require\` block the testbed go.mod does not have: $ASKED" ;;
+esac
+CHECKED=$((CHECKED + 1))
+case "$ASKED" in
+  *"$WANTED"*) ;;
+  *) fail "the lane's success check '$WANTED' is not the line its direction asks for: $ASKED" ;;
+esac
 
 [ "$CHECKED" -eq "$EXPECTED" ] || { echo "test-verify-factory-observed: ran $CHECKED of $EXPECTED checks" >&2; exit 2; }
 [ "$FAILED" -eq 0 ] || exit 1
