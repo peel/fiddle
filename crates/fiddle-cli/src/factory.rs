@@ -670,6 +670,7 @@ struct Gated {
     steps: Vec<TailStep<'static>>,
     rejected: Vec<TailStep<'static>>,
     no_change: Vec<TailStep<'static>>,
+    needs_input: Vec<TailStep<'static>>,
     context: EffectContext,
     owner: String,
     term_ms: u64,
@@ -755,20 +756,23 @@ impl Gated {
     }
 
     fn tail(&self) -> Option<Tail<'_>> {
-        (!self.steps.is_empty() || !self.rejected.is_empty() || !self.no_change.is_empty()).then(
-            || Tail {
-                context: &self.context,
-                trace: &Untraced,
-                steps: &self.steps,
-                rejected: &self.rejected,
-                no_change: &self.no_change,
-                admission: Admission {
-                    clock: Arc::new(WallClock),
-                    owner: &self.owner,
-                    term_ms: self.term_ms,
-                },
+        (!self.steps.is_empty()
+            || !self.rejected.is_empty()
+            || !self.no_change.is_empty()
+            || !self.needs_input.is_empty())
+        .then(|| Tail {
+            context: &self.context,
+            trace: &Untraced,
+            steps: &self.steps,
+            rejected: &self.rejected,
+            no_change: &self.no_change,
+            needs_input: &self.needs_input,
+            admission: Admission {
+                clock: Arc::new(WallClock),
+                owner: &self.owner,
+                term_ms: self.term_ms,
             },
-        )
+        })
     }
 }
 
@@ -1266,6 +1270,7 @@ pub struct Observing {
     pub reviewer: Option<Judging>,
     pub rejected: Option<Tailing>,
     pub no_change: Option<Tailing>,
+    pub needs_input: Option<Tailing>,
     pub completion: Option<Completing>,
 }
 
@@ -2069,6 +2074,7 @@ fn gated(
         steps: (gate.tail)(),
         rejected: Vec::new(),
         no_change: Vec::new(),
+        needs_input: Vec::new(),
         context,
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
@@ -2463,6 +2469,9 @@ pub async fn run(
         if let Some(no_change) = observing.no_change {
             gated.no_change = no_change(&routed.facts)?;
         }
+        if let Some(needs_input) = observing.needs_input {
+            gated.needs_input = needs_input(&routed.facts)?;
+        }
     }
     let steps: Vec<&TailStep<'_>> = gated
         .as_ref()
@@ -2472,6 +2481,7 @@ pub async fn run(
                 .iter()
                 .chain(&gated.rejected)
                 .chain(&gated.no_change)
+                .chain(&gated.needs_input)
                 .collect()
         })
         .unwrap_or_default();

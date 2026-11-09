@@ -2240,6 +2240,7 @@ fn go_noting(
             }),
             tail: Some(Tail {
                 no_change: &[],
+                needs_input: &[],
                 context: &context,
                 trace: &Silent,
                 steps: if on_rejection { &[] } else { &steps },

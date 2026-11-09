@@ -30,6 +30,7 @@ pub const OBSERVING: Observing = Observing {
     reviewer: None,
     rejected: None,
     no_change: None,
+    needs_input: None,
     completion: Some(completing),
 };
 

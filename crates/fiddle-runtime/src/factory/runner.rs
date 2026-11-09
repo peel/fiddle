@@ -173,12 +173,17 @@ pub struct Tail<'a> {
     pub steps: &'a [TailStep<'a>],
     pub rejected: &'a [TailStep<'a>],
     pub no_change: &'a [TailStep<'a>],
+    pub needs_input: &'a [TailStep<'a>],
     pub admission: Admission<'a>,
 }
 
 impl<'a> Tail<'a> {
     fn every(&self) -> impl Iterator<Item = &TailStep<'a>> {
-        self.steps.iter().chain(self.rejected).chain(self.no_change)
+        self.steps
+            .iter()
+            .chain(self.rejected)
+            .chain(self.no_change)
+            .chain(self.needs_input)
     }
 }
 
@@ -2283,6 +2288,7 @@ async fn told(
     let declared = declared(work, nodes);
     let steps = match (evaluation, TerminalKind::of(&reached.output)) {
         (None, Some(TerminalKind::NoChange)) => tail.no_change,
+        (None, Some(TerminalKind::NeedsInput)) => tail.needs_input,
         _ => tail.rejected,
     };
     for step in steps {
@@ -2336,7 +2342,7 @@ async fn unfinished(
         kind,
     } = unfinished;
     let told = match kind {
-        TerminalKind::Rejected | TerminalKind::NoChange => {
+        TerminalKind::Rejected | TerminalKind::NoChange | TerminalKind::NeedsInput => {
             told(session, work, nodes, &reached, None, &[]).await?
         }
         _ => Told {
@@ -2345,6 +2351,7 @@ async fn unfinished(
         },
     };
     let rejection = TerminalKind::reason(&reached.output);
+    let question = TerminalKind::question(&reached.output);
     let terminal = reached.terminal;
     session.settle_envelope().await?;
     session.release().await?;
@@ -2362,13 +2369,18 @@ async fn unfinished(
         evaluation: None,
         effects: told.effects,
         suspended: match kind {
-            TerminalKind::NeedsInput => Some(Suspension {
+            TerminalKind::NeedsInput => told.suspended.or(Some(Suspension {
                 node: terminal,
                 reason: NEEDS_INPUT,
-                detail: "the agent step asks for input before it can finish".to_string(),
+                detail: match question {
+                    Some(question) => {
+                        format!("the agent step asks for input before it can finish: {question}")
+                    }
+                    None => "the agent step asks for input before it can finish".to_string(),
+                },
                 inspection: vec![],
                 refusal: None,
-            }),
+            })),
             _ => told.suspended,
         },
         terminal: Some(kind),

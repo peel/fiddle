@@ -6,6 +6,7 @@ use fiddle_core::{
     AdvisoryId, AttemptId, Digest, Direction as Directed, EffectName, FactBinding, GenerationId,
     HumanDecisionRequirement, Observation, ProducerProfile, ProjectedFinding, RequestKey,
     Severities, Severity, WorkKey, ENSURE_PULL_REQUEST_BODY, JIRA_ISSUE_FILED,
+    PULL_REQUEST_ANSWERED,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -44,7 +45,8 @@ use crate::gateway::Gateway;
 use crate::git::GitCli;
 use crate::github::pulls::{read_pull_request_body, EnsurePullRequestBody};
 use crate::github::{
-    encode, find_labelled_pull_request, observe_genuine_failure, BlamedCheck, GenuineFailure, GhCli,
+    answer, answering, encode, find_labelled_pull_request, observe_genuine_failure,
+    AnswerPullRequest, Answered, AnsweredComment, BlamedCheck, GenuineFailure, GhCli,
 };
 use crate::jira::file_verdict::{FileVerdict, FiledIssue};
 use crate::scanner::ScanReport;
@@ -83,6 +85,10 @@ pub const BODY_SEGMENT: &str = "pull-request-body";
 const REJECTED_COUNT: &str = "rejected-count";
 
 const DECLINED_COUNT: &str = "declined-count";
+
+const ASKED_COUNT: &str = "asked-count";
+
+const ASKED_SEGMENT: &str = "asked";
 
 pub const LEGACY_REFERENCE: &str = "cve";
 
@@ -199,7 +205,18 @@ pub enum Repaired {
 pub struct Questioned {
     pub finding: Finding,
     pub question: String,
+    pub changed_files: Vec<String>,
+    pub answer: Option<Answer>,
     pub counted: Option<Counted>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+    pub repo: String,
+    pub pull_request: u64,
+    pub body: String,
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -279,6 +296,33 @@ pub struct SharedWork {
     pub asked: Vec<Asked>,
     pub said: Vec<Said>,
     pub blamed: Vec<Blamed>,
+    #[serde(default)]
+    pub answering: Option<Answering>,
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answering {
+    pub reviews: Vec<u64>,
+    pub comments: Vec<u64>,
+}
+
+impl Answering {
+    fn of(answered: Answered) -> Answering {
+        Answering {
+            reviews: answered.reviews.into_iter().collect(),
+            comments: answered.comments.into_iter().collect(),
+        }
+    }
+
+    fn answered(&self) -> Answered {
+        Answered {
+            reviews: self.reviews.iter().copied().collect(),
+            comments: self.comments.iter().copied().collect(),
+        }
+    }
 }
 
 impl SharedHead {
@@ -339,6 +383,17 @@ impl SharedWork {
             }),
             false => Ok(()),
         }
+    }
+
+    fn answer(&self, repo: &str, question: &str) -> Option<Answer> {
+        let head = self.pull_request.as_ref()?;
+        let answering = self.answering.as_ref()?;
+        Some(Answer {
+            repo: repo.to_string(),
+            pull_request: head.number,
+            body: answer::asked(question, &answering.answered()),
+            account: self.account.clone(),
+        })
     }
 
     fn feedback(&self) -> Option<GenuineFailure> {
@@ -498,6 +553,10 @@ fn requirements() -> ContractRequirements {
                 effect: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
                 minimum: HumanDecisionRequirement::Automatic,
             },
+            EffectAuthority {
+                effect: EffectName::shipped(PULL_REQUEST_ANSWERED),
+                minimum: HumanDecisionRequirement::Automatic,
+            },
         ],
         resources: vec![],
         acceptance: format!("{ACCEPTANCE}; {PUBLISHED}"),
@@ -593,6 +652,7 @@ pub fn validator() -> Validator {
 
 pub struct SharedSource {
     pub gh: GhCli,
+    pub account: Option<String>,
     pub attempt_bound: u32,
     pub repo: String,
     pub work: WorkKey,
@@ -894,6 +954,11 @@ impl FactSource for SharedSource {
             )
             .max()
             .unwrap_or_default();
+        let to_answer = answering(
+            reviews.clone(),
+            conversation.clone(),
+            self.account.as_deref(),
+        );
         let read = Direction::read_from(reviews, conversation, &head.head_sha);
         let settlement =
             match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
@@ -943,6 +1008,8 @@ impl FactSource for SharedSource {
                 })
                 .unwrap_or_default(),
             pull_request: Some(head),
+            answering: to_answer.map(Answering::of),
+            account: self.account.clone(),
         };
         let work = self.uncounted(&retained, work)?;
         let sha = work
@@ -1171,14 +1238,16 @@ impl CveEditor {
             }));
             return serde_json::to_value(&refused).map_err(|_| RepairError::Unserializable);
         }
-        if let Some(question) = attempt
-            .report
-            .question()
-            .filter(|_| attempt.changed.is_empty())
-        {
+        if let Some(question) = attempt.report.question() {
             let asked = Repaired::NeedsInput(Box::new(Questioned {
                 finding: Finding::of(&finding),
                 question: question.to_string(),
+                changed_files: attempt
+                    .changed
+                    .iter()
+                    .map(|path| path.as_str().to_string())
+                    .collect(),
+                answer: self.shared.answer(&deployment.repo, question),
                 counted: self.counted()?,
             }));
             return serde_json::to_value(&asked).map_err(|_| RepairError::Unserializable);
@@ -1423,6 +1492,78 @@ pub fn declined_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
 
 pub fn rejected_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
     counted_tail(shared, REJECTED_COUNT)
+}
+
+pub fn needs_input_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
+    let mut steps = counted_tail(shared, ASKED_COUNT);
+    if shared.pull_request.is_some() && shared.answering.is_some() {
+        steps.push(TailStep {
+            segment: ASKED_SEGMENT,
+            kind: EffectName::shipped(PULL_REQUEST_ANSWERED),
+            delivery: DeliveryClass::Claimed,
+            effect: TailEffect::Claimed(&asking),
+        });
+    }
+    steps
+}
+
+fn asking(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    let unbuilt = |reason: &str| EffectError::Unbuildable {
+        kind: EffectName::shipped(PULL_REQUEST_ANSWERED),
+        reason: reason.to_string(),
+    };
+    let Repaired::NeedsInput(questioned) =
+        serde_json::from_value::<Repaired>(delivered.output.clone())
+            .map_err(|_| unbuilt("the output is not a CVE disposition"))?
+    else {
+        return Err(unbuilt("the output asks no question"));
+    };
+    let answer = questioned
+        .answer
+        .ok_or_else(|| unbuilt("the output names no pull request to ask on"))?;
+    Ok(Box::new(Asking {
+        operation: AnswerPullRequest::new(answer.repo, answer.pull_request, answer.body)?
+            .written_as(answer.account),
+        context: delivered.context.clone(),
+    }))
+}
+
+pub struct Asking {
+    operation: AnswerPullRequest,
+    context: EffectContext,
+}
+
+impl Asking {
+    fn operation(&self) -> AnswerPullRequest {
+        self.operation.clone()
+    }
+}
+
+fn comment(answered: AnsweredComment) -> String {
+    format!("comment/{}", answered.comment)
+}
+
+#[async_trait::async_trait]
+impl ClaimedDestination for Asking {
+    fn barrier(&self) -> Barrier {
+        Barrier::Unbarred
+    }
+
+    fn resource(&self) -> String {
+        self.operation().target()
+    }
+
+    fn payload(&self) -> String {
+        self.operation().payload()
+    }
+
+    async fn dispatch(&self, grant: &Grant<ByClaim>) -> Delivery {
+        dispatched(grant, || self.operation(), &self.context, comment).await
+    }
+
+    async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
+        inspected(self.operation(), &self.context, comment).await
+    }
 }
 
 fn counted_tail(shared: &SharedWork, segment: &'static str) -> Vec<TailStep<'static>> {

@@ -561,11 +561,18 @@ pub enum GroupStatus {
 }
 
 pub const STOPPED_BY_THE_DIRECTION: &str =
-    "the attempt changed nothing and named a question the direction has to answer before the \
-     change can be made";
+    "the attempt named a question the direction has to answer before the change can be made, \
+     so nothing was pushed";
 
-pub fn stopped_by_the_direction(question: &str) -> String {
-    format!("{STOPPED_BY_THE_DIRECTION}: {question}")
+pub fn stopped_by_the_direction(question: &str, changed: &[String]) -> String {
+    match changed.is_empty() {
+        true => format!("{STOPPED_BY_THE_DIRECTION}; it changed nothing: {question}"),
+        false => format!(
+            "{STOPPED_BY_THE_DIRECTION}; it changed {}, and that change was not committed: \
+             {question}",
+            changed.join(", ")
+        ),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

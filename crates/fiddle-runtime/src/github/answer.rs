@@ -192,6 +192,19 @@ pub fn already_answered(
     reviewed.chain(said).collect()
 }
 
+pub fn answering(
+    reviews: Vec<Reviewed>,
+    conversation: Vec<HumanResponse>,
+    account: Option<&str>,
+) -> Option<Answered> {
+    let before = already_answered(&reviews, &conversation, account)
+        .iter()
+        .any(|it| it.by_fiddle);
+    let (reviews, conversation) = unanswered(reviews, conversation, account);
+    let answered = Answered::of(&reviews, &conversation);
+    (!answered.is_empty() || !before).then_some(answered)
+}
+
 pub const NEEDS_AN_ANSWER: &str = "**fiddle made no change: it needs an answer before it can.**";
 
 fn quoted(text: &str) -> String {
@@ -329,6 +342,7 @@ impl ObservedState for AnsweredComment {
     }
 }
 
+#[derive(Clone)]
 pub struct AnswerPullRequest {
     repo: String,
     pr: u64,
@@ -796,6 +810,35 @@ mod tests {
             1,
             "the person's answered review is quoted as earlier direction and the MEMBER \
              bot's is not, though a marker names both: {earlier:?}"
+        );
+    }
+
+    #[test]
+    fn a_question_answers_what_is_unanswered_and_is_not_posted_twice_over_nothing_new() {
+        assert_eq!(
+            answering(vec![review(1)], vec![], None),
+            Some(Answered::of(&[review(1)], &[])),
+            "a review nobody answered is what the question answers"
+        );
+        assert_eq!(
+            answering(vec![], vec![], None),
+            Some(Answered::default()),
+            "a pull request fiddle never answered is asked once, with an empty marker"
+        );
+        let asked = comment(
+            9,
+            "MEMBER",
+            &asked("which call site?", &Answered::of(&[review(1)], &[])),
+        );
+        assert_eq!(
+            answering(vec![review(1)], vec![asked.clone()], None),
+            None,
+            "nothing was said since fiddle asked, so it does not ask again"
+        );
+        assert_eq!(
+            answering(vec![review(1), review(2)], vec![asked], None),
+            Some(Answered::of(&[review(2)], &[])),
+            "a review written after fiddle asked is answered"
         );
     }
 }

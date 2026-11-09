@@ -238,6 +238,7 @@ impl World {
             settle: Duration::ZERO,
             filing,
             author: None,
+            account: None,
             cancel: CancellationToken::new(),
         }
     }

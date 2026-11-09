@@ -674,6 +674,7 @@ impl World {
                     steps: &steps,
                     rejected: &[],
                     no_change: &[],
+                    needs_input: &[],
                     admission: Admission {
                         clock: Arc::new(Still((attempt + 1) * LEASE_TERM_MS * 2)),
                         owner: "legacy",

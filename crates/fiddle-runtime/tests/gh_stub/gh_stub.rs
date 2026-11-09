@@ -826,7 +826,11 @@ fn posted_comments(dir: &Path, bare_path: &str) -> Vec<serde_json::Value> {
                 "created_at": "2026-08-11T00:00:00Z",
                 "updated_at": "2026-08-11T00:00:00Z",
                 "author_association": posting_as["association"],
-                "user": { "login": posting_as["login"], "id": 1_000_001, "type": "Bot" },
+                "user": {
+                    "login": posting_as["login"],
+                    "id": 1_000_001,
+                    "type": posting_as["type"].as_str().unwrap_or("Bot"),
+                },
                 "performed_via_github_app": serde_json::Value::Null,
             })
         })

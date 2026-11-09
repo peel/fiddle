@@ -1641,6 +1641,7 @@ fn build_capability<'a>(
                         .as_ref()
                         .and_then(|jira| jira.filing.as_ref().map(config::JiraFiling::resolved)),
                     author: github.author.as_ref().map(config::Author::resolved),
+                    account: github.account.clone(),
                     cancel: cancel.clone(),
                 },
             )))

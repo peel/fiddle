@@ -51,6 +51,7 @@ pub const OBSERVING: Observing = Observing {
     reviewer: Some(reviewer),
     rejected: Some(|_| Ok(rejected())),
     no_change: None,
+    needs_input: None,
     completion: None,
 };
 

@@ -86,6 +86,8 @@ pub struct MitigateConfig {
 
     pub author: Option<CommitAuthor>,
 
+    pub account: Option<String>,
+
     pub cancel: CancellationToken,
 }
 
@@ -305,6 +307,8 @@ where
         let spent = counted.as_ref().map_or(0, |it| it.spent);
         let mut ignored_citation: Option<String> = None;
         let mut stopped_by_this_question: Option<String> = None;
+        let mut changed_with_the_question: Vec<String> = Vec::new();
+        let mut question_unposted: Vec<String> = Vec::new();
         let mut settled: Vec<AdvisoryId> = Vec::new();
         let mut attempted: Vec<Attempted> = Vec::new();
         let mut judged = None;
@@ -330,14 +334,17 @@ where
                      wrote, so it was ignored and the attempt stands on its own: {claimed:?}"
                 ));
             }
-            match attempt
-                .report
-                .question()
-                .filter(|_| attempt.changed.is_empty())
-            {
+            match attempt.report.question() {
                 Some(question) => {
-                    self.ask_on_the_pull_request(&approved, question).await?;
+                    question_unposted = self
+                        .ask_on_the_pull_requests(&approved, &unproved, question)
+                        .await?;
                     stopped_by_this_question = Some(question.to_string());
+                    changed_with_the_question = attempt
+                        .changed
+                        .iter()
+                        .map(|path| path.as_str().to_string())
+                        .collect();
                 }
                 None => {
                     let evaluation = self
@@ -398,7 +405,8 @@ where
         let count_is_written = judged
             .as_ref()
             .is_some_and(|it| Some(it.pull_request) == counted_number);
-        if landed.is_none() && !count_is_written && !attempted.is_empty() {
+        let asked = stopped_by_this_question.is_some();
+        if landed.is_none() && !count_is_written && (!attempted.is_empty() || asked) {
             self.record_attempt(counted.as_ref()).await?;
         }
 
@@ -421,6 +429,8 @@ where
         run.checks_unsettled = unsettled;
         run.ignored_citation = ignored_citation;
         run.stopped_by_this_question = stopped_by_this_question;
+        run.changed_with_the_question = changed_with_the_question;
+        run.question_unposted = question_unposted;
         run.checks_already_failing = baseline.failed.clone();
         run.checks_already_passing = baseline.passed.clone();
         Ok((run, None))
@@ -618,15 +628,57 @@ where
         Ok((asked, said))
     }
 
-    async fn ask_on_the_pull_request(
+    async fn ask_on_the_pull_requests(
         &self,
         approved: &Approved,
+        unproved: &Approved,
         question: &str,
-    ) -> Result<(), CapabilityError> {
-        let Some(number) = approved.reused() else {
-            return Ok(());
-        };
+    ) -> Result<Vec<String>, CapabilityError> {
+        let mut numbers: Vec<u64> = Vec::new();
+        for number in [approved.reused(), unproved.reused()].into_iter().flatten() {
+            if !numbers.contains(&number) {
+                numbers.push(number);
+            }
+        }
+        if numbers.is_empty() {
+            return Ok(vec![
+                "no open pull request holds this work, so the question is only in this report"
+                    .to_string(),
+            ]);
+        }
         let gh = self.context.gh_client().map_err(CapabilityError::Forge)?;
+        let mut unposted = Vec::new();
+        let mut asking: Vec<(u64, crate::github::Answered)> = Vec::new();
+        for number in numbers {
+            match self.answering(gh, number).await {
+                Ok(Some(answered)) => asking.push((number, answered)),
+                Ok(None) => unposted.push(format!(
+                    "pull request #{number} holds nothing fiddle has not answered already, so \
+                     the question was not posted on it again"
+                )),
+                Err(why) => unposted.push(format!(
+                    "the {why} of pull request #{number} could not be read, so the question was \
+                     not posted on it"
+                )),
+            }
+        }
+        let directed = asking.iter().any(|(_, answered)| !answered.is_empty());
+        let mut asked = false;
+        for (number, answered) in asking {
+            if (directed && answered.is_empty()) || (!directed && asked) {
+                continue;
+            }
+            self.ask(number, question, &answered).await?;
+            asked = true;
+        }
+        Ok(unposted)
+    }
+
+    async fn answering(
+        &self,
+        gh: &crate::github::GhCli,
+        number: u64,
+    ) -> Result<Option<crate::github::Answered>, &'static str> {
         let reviews = crate::github::read_reviews(
             gh,
             &self.config.repo,
@@ -635,7 +687,7 @@ where
             &self.config.cancel,
         )
         .await
-        .unwrap_or_default();
+        .map_err(|_| "reviews")?;
         let conversation = crate::github::read_conversation(
             gh,
             &self.config.repo,
@@ -644,16 +696,26 @@ where
             &self.config.cancel,
         )
         .await
-        .unwrap_or_default();
-        let answered = crate::github::Answered::of(&reviews, &conversation);
-        if answered.is_empty() {
-            return Ok(());
-        }
+        .map_err(|_| "conversation")?;
+        Ok(crate::github::answering(
+            reviews,
+            conversation,
+            self.config.account.as_deref(),
+        ))
+    }
+
+    async fn ask(
+        &self,
+        number: u64,
+        question: &str,
+        answered: &crate::github::Answered,
+    ) -> Result<(), CapabilityError> {
         let answer = crate::github::AnswerPullRequest::new(
             self.config.repo.clone(),
             number,
-            crate::github::answer::asked(question, &answered),
-        )?;
+            crate::github::answer::asked(question, answered),
+        )?
+        .written_as(self.config.account.clone());
         self.executor
             .execute(
                 ProposedEffect {
@@ -978,11 +1040,9 @@ where
         }
 
         self.record_change_set(work_id)?;
-        if let Some(question) = &run.stopped_by_this_question {
+        if let Some(stopped) = run.stopped() {
             return Ok(Executed::Rejected {
-                findings: vec![fiddle_core::Published::of(
-                    super::cve::stopped_by_the_direction(question),
-                )],
+                findings: vec![fiddle_core::Published::of(stopped)],
             });
         }
         Ok(Executed::Earned(EvidenceRef(format!(

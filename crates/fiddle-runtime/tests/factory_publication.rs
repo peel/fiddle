@@ -865,6 +865,7 @@ impl World {
                     steps: &steps,
                     rejected: &[],
                     no_change: &[],
+                    needs_input: &[],
                     admission: Admission {
                         clock: Arc::new(WallClock),
                         owner: "publication-test",

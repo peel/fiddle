@@ -21,6 +21,8 @@ pub const PAYLOAD: &str = "payload";
 
 pub const REASON: &str = "reason";
 
+pub const QUESTION: &str = "question";
+
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -66,6 +68,13 @@ impl TerminalKind {
     pub fn reason(value: &Value) -> Option<String> {
         match TerminalKind::of(value)? {
             TerminalKind::Rejected => value[PAYLOAD][REASON].as_str().map(str::to_string),
+            _ => None,
+        }
+    }
+
+    pub fn question(value: &Value) -> Option<String> {
+        match TerminalKind::of(value)? {
+            TerminalKind::NeedsInput => value[PAYLOAD][QUESTION].as_str().map(str::to_string),
             _ => None,
         }
     }

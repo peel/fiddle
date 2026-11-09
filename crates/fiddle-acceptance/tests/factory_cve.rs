@@ -2580,6 +2580,14 @@ fn a_stopping_question_suspends_the_observed_run_as_needs_input_and_pushes_nothi
         "the retained output in the record carries the question: {:#}",
         run.summary()
     );
+    assert!(
+        payload["suspension"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(QUESTION)),
+        "the suspension names the question: {:#}",
+        run.summary()
+    );
+    asked_on_the_pull_request(&world, &run);
     assert_eq!(world.forge_writes("/pulls"), 0, "no pull request is opened");
     assert_eq!(
         world.remediation_branches(),
@@ -2589,6 +2597,84 @@ fn a_stopping_question_suspends_the_observed_run_as_needs_input_and_pushes_nothi
     assert!(world.tracker.created().is_empty(), "no ticket is filed");
     assert_eq!(world.gateway.served(), 1);
     assert!(!printed(&[&run]), "no secret is printed");
+}
+
+fn asked_on_the_pull_request(world: &World, run: &Launched) {
+    let answered = world.forge_bodies("POST", &format!("/issues/{SHARED_PR}/comments"));
+    assert_eq!(
+        answered.len(),
+        1,
+        "the question is posted once on the shared pull request: {answered:?} {:#}",
+        run.summary()
+    );
+    assert!(
+        answered[0].contains(QUESTION)
+            && answered[0].contains("<!-- fiddle:answered v1 reviews= comments=5001,5002 -->"),
+        "the answer quotes the question and marks the conversation it answers: {}",
+        answered[0]
+    );
+    let described = world.forge_bodies("PATCH", &format!("/pulls/{SHARED_PR}"));
+    assert!(
+        described.len() == 1
+            && described[0].starts_with(SHARED_BODY)
+            && described[0].contains(&format!("{ATTEMPTS_START}\nAttempts: 1\n")),
+        "the question counts against the attempt bound: {described:?}"
+    );
+}
+
+fn asking_with_a_change() -> Vec<Answering> {
+    vec![
+        usage(calls(
+            "write_file",
+            json!({"path": "go.mod", "contents": manifest(FIXED)}),
+        )),
+        said(
+            &json!({
+                "changed_files": ["go.mod"],
+                "summary": "bumped the direct requirement, and the indirect one is still open",
+                "claimed_complete": false,
+                "findings": [{"cve": SELECTED, "attempted": true, "note": "waiting on the question"}],
+                "stopped_by_this_question": QUESTION,
+            })
+            .to_string(),
+        ),
+    ]
+    .into_iter()
+    .map(Answering::Always)
+    .collect()
+}
+
+#[test]
+fn a_question_that_comes_with_a_change_suspends_as_needs_input_and_pushes_nothing() {
+    let world = World::new(asking_with_a_change(), Shared::Under, Checks::Failing);
+    let branches_before = world.remediation_branches();
+    let run = world.observed("run", CAPABILITY, &selected());
+    let payload = run.payload();
+
+    assert_eq!(run.code, Some(10), "{:#}", run.summary());
+    assert_eq!(
+        payload["terminal"],
+        json!("needs_input"),
+        "{:#}",
+        run.summary()
+    );
+    asked_on_the_pull_request(&world, &run);
+    assert_eq!(world.forge_writes("/pulls"), 0, "no pull request is opened");
+    assert_eq!(
+        world.remediation_branches(),
+        branches_before,
+        "nothing is pushed"
+    );
+    assert_eq!(world.shared_commits(), "0");
+    assert!(world.tracker.created().is_empty(), "no ticket is filed");
+    assert_eq!(world.gateway.served(), 2, "no review is asked for");
+    assert!(
+        world
+            .stored_objects()
+            .contains(r#""changed_files":["go.mod"]"#),
+        "the retained output names what the attempt changed before it asked: {:#}",
+        run.summary()
+    );
 }
 
 fn quoting(sentence: &str) -> Vec<Answering> {

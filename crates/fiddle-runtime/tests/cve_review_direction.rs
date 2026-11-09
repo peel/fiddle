@@ -29,6 +29,12 @@ const SHARED_HEAD: &str = "security/2026-08-01-cve-sweep";
 
 const NUMBER: u64 = 41;
 
+const UNPROVED_HEAD: &str = "security/cve-unproved-2026-08-01";
+
+const UNPROVED: u64 = 42;
+
+const DEPLOYMENT_ACCOUNT: &str = "fiddle-deploy";
+
 const TODAY: &str = "2026-08-26";
 
 const TITLE: &str = "fiddle: mitigate {advisories} reported advisories";
@@ -36,6 +42,8 @@ const TITLE: &str = "fiddle: mitigate {advisories} reported advisories";
 const WORK_ID: &str = "cve-sweep";
 
 const ATTEMPT: &str = "01JCVEREVIEWDIRECTION00M5";
+
+const RERUN: &str = "01JCVEREVIEWDIRECTION00M6";
 
 const PATIENT: Duration = Duration::from_secs(120);
 
@@ -94,11 +102,14 @@ fn seed() -> TempDir {
         ],
     );
     ask_git(&repo, &["branch", SHARED_HEAD]);
+    ask_git(&repo, &["branch", UNPROVED_HEAD]);
     held
 }
 
 struct World {
     guarding: bool,
+    max_attempts: u32,
+    account: Option<String>,
     stub: TempDir,
     trees: TempDir,
     workspaces: TempDir,
@@ -110,6 +121,8 @@ impl World {
     fn reviewed(seed: &Path, conversation: Value, guarding: bool) -> Self {
         let world = World {
             guarding,
+            max_attempts: 3,
+            account: None,
             stub: TempDir::new().expect("a temporary directory for the forge"),
             trees: TempDir::new().expect("a temporary directory for the checkout"),
             workspaces: TempDir::new().expect("a temporary directory for the worktrees"),
@@ -169,6 +182,39 @@ impl World {
         world.page("issue-comments", conversation);
         world.page("review-comments", json!([]));
         world
+    }
+
+    fn only_unproved(&self) {
+        std::fs::write(
+            self.stub.path().join("pulls_seed"),
+            json!([{
+                "number": UNPROVED,
+                "state": "open",
+                "head": format!("{OWNER}:{UNPROVED_HEAD}"),
+                "base": BASE,
+                "title": "fiddle: judge 1 unproved advisory",
+                "body": "opened by fiddle\n\n<!-- fiddle-attempts:start -->\nAttempts: 1\n<!-- fiddle-attempts:end -->",
+                "labels": ["security/cve-unproved"],
+            }])
+            .to_string(),
+        )
+        .expect("the forge holds the unproved pull request alone");
+    }
+
+    fn posting_as(&self, login: &str, association: &str) {
+        std::fs::write(
+            self.stub.path().join("posting_as.json"),
+            json!({ "login": login, "association": association, "type": "User" }).to_string(),
+        )
+        .expect("the forge names the account fiddle posts as");
+    }
+
+    fn unreadable(&self, collection: &str) {
+        std::fs::write(
+            self.stub.path().join(format!("{collection}-unreadable")),
+            "502",
+        )
+        .expect("the forge fails one read");
     }
 
     fn page(&self, collection: &str, page: Value) {
@@ -261,12 +307,13 @@ impl World {
             transcripts: None,
             command_timeout: PATIENT,
             findings: Budget::of(5),
-            max_attempts: 3,
+            max_attempts: self.max_attempts,
             report_dir: self.reports.path().to_path_buf(),
             today: TODAY.to_string(),
             settle: Duration::ZERO,
             filing: None,
             author: None,
+            account: self.account.clone(),
             cancel: CancellationToken::new(),
         }
     }
@@ -280,8 +327,12 @@ impl World {
     }
 
     fn comments_posted(&self) -> Vec<String> {
+        self.comments_posted_on(NUMBER)
+    }
+
+    fn comments_posted_on(&self, number: u64) -> Vec<String> {
         let key = format!(
-            "POST_repos_{}_issues_{NUMBER}_comments",
+            "POST_repos_{}_issues_{number}_comments",
             REPO.replace('/', "_")
         );
         self.landed()
@@ -394,6 +445,13 @@ struct Ran {
     requests: usize,
 }
 
+struct Outcome {
+    evidence: Result<Executed, String>,
+    reason: Option<String>,
+    attempts: Vec<String>,
+    requests: usize,
+}
+
 async fn run(seed: &Path, conversation: Value, script: Vec<MockTurn>) -> Ran {
     run_checked(seed, conversation, script, false).await
 }
@@ -406,6 +464,18 @@ async fn run_checked(
 ) -> Ran {
     let world = World::reviewed(seed, conversation, guarding);
     let head_before = world.head();
+    let outcome = execute(&world, script, ATTEMPT).await;
+    Ran {
+        world,
+        evidence: outcome.evidence,
+        reason: outcome.reason,
+        attempts: outcome.attempts,
+        head_before,
+        requests: outcome.requests,
+    }
+}
+
+async fn execute(world: &World, script: Vec<MockTurn>, attempt: &str) -> Outcome {
     let ctx = EffectContext::new(
         world.gh(),
         GitCli::new(
@@ -440,7 +510,7 @@ async fn run_checked(
         &NextAction::Execute {
             capability_id: CVE_MITIGATE,
         },
-        &AttemptId(ATTEMPT.to_string()),
+        &AttemptId(attempt.to_string()),
     )
     .expect("an execute action authorises the capability it names");
     let evidence = capability
@@ -457,13 +527,11 @@ async fn run_checked(
                 .collect()
         })
         .unwrap_or_default();
-    Ran {
+    Outcome {
         requests: model.requests().len(),
-        world,
         evidence,
         reason,
         attempts,
-        head_before,
     }
 }
 
@@ -640,5 +708,169 @@ async fn a_quote_of_an_entitled_comment_still_waives_the_failing_check() {
         ran.attempts,
         vec!["directed".to_string()],
         "a quote of the conversation keeps the waiver ADR 063 gives it"
+    );
+}
+
+fn asks_with_a_change() -> Vec<MockTurn> {
+    vec![
+        MockTurn::tool_call("c1", "read_file", json!({ "path": SOURCE })),
+        MockTurn::tool_call(
+            "c2",
+            "write_file",
+            json!({ "path": SOURCE, "contents": SOURCE_AFTER }),
+        ),
+        report(json!({
+            "changed_files": [SOURCE],
+            "summary": "renamed the call site, and the helper is still open",
+            "claimed_complete": false,
+            "findings": [{"cve": ADVISORY, "attempted": true, "note": "waiting on the question"}],
+            "quoted_from_a_comment": REVIEW_SENTENCE,
+            "stopped_by_this_question": QUESTION,
+        })),
+    ]
+}
+
+fn needs_input(evidence: &Result<Executed, String>) {
+    match evidence {
+        Ok(Executed::Rejected { findings }) => assert!(
+            format!("{findings:?}").contains(QUESTION),
+            "the typed outcome must carry the question: {findings:?}"
+        ),
+        other => panic!("a stopping question must end as a typed needs-input outcome: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_question_that_comes_with_a_change_is_needs_input_and_pushes_nothing() {
+    let seed = seed();
+    let ran = run(&seed.path().join("seed"), json!([]), asks_with_a_change()).await;
+
+    needs_input(&ran.evidence);
+    assert_eq!(
+        ran.reason.as_deref(),
+        Some("needs_input"),
+        "{:?}",
+        ran.evidence
+    );
+    assert_eq!(ran.world.head(), ran.head_before, "nothing is pushed");
+    assert_eq!(ran.world.pulls_created(), 0, "no pull request is opened");
+    let posted = ran.world.comments_posted();
+    assert_eq!(posted.len(), 1, "the question is posted: {posted:?}");
+    assert!(posted[0].contains(QUESTION), "{}", posted[0]);
+    let findings = ran.world.findings();
+    assert_eq!(
+        findings["scanned"]["stopped_by_this_question"],
+        json!(QUESTION),
+        "{findings}"
+    );
+    assert_eq!(
+        findings["scanned"]["changed_with_the_question"],
+        json!([SOURCE]),
+        "the retained findings name what the attempt changed before it asked: {findings}"
+    );
+}
+
+#[tokio::test]
+async fn a_question_reaches_the_unproved_pull_request_the_steering_came_from() {
+    let seed = seed();
+    let world = World::reviewed(&seed.path().join("seed"), json!([]), false);
+    world.only_unproved();
+    let outcome = execute(&world, asks_a_question(), ATTEMPT).await;
+
+    needs_input(&outcome.evidence);
+    let posted = world.comments_posted_on(UNPROVED);
+    assert_eq!(
+        posted.len(),
+        1,
+        "the unproved pull request that holds the review is answered: {posted:?}"
+    );
+    assert!(
+        posted[0].contains(QUESTION) && posted[0].contains("reviews=9001"),
+        "the answer quotes the question and marks the review it answers: {}",
+        posted[0]
+    );
+    assert!(world.comments_posted_on(NUMBER).is_empty());
+}
+
+#[tokio::test]
+async fn a_rerun_that_asks_again_posts_no_second_answer() {
+    let seed = seed();
+    let mut world = World::reviewed(&seed.path().join("seed"), json!([]), false);
+    world.account = Some(DEPLOYMENT_ACCOUNT.to_string());
+    world.posting_as(DEPLOYMENT_ACCOUNT, "NONE");
+    let first = execute(&world, asks_a_question(), ATTEMPT).await;
+    let second = execute(&world, asks_a_question(), RERUN).await;
+
+    needs_input(&first.evidence);
+    needs_input(&second.evidence);
+    assert_eq!(
+        second.requests, 2,
+        "the second run asks the model again, so it reaches the answer"
+    );
+    let posted = world.comments_posted();
+    assert_eq!(
+        posted.len(),
+        1,
+        "two runs over the same review post one answer: {posted:?}"
+    );
+    assert!(
+        world.findings()["scanned"]["question_unposted"]
+            .as_array()
+            .is_some_and(|why| !why.is_empty()),
+        "the second run records why it posted nothing: {}",
+        world.findings()
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_conversation_is_recorded_and_not_answered_blind() {
+    let seed = seed();
+    let world = World::reviewed(&seed.path().join("seed"), json!([]), false);
+    world.unreadable("issue-comments");
+    let outcome = execute(&world, asks_a_question(), ATTEMPT).await;
+
+    needs_input(&outcome.evidence);
+    assert!(
+        world.comments_posted().is_empty(),
+        "nothing is posted over a conversation that was not read: {:?}",
+        world.comments_posted()
+    );
+    let findings = world.findings();
+    assert!(
+        findings["scanned"]["question_unposted"]
+            .as_array()
+            .is_some_and(|why| why.iter().any(|it| it
+                .as_str()
+                .is_some_and(|it| it.contains("could not be read")))),
+        "the findings record that the answer was not posted, and why: {findings}"
+    );
+    assert_eq!(
+        findings["scanned"]["stopped_by_this_question"],
+        json!(QUESTION),
+        "{findings}"
+    );
+}
+
+#[tokio::test]
+async fn a_question_at_an_unchanged_head_counts_against_the_attempt_bound() {
+    let seed = seed();
+    let mut world = World::reviewed(&seed.path().join("seed"), json!([]), false);
+    world.max_attempts = 2;
+    let head_before = world.head();
+    let first = execute(&world, asks_a_question(), ATTEMPT).await;
+    let second = execute(&world, asks_a_question(), RERUN).await;
+
+    needs_input(&first.evidence);
+    assert_eq!(first.requests, 2);
+    assert_eq!(world.head(), head_before, "the head does not move");
+    assert_eq!(
+        second.requests, 0,
+        "the question used the last attempt, so the review buys no further paid attempt"
+    );
+    assert_eq!(
+        second.reason.as_deref(),
+        Some("attempt_bound_reached"),
+        "{:?}",
+        second.evidence
     );
 }

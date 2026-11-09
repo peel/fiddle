@@ -33,6 +33,7 @@ pub const OBSERVING: Observing = Observing {
     reviewer: None,
     rejected: Some(rejected),
     no_change: Some(no_change),
+    needs_input: Some(needs_input),
     completion: None,
 };
 
@@ -81,6 +82,10 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
     let config = observation.config;
     Ok(vec![Box::new(SharedSource {
         gh: clients.github().map_err(FactoryError::ClientUnresolved)?,
+        account: clients
+            .account()
+            .map_err(FactoryError::ClientUnresolved)?
+            .map(str::to_string),
         attempt_bound: deployment.max_attempts,
         repo: clients
             .repository()
@@ -114,6 +119,10 @@ fn rejected(facts: &Facts) -> Result<Vec<TailStep<'static>>, FactoryError> {
 
 fn no_change(facts: &Facts) -> Result<Vec<TailStep<'static>>, FactoryError> {
     Ok(cve::declined_tail(&shared(facts)?))
+}
+
+fn needs_input(facts: &Facts) -> Result<Vec<TailStep<'static>>, FactoryError> {
+    Ok(cve::needs_input_tail(&shared(facts)?))
 }
 
 fn admit(observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryError> {

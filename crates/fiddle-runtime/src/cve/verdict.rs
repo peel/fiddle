@@ -38,6 +38,12 @@ pub enum CompleteFindings {
         stopped_by_this_question: Option<String>,
 
         #[serde(skip_serializing_if = "Vec::is_empty")]
+        changed_with_the_question: Vec<String>,
+
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        question_unposted: Vec<String>,
+
+        #[serde(skip_serializing_if = "Vec::is_empty")]
         checks_already_failing: Vec<String>,
 
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -64,6 +70,8 @@ impl CompleteFindings {
             checks_unsettled: run.checks_unsettled.clone(),
             ignored_citation: run.ignored_citation.clone(),
             stopped_by_this_question: run.stopped_by_this_question.clone(),
+            changed_with_the_question: run.changed_with_the_question.clone(),
+            question_unposted: run.question_unposted.clone(),
             checks_already_failing: run.checks_already_failing.clone(),
             checks_already_passing: run.checks_already_passing.clone(),
         }
@@ -169,6 +177,10 @@ pub struct Run {
 
     pub stopped_by_this_question: Option<String>,
 
+    pub changed_with_the_question: Vec<String>,
+
+    pub question_unposted: Vec<String>,
+
     pub checks_already_failing: Vec<String>,
 
     pub checks_already_passing: Vec<String>,
@@ -189,6 +201,8 @@ impl Run {
             checks_unsettled: None,
             ignored_citation: None,
             stopped_by_this_question: None,
+            changed_with_the_question: Vec::new(),
+            question_unposted: Vec::new(),
             checks_already_failing: Vec::new(),
             checks_already_passing: Vec::new(),
         }
@@ -208,6 +222,8 @@ impl Run {
             checks_unsettled: None,
             ignored_citation: None,
             stopped_by_this_question: None,
+            changed_with_the_question: Vec::new(),
+            question_unposted: Vec::new(),
             checks_already_failing: Vec::new(),
             checks_already_passing: Vec::new(),
         }
@@ -215,6 +231,12 @@ impl Run {
 
     pub fn projection(&self) -> Option<&Projection> {
         self.scan.as_ref().ok()
+    }
+
+    pub fn stopped(&self) -> Option<String> {
+        self.stopped_by_this_question.as_deref().map(|question| {
+            crate::capability::stopped_by_the_direction(question, &self.changed_with_the_question)
+        })
     }
 }
 
@@ -542,12 +564,10 @@ pub fn disposition(run: &Run) -> Disposition {
         reason,
     };
 
-    if let Some(question) = &run.stopped_by_this_question {
+    if let Some(stopped) = run.stopped() {
         return Disposition {
             outcome: RunOutcome::Rejected {
-                findings: vec![Published::of(crate::capability::stopped_by_the_direction(
-                    question,
-                ))],
+                findings: vec![Published::of(stopped)],
             },
             ..landed(Row::NeedsInput)
         };
