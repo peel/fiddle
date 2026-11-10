@@ -1,6 +1,10 @@
 # Observed-factory acceptance
 
-Status: the local lanes are measured. The live lanes are incomplete until an operator supplies their prerequisites.
+Status: every lane is measured, in two runs of the entry point. No single run has given `VERIFY: PASS`.
+At 14efab5, on a clean tree, `--only local` gave `VERIFY: LOCAL PASS`, 6 of 6 lanes; the `workspace` lane reported 2695 passed, 0 failed, 143 of 143 binaries.
+At bed9de1, on a clean tree, `--require-live --only live` gave `VERIFY: LIVE PASS`, 2 of 2 lanes. bed9de1 differs from 14efab5 only in `docs/technical/SYSTEM.md`.
+In that run, `live-confinement` passed 1 of 1 named test and 10 of 10 guarantees, left 0 worker containers, and ran on `busybox@sha256:bdf57e52…`.
+`live-cve-steering` had v0.45.0-pr.5 open peel/fiddle-test#17, a request-changes review steered it (runs 42810710437 and 42811102034), and the after diff carries what the review asked.
 Cites: fiddle-ulnr, CHECKED, checked_validator, GenerationId, RequestKey, crates/fiddle-core/src/factory_identity.rs, docs/BACKLOG.md, crates/fiddle-runtime/src/factory/runner.rs, retained_whole, crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs, OVERREACH, fiddle-uk8f, scripts/verify-factory-observed.sh, scripts/test-verify-factory-observed.sh, scripts/live-factory-confinement.sh, scripts/live-cve-steering.sh, scripts/gate-report-nextest.sh, crates/fiddle-acceptance/tests/factory_integrated.rs, .config/nextest.toml, run_integrated_restart_races_and_required_live_acceptance
 
 `scripts/verify-factory-observed.sh` is the one entry point for the acceptance of the observed factory.
