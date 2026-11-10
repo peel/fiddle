@@ -17,15 +17,15 @@
     { "name": "rejection", "kind": "rejection", "capability": "cve_mitigate" }
   ],
   "models": [
-    { "capability": "toil", "model": "claude-sonnet-4-5", "reasoning": "medium", "protocol": "messages" },
-    { "capability": "pull_request", "model": "claude-sonnet-4-5", "reasoning": "medium", "protocol": "messages" },
-    { "capability": "cve_mitigate", "model": "claude-sonnet-4-5", "reasoning": "medium", "protocol": "messages" }
+    { "capability": "toil", "model": "claude-sonnet-5-5", "reasoning": "medium", "protocol": "messages" },
+    { "capability": "pull_request", "model": "claude-sonnet-5-5", "reasoning": "medium", "protocol": "messages" },
+    { "capability": "cve_mitigate", "model": "claude-sonnet-5-5", "reasoning": "medium", "protocol": "messages" }
   ],
   "price_revision": "pilot-prices-2026-10",
   "budget": {
-    "max_calls": 400,
-    "max_processed_tokens": 40000000,
-    "max_cost_micros": 60000000,
+    "max_calls": 2000,
+    "max_processed_tokens": 250000000,
+    "max_cost_micros": 50000000,
     "expires_at_unix_ms": 1798761600000
   }
 }
