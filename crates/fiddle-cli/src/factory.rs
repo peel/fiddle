@@ -2172,6 +2172,11 @@ fn selected_profile(
             ),
         });
     }
+    if !selected.profile().guides.is_empty() && !developed {
+        return Err(FactoryError::ProfileRefused {
+            reason: "it names guides, and the gate links no developer to deliver them".to_string(),
+        });
+    }
     Ok(selected)
 }
 
@@ -4219,6 +4224,49 @@ mod tests {
             ]
         );
         assert_eq!(select("current").unwrap().id().to_string(), "current");
+    }
+
+    #[test]
+    fn the_cve_gate_selects_only_the_pilot_profiles_it_can_run() {
+        let gate = cve::GATE;
+        let validator = (gate.validator)();
+        let select = |id: &str| {
+            selected_profile(
+                &AgentSelection::try_from(id.to_string()).unwrap(),
+                &validator,
+                Some(&gate),
+            )
+            .map(|selected| selected.id().to_string())
+            .map_err(|refused| refused.to_string())
+        };
+        assert_eq!(
+            [
+                select("current"),
+                select("minimal"),
+                select("guided"),
+                select("guided-on-demand"),
+                select("guided-on-failure"),
+            ],
+            [
+                Ok("current".to_string()),
+                Ok("minimal".to_string()),
+                Err(
+                    "the selected agent profile cannot run here: it names guides, and the \
+                     gate links no developer to deliver them"
+                        .to_string()
+                ),
+                Err(
+                    "the selected agent profile cannot run here: it selects on_demand \
+                     feedback, and the gate links no developer to run it"
+                        .to_string()
+                ),
+                Err(
+                    "the selected agent profile cannot run here: it selects on_failure \
+                     feedback, and the gate links no developer to run it"
+                        .to_string()
+                ),
+            ]
+        );
     }
 
     #[test]

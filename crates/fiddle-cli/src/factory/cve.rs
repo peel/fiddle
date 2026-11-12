@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use fiddle_core::WorkKey;
+use fiddle_core::{DefinitionDigest, WorkKey};
 use fiddle_runtime::cve::factory::{
     self as cve, CveEditor, CveRequest, Mitigate, SharedSource, SharedWork, LEGACY_REFERENCE,
     SHARED,
@@ -11,7 +11,7 @@ use fiddle_runtime::factory::sources::{FactSource, Facts};
 use tokio_util::sync::CancellationToken;
 
 use super::clients::{ClientRefusal, Clients};
-use super::{built_in, FactoryError, Gate, Observation, Observing};
+use super::{built_in, Approved, FactoryError, Gate, Observation, Observing};
 
 pub const GATE: Gate = Gate {
     capability: cve::MITIGATE,
@@ -20,9 +20,14 @@ pub const GATE: Gate = Gate {
     reviewer: built_in::reviewer,
     tail: cve::tail,
     transport: Clients::protocol,
-    profiles: None,
+    profiles: Some(pilot_approved),
     developer: None,
 };
+
+fn pilot_approved(acceptance: DefinitionDigest) -> Approved {
+    let (approval, profiles) = cve::pilot_profiles(acceptance);
+    Approved { approval, profiles }
+}
 
 pub const OBSERVING: Observing = Observing {
     capability: cve::MITIGATE,

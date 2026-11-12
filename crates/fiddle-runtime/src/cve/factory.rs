@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fiddle_core::{
-    AdvisoryId, AttemptId, Digest, Direction as Directed, EffectName, FactBinding, GenerationId,
-    HumanDecisionRequirement, Observation, ProducerProfile, ProjectedFinding, RequestKey,
-    Severities, Severity, WorkKey, ENSURE_PULL_REQUEST_BODY, JIRA_ISSUE_FILED,
-    PULL_REQUEST_ANSWERED,
+    AdvisoryId, AttemptId, DefinitionDigest, Digest, Direction as Directed, EffectName,
+    FactBinding, GenerationId, HumanDecisionRequirement, Observation, ProducerProfile,
+    ProjectedFinding, RequestKey, Severities, Severity, WorkKey, ENSURE_PULL_REQUEST_BODY,
+    JIRA_ISSUE_FILED, PULL_REQUEST_ANSWERED,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,9 @@ use crate::effect::{
     AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, IntegrationOperation,
 };
 use crate::evaluate::{Baseline, Check, Success};
+use crate::factory::agent_profile::{
+    AgentProfile, AgentProfileId, Approval, DevelopmentFeedback, Sensor,
+};
 use crate::factory::artifact::{ArtifactKind, ObjectId};
 use crate::factory::claim::{Delivery, Inspection};
 use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
@@ -635,6 +638,59 @@ impl PureStep for Repair {
                 .to_string(),
         ))
     }
+}
+
+pub const PILOT_GUIDE: &str = "go-module-repair";
+pub const PILOT_SENSOR: &str = "acceptance";
+pub const PILOT_MODEL: &str = "claude-sonnet-5-5";
+pub const PILOT_REASONING: &str = "medium";
+
+pub fn pilot_profiles(acceptance: DefinitionDigest) -> (Approval, Vec<AgentProfile>) {
+    let tools = Offer::Repair.abilities(true);
+    let approval = Approval {
+        tools: tools.clone(),
+        sensors: vec![Sensor {
+            name: PILOT_SENSOR.to_string(),
+            clauses: vec![ACCEPTANCE.to_string()],
+            check: Check {
+                program: "sh".to_string(),
+                args: vec![ORACLE_CHECK.to_string()],
+                success: Success::ExitZero,
+            },
+        }],
+        acceptance,
+        repairs: 1,
+    };
+    let minimal = AgentProfile {
+        id: AgentProfileId("minimal".to_string()),
+        model: PILOT_MODEL.to_string(),
+        reasoning: PILOT_REASONING.to_string(),
+        guides: vec![],
+        context_policy: "bounded".to_string(),
+        feedback: DevelopmentFeedback::FinalGate,
+        tools,
+        sensors: vec![],
+        repairs: 0,
+        acceptance,
+    };
+    let guided = AgentProfile {
+        id: AgentProfileId("guided".to_string()),
+        guides: vec![PILOT_GUIDE.to_string()],
+        ..minimal.clone()
+    };
+    let on_demand = AgentProfile {
+        id: AgentProfileId("guided-on-demand".to_string()),
+        feedback: DevelopmentFeedback::OnDemand,
+        sensors: vec![PILOT_SENSOR.to_string()],
+        ..guided.clone()
+    };
+    let on_failure = AgentProfile {
+        id: AgentProfileId("guided-on-failure".to_string()),
+        feedback: DevelopmentFeedback::OnFailure,
+        repairs: 1,
+        ..guided.clone()
+    };
+    (approval, vec![minimal, guided, on_demand, on_failure])
 }
 
 pub fn validator() -> Validator {
