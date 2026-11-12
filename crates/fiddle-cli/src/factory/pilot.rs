@@ -8,7 +8,9 @@ use fiddle_runtime::factory::agent_profile::{AgentProfile, Profiles};
 use fiddle_runtime::factory::comparison::{Manifest, OperatorBudget, Pilot, TrialReport};
 use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::pilot::CorpusFile;
-use fiddle_runtime::factory::trial::{pilot_migration, run, Arena, Stopped, SystemClock};
+use fiddle_runtime::factory::trial::{
+    pilot_migration, run, Arena, Stopped, SystemClock, TrialError,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::clients::Clients;
@@ -164,6 +166,11 @@ pub async fn pilot(
             ))
         })?;
     }
+    let kept = |report: &TrialReport| {
+        let bytes = pilot.record(report).map_err(|error| error.to_string())?;
+        std::fs::write(trials.join(file_of(report)), bytes)
+            .map_err(|error| format!("the evidence directory is not writable: {}", error.kind()))
+    };
     let ran = run(
         Arena {
             pilot: &pilot,
@@ -174,6 +181,7 @@ pub async fn pilot(
             models: |_: &_| gateway.model.clone(),
             migration: &pilot_migration,
             reviewer: reviewer.as_ref(),
+            record: &kept,
             transport,
             contract: provider.contract,
             dir: &work,
@@ -184,10 +192,17 @@ pub async fn pilot(
         &approved,
     )
     .await
-    .map_err(|error| refused(error.to_string()))?;
-    for report in &ran.reports {
-        write(&trials.join(file_of(report)), &pilot.record(report))?;
-    }
+    .map_err(|error| match error {
+        TrialError::Ledger(_) | TrialError::Record(_) | TrialError::Unprofiled { .. } => {
+            FactoryError::PilotStopped {
+                reason: format!(
+                    "{error}\nEVIDENCE: every trial that ended before it is kept under {}",
+                    trials.display()
+                ),
+            }
+        }
+        other => refused(other.to_string()),
+    })?;
     let mut lines = vec![
         format!(
             "PILOT {}: launched {} of {} planned trials",
@@ -278,9 +293,9 @@ fn stopped_text(stopped: &Stopped) -> String {
             excess.processed_tokens,
             excess.cost_micros
         ),
-        Stopped::Unreached { trial, reason } => format!(
-            "trial {} of the {} arm on `{}` never reached a model, so no later trial was \
-             launched: {reason}",
+        Stopped::Faulted { trial, fault } => format!(
+            "trial {} of the {} arm on `{}` stopped on a fault outside its profile, so no \
+             later trial was launched: {fault}",
             trial.trial, trial.arm, trial.case
         ),
         Stopped::Cancelled { trial } => format!(

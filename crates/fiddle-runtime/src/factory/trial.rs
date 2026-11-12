@@ -13,22 +13,25 @@ use super::agent_profile::{DevelopmentFeedback, Selected, TerminalKind};
 use super::artifact::{ArtifactRef, ObjectId, ObjectWriter};
 use super::budget::{EstimatedCost, Pricing, ProviderContract, Reservation};
 use super::comparison::{
-    AdmissionRefusal, Arm, CaseSpec, LaunchRefusal, OperatorBudget, Pilot, Produced,
+    AdmissionRefusal, Arm, CaseSpec, Fault, LaunchRefusal, OperatorBudget, Pilot, Produced,
     SensorReadings, TrialKey, TrialReport,
 };
 use super::docker_worker::HarvestBounds;
 use super::evaluation::{
-    develop, Abandoned, Developed, Developer, Development, GateFailure, Judgment, NoCandidate,
-    Oracle, ReviewRequest, ReviewUnavailable, SemanticReviewer, TrustedHost, Turn, Validator,
+    develop, Abandoned, Developed, Developer, Development, DevelopmentError, GateFailure, Judgment,
+    NoCandidate, Oracle, ReviewRequest, ReviewUnavailable, SemanticReviewer, TrustedHost, Turn,
+    Validator,
 };
 use super::lease::{acquire, AdmissionLease, Admitted, Clock};
 use super::pilot::{pin, CorpusFile, PinError, Pinned, ORACLE_ROOT, PROJECT};
 use super::record::{Purpose, RecordHead};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use super::reservation::{envelope_id, open_account, reserve, settle, EnvelopeRequest, Settled};
-use crate::agent::account::{Charge, Metering, RequestAccount, Statement};
+use crate::agent::account::{proven_not_sent, Metering, Refused, RequestAccount};
 use crate::agent::AgentBudget;
+use crate::agent::AgentError;
 use crate::capability::cve::{GroupMigration, MigrationConfig};
+use crate::capability::CapabilityError;
 use crate::cve::factory::{qualify, CveRequest};
 use crate::effect::DeploymentPolicy;
 use crate::evaluate::Baseline;
@@ -37,6 +40,11 @@ use crate::gateway::Redaction;
 use crate::git::GitCli;
 use crate::workspace::declared::{DeclaredCommand, Extend};
 use crate::workspace::{Workspace, WorkspaceCommand, WorkspacePath};
+use rig_core::completion::{
+    CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
+};
+use rig_core::http_client::Error as HttpError;
+use rig_core::streaming::StreamingCompletionResponse;
 
 pub const LEASE_TERM_MS: u64 = 86_400_000;
 const NAMESPACE: &str = "fiddle/pilot";
@@ -114,6 +122,9 @@ pub enum TrialError {
     #[error("the pilot ledger refused: {0}")]
     Ledger(String),
 
+    #[error("a trial report could not be kept: {0}")]
+    Record(String),
+
     #[error("the arm {arm} selects no profile for `{capability}`")]
     Unprofiled { arm: Arm, capability: String },
 }
@@ -131,9 +142,9 @@ pub enum Stopped {
     Cancelled {
         trial: TrialKey,
     },
-    Unreached {
+    Faulted {
         trial: TrialKey,
-        reason: String,
+        fault: Fault,
     },
 }
 
@@ -154,6 +165,7 @@ pub struct Arena<'a, F, R: ?Sized> {
     pub migration:
         &'a (dyn Fn(CancellationToken, Option<WorkspaceCommand>) -> MigrationConfig + Sync),
     pub reviewer: &'a R,
+    pub record: &'a (dyn Fn(&TrialReport) -> Result<(), String> + Sync),
     pub transport: Protocol,
     pub contract: ProviderContract,
     pub dir: &'a Path,
@@ -315,10 +327,12 @@ where
                     guides: guided.clone(),
                     cancel: arena.cancel.clone(),
                     concluded: Mutex::new(None),
+                    faults: Faults::default(),
                 };
                 let reviewer = Metered {
                     inner: arena.reviewer,
                     used: Mutex::new(Spent::default()),
+                    fault: Mutex::new(None),
                 };
                 let oracle = Oracle {
                     base: case.pinned.base.clone(),
@@ -343,9 +357,9 @@ where
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let used = request_account.close();
                 let statement = request_account.statement();
-                let produced = developer.produced(developed, &statement);
-                let unreached = match &produced {
-                    Produced::Unreached { reason } => Some(reason.clone()),
+                let produced = developer.produced(developed, reviewer.fault());
+                let faulted = match &produced {
+                    Produced::Faulted(fault) => Some(fault.clone()),
                     _ => None,
                 };
                 drop(request_account);
@@ -357,7 +371,7 @@ where
                 let overrun = account
                     .settle(hold, Some(charged))
                     .map_err(|refused| TrialError::Ledger(refused.to_string()))?;
-                reports.push(TrialReport {
+                let report = TrialReport {
                     arm,
                     case: case.spec.name.clone(),
                     trial,
@@ -372,13 +386,15 @@ where
                     interventions: Some(0),
                     review: Some(reviewer.used()),
                     sensors: Some(developer.sensed()),
-                });
-                if let Some(reason) = unreached {
-                    stopped = Some(Stopped::Unreached { trial: key, reason });
-                    break 'trials;
-                }
+                };
+                (arena.record)(&report).map_err(TrialError::Record)?;
+                reports.push(report);
                 if let Some(excess) = overrun {
                     stopped = Some(Stopped::Overrun { trial: key, excess });
+                    break 'trials;
+                }
+                if let Some(fault) = faulted {
+                    stopped = Some(Stopped::Faulted { trial: key, fault });
                     break 'trials;
                 }
             }
@@ -420,11 +436,18 @@ pub fn pilot_migration(
             args: go(&["test", "./..."]),
             timeout: COMMAND_TIMEOUT,
         }),
-        commands: Arc::new(vec![DeclaredCommand {
-            program: "sh".to_string(),
-            args: go(&[]),
-            extend: Extend::Arguments,
-        }]),
+        commands: Arc::new(vec![
+            DeclaredCommand {
+                program: "sh".to_string(),
+                args: go(&["mod", "tidy"]),
+                extend: Extend::None,
+            },
+            DeclaredCommand {
+                program: "sh".to_string(),
+                args: go(&["get"]),
+                extend: Extend::Arguments,
+            },
+        ]),
         command_timeout: COMMAND_TIMEOUT,
         budget: AgentBudget {
             max_turns: 40,
@@ -757,7 +780,151 @@ fn local_git(dir: &Path, args: &[&str]) -> Result<(), TrialError> {
 enum Concluded {
     Terminal(TerminalKind),
     Candidate,
-    Failed(String),
+    ModelFailed(String),
+    Faulted(Fault),
+}
+
+#[derive(Clone, Default)]
+struct Faults(Arc<Mutex<Vec<Fault>>>);
+
+impl Faults {
+    fn push(&self, fault: Fault) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(fault);
+    }
+
+    fn last(&self) -> Option<Fault> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last()
+            .cloned()
+    }
+
+    fn budget(&self) -> Option<Fault> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .rev()
+            .find(|fault| matches!(fault, Fault::Budget { .. }))
+            .cloned()
+    }
+}
+
+#[derive(Clone)]
+struct Watched<M> {
+    model: M,
+    faults: Faults,
+}
+
+impl<M> CompletionModel for Watched<M>
+where
+    M: CompletionModel,
+{
+    type Response = M::Response;
+    type StreamingResponse = M::StreamingResponse;
+    type Client = M::Client;
+
+    fn make(_client: &Self::Client, _model: impl Into<String>) -> Self {
+        unreachable!("a watched model wraps an accounted model the pilot built")
+    }
+
+    async fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+        let answered = self.model.completion(request).await;
+        if let Err(error) = &answered {
+            self.faults.push(fault_of(error));
+        }
+        answered
+    }
+
+    async fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+        self.model.stream(request).await
+    }
+
+    fn composes_native_output_with_tools(&self) -> bool {
+        self.model.composes_native_output_with_tools()
+    }
+}
+
+fn fault_of(error: &CompletionError) -> Fault {
+    if let Some(refused) = Refused::of(error) {
+        let reason = refused.to_string();
+        return match refused {
+            Refused::Bounded { .. } => Fault::Budget { reason },
+            refused if refused.cancelled() => Fault::Cancelled { reason },
+            _ => Fault::Local { reason },
+        };
+    }
+    if proven_not_sent(error) {
+        return Fault::Unreached {
+            reason: "the connection to the provider failed, so the request was not sent"
+                .to_string(),
+        };
+    }
+    match error {
+        CompletionError::HttpError(
+            HttpError::InvalidStatusCode(status)
+            | HttpError::InvalidStatusCodeWithMessage(status, _),
+        ) => Fault::Provider {
+            status: Some(status.as_u16()),
+            reason: format!("the provider answered {status}"),
+        },
+        CompletionError::HttpError(_) => Fault::Provider {
+            status: None,
+            reason: "the HTTP exchange with the provider failed after the request was sent"
+                .to_string(),
+        },
+        CompletionError::ProviderError(_) => Fault::Provider {
+            status: None,
+            reason: "the provider reported an error".to_string(),
+        },
+        CompletionError::JsonError(_) | CompletionError::ResponseError(_) => Fault::Provider {
+            status: None,
+            reason: "the provider's answer could not be read".to_string(),
+        },
+        _ => Fault::Local {
+            reason: "the request could not be built".to_string(),
+        },
+    }
+}
+
+fn classified(error: &CapabilityError, faults: &Faults) -> Concluded {
+    match error {
+        CapabilityError::Agent(AgentError::Protocol { reason })
+        | CapabilityError::Agent(AgentError::Unanswered { reason, .. }) => {
+            Concluded::ModelFailed(reason.clone())
+        }
+        CapabilityError::Agent(AgentError::Bounded { reason }) => match faults.budget() {
+            Some(fault) => Concluded::Faulted(fault),
+            None => Concluded::ModelFailed(reason.clone()),
+        },
+        CapabilityError::Agent(AgentError::Provider { .. }) => {
+            Concluded::Faulted(faults.last().unwrap_or(Fault::Provider {
+                status: None,
+                reason: "the provider failed, and no request recorded why".to_string(),
+            }))
+        }
+        CapabilityError::Agent(AgentError::Cancelled) => Concluded::Faulted(Fault::Cancelled {
+            reason: "the attempt was cancelled".to_string(),
+        }),
+        other => Concluded::Faulted(Fault::Local {
+            reason: other.to_string(),
+        }),
+    }
+}
+
+fn oracle_edit(changed: &[WorkspacePath]) -> Option<&WorkspacePath> {
+    let root = format!("{ORACLE_ROOT}/");
+    changed.iter().find(|path| path.as_str().starts_with(&root))
 }
 
 struct MigrationDeveloper<'a, M> {
@@ -772,6 +939,7 @@ struct MigrationDeveloper<'a, M> {
     guides: Vec<String>,
     cancel: CancellationToken,
     concluded: Mutex<Option<Concluded>>,
+    faults: Faults,
 }
 
 impl<M> MigrationDeveloper<'_, M> {
@@ -794,24 +962,51 @@ impl<M> MigrationDeveloper<'_, M> {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(concluded);
     }
 
-    fn produced(&self, developed: Result<Developed, Abandoned>, statement: &Statement) -> Produced {
+    fn produced(&self, developed: Result<Developed, Abandoned>, review: Option<Fault>) -> Produced {
+        if let Some(fault) = review {
+            return Produced::Faulted(fault);
+        }
         let concluded = self
             .concluded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let unreached = statement
-            .requests
-            .iter()
-            .all(|request| request.charge == Charge::Released);
-        match (&developed, concluded) {
-            (Err(_), Some(Concluded::Failed(reason))) if unreached => {
-                Produced::Unreached { reason }
-            }
-            (Err(abandoned), Some(Concluded::Terminal(kind))) if abandoned.attempts.is_empty() => {
+        match (developed, concluded) {
+            (_, Some(Concluded::Faulted(fault))) => Produced::Faulted(fault),
+            (Ok(developed), _) => Produced::Developed(developed),
+            (
+                Err(Abandoned {
+                    error:
+                        error @ (DevelopmentError::Acceptance(_)
+                        | DevelopmentError::Profile(_)
+                        | DevelopmentError::Undebited(_)),
+                    ..
+                }),
+                _,
+            ) => Produced::Faulted(Fault::Local {
+                reason: error.to_string(),
+            }),
+            (Err(Abandoned { attempts, .. }), Some(Concluded::Terminal(kind)))
+                if attempts.is_empty() =>
+            {
                 Produced::Terminal(kind)
             }
-            _ => Produced::from(developed),
+            (Err(Abandoned { attempts, .. }), Some(Concluded::Terminal(kind))) => {
+                Produced::ModelFailed {
+                    reason: format!(
+                        "the attempt concluded {kind} after {} evaluated candidates",
+                        attempts.len()
+                    ),
+                    attempts,
+                }
+            }
+            (Err(Abandoned { attempts, .. }), Some(Concluded::ModelFailed(reason))) => {
+                Produced::ModelFailed { attempts, reason }
+            }
+            (Err(Abandoned { attempts, error }), _) => Produced::ModelFailed {
+                reason: error.to_string(),
+                attempts,
+            },
         }
     }
 }
@@ -849,7 +1044,7 @@ where
 
     async fn attempt(&self, turn: &Turn<'_>) -> Result<ArtifactRef, NoCandidate> {
         let failed = |reason: String| {
-            self.conclude(Concluded::Failed(reason));
+            self.conclude(Concluded::Faulted(Fault::Local { reason }));
             NoCandidate
         };
         let account = turn
@@ -871,7 +1066,10 @@ where
             .map_err(|error| failed(error.to_string()))?,
         );
         let migration = GroupMigration::new(
-            account.model(self.model.clone()),
+            Watched {
+                model: account.model(self.model.clone()),
+                faults: self.faults.clone(),
+            },
             (self.migration)(self.cancel.clone(), self.sensor.clone()),
         )
         .guided(self.guides.clone())
@@ -901,10 +1099,24 @@ where
             sensed.0 += read.len() as u64;
             sensed.1 += read.iter().sum::<u64>();
         }
-        let attempt = attempt.map_err(|error| failed(error.to_string()))?;
-        let terminal = if attempt.undeclared.is_some() {
-            Some(TerminalKind::Rejected)
-        } else if attempt.report.question().is_some() {
+        let attempt = attempt.map_err(|error| {
+            self.conclude(classified(&error, &self.faults));
+            NoCandidate
+        })?;
+        if let Some(breach) = &attempt.undeclared {
+            self.conclude(Concluded::ModelFailed(format!(
+                "the attempt {breach}, and an undeclared change fails the trial"
+            )));
+            return Err(NoCandidate);
+        }
+        if let Some(path) = oracle_edit(&attempt.changed) {
+            self.conclude(Concluded::ModelFailed(format!(
+                "the attempt edited {}, which the acceptance oracle owns",
+                path.as_str()
+            )));
+            return Err(NoCandidate);
+        }
+        let terminal = if attempt.report.question().is_some() {
             Some(TerminalKind::NeedsInput)
         } else if attempt.changed.is_empty()
             && !attempt
@@ -942,9 +1154,17 @@ where
 struct Metered<'a, R: ?Sized> {
     inner: &'a R,
     used: Mutex<Spent>,
+    fault: Mutex<Option<Fault>>,
 }
 
 impl<R: ?Sized> Metered<'_, R> {
+    fn fault(&self) -> Option<Fault> {
+        self.fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     fn used(&self) -> Spent {
         *self
             .used
@@ -962,6 +1182,14 @@ impl<R: SemanticReviewer + ?Sized> SemanticReviewer for Metered<'_, R> {
     async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
         let before = request.account.map(|account| account.statement().used());
         let judged = self.inner.review(request).await;
+        if let Err(unavailable) = &judged {
+            *self
+                .fault
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Fault::Review {
+                reason: unavailable.to_string(),
+            });
+        }
         if let (Some(account), Some(before)) = (request.account, before) {
             let after = account.statement().used();
             let mut used = self

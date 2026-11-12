@@ -56,9 +56,18 @@ FIDDLE_BIN=target/release/fiddle \
 scripts/compare-factory-profiles.sh --manifest tests/fixtures/factory/cve-pilot.json
 ```
 
-`LITELLM_API_KEY` must already be set in the environment. The script checks everything offline, prints `HANDING OFF: 16 planned trials`, and runs `fiddle --config <document> pilot --manifest <manifest> --evidence <dir> --root <checkout>`. `fiddle pilot` checks the same totals again, plus the evidence directory, the provider contract, the model name and the protocol, before its first request. It writes one report per trial under `<dir>/trials`, and `<dir>/comparison.json` when all 16 trials ran.
+`LITELLM_API_KEY` must already be set in the environment. The script checks everything offline, prints `HANDING OFF: 16 planned trials`, and runs `fiddle --config <document> pilot --manifest <manifest> --evidence <dir> --root <checkout>`. `fiddle pilot` checks the same totals again, plus the evidence directory, the provider contract, the model name and the protocol, before its first request. It writes each trial's report under `<dir>/trials` as soon as that trial ends, and `<dir>/comparison.json` when all 16 trials ran. If the record ledger fails after some trials, the pilot stops with exit 10, and the reports of the trials that ended before it stay on disk.
 
-A trial whose every request failed to connect, or that failed before any request, is recorded as `unreached`, with its reason. It is never recorded as a model that produced nothing. The pilot stops after that trial, exits 10 and prints `STOPPED`, and the comparison refuses any set of reports that holds an unreached trial. Any other early stop exits 10 too.
+Every trial ends in one of these outcomes:
+
+| outcome | when | effect |
+| --- | --- | --- |
+| `developed` | the attempt produced a candidate, and the oracle and the review judged it | counted; accepted or not |
+| `terminal` | the attempt concluded no_change, needs_input or rejected, and edited nothing | counted against the case's expected disposition |
+| `model_failed` | the model broke the report protocol, gave no answer, ran out of turns, made an undeclared change, edited `fiddle/acceptance`, or concluded after an evaluated candidate | counted as a failure, with its reason |
+| `faulted` | a fault outside the profile: `unreached` (no request reached the provider), `provider` (a sent request failed, with its HTTP status: 401, 404, 429, 5xx), `budget` (the trial budget refused a request before it was sent), `review` (the semantic review could not run), `cancelled`, or `local` (the workspace, the oracle run or the harvest failed on this host) | the pilot stops after this trial with exit 10 and `STOPPED`, and the comparison refuses any set of reports that holds it |
+
+A sent request that fails keeps its whole reservation as its charge, because the provider may have charged it. Only a request proven unsent (a connection failure) is released. A provider overrun stops the pilot as an overrun, even when the next request is then refused by the budget.
 
 ## Limits
 
@@ -67,7 +76,7 @@ A trial whose every request failed to connect, or that failed before any request
 | pilot total | 2000 calls, 900000000 processed tokens, 90000000 micros (USD 90) | manifest `budget`; operator variables must equal it |
 | one trial | 50000000 micros (USD 50) | manifest `trial_budget`; `TRIAL_CEILING_MICROS` refuses more |
 | admission | a request is held only if the pilot total and its trial budget both still hold it | `PilotAccount::reserve` |
-| unknown usage | consumes the whole hold | `PilotAccount::settle` |
+| unknown usage | a request with unreported usage, or a failed request not proven unsent, is charged its whole reservation | `RequestAllowance::settle` and `retain_unless_proven_not_sent` in `agent/account.rs` |
 | charge above its hold | stays visible as an overrun; the pilot admits nothing more once the total is reached | `PilotAccount::settle` |
 
 LiteLLM enforces the monthly cost limit. These limits are safety nets.
@@ -83,7 +92,7 @@ Model: `claude-sonnet-5-5`. Source: https://platform.claude.com/docs/en/about-cl
 | cache write, 5 minutes | 2500000 |
 | output | 10000000 |
 
-A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost.
+A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost, and the gateway reports none: `reported_charge_micros` is empty for every trial. Every cost in the trial reports and the comparison is an estimate from these rates. The money actually spent comes from LiteLLM's records.
 
 ## Arms
 
@@ -98,11 +107,15 @@ The guide is `pilot-cve/guides/go-module-repair.md`. The user approved it as wri
 
 ### Deviation: the on-demand sensor
 
-The design gives the on-demand arm its sensor through `Turn.sensors`. The pilot does not. For the on-demand arm only, the executor sets the `run_check` command to the approved sensor's check, `sh fiddle/acceptance/cve.sh`. The other arms keep `go test ./...` as `run_check`, and they cannot run the oracle: `run_command` refuses it as undeclared.
+The design gives the on-demand arm its sensor through `Turn.sensors`. The pilot does not. For the on-demand arm only, the executor sets the `run_check` command to the approved sensor's check, `sh fiddle/acceptance/cve.sh`. The other arms keep `go test ./...` as `run_check`. Every arm may also run exactly two declared commands: `go mod tidy`, and `go get` with arguments. `run_command` refuses anything else, including `sh fiddle/acceptance/cve.sh`. No arm except on-demand can run the oracle. Every arm can read it, though: `fiddle/acceptance` is part of the workspace, and `read_file` reads it.
 
 Reason: a `sense` tool through `Turn.sensors` needs a new ability and tool in the agent core that every route shares. The pilot does not change the shared agent core.
 
 Evidence gap: a reading is not recorded as a sensor reading in the evaluation evidence. Each trial report counts the reads and their time from the `run_check` tool receipts, under the source `command receipt`.
+
+## Not compared
+
+The design compares a pilot with the ledger baseline only where corpus and contract provenance permit it. This corpus is new and local, and no ledger baseline was recorded on it, so the pilot makes no such comparison.
 
 ## Prerequisites
 

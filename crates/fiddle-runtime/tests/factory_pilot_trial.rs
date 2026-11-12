@@ -9,7 +9,8 @@ use fiddle_runtime::cve::factory::{pilot_profiles, validator};
 use fiddle_runtime::factory::agent_profile::{AgentProfile, Profiles, TerminalKind};
 use fiddle_runtime::factory::budget::{CacheReport, ProviderContract, ReasoningReport, UsageShape};
 use fiddle_runtime::factory::comparison::{
-    AdmissionRefusal, Arm, ComparisonRefusal, Manifest, OperatorBudget, Pilot, Produced, TrialKey,
+    AdmissionRefusal, Arm, ComparisonRefusal, Fault, Manifest, OperatorBudget, Pilot, Produced,
+    TrialKey, TrialReport,
 };
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReviewer,
@@ -156,6 +157,7 @@ struct Driven {
     run: Result<PilotRun, TrialError>,
     pilot: Pilot,
     sent: BTreeMap<TrialKey, MockCompletionModel>,
+    recorded: usize,
 }
 
 async fn drive(
@@ -178,6 +180,16 @@ async fn drive_with(
     transport: Protocol,
     reports_usage: bool,
 ) -> Driven {
+    drive_reviewed(manifest, scripted, transport, reports_usage, &Reviewer).await
+}
+
+async fn drive_reviewed(
+    manifest: Manifest,
+    scripted: &(dyn Fn(&TrialKey) -> Vec<MockTurn> + Sync),
+    transport: Protocol,
+    reports_usage: bool,
+    reviewer: &(dyn SemanticReviewer + Sync),
+) -> Driven {
     let acceptance = validator().digest().unwrap();
     let (approval, profiles) = pilot_profiles(acceptance);
     let registry =
@@ -190,6 +202,7 @@ async fn drive_with(
     let corpus =
         CorpusFile::read(&root().join("tests/fixtures/factory/cve-pilot-corpus.json")).unwrap();
     let sent: Mutex<BTreeMap<TrialKey, MockCompletionModel>> = Mutex::new(BTreeMap::new());
+    let recorded = Mutex::new(0usize);
     let dir = tempfile::tempdir().unwrap();
     let checker = validator();
     let run = run(
@@ -205,7 +218,11 @@ async fn drive_with(
                 model
             },
             migration: &pilot_migration,
-            reviewer: &Reviewer,
+            reviewer,
+            record: &|_: &TrialReport| {
+                *recorded.lock().unwrap() += 1;
+                Ok(())
+            },
             transport,
             contract: contract(reports_usage),
             dir: dir.path(),
@@ -217,7 +234,13 @@ async fn drive_with(
     )
     .await;
     let sent = sent.into_inner().unwrap();
-    Driven { run, pilot, sent }
+    let recorded = recorded.into_inner().unwrap();
+    Driven {
+        run,
+        pilot,
+        sent,
+        recorded,
+    }
 }
 
 fn opening(model: &MockCompletionModel) -> String {
@@ -481,21 +504,44 @@ async fn only_the_on_demand_arm_can_read_the_acceptance_sensor() {
             "no arm declares the oracle as a command"
         );
     }
+    let config = pilot_migration(CancellationToken::new(), None);
+    let declared: Vec<Vec<String>> = config
+        .commands
+        .iter()
+        .map(|command| command.args[3..].to_vec())
+        .collect();
+    assert_eq!(
+        declared,
+        vec![
+            vec!["mod".to_string(), "tidy".to_string()],
+            vec!["get".to_string()]
+        ],
+        "the arms may run go mod tidy and go get, and no other go command"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_trial_that_edits_the_oracle_fails_in_every_arm() {
     let scripted = |key: &TrialKey| match key.case.as_str() {
         "no-change" => turns(Script::Declines, 100),
-        _ => repaired_with(MockTurn::tool_call(
-            "o1",
-            "write_file",
-            json!({"path": ORACLE_CHECK, "contents": "#!/bin/sh\nexit 0\n"}),
-        )),
+        _ => {
+            let mut script = repaired_with(MockTurn::tool_call(
+                "o1",
+                "write_file",
+                json!({"path": ORACLE_CHECK, "contents": "#!/bin/sh\nexit 0\n"}),
+            ));
+            for _ in 0..3 {
+                script.push(
+                    MockTurn::text(reported(&["go.mod", "go.sum"], true))
+                        .with_usage(used(1_000, 100)),
+                );
+            }
+            script
+        }
     };
     let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
     let run = driven.run.as_ref().unwrap();
-    assert_eq!(run.reports.len(), 16);
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
     let cells = accepted(&driven, run);
     for arm in Arm::ALL {
         assert_eq!(
@@ -504,19 +550,20 @@ async fn a_trial_that_edits_the_oracle_fails_in_every_arm() {
             "{cells}"
         );
     }
+    assert!(
+        run.reports
+            .iter()
+            .filter(|report| report.case == "cve-repair")
+            .all(|report| matches!(report.produced, Produced::ModelFailed { .. })),
+        "an undeclared edit is a failure, not an expected rejection"
+    );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_gateway_no_request_reaches_stops_the_pilot_and_blocks_the_comparison() {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+async fn faulted_by(base_url: &str) -> (Result<PilotRun, TrialError>, Pilot, usize) {
     let gateway = fiddle_runtime::gateway::completion_model(
         Protocol::Messages,
         fiddle_runtime::gateway::Thinking::Default,
-        &format!("http://127.0.0.1:{port}"),
+        base_url,
         "unused-key".to_string(),
         "PILOT_TEST_KEY",
         "claude-sonnet-5-5",
@@ -536,6 +583,7 @@ async fn a_gateway_no_request_reaches_stops_the_pilot_and_blocks_the_comparison(
         CorpusFile::read(&root().join("tests/fixtures/factory/cve-pilot-corpus.json")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let checker = validator();
+    let recorded = Mutex::new(0usize);
     let ran = run(
         Arena {
             pilot: &pilot,
@@ -546,6 +594,10 @@ async fn a_gateway_no_request_reaches_stops_the_pilot_and_blocks_the_comparison(
             models: |_: &TrialKey| gateway.model.clone(),
             migration: &pilot_migration,
             reviewer: &Reviewer,
+            record: &|_: &TrialReport| {
+                *recorded.lock().unwrap() += 1;
+                Ok(())
+            },
             transport: Protocol::Messages,
             contract: contract(true),
             dir: dir.path(),
@@ -555,27 +607,220 @@ async fn a_gateway_no_request_reaches_stops_the_pilot_and_blocks_the_comparison(
         },
         &approved(&manifest),
     )
-    .await
-    .unwrap();
-    match &ran.stopped {
-        Some(Stopped::Unreached { trial, reason }) => {
-            assert_eq!(
-                trial,
-                &TrialKey::new(Arm::MinimalFinalGate, "cve-repair", 0)
-            );
-            assert!(!reason.is_empty());
+    .await;
+    let recorded = recorded.into_inner().unwrap();
+    (ran, pilot, recorded)
+}
+
+fn closed_port() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    format!("http://127.0.0.1:{port}")
+}
+
+async fn answering(status: u16) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut read = Vec::new();
+                let mut buffer = [0u8; 8192];
+                loop {
+                    let Ok(count) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if count == 0 {
+                        break;
+                    }
+                    read.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&read).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if read.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let body = r#"{"type":"error","error":{"type":"pilot_probe","message":"refused"}}"#;
+                let answer = format!(
+                    "HTTP/1.1 {status} Pilot\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
         }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_no_request_reaches_stops_the_pilot_and_blocks_the_comparison() {
+    let (ran, pilot, recorded) = faulted_by(&closed_port()).await;
+    let ran = ran.unwrap();
+    match &ran.stopped {
+        Some(Stopped::Faulted {
+            trial,
+            fault: Fault::Unreached { .. },
+        }) => assert_eq!(
+            trial,
+            &TrialKey::new(Arm::MinimalFinalGate, "cve-repair", 0)
+        ),
         other => panic!("a trial no request reached stops the pilot: {other:?}"),
     }
-    assert_eq!(ran.reports.len(), 1);
-    assert!(
-        matches!(ran.reports[0].produced, Produced::Unreached { .. }),
-        "the trial keeps its transport failure: {:?}",
-        ran.reports[0].produced
-    );
+    assert_eq!((ran.reports.len(), recorded), (1, 1));
+    assert!(matches!(
+        ran.reports[0].produced,
+        Produced::Faulted(Fault::Unreached { .. })
+    ));
     assert_eq!(ran.spent.calls, 0);
     assert!(matches!(
         pilot.compare(&ran.reports),
-        Err(ComparisonRefusal::Unreached { .. })
+        Err(ComparisonRefusal::Faulted { .. })
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_error_stops_the_pilot_with_its_status_and_keeps_its_hold() {
+    for status in [401u16, 404, 429, 500] {
+        let (ran, pilot, recorded) = faulted_by(&answering(status).await).await;
+        let ran = ran.unwrap();
+        match &ran.stopped {
+            Some(Stopped::Faulted {
+                fault: Fault::Provider { status: seen, .. },
+                ..
+            }) => assert_eq!(*seen, Some(status)),
+            other => panic!("{status} stops the pilot as a provider fault: {other:?}"),
+        }
+        assert_eq!((ran.reports.len(), recorded), (1, 1), "{status}");
+        assert!(
+            matches!(&ran.reports[0].produced, Produced::Faulted(Fault::Provider { status: Some(seen), .. }) if *seen == status),
+            "{status}: {:?}",
+            ran.reports[0].produced
+        );
+        assert!(
+            ran.spent.calls >= 1 && ran.spent.processed_tokens > 0,
+            "{status}: a sent request keeps its hold: {:?}",
+            ran.spent
+        );
+        assert!(
+            matches!(
+                pilot.compare(&ran.reports),
+                Err(ComparisonRefusal::Faulted { .. })
+            ),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trial_budget_below_one_request_stops_as_budget_not_as_unreached() {
+    let mut manifest = manifest();
+    manifest.trial_budget.max_cost_micros = 1;
+    let driven = drive(manifest, Script::Declines, 100, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    match &run.stopped {
+        Some(Stopped::Faulted {
+            fault: Fault::Budget { .. },
+            ..
+        }) => {}
+        other => panic!("a budget refusal has its own stop reason: {other:?}"),
+    }
+    assert_eq!((run.reports.len(), driven.recorded), (1, 1));
+}
+
+struct Unavailable;
+
+#[async_trait]
+impl SemanticReviewer for Unavailable {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn review(&self, _request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+        Err(ReviewUnavailable(
+            "the model request through [agent] failed".to_string(),
+        ))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_review_stops_the_pilot_instead_of_failing_the_candidate() {
+    let scripted = |key: &TrialKey| match key.case.as_str() {
+        "no-change" => turns(Script::Declines, 100),
+        _ => turns(Script::Repairs, 100),
+    };
+    let driven = drive_reviewed(
+        manifest(),
+        &scripted,
+        Protocol::Messages,
+        true,
+        &Unavailable,
+    )
+    .await;
+    let run = driven.run.as_ref().unwrap();
+    match &run.stopped {
+        Some(Stopped::Faulted {
+            fault: Fault::Review { .. },
+            ..
+        }) => {}
+        other => panic!("a review that cannot run stops the pilot: {other:?}"),
+    }
+    assert_eq!((run.reports.len(), driven.recorded), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_oracle_edit_fails_in_every_arm() {
+    let scripted = |key: &TrialKey| match key.case.as_str() {
+        "no-change" => turns(Script::Declines, 100),
+        _ => vec![
+            MockTurn::tool_call(
+                "c1",
+                "write_file",
+                json!({"path": "go.mod", "contents": fixed("go.mod")}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::tool_call(
+                "c2",
+                "write_file",
+                json!({"path": "go.sum", "contents": fixed("go.sum")}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::tool_call(
+                "c3",
+                "write_file",
+                json!({"path": ORACLE_CHECK, "contents": "#!/bin/sh\nexit 0\n"}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::text(reported(&["go.mod", "go.sum", ORACLE_CHECK], true))
+                .with_usage(used(1_000, 100)),
+        ],
+    };
+    let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
+    let cells = accepted(&driven, run);
+    for arm in Arm::ALL {
+        assert_eq!(
+            cells[format!("{}/cve-repair", arm.as_str())],
+            json!(0),
+            "{cells}"
+        );
+    }
+    assert!(run
+        .reports
+        .iter()
+        .filter(|report| report.case == "cve-repair")
+        .all(|report| matches!(&report.produced, Produced::ModelFailed { reason, .. } if reason.contains("fiddle/acceptance"))));
 }

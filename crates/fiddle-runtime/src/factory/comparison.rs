@@ -672,12 +672,12 @@ impl Pilot {
                 .filter(|_| report.trial < self.manifest.trials_per_case)
                 .copied()
                 .ok_or_else(unplanned)?;
-            if let Produced::Unreached { reason } = &report.produced {
-                return Err(ComparisonRefusal::Unreached {
+            if let Produced::Faulted(fault) = &report.produced {
+                return Err(ComparisonRefusal::Faulted {
                     arm: report.arm,
                     case: report.case.clone(),
                     trial: report.trial,
-                    reason: reason.clone(),
+                    fault: fault.clone(),
                 });
             }
             if !held.insert((report.arm, order, report.trial)) {
@@ -778,7 +778,10 @@ impl Pilot {
                 developed.accepted().is_some()
             }
             (
-                Produced::Developed(_) | Produced::Abandoned { .. } | Produced::Unreached { .. },
+                Produced::Developed(_)
+                | Produced::Abandoned { .. }
+                | Produced::ModelFailed { .. }
+                | Produced::Faulted(_),
                 _,
             ) => false,
         };
@@ -856,6 +859,7 @@ impl Pilot {
             trials_per_case: self.manifest.trials_per_case,
             planned_trials: self.planned,
             held_trials: count(trials.len())?,
+            omitted: self.manifest.omitted.clone(),
             corpus: pins
                 .iter()
                 .map(|(_, case, corpus)| PinnedCase {
@@ -1003,9 +1007,33 @@ pub enum Produced {
         error: DevelopmentError,
     },
     Terminal(TerminalKind),
-    Unreached {
+    ModelFailed {
+        attempts: Vec<Evaluated>,
         reason: String,
     },
+    Faulted(Fault),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, thiserror::Error)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Fault {
+    #[error("no request reached the provider: {reason}")]
+    Unreached { reason: String },
+
+    #[error("the provider failed a sent request: {reason}")]
+    Provider { status: Option<u16>, reason: String },
+
+    #[error("the trial budget refused a request before it was sent: {reason}")]
+    Budget { reason: String },
+
+    #[error("the semantic review could not run: {reason}")]
+    Review { reason: String },
+
+    #[error("the trial was cancelled: {reason}")]
+    Cancelled { reason: String },
+
+    #[error("the trial failed on this host: {reason}")]
+    Local { reason: String },
 }
 
 impl Produced {
@@ -1013,7 +1041,8 @@ impl Produced {
         match self {
             Produced::Developed(developed) => &developed.attempts,
             Produced::Abandoned { attempts, .. } => attempts,
-            Produced::Terminal(_) | Produced::Unreached { .. } => &[],
+            Produced::ModelFailed { attempts, .. } => attempts,
+            Produced::Terminal(_) | Produced::Faulted(_) => &[],
         }
     }
 }
@@ -1284,14 +1313,14 @@ pub struct TrialReport {
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum ComparisonRefusal {
     #[error(
-        "trial {trial} of the {arm} arm on `{case}` never reached a model ({reason}), so the \
-         pilot measured nothing about its profile"
+        "trial {trial} of the {arm} arm on `{case}` stopped on a fault outside its profile \
+         ({fault}), so the pilot measured nothing about that profile there"
     )]
-    Unreached {
+    Faulted {
         arm: Arm,
         case: String,
         trial: u32,
-        reason: String,
+        fault: Fault,
     },
 
     #[error("the case `{case}` pins no corpus, so no trial of it can be compared")]
@@ -1604,6 +1633,7 @@ pub struct Summary {
     pub trials_per_case: u32,
     pub planned_trials: u64,
     pub held_trials: u64,
+    pub omitted: Vec<Omission>,
     pub corpus: Vec<PinnedCase>,
     pub models: Vec<ModelSpec>,
     pub budget: BudgetUse,
@@ -1667,8 +1697,12 @@ enum RawOutcome<'a> {
         terminal: TerminalKind,
         attempts: Vec<RawAttempt<'a>>,
     },
-    Unreached {
+    ModelFailed {
+        attempts: Vec<RawAttempt<'a>>,
         reason: &'a str,
+    },
+    Faulted {
+        fault: &'a Fault,
     },
 }
 
@@ -1721,7 +1755,11 @@ fn raw(pilot: &str, trial: &Trial<'_>) -> Result<Vec<u8>, ComparisonRefusal> {
             terminal: *terminal,
             attempts: attempts(),
         },
-        Produced::Unreached { reason } => RawOutcome::Unreached { reason },
+        Produced::ModelFailed { reason, .. } => RawOutcome::ModelFailed {
+            attempts: attempts(),
+            reason,
+        },
+        Produced::Faulted(fault) => RawOutcome::Faulted { fault },
     };
     let statement = &report.statement;
     serde_json::to_vec(&RawTrial {

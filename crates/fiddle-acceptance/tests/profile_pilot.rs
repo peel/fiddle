@@ -167,7 +167,7 @@ fn the_example_document_parses_and_a_gateway_no_request_reaches_stops_the_pilot(
     );
     assert_eq!(ran.status.code(), Some(10), "{said}");
     assert!(
-        said.contains("STOPPED") && said.contains("never reached a model"),
+        said.contains("STOPPED") && said.contains("no request reached the provider"),
         "{said}"
     );
     assert!(!said.contains("COMPARISON"), "{said}");
