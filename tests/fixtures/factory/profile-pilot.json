@@ -16,16 +16,25 @@
     { "name": "missing-input", "kind": "missing_input", "capability": "pull_request" },
     { "name": "rejection", "kind": "rejection", "capability": "cve_mitigate" }
   ],
+  "corpus_file": "profile-pilot-corpus.json",
   "models": [
     { "capability": "toil", "model": "claude-sonnet-5-5", "reasoning": "medium", "protocol": "messages" },
     { "capability": "pull_request", "model": "claude-sonnet-5-5", "reasoning": "medium", "protocol": "messages" },
     { "capability": "cve_mitigate", "model": "claude-sonnet-5-5", "reasoning": "medium", "protocol": "messages" }
   ],
   "price_revision": "pilot-prices-2026-10",
+  "prices": {
+    "currency": "USD",
+    "fresh_input_micros_per_million": 2000000,
+    "cache_read_micros_per_million": 200000,
+    "cache_write_micros_per_million": null,
+    "output_micros_per_million": 10000000
+  },
   "budget": {
     "max_calls": 2000,
     "max_processed_tokens": 450000000,
     "max_cost_micros": 90000000,
     "expires_at_unix_ms": 1798761600000
-  }
+  },
+  "trial_budget": { "max_cost_micros": 50000000 }
 }

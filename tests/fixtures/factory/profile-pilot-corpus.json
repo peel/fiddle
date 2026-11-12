@@ -1,0 +1,35 @@
+{
+  "schema": "fiddle.profile-pilot-corpus.v1",
+  "cases": [
+    {
+      "name": "toil",
+      "corpus": null,
+      "gap": "no fixed toil case exists: the toil route reads a live Jira ticket and a live target repository, and the repository holds no pinned ticket snapshot, base revision or fiddle/acceptance oracle for it"
+    },
+    {
+      "name": "pr-repair",
+      "corpus": null,
+      "gap": "no fixed pull-request case exists: the pull_request route reads a live pull request, and the repository holds no pinned pull request, base revision or fiddle/acceptance oracle for it"
+    },
+    {
+      "name": "cve-repair",
+      "corpus": null,
+      "gap": "tests/fixtures/cve-vulnerable is a vulnerable Go module, not a case: it has no Git base revision, no fiddle/acceptance oracle and no fixed advisory input, and the cve_mitigate route reads its advisory from a live scan of a configured image"
+    },
+    {
+      "name": "no-change",
+      "corpus": null,
+      "gap": "no fixed toil case exists whose independent oracle expects the no_change disposition"
+    },
+    {
+      "name": "missing-input",
+      "corpus": null,
+      "gap": "no fixed pull-request case exists whose independent oracle expects the needs_input disposition"
+    },
+    {
+      "name": "rejection",
+      "corpus": null,
+      "gap": "no fixed CVE case exists whose independent oracle expects the rejected disposition"
+    }
+  ]
+}

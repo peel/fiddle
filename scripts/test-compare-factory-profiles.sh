@@ -21,6 +21,8 @@ expect() {
 
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/compare-factory-profiles-XXXXXX") || exit 2
 trap 'rm -rf "$DIR"' EXIT
+cp "$ROOT/tests/fixtures/factory/profile-pilot-corpus.json" "$DIR/" \
+  || { echo "test-compare-factory-profiles: could not copy the corpus file" >&2; exit 2; }
 
 mutated() {
   local name="$1" filter="$2"
@@ -48,7 +50,7 @@ expect "a corpus holding a malformed digest is refused" 2 "not a 64-character lo
   bash "$SCRIPT" "$(mutated short-corpus '.cases[0].corpus = {"source": "ab", "case": "ab", "acceptance": "ab"}')"
 expect "a corpus missing a digest is refused" 2 "cases[0].corpus holds no source" \
   bash "$SCRIPT" "$(mutated partial-corpus '.cases[0].corpus = {"case": ("a" * 64), "acceptance": ("a" * 64)}')"
-expect "the twin: a corpus of three digests is counted as pinned" 0 "CORPUS: pinned for 1 of 6 cases" \
+expect "a corpus of three digests that the corpus file does not pin is refused" 2 "the corpus of case toil does not match" \
   bash "$SCRIPT" "$(mutated pinned-corpus '.cases[0].corpus = {"source": ("a" * 64), "case": ("b" * 64), "acceptance": ("c" * 64)}')"
 expect "an unknown top-level key is refused" 2 "the manifest holds an unknown key extra" \
   bash "$SCRIPT" "$(mutated extra-key '.extra = 1')"

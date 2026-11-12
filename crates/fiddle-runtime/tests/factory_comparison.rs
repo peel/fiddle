@@ -28,8 +28,9 @@ use fiddle_runtime::factory::budget::{
     Reservation, UsageShape,
 };
 use fiddle_runtime::factory::comparison::{
-    publish, Arm, CaseKind, Comparison, ComparisonRefusal, Corpus, CorpusField, Manifest, Pilot,
-    PilotRefusal, Produced, PublishError, Published, TrialReport,
+    publish, AdmissionRefusal, Arm, CaseKind, Comparison, ComparisonRefusal, Corpus, CorpusField,
+    LaunchRefusal, Manifest, OperatorBudget, Pilot, PilotRefusal, Produced, PublishError,
+    Published, TrialKey, TrialReport, TRIAL_CEILING_MICROS,
 };
 use fiddle_runtime::factory::evaluation::{
     self, develop, Developer, Development, Judgment, NoCandidate, Oracle, ReviewRequest,
@@ -830,6 +831,8 @@ fn pilot_refusal_name(refusal: &PilotRefusal) -> &'static str {
         PilotRefusal::CaseTwice(_) => "case_twice",
         PilotRefusal::NoMoneyBound => "no_money_bound",
         PilotRefusal::Budget(_) => "budget",
+        PilotRefusal::TrialCeiling { .. } => "trial_ceiling",
+        PilotRefusal::TrialAboveTotal { .. } => "trial_above_total",
         PilotRefusal::ModelTwice(_) => "model_twice",
         PilotRefusal::NoModel(_) => "no_model",
         PilotRefusal::NoRegistry(_) => "no_registry",
@@ -1789,4 +1792,321 @@ fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> String {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+#[test]
+fn the_manifest_refuses_a_trial_budget_above_fifty_dollars_or_the_pilot_total() {
+    let manifest = shipped_manifest();
+    let registries = registries(&manifest, &Gate::digest_only());
+    let shipped = serde_json::to_value(&manifest).unwrap();
+    type Mutation = fn(&mut Value);
+    let cases: Vec<(&str, Mutation)> = vec![
+        ("over-fifty", |m| {
+            m["trial_budget"]["max_cost_micros"] = json!(TRIAL_CEILING_MICROS + 1)
+        }),
+        ("fifty", |m| {
+            m["trial_budget"]["max_cost_micros"] = json!(TRIAL_CEILING_MICROS)
+        }),
+        ("above-total", |m| {
+            m["budget"]["max_cost_micros"] = json!(40_000_000)
+        }),
+        ("zero", |m| m["trial_budget"]["max_cost_micros"] = json!(0)),
+        ("empty-corpus-file", |m| m["corpus_file"] = json!("")),
+        ("empty-currency", |m| m["prices"]["currency"] = json!("")),
+    ];
+    let mut outcomes = serde_json::Map::new();
+    for (name, mutate) in cases {
+        let mut value = shipped.clone();
+        mutate(&mut value);
+        outcomes.insert(name.to_string(), json!(validated(&value, &registries)));
+    }
+    assert_eq!(
+        Value::Object(outcomes),
+        json!({
+            "over-fifty": "trial_ceiling",
+            "fifty": "validated",
+            "above-total": "trial_above_total",
+            "zero": "trial_ceiling",
+            "empty-corpus-file": "empty_field",
+            "empty-currency": "empty_field",
+        })
+    );
+    assert_eq!(TRIAL_CEILING_MICROS, 50_000_000);
+}
+
+#[test]
+fn the_launch_runs_only_on_the_operator_approved_total() {
+    let manifest = prepared_manifest();
+    let pilot = Pilot::validate(
+        manifest.clone(),
+        &registries(&manifest, &Gate::digest_only()),
+    )
+    .unwrap();
+    let exact = approved_total(&manifest);
+    let cases = [
+        (
+            "calls-above",
+            OperatorBudget {
+                max_calls: exact.max_calls + 1,
+                ..exact
+            },
+        ),
+        (
+            "tokens-above",
+            OperatorBudget {
+                max_processed_tokens: exact.max_processed_tokens + 1,
+                ..exact
+            },
+        ),
+        (
+            "money-above",
+            OperatorBudget {
+                max_cost_micros: exact.max_cost_micros + 1,
+                ..exact
+            },
+        ),
+        (
+            "money-below",
+            OperatorBudget {
+                max_cost_micros: exact.max_cost_micros - 1,
+                ..exact
+            },
+        ),
+        ("exact", exact),
+    ];
+    let mut outcomes = serde_json::Map::new();
+    for (name, approved) in cases {
+        outcomes.insert(name.to_string(), json!(launch_name(&pilot, &approved, NOW)));
+    }
+    outcomes.insert(
+        "expired".to_string(),
+        json!(launch_name(
+            &pilot,
+            &exact,
+            manifest.budget.expires_at_unix_ms
+        )),
+    );
+    assert_eq!(
+        Value::Object(outcomes),
+        json!({
+            "calls-above": "approval",
+            "tokens-above": "approval",
+            "money-above": "approval",
+            "money-below": "approval",
+            "exact": "launched",
+            "expired": "expired",
+        })
+    );
+    let refusal = pilot
+        .launch(
+            &OperatorBudget {
+                max_cost_micros: exact.max_cost_micros + 1,
+                ..exact
+            },
+            NOW,
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "max_cost_micros: the operator approves 90000001, above the manifest total 90000000; \
+         a pilot launches only on the total the operator approved"
+    );
+}
+
+#[test]
+fn a_money_limit_is_refused_until_the_cache_write_price_is_supplied() {
+    let mut manifest = prepared_manifest();
+    manifest.prices.cache_write_micros_per_million = None;
+    let registries = registries(&manifest, &Gate::digest_only());
+    let unpriced = Pilot::validate(manifest.clone(), &registries).unwrap();
+    let approved = approved_total(&manifest);
+    assert_eq!(
+        launch_name(&unpriced, &approved, NOW),
+        "cache_write_unpriced"
+    );
+
+    manifest.prices.cache_write_micros_per_million = Some(2_500_000);
+    let priced = Pilot::validate(manifest, &registries).unwrap();
+    let launch = priced.launch(&approved, NOW).unwrap();
+    assert_eq!(
+        *launch.prices().rates(),
+        TokenRates {
+            fresh_input: 2,
+            cache_read: 1,
+            cache_write: 3,
+            output: 10,
+        },
+        "a rate that is not a whole micro per token rounds up, so a reservation never \
+         underestimates"
+    );
+    assert_eq!(launch.prices().currency(), "USD");
+    assert_eq!(
+        launch.prices().revision().as_str(),
+        priced.manifest().price_revision.as_str()
+    );
+}
+
+#[test]
+fn the_launch_refuses_an_unpinned_corpus_and_names_its_denominator() {
+    let mut manifest = prepared_manifest();
+    for case in &mut manifest.cases {
+        case.corpus = None;
+    }
+    let registries = registries(&manifest, &Gate::digest_only());
+    let approved = approved_total(&manifest);
+    let none = Pilot::validate(manifest.clone(), &registries).unwrap();
+    let refusal = none.launch(&approved, NOW).unwrap_err();
+    assert_eq!(
+        refusal,
+        LaunchRefusal::Unpinned {
+            pinned: 0,
+            cases: 6
+        }
+    );
+    assert!(
+        refusal
+            .to_string()
+            .contains("corpus pinned for 0 of 6 cases"),
+        "{refusal}"
+    );
+
+    manifest.cases[0].corpus = Some(pinned_corpus());
+    let one = Pilot::validate(manifest, &registries).unwrap();
+    assert_eq!(
+        one.launch(&approved, NOW).unwrap_err(),
+        LaunchRefusal::Unpinned {
+            pinned: 1,
+            cases: 6
+        }
+    );
+}
+
+#[test]
+fn the_pilot_account_stops_admission_before_the_total_can_be_exceeded() {
+    let mut manifest = prepared_manifest();
+    manifest.budget.max_calls = 4;
+    manifest.budget.max_processed_tokens = 1_000;
+    manifest.budget.max_cost_micros = Some(100);
+    manifest.trial_budget.max_cost_micros = 60;
+    let pilot = Pilot::validate(
+        manifest.clone(),
+        &registries(&manifest, &Gate::digest_only()),
+    )
+    .unwrap();
+    let mut account = pilot
+        .launch(&approved_total(&manifest), NOW)
+        .unwrap()
+        .into_account();
+    let first = TrialKey::new(Arm::MinimalFinalGate, "toil", 0);
+    let second = TrialKey::new(Arm::GuidedFinalGate, "toil", 0);
+    let spent = |calls, processed_tokens, cost_micros| Spent {
+        calls,
+        processed_tokens,
+        cost_micros,
+    };
+
+    let held = account.reserve(&first, spent(1, 100, 50), NOW).unwrap();
+    assert_eq!(
+        admission_name(account.reserve(&first, spent(1, 100, 20), NOW)),
+        "trial_ceiling",
+        "a trial cannot hold more than its own ceiling"
+    );
+    assert_eq!(
+        admission_name(account.reserve(&second, spent(1, 100, 51), NOW)),
+        "total",
+        "admission stops before the pilot total can be exceeded"
+    );
+    let exact = account.reserve(&second, spent(1, 100, 50), NOW).unwrap();
+    assert_eq!(account.committed(), spent(2, 200, 100));
+    assert_eq!(
+        account.settle(held, Some(spent(1, 40, 10))).unwrap(),
+        None,
+        "a charge inside its hold is no overrun"
+    );
+    assert_eq!(account.committed(), spent(2, 140, 60));
+    let refilled = account.reserve(&first, spent(1, 100, 20), NOW).unwrap();
+    assert_eq!(account.trial(&first), spent(2, 140, 30));
+    assert_eq!(
+        account.settle(exact, None).unwrap(),
+        None,
+        "unknown usage consumes its whole hold"
+    );
+    assert_eq!(account.spent(), spent(2, 140, 60));
+    assert_eq!(
+        account.settle(refilled, Some(spent(1, 100, 45))).unwrap(),
+        Some(spent(0, 0, 25)),
+        "a charge above its hold stays visible as an overrun"
+    );
+    assert_eq!(account.spent(), spent(3, 240, 105));
+    assert_eq!(
+        admission_name(account.reserve(&second, spent(1, 1, 0), NOW)),
+        "total",
+        "an overrun pilot admits nothing more"
+    );
+    assert_eq!(
+        admission_name(account.reserve(
+            &TrialKey::new(Arm::MinimalFinalGate, "absent", 0),
+            spent(1, 1, 1),
+            NOW
+        )),
+        "unplanned"
+    );
+    assert_eq!(
+        admission_name(account.reserve(
+            &TrialKey::new(Arm::MinimalFinalGate, "toil", 2),
+            spent(1, 1, 1),
+            NOW
+        )),
+        "unplanned"
+    );
+    assert_eq!(
+        admission_name(account.reserve(&first, spent(0, 0, 0), manifest.budget.expires_at_unix_ms)),
+        "total"
+    );
+}
+
+fn prepared_manifest() -> Manifest {
+    let mut manifest = shipped_manifest();
+    manifest.prices.cache_write_micros_per_million = Some(2_500_000);
+    for case in &mut manifest.cases {
+        case.corpus = Some(pinned_corpus());
+    }
+    manifest
+}
+
+fn pinned_corpus() -> Corpus {
+    Corpus {
+        source: Digest([0xaa; 32]),
+        case: Digest([0xbb; 32]),
+        acceptance: Digest([0xcc; 32]),
+    }
+}
+
+fn approved_total(manifest: &Manifest) -> OperatorBudget {
+    OperatorBudget {
+        max_calls: manifest.budget.max_calls,
+        max_processed_tokens: manifest.budget.max_processed_tokens,
+        max_cost_micros: manifest.budget.max_cost_micros.unwrap(),
+    }
+}
+
+fn launch_name(pilot: &Pilot, approved: &OperatorBudget, now: u64) -> &'static str {
+    match pilot.launch(approved, now) {
+        Ok(_) => "launched",
+        Err(LaunchRefusal::Approval { .. }) => "approval",
+        Err(LaunchRefusal::Expired { .. }) => "expired",
+        Err(LaunchRefusal::CacheWriteUnpriced) => "cache_write_unpriced",
+        Err(LaunchRefusal::Unpinned { .. }) => "unpinned",
+        Err(LaunchRefusal::Price(_)) => "price",
+    }
+}
+
+fn admission_name<T>(outcome: Result<T, AdmissionRefusal>) -> &'static str {
+    match outcome {
+        Ok(_) => "admitted",
+        Err(AdmissionRefusal::Total(_)) => "total",
+        Err(AdmissionRefusal::TrialCeiling { .. }) => "trial_ceiling",
+        Err(AdmissionRefusal::Unplanned { .. }) => "unplanned",
+        Err(AdmissionRefusal::Overflow(_)) => "overflow",
+    }
 }

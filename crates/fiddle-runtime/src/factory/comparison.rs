@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use fiddle_core::{
-    BudgetError, BudgetLimits, DefinitionDigest, Digest, GenerationId, NodeId, NodeKey,
-    ProducerDigest, RequestKey, Spent,
+    BudgetError, BudgetLimits, DefinitionDigest, Digest, GenerationId, Limit, NodeId, NodeKey,
+    ProducerDigest, RequestKey, Spent, TokenRates,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ use super::agent_profile::{
     Selected, TerminalKind,
 };
 use super::artifact::{ArtifactKind, ArtifactRef, ObjectId, ObjectWriter, WriteError};
-use super::budget::PriceRevision;
+use super::budget::{overrun, AccountingError, PriceProfile, PriceRevision};
 use super::evaluation::{
     Abandoned, CheckFact, Developed, DevelopmentError, Evaluated, EvaluationBinding, Verdict,
 };
@@ -29,6 +29,7 @@ pub const MANIFEST_SCHEMA: &str = "fiddle.profile-pilot.v1";
 pub const COMPARISON_SCHEMA: &str = "fiddle.profile-comparison.v1";
 pub const TRIAL_SCHEMA: &str = "fiddle.profile-trial.v1";
 pub const ARTIFACT_REF_SYSTEM: &str = "fiddle-artifact";
+pub const TRIAL_CEILING_MICROS: u64 = 50_000_000;
 
 const MANIFEST: &str = "factory.profile_pilot";
 const SOURCE: &str = "factory.profile_pilot.source";
@@ -39,6 +40,7 @@ const INPUT: &str = "factory.profile_comparison.input";
 const NODE: &str = "profile-comparison";
 const WILSON_Z: f64 = 1.96;
 const UNMEASURED: [&str; 2] = ["harness_setup", "maintenance_effort"];
+const TOKENS_PER_MILLION: u64 = 1_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,15 +231,46 @@ pub struct ModelSpec {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Prices {
+    pub currency: String,
+    pub fresh_input_micros_per_million: u64,
+    pub cache_read_micros_per_million: u64,
+    pub cache_write_micros_per_million: Option<u64>,
+    pub output_micros_per_million: u64,
+}
+
+impl Prices {
+    fn per_token(&self) -> Option<TokenRates> {
+        let rate = |per_million: u64| per_million.div_ceil(TOKENS_PER_MILLION);
+        Some(TokenRates {
+            fresh_input: rate(self.fresh_input_micros_per_million),
+            cache_read: rate(self.cache_read_micros_per_million),
+            cache_write: rate(self.cache_write_micros_per_million?),
+            output: rate(self.output_micros_per_million),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrialBudget {
+    pub max_cost_micros: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema: String,
     pub pilot: String,
     pub trials_per_case: u32,
     pub arms: Vec<ArmSpec>,
     pub cases: Vec<CaseSpec>,
+    pub corpus_file: String,
     pub models: Vec<ModelSpec>,
     pub price_revision: PriceRevision,
+    pub prices: Prices,
     pub budget: BudgetLimits,
+    pub trial_budget: TrialBudget,
 }
 
 impl Manifest {
@@ -284,6 +317,15 @@ pub enum PilotRefusal {
 
     #[error(transparent)]
     Budget(#[from] BudgetError),
+
+    #[error(
+        "trial_budget.max_cost_micros is {asked}; a trial budget is a whole number of micros \
+         from 1 to the {ceiling}-micro trial ceiling"
+    )]
+    TrialCeiling { asked: u64, ceiling: u64 },
+
+    #[error("trial_budget.max_cost_micros is {trial}, above the pilot total {total}")]
+    TrialAboveTotal { trial: u64, total: u64 },
 
     #[error(
         "the pilot declares two model configurations for the capability `{0}`; it compares one"
@@ -383,9 +425,25 @@ impl Pilot {
         if let Some(kind) = CaseKind::ALL.into_iter().find(|kind| !kinds.contains(kind)) {
             return Err(PilotRefusal::KindMissing(kind));
         }
+        if manifest.corpus_file.is_empty() {
+            return Err(PilotRefusal::EmptyField("corpus_file"));
+        }
+        if manifest.prices.currency.is_empty() {
+            return Err(PilotRefusal::EmptyField("currency"));
+        }
         manifest.budget.validate()?;
-        if manifest.budget.max_cost_micros.is_none() {
+        let Some(total) = manifest.budget.max_cost_micros else {
             return Err(PilotRefusal::NoMoneyBound);
+        };
+        let trial = manifest.trial_budget.max_cost_micros;
+        if trial == 0 || trial > TRIAL_CEILING_MICROS {
+            return Err(PilotRefusal::TrialCeiling {
+                asked: trial,
+                ceiling: TRIAL_CEILING_MICROS,
+            });
+        }
+        if trial > total {
+            return Err(PilotRefusal::TrialAboveTotal { trial, total });
         }
         let mut models: BTreeMap<&str, &ModelSpec> = BTreeMap::new();
         for model in &manifest.models {
@@ -465,6 +523,84 @@ impl Pilot {
         self.arms
             .get(&arm)
             .and_then(|planned| planned.selected.get(capability))
+    }
+
+    pub fn launch(
+        &self,
+        approved: &OperatorBudget,
+        now_unix_ms: u64,
+    ) -> Result<Launch, LaunchRefusal> {
+        let budget = &self.manifest.budget;
+        for (limit, approved, declared) in [
+            (Limit::Calls, approved.max_calls, budget.max_calls),
+            (
+                Limit::ProcessedTokens,
+                approved.max_processed_tokens,
+                budget.max_processed_tokens,
+            ),
+            (
+                Limit::CostMicros,
+                approved.max_cost_micros,
+                budget.max_cost_micros.unwrap_or_default(),
+            ),
+        ] {
+            if approved != declared {
+                return Err(LaunchRefusal::Approval {
+                    limit,
+                    approved,
+                    declared,
+                    side: if approved > declared {
+                        "above"
+                    } else {
+                        "below"
+                    },
+                });
+            }
+        }
+        if now_unix_ms >= budget.expires_at_unix_ms {
+            return Err(LaunchRefusal::Expired {
+                expires_at_unix_ms: budget.expires_at_unix_ms,
+                now_unix_ms,
+            });
+        }
+        let rates = self
+            .manifest
+            .prices
+            .per_token()
+            .ok_or(LaunchRefusal::CacheWriteUnpriced)?;
+        let prices = PriceProfile::new(
+            self.manifest.price_revision.as_str(),
+            &self.manifest.prices.currency,
+            rates,
+        )
+        .map_err(LaunchRefusal::Price)?;
+        let cases = self.manifest.cases.len();
+        let pinned = self
+            .manifest
+            .cases
+            .iter()
+            .filter(|case| case.corpus.is_some())
+            .count();
+        if pinned != cases {
+            return Err(LaunchRefusal::Unpinned { pinned, cases });
+        }
+        Ok(Launch {
+            prices,
+            account: PilotAccount {
+                limits: *budget,
+                trial_ceiling: self.manifest.trial_budget.max_cost_micros,
+                trials_per_case: self.manifest.trials_per_case,
+                cases: self
+                    .manifest
+                    .cases
+                    .iter()
+                    .map(|case| case.name.clone())
+                    .collect(),
+                spent: Spent::default(),
+                held: Spent::default(),
+                trials: BTreeMap::new(),
+            },
+        })
     }
 
     pub fn compare(&self, reports: &[TrialReport]) -> Result<Comparison, ComparisonRefusal> {
@@ -827,6 +963,231 @@ impl From<Result<Developed, Abandoned>> for Produced {
             Ok(developed) => Produced::Developed(developed),
             Err(Abandoned { attempts, error }) => Produced::Abandoned { attempts, error },
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OperatorBudget {
+    pub max_calls: u64,
+    pub max_processed_tokens: u64,
+    pub max_cost_micros: u64,
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum LaunchRefusal {
+    #[error(
+        "{limit}: the operator approves {approved}, {side} the manifest total {declared}; a \
+         pilot launches only on the total the operator approved"
+    )]
+    Approval {
+        limit: Limit,
+        approved: u64,
+        declared: u64,
+        side: &'static str,
+    },
+
+    #[error("the pilot budget expired at {expires_at_unix_ms} ms; the time is {now_unix_ms} ms")]
+    Expired {
+        expires_at_unix_ms: u64,
+        now_unix_ms: u64,
+    },
+
+    #[error(
+        "prices.cache_write_micros_per_million is unverified, so a money limit cannot bound a \
+         request that writes the cache; supply the verified cache-write price before a paid \
+         launch"
+    )]
+    CacheWriteUnpriced,
+
+    #[error("the pilot prices are not a price profile: {0}")]
+    Price(AccountingError),
+
+    #[error("corpus pinned for {pinned} of {cases} cases; a paid pilot runs only on a fully pinned corpus")]
+    Unpinned { pinned: usize, cases: usize },
+}
+
+#[derive(Debug)]
+pub struct Launch {
+    prices: PriceProfile,
+    account: PilotAccount,
+}
+
+impl Launch {
+    pub fn prices(&self) -> &PriceProfile {
+        &self.prices
+    }
+
+    pub fn account(&self) -> &PilotAccount {
+        &self.account
+    }
+
+    pub fn into_account(self) -> PilotAccount {
+        self.account
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TrialKey {
+    pub arm: Arm,
+    pub case: String,
+    pub trial: u32,
+}
+
+impl TrialKey {
+    pub fn new(arm: Arm, case: &str, trial: u32) -> TrialKey {
+        TrialKey {
+            arm,
+            case: case.to_string(),
+            trial,
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct Hold {
+    trial: TrialKey,
+    amount: Spent,
+}
+
+impl Hold {
+    pub fn trial(&self) -> &TrialKey {
+        &self.trial
+    }
+
+    pub fn amount(&self) -> Spent {
+        self.amount
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
+pub enum AdmissionRefusal {
+    #[error("the pilot total admits no more: {0}")]
+    Total(BudgetError),
+
+    #[error(
+        "trial {trial} of the {arm} arm on `{case}` would hold {wanted} micros, above its \
+         {ceiling}-micro trial budget"
+    )]
+    TrialCeiling {
+        arm: Arm,
+        case: String,
+        trial: u32,
+        wanted: u64,
+        ceiling: u64,
+    },
+
+    #[error("trial {trial} of the {arm} arm on `{case}` is not part of the pilot")]
+    Unplanned { arm: Arm, case: String, trial: u32 },
+
+    #[error(transparent)]
+    Overflow(BudgetError),
+}
+
+#[derive(Clone, Debug)]
+pub struct PilotAccount {
+    limits: BudgetLimits,
+    trial_ceiling: u64,
+    trials_per_case: u32,
+    cases: BTreeSet<String>,
+    spent: Spent,
+    held: Spent,
+    trials: BTreeMap<TrialKey, Spent>,
+}
+
+impl PilotAccount {
+    pub fn reserve(
+        &mut self,
+        trial: &TrialKey,
+        request: Spent,
+        now_unix_ms: u64,
+    ) -> Result<Hold, AdmissionRefusal> {
+        if !self.cases.contains(&trial.case) || trial.trial >= self.trials_per_case {
+            return Err(AdmissionRefusal::Unplanned {
+                arm: trial.arm,
+                case: trial.case.clone(),
+                trial: trial.trial,
+            });
+        }
+        let committed = self
+            .spent
+            .checked_add(&self.held)
+            .map_err(AdmissionRefusal::Overflow)?;
+        self.limits
+            .admit(&committed, &request, now_unix_ms)
+            .map_err(AdmissionRefusal::Total)?;
+        let wanted = self
+            .trial(trial)
+            .checked_add(&request)
+            .map_err(AdmissionRefusal::Overflow)?;
+        if wanted.cost_micros > self.trial_ceiling {
+            return Err(AdmissionRefusal::TrialCeiling {
+                arm: trial.arm,
+                case: trial.case.clone(),
+                trial: trial.trial,
+                wanted: wanted.cost_micros,
+                ceiling: self.trial_ceiling,
+            });
+        }
+        self.held = self
+            .held
+            .checked_add(&request)
+            .map_err(AdmissionRefusal::Overflow)?;
+        self.trials.insert(trial.clone(), wanted);
+        Ok(Hold {
+            trial: trial.clone(),
+            amount: request,
+        })
+    }
+
+    pub fn settle(
+        &mut self,
+        hold: Hold,
+        charged: Option<Spent>,
+    ) -> Result<Option<Spent>, AdmissionRefusal> {
+        let charged = charged.unwrap_or(hold.amount);
+        self.held = less(&self.held, &hold.amount);
+        let trial = less(&self.trial(&hold.trial), &hold.amount)
+            .checked_add(&charged)
+            .map_err(AdmissionRefusal::Overflow)?;
+        self.spent = self
+            .spent
+            .checked_add(&charged)
+            .map_err(AdmissionRefusal::Overflow)?;
+        self.trials.insert(hold.trial, trial);
+        Ok(overrun(&charged, &hold.amount))
+    }
+
+    pub fn spent(&self) -> Spent {
+        self.spent
+    }
+
+    pub fn held(&self) -> Spent {
+        self.held
+    }
+
+    pub fn committed(&self) -> Spent {
+        Spent {
+            calls: self.spent.calls.saturating_add(self.held.calls),
+            processed_tokens: self
+                .spent
+                .processed_tokens
+                .saturating_add(self.held.processed_tokens),
+            cost_micros: self.spent.cost_micros.saturating_add(self.held.cost_micros),
+        }
+    }
+
+    pub fn trial(&self, trial: &TrialKey) -> Spent {
+        self.trials.get(trial).copied().unwrap_or_default()
+    }
+}
+
+fn less(from: &Spent, amount: &Spent) -> Spent {
+    Spent {
+        calls: from.calls.saturating_sub(amount.calls),
+        processed_tokens: from
+            .processed_tokens
+            .saturating_sub(amount.processed_tokens),
+        cost_micros: from.cost_micros.saturating_sub(amount.cost_micros),
     }
 }
 
