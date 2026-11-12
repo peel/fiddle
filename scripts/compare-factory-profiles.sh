@@ -263,4 +263,15 @@ NOW_MS=$(( $(date +%s) * 1000 ))
 
 [ "$PINNED" -eq "$CASES" ] || refuse "corpus pinned for $PINNED of $CASES cases; a paid pilot runs only on a fully pinned corpus"
 
-refuse "no trial executor: fiddle has no command that runs one pilot trial under a named arm profile and returns its trial report, and the gates approve no profile but current; 0 of $PLANNED trials can be dispatched"
+[ -n "${FIDDLE_PILOT_CONFIG:-}" ] \
+  || refuse "FIDDLE_PILOT_CONFIG is not set: name the fiddle document whose [agent] and [factory.provider] the pilot uses"
+[ -f "$FIDDLE_PILOT_CONFIG" ] || refuse "FIDDLE_PILOT_CONFIG is not a file: '$FIDDLE_PILOT_CONFIG'"
+[ -n "${FIDDLE_PILOT_EVIDENCE:-}" ] \
+  || refuse "FIDDLE_PILOT_EVIDENCE is not set: name an empty directory for the trial reports"
+[ -d "$FIDDLE_PILOT_EVIDENCE" ] && [ -z "$(ls -A "$FIDDLE_PILOT_EVIDENCE")" ] \
+  || refuse "FIDDLE_PILOT_EVIDENCE is not an empty directory: '$FIDDLE_PILOT_EVIDENCE'"
+FIDDLE="${FIDDLE_BIN:-fiddle}"
+command -v "$FIDDLE" >/dev/null 2>&1 || refuse "the fiddle binary '$FIDDLE' is not on PATH; set FIDDLE_BIN"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+echo "HANDING OFF: $PLANNED planned trials to $FIDDLE pilot"
+exec "$FIDDLE" --config "$FIDDLE_PILOT_CONFIG" pilot --manifest "$MANIFEST" --evidence "$FIDDLE_PILOT_EVIDENCE" --root "$ROOT"

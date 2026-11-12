@@ -9,7 +9,7 @@ CVE="$ROOT/tests/fixtures/factory/cve-pilot.json"
 CVE_CORPUS="$ROOT/tests/fixtures/factory/cve-pilot-corpus.json"
 FAILED=0
 CHECKED=0
-EXPECTED=34
+EXPECTED=37
 
 fail() { echo "factory-profile-pilot: FAIL: $*" >&2; FAILED=$((FAILED + 1)); }
 
@@ -24,7 +24,10 @@ command -v jq >/dev/null 2>&1 || { echo "factory-profile-pilot: CANNOT RUN (jq i
 CANARY="$DIR/paid-calls"
 SHIMS="$DIR/shims"
 mkdir -p "$SHIMS"
-for TOOL in fiddle curl wget claude codex; do
+HANDOFF="$DIR/handoff"
+printf '#!/bin/sh\necho "$*" >> "%s"\nexit 0\n' "$HANDOFF" > "$SHIMS/fiddle"
+chmod +x "$SHIMS/fiddle"
+for TOOL in curl wget claude codex; do
   printf '#!/bin/sh\necho "%s $*" >> "%s"\nexit 0\n' "$TOOL" "$CANARY" > "$SHIMS/$TOOL"
   chmod +x "$SHIMS/$TOOL"
 done
@@ -124,7 +127,7 @@ expect "a priced manifest with no pinned corpus is refused with its denominator"
   env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$(world priced "$PRICED" '.')"
 expect "an expired pilot budget is refused" 2 "the pilot budget expired at" \
   env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$(world expired "$PRICED | .budget.expires_at_unix_ms = 1000" '.')"
-expect "a fully prepared manifest is refused at the absent trial executor" 2 "no trial executor" \
+expect "a fully prepared manifest without a fiddle document is refused" 2 "FIDDLE_PILOT_CONFIG is not set" \
   env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$(world prepared "$ALL_PINNED_MANIFEST" "$ALL_PINNED_CORPUS")"
 expect "every refusal of the paid path still reports zero launched trials" 2 "PAID TRIALS LAUNCHED: 0" \
   env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$DIR/prepared/profile-pilot.json"
@@ -142,8 +145,25 @@ expect "an omission without a reason is refused" 2 "omitted[0].reason is not a n
   bash "$SCRIPT" --check-manifest "$(cve_world no-reason '.omitted[0].reason = ""')"
 expect "the CVE pilot refuses the old token total" 2 "max_processed_tokens: the operator approves 450000000, below the manifest total $CVE_TOKENS" \
   env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS=450000000 FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$CVE"
-expect "the approved CVE pilot reaches the absent trial executor" 2 "no trial executor" \
-  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$CVE_TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$CVE"
+DOCUMENT="$DIR/fiddle.toml"
+: > "$DOCUMENT"
+EVIDENCE="$DIR/evidence"
+mkdir -p "$EVIDENCE"
+expect "the approved CVE pilot without an evidence directory is refused" 2 "FIDDLE_PILOT_EVIDENCE is not set" \
+  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$CVE_TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" \
+  FIDDLE_PILOT_CONFIG="$DOCUMENT" bash "$SCRIPT" --manifest "$CVE"
+mkdir -p "$DIR/used"
+: > "$DIR/used/left-over"
+expect "an evidence directory that is not empty is refused" 2 "FIDDLE_PILOT_EVIDENCE is not an empty directory" \
+  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$CVE_TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" \
+  FIDDLE_PILOT_CONFIG="$DOCUMENT" FIDDLE_PILOT_EVIDENCE="$DIR/used" bash "$SCRIPT" --manifest "$CVE"
+[ ! -e "$HANDOFF" ] || fail "a refused run handed off to fiddle: $(cat "$HANDOFF")"
+expect "the approved CVE pilot hands its 16 trials to fiddle pilot" 0 "HANDING OFF: 16 planned trials" \
+  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$CVE_TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" \
+  FIDDLE_PILOT_CONFIG="$DOCUMENT" FIDDLE_PILOT_EVIDENCE="$EVIDENCE" bash "$SCRIPT" --manifest "$CVE"
+CHECKED=$((CHECKED + 1))
+[ "$(cat "$HANDOFF" 2>/dev/null)" = "--config $DOCUMENT pilot --manifest $CVE --evidence $EVIDENCE --root $ROOT" ] \
+  || fail "the handoff is not the one fiddle pilot command: $(cat "$HANDOFF" 2>/dev/null)"
 
 CHECKED=$((CHECKED + 1))
 [ ! -e "$CANARY" ] || fail "a run invoked a paid-call tool: $(cat "$CANARY")"

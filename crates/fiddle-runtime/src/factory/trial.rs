@@ -140,7 +140,7 @@ pub struct PilotRun {
     pub spent: Spent,
 }
 
-pub struct Arena<'a, F, R> {
+pub struct Arena<'a, F, R: ?Sized> {
     pub pilot: &'a Pilot,
     pub root: &'a Path,
     pub corpus: &'a CorpusFile,
@@ -196,7 +196,7 @@ pub async fn run<M, F, R>(
 where
     M: rig_core::completion::CompletionModel + Clone + 'static,
     F: Fn(&TrialKey) -> M,
-    R: SemanticReviewer,
+    R: SemanticReviewer + ?Sized,
 {
     let pilot = arena.pilot;
     let manifest = pilot.manifest();
@@ -481,7 +481,7 @@ fn emptied(
     })
 }
 
-fn rebuilt<'a, F, R>(arena: &'a Arena<'_, F, R>) -> Result<Vec<Case<'a>>, TrialError> {
+fn rebuilt<'a, F, R: ?Sized>(arena: &'a Arena<'_, F, R>) -> Result<Vec<Case<'a>>, TrialError> {
     let severities = Severities::of(&[Severity::Critical, Severity::High]).map_err(|error| {
         TrialError::Advisory {
             case: String::new(),
@@ -528,7 +528,7 @@ fn rebuilt<'a, F, R>(arena: &'a Arena<'_, F, R>) -> Result<Vec<Case<'a>>, TrialE
         .collect()
 }
 
-fn guides<F, R>(arena: &Arena<'_, F, R>) -> Result<Vec<(String, String)>, TrialError> {
+fn guides<F, R: ?Sized>(arena: &Arena<'_, F, R>) -> Result<Vec<(String, String)>, TrialError> {
     let mut named: Vec<String> = Vec::new();
     for arm in Arm::ALL {
         for case in &arena.pilot.manifest().cases {
@@ -920,12 +920,12 @@ where
     }
 }
 
-struct Metered<'a, R> {
+struct Metered<'a, R: ?Sized> {
     inner: &'a R,
     used: Mutex<Spent>,
 }
 
-impl<R> Metered<'_, R> {
+impl<R: ?Sized> Metered<'_, R> {
     fn used(&self) -> Spent {
         *self
             .used
@@ -935,7 +935,7 @@ impl<R> Metered<'_, R> {
 }
 
 #[async_trait]
-impl<R: SemanticReviewer> SemanticReviewer for Metered<'_, R> {
+impl<R: SemanticReviewer + ?Sized> SemanticReviewer for Metered<'_, R> {
     fn debits_account(&self) -> bool {
         self.inner.debits_account()
     }

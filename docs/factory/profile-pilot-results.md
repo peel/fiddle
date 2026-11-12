@@ -1,7 +1,7 @@
 # Profile pilot results
 
 Status: not run. 0 of 16 planned trials are launched. No result exists, and no profile is promoted.
-The paid path refuses before the first paid call, at the absent trial executor.
+The paid path is ready. It waits for the operator to launch it with the approved total.
 Cites: fiddle-b3ec, fiddle-uk8f, scripts/compare-factory-profiles.sh, scripts/tests/factory-profile-pilot.sh, scripts/test-compare-factory-profiles.sh, tests/fixtures/factory/cve-pilot.json, tests/fixtures/factory/cve-pilot-corpus.json, tests/fixtures/factory/pilot-cve, tests/fixtures/factory/profile-pilot.json, tests/fixtures/factory/profile-pilot-corpus.json, crates/fiddle-runtime/src/factory/comparison.rs, crates/fiddle-runtime/src/factory/pilot.rs, crates/fiddle-runtime/tests/factory_comparison.rs, crates/fiddle-runtime/tests/factory_pilot_corpus.rs, Pilot::launch, PilotAccount, Omission, TRIAL_CEILING_MICROS
 
 ## Scope
@@ -30,14 +30,19 @@ The offline check makes no paid call:
 scripts/compare-factory-profiles.sh --check-manifest tests/fixtures/factory/cve-pilot.json
 ```
 
-The paid pilot needs the totals that the operator approves. Each total must equal the manifest budget:
+The paid pilot needs the totals that the operator approves, a fiddle document and an empty evidence directory. Each total must equal the manifest budget. The document needs `[agent]` with `model = "claude-sonnet-5-5"` and the messages protocol, and `[factory]` with `[factory.provider]` (`protocol = "messages"`, `reports_usage = true`, `caps_output = true`). Run it inside `nix develop`, so that `go` and `git` are on the PATH:
 
 ```bash
 FIDDLE_PILOT_MAX_CALLS=2000 \
 FIDDLE_PILOT_MAX_TOKENS=900000000 \
 FIDDLE_PILOT_MAX_COST_MICROS=90000000 \
+FIDDLE_PILOT_CONFIG=/path/to/fiddle.toml \
+FIDDLE_PILOT_EVIDENCE=/path/to/empty-evidence-dir \
+FIDDLE_BIN=target/release/fiddle \
 scripts/compare-factory-profiles.sh --manifest tests/fixtures/factory/cve-pilot.json
 ```
+
+The script checks everything offline, prints `HANDING OFF: 16 planned trials`, and runs `fiddle --config <document> pilot --manifest <manifest> --evidence <dir> --root <checkout>`. `fiddle pilot` checks the same totals again, plus the evidence directory, the provider contract, the model name, the protocol and usage reporting, before its first request. It writes one report per trial under `<dir>/trials`, and `<dir>/comparison.json` when all 16 trials ran. A pilot that stops early exits 10 and names why.
 
 ## Limits
 
@@ -91,6 +96,7 @@ Evidence gap: a reading is not recorded as a sensor reading in the evaluation ev
 | budget not expired | checked |
 | verified prices | pinned, with source and date |
 | fixed corpus | 2 of 2 cases pinned and recomputed by a test |
-| approved arm profiles | missing: the cve_mitigate gate approves no profile but `current` |
-| trial executor | missing: no command runs one trial under a named arm profile and returns its trial report |
-| protocol, usage and cancellation support | belongs to the trial executor, before its first paid request |
+| approved arm profiles | the cve_mitigate gate approves the four arms; `current` stays the production default |
+| trial executor | `fiddle pilot`, on `factory::trial::run` |
+| protocol and usage support | `trial::preflight`, before the first request |
+| cancellation | an interrupt cancels the pilot between trials and stops running tools |

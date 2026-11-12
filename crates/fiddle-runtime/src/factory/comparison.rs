@@ -635,6 +635,21 @@ impl Pilot {
         })
     }
 
+    pub fn record(&self, report: &TrialReport) -> Result<Vec<u8>, ComparisonRefusal> {
+        let (order, case) = self
+            .manifest
+            .cases
+            .iter()
+            .enumerate()
+            .find(|(_, case)| case.name == report.case)
+            .ok_or_else(|| ComparisonRefusal::Unplanned {
+                arm: report.arm,
+                case: report.case.clone(),
+                trial: report.trial,
+            })?;
+        raw(&self.manifest.pilot, &self.measured(report, case, order)?)
+    }
+
     pub fn compare(&self, reports: &[TrialReport]) -> Result<Comparison, ComparisonRefusal> {
         let mut pins: BTreeMap<&str, (usize, &CaseSpec, Corpus)> = BTreeMap::new();
         for (index, case) in self.manifest.cases.iter().enumerate() {

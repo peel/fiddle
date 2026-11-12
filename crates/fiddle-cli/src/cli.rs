@@ -41,6 +41,34 @@ pub enum Command {
         action: ConfigCommand,
     },
 
+    #[command(
+        about = "Run a profile pilot on a fixed local corpus, under the operator's approved total.",
+        long_about = "Run a profile pilot on a fixed local corpus, under the operator's approved \
+                      total.\n\nPaid: every trial sends model requests through [agent]. The \
+                      command refuses with exit 2, before any request, unless \
+                      FIDDLE_PILOT_MAX_CALLS, FIDDLE_PILOT_MAX_TOKENS and \
+                      FIDDLE_PILOT_MAX_COST_MICROS equal the manifest total. It never promotes \
+                      a profile."
+    )]
+    Pilot {
+        #[arg(long, value_name = "MANIFEST", help = "The versioned pilot manifest.")]
+        manifest: PathBuf,
+
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "An empty directory that keeps every trial report and the comparison."
+        )]
+        evidence: PathBuf,
+
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "The checkout the corpus file's fixture paths are relative to."
+        )]
+        root: PathBuf,
+    },
+
     #[command(about = "Amend the budget account of an observed factory generation.")]
     Budget {
         #[command(subcommand)]

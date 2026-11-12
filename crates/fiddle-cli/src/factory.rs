@@ -73,6 +73,7 @@ use tokio_util::sync::CancellationToken;
 mod built_in;
 mod clients;
 mod cve;
+pub mod pilot;
 mod pull_request;
 mod toil;
 
@@ -1581,6 +1582,17 @@ pub enum FactoryError {
     )]
     ProfileRefused { reason: String },
 
+    #[error("the profile pilot cannot run: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::pilot_refused),
+        help("set the operator's approved totals, name an empty evidence directory and a document with [agent] and [factory.provider]; no request was sent")
+    )]
+    PilotRefused { reason: String },
+
+    #[error("the profile pilot stopped before its last trial:\n{reason}")]
+    #[diagnostic(code(fiddle::factory::pilot_stopped))]
+    PilotStopped { reason: String },
+
     #[error("the budget amendment was refused: {reason}")]
     #[diagnostic(code(fiddle::factory::amendment_refused))]
     AmendmentRefused { reason: String },
@@ -1627,6 +1639,7 @@ impl FactoryError {
             | FactoryError::Unready { .. }
             | FactoryError::MeteringRefused { .. }
             | FactoryError::ProfileRefused { .. }
+            | FactoryError::PilotRefused { .. }
             | FactoryError::AmendmentRefused { .. }
             | FactoryError::BudgetUnserved { .. }
             | FactoryError::Ineligible { .. }
@@ -1643,6 +1656,7 @@ impl FactoryError {
             FactoryError::RecordAwaiting { .. }
             | FactoryError::TailAwaiting { .. }
             | FactoryError::JoinWaiting { .. }
+            | FactoryError::PilotStopped { .. }
             | FactoryError::BudgetExhausted { .. } => Exit::Waiting,
             FactoryError::RecordDenied { .. }
             | FactoryError::RecordCorrupt { .. }
@@ -3162,6 +3176,17 @@ async fn serve(
         cli::Command::Budget { action } => budget(application, &cli.config, action)
             .await
             .map(|answer| (answer, RunOutcome::Completed)),
+        cli::Command::Pilot {
+            manifest,
+            evidence,
+            root,
+        } => {
+            let config = config::load(&cli.config)?;
+            let cancel = CancellationToken::new();
+            pilot::pilot(&config, manifest, evidence, root, &cancel)
+                .await
+                .map(|answer| (answer, RunOutcome::Completed))
+        }
         cli::Command::Config { .. } => Err(FactoryError::Unserved),
     }
 }
