@@ -9,12 +9,12 @@ use fiddle_core::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::agent_profile::TerminalKind;
+use super::agent_profile::{DevelopmentFeedback, Selected, TerminalKind};
 use super::artifact::{ArtifactRef, ObjectId, ObjectWriter};
 use super::budget::{EstimatedCost, Pricing, ProviderContract, Reservation};
 use super::comparison::{
-    AdmissionRefusal, Arm, CaseSpec, LaunchRefusal, OperatorBudget, Pilot, Produced, TrialKey,
-    TrialReport,
+    AdmissionRefusal, Arm, CaseSpec, LaunchRefusal, OperatorBudget, Pilot, Produced,
+    SensorReadings, TrialKey, TrialReport,
 };
 use super::docker_worker::HarvestBounds;
 use super::evaluation::{
@@ -27,13 +27,16 @@ use super::record::{Purpose, RecordHead};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use super::reservation::{envelope_id, open_account, reserve, settle, EnvelopeRequest, Settled};
 use crate::agent::account::{Metering, RequestAccount};
+use crate::agent::AgentBudget;
 use crate::capability::cve::{GroupMigration, MigrationConfig};
 use crate::cve::factory::{qualify, CveRequest};
 use crate::effect::DeploymentPolicy;
 use crate::evaluate::Baseline;
 use crate::gateway::Protocol;
+use crate::gateway::Redaction;
 use crate::git::GitCli;
-use crate::workspace::{Workspace, WorkspacePath};
+use crate::workspace::declared::{DeclaredCommand, Extend};
+use crate::workspace::{Workspace, WorkspaceCommand, WorkspacePath};
 
 pub const LEASE_TERM_MS: u64 = 86_400_000;
 const NAMESPACE: &str = "fiddle/pilot";
@@ -44,6 +47,14 @@ const INVOCATION: &str = "scheduled:profile-pilot";
 const CANDIDATE: &str = "fiddle pilot candidate";
 const FILE_BYTES: u64 = 1 << 20;
 const TOTAL_BYTES: u64 = 8 << 20;
+const SENSOR_TOOL: &str = "run_check";
+const SENSOR_SOURCE: &str = "command receipt";
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+const GO: &str =
+    "scratch=$(mktemp -d) && trap 'chmod -R u+w \"$scratch\"; rm -rf \"$scratch\"' EXIT && \
+HOME=\"$scratch\" GOPROXY=\"file://$PWD/fiddle/acceptance/proxy\" GOSUMDB=off GOTOOLCHAIN=local \
+GOENV=off GOWORK=off CGO_ENABLED=0 GOFLAGS=-modcacherw GOMODCACHE=\"$scratch/mod\" \
+GOCACHE=\"$scratch/build\" GOPATH=\"$scratch/path\" GOTMPDIR=\"$scratch\" go \"$@\"";
 
 pub struct SystemClock;
 
@@ -136,7 +147,8 @@ pub struct Arena<'a, F, R> {
     pub guides: &'a Path,
     pub validator: &'a Validator,
     pub models: F,
-    pub migration: &'a (dyn Fn(CancellationToken) -> MigrationConfig + Sync),
+    pub migration:
+        &'a (dyn Fn(CancellationToken, Option<WorkspaceCommand>) -> MigrationConfig + Sync),
     pub reviewer: &'a R,
     pub transport: Protocol,
     pub contract: ProviderContract,
@@ -238,6 +250,7 @@ where
                         })
                 })
                 .collect::<Result<_, _>>()?;
+            let sensor = sensing(&selected, arena.acceptance_timeout);
             for trial in 0..manifest.trials_per_case {
                 let key = TrialKey::new(arm, &case.spec.name, trial);
                 if arena.cancel.is_cancelled() {
@@ -289,6 +302,8 @@ where
                 let developer = MigrationDeveloper {
                     model: (arena.models)(&key),
                     migration: arena.migration,
+                    sensor: sensor.clone(),
+                    sensed: Mutex::new((0, 0)),
                     repository: &case.repository,
                     base: &case.pinned.base,
                     scratch: arena.dir.join("attempts"),
@@ -345,9 +360,10 @@ where
                     statement,
                     reported_charge_micros: None,
                     elapsed_ms: Some(elapsed),
-                    sensor_ms: None,
+                    sensor_ms: Some(developer.sensed().ms),
                     interventions: Some(0),
                     review: Some(reviewer.used()),
+                    sensors: Some(developer.sensed()),
                 });
                 if let Some(excess) = overrun {
                     stopped = Some(Stopped::Overrun { trial: key, excess });
@@ -362,6 +378,54 @@ where
         stopped,
         spent: account.spent(),
     })
+}
+
+fn sensing(selected: &Selected, timeout: Duration) -> Option<WorkspaceCommand> {
+    match selected.feedback() {
+        DevelopmentFeedback::OnDemand => {
+            selected.sensors().first().map(|sensor| WorkspaceCommand {
+                program: sensor.check.program.clone(),
+                args: sensor.check.args.clone(),
+                timeout,
+            })
+        }
+        DevelopmentFeedback::FinalGate | DevelopmentFeedback::OnFailure => None,
+    }
+}
+
+pub fn pilot_migration(
+    cancel: CancellationToken,
+    sensor: Option<WorkspaceCommand>,
+) -> MigrationConfig {
+    let go = |args: &[&str]| {
+        let mut all = vec!["-c".to_string(), GO.to_string(), "go".to_string()];
+        all.extend(args.iter().map(|arg| arg.to_string()));
+        all
+    };
+    MigrationConfig {
+        check: sensor.unwrap_or(WorkspaceCommand {
+            program: "sh".to_string(),
+            args: go(&["test", "./..."]),
+            timeout: COMMAND_TIMEOUT,
+        }),
+        commands: Arc::new(vec![DeclaredCommand {
+            program: "sh".to_string(),
+            args: go(&[]),
+            extend: Extend::Arguments,
+        }]),
+        command_timeout: COMMAND_TIMEOUT,
+        budget: AgentBudget {
+            max_turns: 40,
+            max_tokens: 8_192,
+            max_tokens_total: None,
+            deadline: Duration::from_secs(1_200),
+            max_changed_files: 8,
+            tool_timeout: COMMAND_TIMEOUT,
+        },
+        redaction: Redaction::unknown(),
+        transcripts: None,
+        cancel,
+    }
 }
 
 fn admissible(account: &super::comparison::PilotAccount, trial_budget: u64) -> Spent {
@@ -686,7 +750,9 @@ enum Concluded {
 
 struct MigrationDeveloper<'a, M> {
     model: M,
-    migration: &'a (dyn Fn(CancellationToken) -> MigrationConfig + Sync),
+    migration: &'a (dyn Fn(CancellationToken, Option<WorkspaceCommand>) -> MigrationConfig + Sync),
+    sensor: Option<WorkspaceCommand>,
+    sensed: Mutex<(u64, u64)>,
     repository: &'a Path,
     base: &'a ObjectId,
     scratch: PathBuf,
@@ -697,6 +763,18 @@ struct MigrationDeveloper<'a, M> {
 }
 
 impl<M> MigrationDeveloper<'_, M> {
+    fn sensed(&self) -> SensorReadings {
+        let (reads, ms) = *self
+            .sensed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        SensorReadings {
+            source: SENSOR_SOURCE.to_string(),
+            reads,
+            ms,
+        }
+    }
+
     fn conclude(&self, concluded: Concluded) {
         *self
             .concluded
@@ -773,22 +851,38 @@ where
             )
             .map_err(|error| failed(error.to_string()))?,
         );
-        let attempt = GroupMigration::new(
+        let migration = GroupMigration::new(
             account.model(self.model.clone()),
-            (self.migration)(self.cancel.clone()),
+            (self.migration)(self.cancel.clone(), self.sensor.clone()),
         )
         .guided(self.guides.clone())
-        .after_gate_failure(turn.failure.map(failure_text))
-        .migrate(
-            &workspace,
-            std::slice::from_ref(self.finding),
-            None,
-            &Baseline::default(),
-            &[],
-            &[],
-        )
-        .await
-        .map_err(|error| failed(error.to_string()))?;
+        .after_gate_failure(turn.failure.map(failure_text));
+        let attempt = migration
+            .migrate(
+                &workspace,
+                std::slice::from_ref(self.finding),
+                None,
+                &Baseline::default(),
+                &[],
+                &[],
+            )
+            .await;
+        if self.sensor.is_some() {
+            let read: Vec<u64> = migration
+                .receipts()
+                .calls
+                .iter()
+                .filter(|receipt| receipt.tool == SENSOR_TOOL)
+                .map(|receipt| receipt.duration_ms)
+                .collect();
+            let mut sensed = self
+                .sensed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sensed.0 += read.len() as u64;
+            sensed.1 += read.iter().sum::<u64>();
+        }
+        let attempt = attempt.map_err(|error| failed(error.to_string()))?;
         let terminal = if attempt.undeclared.is_some() {
             Some(TerminalKind::Rejected)
         } else if attempt.report.question().is_some() {

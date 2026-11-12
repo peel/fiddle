@@ -1249,6 +1249,7 @@ async fn run_pilot() -> Run {
                     sensor_ms: plan.sensor_ms,
                     interventions: plan.interventions,
                     review: None,
+                    sensors: None,
                 });
             }
         }

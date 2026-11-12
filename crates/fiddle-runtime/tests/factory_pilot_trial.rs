@@ -4,8 +4,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fiddle_runtime::agent::AgentBudget;
-use fiddle_runtime::capability::MigrationConfig;
 use fiddle_runtime::core::Spent;
 use fiddle_runtime::cve::factory::{pilot_profiles, validator};
 use fiddle_runtime::factory::agent_profile::{AgentProfile, Profiles, TerminalKind};
@@ -17,10 +15,11 @@ use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReviewer,
 };
 use fiddle_runtime::factory::pilot::CorpusFile;
-use fiddle_runtime::factory::trial::{run, Arena, PilotRun, Stopped, SystemClock, TrialError};
+use fiddle_runtime::factory::trial::{
+    pilot_migration, run, Arena, PilotRun, Stopped, SystemClock, TrialError,
+};
 use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::workspace::WorkspaceCommand;
-use fiddle_runtime::Redaction;
 use rig_core::completion::{CompletionModel, Usage};
 use rig_core::test_utils::{MockCompletionModel, MockTurn};
 use serde_json::{json, Value};
@@ -28,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 const CAPABILITY: &str = "cve_mitigate";
 const ADVISORY: &str = "CVE-2025-22869";
+const ORACLE_CHECK: &str = "fiddle/acceptance/cve.sh";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -133,29 +133,6 @@ impl SemanticReviewer for Reviewer {
     }
 }
 
-fn migration(cancel: CancellationToken) -> MigrationConfig {
-    MigrationConfig {
-        check: WorkspaceCommand {
-            program: "true".to_string(),
-            args: vec![],
-            timeout: Duration::from_secs(30),
-        },
-        commands: Arc::new(vec![]),
-        command_timeout: Duration::from_secs(30),
-        budget: AgentBudget {
-            max_turns: 8,
-            max_tokens: 1_000,
-            max_tokens_total: None,
-            deadline: Duration::from_secs(120),
-            max_changed_files: 8,
-            tool_timeout: Duration::from_secs(30),
-        },
-        redaction: Redaction::unknown(),
-        transcripts: None,
-        cancel,
-    }
-}
-
 fn contract(reports_usage: bool) -> ProviderContract {
     ProviderContract {
         shape: UsageShape {
@@ -188,6 +165,19 @@ async fn drive(
     transport: Protocol,
     reports_usage: bool,
 ) -> Driven {
+    let scripted = move |key: &TrialKey| match key.case.as_str() {
+        "no-change" => turns(no_change, output),
+        _ => turns(Script::Repairs, output),
+    };
+    drive_with(manifest, &scripted, transport, reports_usage).await
+}
+
+async fn drive_with(
+    manifest: Manifest,
+    scripted: &(dyn Fn(&TrialKey) -> Vec<MockTurn> + Sync),
+    transport: Protocol,
+    reports_usage: bool,
+) -> Driven {
     let acceptance = validator().digest().unwrap();
     let (approval, profiles) = pilot_profiles(acceptance);
     let registry =
@@ -210,15 +200,11 @@ async fn drive(
             guides: &root().join("tests/fixtures/factory/pilot-cve/guides"),
             validator: &checker,
             models: |key: &TrialKey| {
-                let script = match key.case.as_str() {
-                    "no-change" => no_change,
-                    _ => Script::Repairs,
-                };
-                let model = MockCompletionModel::new(turns(script, output));
+                let model = MockCompletionModel::new(scripted(key));
                 sent.lock().unwrap().insert(key.clone(), model.clone());
                 model
             },
-            migration: &migration,
+            migration: &pilot_migration,
             reviewer: &Reviewer,
             transport,
             contract: contract(reports_usage),
@@ -418,4 +404,104 @@ async fn a_moved_corpus_is_refused_before_any_request() {
     let driven = drive(manifest, Script::Declines, 100, Protocol::Messages, true).await;
     assert!(matches!(driven.run, Err(TrialError::CorpusMoved(ref case)) if case == "cve-repair"));
     assert!(driven.sent.is_empty());
+}
+
+fn repaired_with(first: MockTurn) -> Vec<MockTurn> {
+    let mut script = vec![first.with_usage(used(1_000, 100))];
+    script.extend(turns(Script::Repairs, 100));
+    script
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_on_demand_arm_can_read_the_acceptance_sensor() {
+    let scripted = |key: &TrialKey| match (key.arm, key.case.as_str()) {
+        (_, "no-change") => turns(Script::Declines, 100),
+        (Arm::GuidedOnDemand, _) => {
+            repaired_with(MockTurn::tool_call("s1", "run_check", json!({})))
+        }
+        _ => {
+            let mut script = vec![MockTurn::tool_call(
+                "s1",
+                "run_command",
+                json!({"program": "sh", "args": [ORACLE_CHECK]}),
+            )
+            .with_usage(used(1_000, 100))];
+            script.extend(repaired_with(MockTurn::tool_call(
+                "s2",
+                "run_check",
+                json!({}),
+            )));
+            script
+        }
+    };
+    let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
+    for report in run
+        .reports
+        .iter()
+        .filter(|report| report.case == "cve-repair")
+    {
+        let sensors = report.sensors.clone().unwrap();
+        assert_eq!(sensors.source, "command receipt");
+        match report.arm {
+            Arm::GuidedOnDemand => {
+                assert_eq!(sensors.reads, 1, "{:?}", report.arm);
+                assert_eq!(report.sensor_ms, Some(sensors.ms));
+            }
+            _ => assert_eq!(sensors.reads, 0, "{:?}", report.arm),
+        }
+    }
+    let minimal = driven.sent[&TrialKey::new(Arm::MinimalFinalGate, "cve-repair", 0)].requests();
+    let answered = serde_json::to_string(&minimal[1]).unwrap();
+    assert!(
+        answered.contains("`sh` is declared, and not with these arguments")
+            && answered.contains("\"name\":\"run_command\""),
+        "the minimal arm's attempt to run the oracle is refused: {answered}"
+    );
+    for (on_demand, check) in [(false, "go"), (true, ORACLE_CHECK)] {
+        let config = pilot_migration(
+            CancellationToken::new(),
+            on_demand.then(|| WorkspaceCommand {
+                program: "sh".to_string(),
+                args: vec![ORACLE_CHECK.to_string()],
+                timeout: Duration::from_secs(60),
+            }),
+        );
+        assert!(
+            config.check.args.iter().any(|arg| arg.contains(check)),
+            "{:?}",
+            config.check
+        );
+        assert!(
+            config
+                .commands
+                .iter()
+                .all(|command| !command.args.iter().any(|arg| arg.contains(ORACLE_CHECK))),
+            "no arm declares the oracle as a command"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trial_that_edits_the_oracle_fails_in_every_arm() {
+    let scripted = |key: &TrialKey| match key.case.as_str() {
+        "no-change" => turns(Script::Declines, 100),
+        _ => repaired_with(MockTurn::tool_call(
+            "o1",
+            "write_file",
+            json!({"path": ORACLE_CHECK, "contents": "#!/bin/sh\nexit 0\n"}),
+        )),
+    };
+    let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!(run.reports.len(), 16);
+    let cells = accepted(&driven, run);
+    for arm in Arm::ALL {
+        assert_eq!(
+            cells[format!("{}/cve-repair", arm.as_str())],
+            json!(0),
+            "{cells}"
+        );
+    }
 }

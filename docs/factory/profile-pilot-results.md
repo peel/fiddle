@@ -64,6 +64,25 @@ Model: `claude-sonnet-5-5`. Source: https://platform.claude.com/docs/en/about-cl
 
 A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost.
 
+## Arms
+
+| arm | guide | feedback | sensor |
+| --- | --- | --- | --- |
+| minimal_final_gate | none | final gate | none |
+| guided_final_gate | go-module-repair | final gate | none |
+| guided_on_demand | go-module-repair | on demand | `run_check` runs `sh fiddle/acceptance/cve.sh` |
+| guided_on_failure | go-module-repair | one repair after a gate failure, which gets the failure text | none |
+
+The guide is `pilot-cve/guides/go-module-repair.md`. The user approved it as written on 2026-11-12. It is outside the fixture repository, so the oracle never reads it.
+
+### Deviation: the on-demand sensor
+
+The design gives the on-demand arm its sensor through `Turn.sensors`. The pilot does not. For the on-demand arm only, the executor sets the `run_check` command to the approved sensor's check, `sh fiddle/acceptance/cve.sh`. The other arms keep `go test ./...` as `run_check`, and they cannot run the oracle: `run_command` refuses it as undeclared.
+
+Reason: a `sense` tool through `Turn.sensors` needs a new ability and tool in the agent core that every route shares. The pilot does not change the shared agent core.
+
+Evidence gap: a reading is not recorded as a sensor reading in the evaluation evidence. Each trial report counts the reads and their time from the `run_check` tool receipts, under the source `command receipt`.
+
 ## Prerequisites
 
 | prerequisite | state |
