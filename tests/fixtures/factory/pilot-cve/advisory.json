@@ -1,0 +1,38 @@
+{
+  "scan": {
+    "extraInfo": {
+      "clientName": "WizCLI",
+      "clientVersion": "0.0.0-fiddle-pilot"
+    },
+    "scanOriginResource": {
+      "__typename": "CICDScanOriginContainerImage",
+      "name": "pilot-cve:fixture",
+      "id": "sha256:6f1b0d2c9a4e7385bd1c05fa9e37642c8b0d5713ae629f04c8d17b6a3e59042d",
+      "digest": null,
+      "imageLabels": null
+    },
+    "status": {
+      "state": "SUCCESS",
+      "verdict": "PASSED_BY_POLICY"
+    },
+    "result": {
+      "libraries": [
+        {
+          "name": "golang.org/x/crypto",
+          "version": "v0.31.0",
+          "vulnerabilities": [
+            {
+              "name": "CVE-2025-22869",
+              "severity": "HIGH",
+              "hasExploit": false,
+              "description": "golang.org/x/crypto/ssh before v0.35.0 buffers key-exchange traffic from a client that has not authenticated",
+              "fixedVersion": "v0.35.0"
+            }
+          ]
+        }
+      ],
+      "osPackages": []
+    }
+  },
+  "advisory": "CVE-2025-22869"
+}

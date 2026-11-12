@@ -13,6 +13,7 @@ pub mod fan_out;
 pub mod git_record;
 pub mod lease;
 pub mod legacy;
+pub mod pilot;
 pub mod plan;
 pub mod publication;
 pub mod record;

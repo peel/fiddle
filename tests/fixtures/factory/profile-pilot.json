@@ -24,6 +24,7 @@
   ],
   "price_revision": "pilot-prices-2026-10",
   "prices": {
+    "source": "unverified placeholder; the full pilot has no fixed corpus and does not launch",
     "currency": "USD",
     "fresh_input_micros_per_million": 2000000,
     "cache_read_micros_per_million": 200000,

@@ -231,6 +231,7 @@ pub struct ModelSpec {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prices {
+    pub source: String,
     pub currency: String,
     pub fresh_input_micros_per_million: u64,
     pub cache_read_micros_per_million: u64,
@@ -249,6 +250,13 @@ impl Prices {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Omission {
+    pub kind: CaseKind,
+    pub reason: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrialBudget {
@@ -263,6 +271,8 @@ pub struct Manifest {
     pub trials_per_case: u32,
     pub arms: Vec<ArmSpec>,
     pub cases: Vec<CaseSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<Omission>,
     pub corpus_file: String,
     pub models: Vec<ModelSpec>,
     pub price_revision: PriceRevision,
@@ -302,8 +312,14 @@ pub enum PilotRefusal {
     #[error("the pilot declares the {0} case twice; each named fixture appears once")]
     KindTwice(CaseKind),
 
-    #[error("the pilot declares no {0} case")]
+    #[error("the pilot declares no {0} case and does not declare it omitted")]
     KindMissing(CaseKind),
+
+    #[error("the pilot declares a {0} case and also declares that kind omitted")]
+    KindDeclaredAndOmitted(CaseKind),
+
+    #[error("the pilot declares the {0} kind omitted twice")]
+    KindOmittedTwice(CaseKind),
 
     #[error("the pilot names the case `{0}` twice")]
     CaseTwice(String),
@@ -420,11 +436,29 @@ impl Pilot {
                 return Err(PilotRefusal::CaseTwice(case.name.clone()));
             }
         }
-        if let Some(kind) = CaseKind::ALL.into_iter().find(|kind| !kinds.contains(kind)) {
+        let mut omitted = BTreeSet::new();
+        for omission in &manifest.omitted {
+            if omission.reason.is_empty() {
+                return Err(PilotRefusal::EmptyField("omission reason"));
+            }
+            if kinds.contains(&omission.kind) {
+                return Err(PilotRefusal::KindDeclaredAndOmitted(omission.kind));
+            }
+            if !omitted.insert(omission.kind) {
+                return Err(PilotRefusal::KindOmittedTwice(omission.kind));
+            }
+        }
+        if let Some(kind) = CaseKind::ALL
+            .into_iter()
+            .find(|kind| !kinds.contains(kind) && !omitted.contains(kind))
+        {
             return Err(PilotRefusal::KindMissing(kind));
         }
         if manifest.corpus_file.is_empty() {
             return Err(PilotRefusal::EmptyField("corpus_file"));
+        }
+        if manifest.prices.source.is_empty() {
+            return Err(PilotRefusal::EmptyField("prices source"));
         }
         if manifest.prices.currency.is_empty() {
             return Err(PilotRefusal::EmptyField("currency"));
@@ -494,7 +528,7 @@ impl Pilot {
             );
         }
         let trials =
-            u64::from(manifest.trials_per_case) * (Arm::ALL.len() * CaseKind::ALL.len()) as u64;
+            u64::from(manifest.trials_per_case) * (Arm::ALL.len() * manifest.cases.len()) as u64;
         let encoded = serde_json::to_vec(&manifest)
             .map_err(|error| PilotRefusal::Malformed(error.to_string()))?;
         Ok(Pilot {

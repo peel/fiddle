@@ -1,31 +1,49 @@
 # Profile pilot results
 
-Status: not run. 0 of 48 planned trials are launched. No result exists, and no profile is promoted.
-The paid path refuses before the first paid call. The refusals are listed below, in the order the script checks them.
-Cites: fiddle-b3ec, fiddle-uk8f, scripts/compare-factory-profiles.sh, scripts/tests/factory-profile-pilot.sh, scripts/test-compare-factory-profiles.sh, tests/fixtures/factory/profile-pilot.json, tests/fixtures/factory/profile-pilot-corpus.json, crates/fiddle-runtime/src/factory/comparison.rs, crates/fiddle-runtime/tests/factory_comparison.rs, Pilot::launch, PilotAccount, OperatorBudget, LaunchRefusal, AdmissionRefusal, TRIAL_CEILING_MICROS
+Status: not run. 0 of 16 planned trials are launched. No result exists, and no profile is promoted.
+The paid path refuses before the first paid call, at the absent trial executor.
+Cites: fiddle-b3ec, fiddle-uk8f, scripts/compare-factory-profiles.sh, scripts/tests/factory-profile-pilot.sh, scripts/test-compare-factory-profiles.sh, tests/fixtures/factory/cve-pilot.json, tests/fixtures/factory/cve-pilot-corpus.json, tests/fixtures/factory/pilot-cve, tests/fixtures/factory/profile-pilot.json, tests/fixtures/factory/profile-pilot-corpus.json, crates/fiddle-runtime/src/factory/comparison.rs, crates/fiddle-runtime/src/factory/pilot.rs, crates/fiddle-runtime/tests/factory_comparison.rs, crates/fiddle-runtime/tests/factory_pilot_corpus.rs, Pilot::launch, PilotAccount, Omission, TRIAL_CEILING_MICROS
+
+## Scope
+
+The pilot runs one capability, `cve_mitigate`, locally against a fixed corpus. It runs 4 arms x 2 cases x 2 trials = 16 trials.
+
+| case | kind | base | expected disposition |
+| --- | --- | --- | --- |
+| cve-repair | cve_repair | `pilot-cve/vulnerable` at 3afd8235 | finished, accepted by the oracle |
+| no-change | no_change | `pilot-cve/fixed` at b8d738af | no_change; a trial that edits fails |
+
+The manifest declares the 4 other kinds omitted, each with its reason. The full 6-case manifest, `profile-pilot.json`, pins no corpus and still refuses.
+
+## Corpus
+
+Both cases read the same fixed advisory, `pilot-cve/advisory.json` (CVE-2025-22869, golang.org/x/crypto v0.31.0, fixed in v0.35.0).
+The base of each case is a Git commit built from tracked files with a fixed author, committer and date, so its SHA is stable. `factory_pilot_corpus.rs` rebuilds both bases and recomputes the source, case and acceptance digests. Each must equal the manifest pin.
+
+The oracle is `pilot-cve/oracle/fiddle/acceptance/cve.sh`. It is written apart from the code under test. It passes only when `go.mod` requires golang.org/x/crypto v0.35.0, neither `go.mod` nor `go.sum` names v0.31.0, and `go test ./...` passes against the module proxy in `fiddle/acceptance/proxy`. It fails on the vulnerable base and passes on the fixed base.
 
 ## How to run it
 
 The offline check makes no paid call:
 
 ```bash
-scripts/compare-factory-profiles.sh --check-manifest tests/fixtures/factory/profile-pilot.json
+scripts/compare-factory-profiles.sh --check-manifest tests/fixtures/factory/cve-pilot.json
 ```
 
 The paid pilot needs the totals that the operator approves. Each total must equal the manifest budget:
 
 ```bash
 FIDDLE_PILOT_MAX_CALLS=2000 \
-FIDDLE_PILOT_MAX_TOKENS=450000000 \
+FIDDLE_PILOT_MAX_TOKENS=900000000 \
 FIDDLE_PILOT_MAX_COST_MICROS=90000000 \
-scripts/compare-factory-profiles.sh --manifest tests/fixtures/factory/profile-pilot.json
+scripts/compare-factory-profiles.sh --manifest tests/fixtures/factory/cve-pilot.json
 ```
 
 ## Limits
 
 | limit | value | where it is enforced |
 | --- | --- | --- |
-| pilot total | 2000 calls, 450000000 processed tokens, 90000000 micros (USD 90) | manifest `budget`; operator variables must equal it |
+| pilot total | 2000 calls, 900000000 processed tokens, 90000000 micros (USD 90) | manifest `budget`; operator variables must equal it |
 | one trial | 50000000 micros (USD 50) | manifest `trial_budget`; `TRIAL_CEILING_MICROS` refuses more |
 | admission | a request is held only if the pilot total and its trial budget both still hold it | `PilotAccount::reserve` |
 | unknown usage | consumes the whole hold | `PilotAccount::settle` |
@@ -35,16 +53,16 @@ LiteLLM enforces the monthly cost limit. These limits are safety nets.
 
 ## Prices
 
-Model: `claude-sonnet-5-5` for all three capabilities.
+Model: `claude-sonnet-5-5`. Source: https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-12. Revision `anthropic-pricing-2026-11-12`.
 
 | rate | micros per million tokens |
 | --- | --- |
 | fresh input | 2000000 |
-| cache read | 200000 |
-| cache write | unverified |
+| cache read | 100000 |
+| cache write, 5 minutes | 2500000 |
 | output | 10000000 |
 
-Every rate is in micros per million tokens. A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost.
+A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost.
 
 ## Prerequisites
 
@@ -52,19 +70,8 @@ Every rate is in micros per million tokens. A charge multiplies tokens by rates 
 | --- | --- |
 | operator totals equal the manifest budget | checked; refused when absent, above or below |
 | budget not expired | checked |
-| verified cache-write price | missing: `prices.cache_write_micros_per_million` is null |
-| fixed corpus | 0 of 6 cases pinned; see the gaps below |
-| approved arm profiles | missing: the toil, pull_request and cve_mitigate gates approve no profile but `current`, and link no developer for on-demand or after-failure feedback |
+| verified prices | pinned, with source and date |
+| fixed corpus | 2 of 2 cases pinned and recomputed by a test |
+| approved arm profiles | missing: the cve_mitigate gate approves no profile but `current` |
 | trial executor | missing: no command runs one trial under a named arm profile and returns its trial report |
-| protocol, usage and cancellation support | not checked by the script; it belongs to the trial executor before its first paid request |
-
-## Corpus gaps
-
-| case | gap |
-| --- | --- |
-| toil | the route reads a live Jira ticket and a live repository; no pinned ticket snapshot, base revision or `fiddle/acceptance` oracle exists |
-| pr-repair | the route reads a live pull request; no pinned pull request, base revision or oracle exists |
-| cve-repair | `tests/fixtures/cve-vulnerable` has no Git base revision, no oracle and no fixed advisory input |
-| no-change | no fixed toil case has an oracle that expects `no_change` |
-| missing-input | no fixed pull-request case has an oracle that expects `needs_input` |
-| rejection | no fixed CVE case has an oracle that expects `rejected` |
+| protocol, usage and cancellation support | belongs to the trial executor, before its first paid request |

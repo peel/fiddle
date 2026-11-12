@@ -41,12 +41,20 @@ def at($where; f): (f | select(. != null) | "\($where) holds \(.)");
 def first_problem(f): first(f) // empty;
 first_problem(
   if type != "object" then "the manifest is not a JSON object" else
-    at("the manifest"; keys_exactly(["arms","budget","cases","corpus_file","models","pilot","price_revision","prices","schema","trial_budget","trials_per_case"]; [])),
+    at("the manifest"; keys_exactly(["arms","budget","cases","corpus_file","models","pilot","price_revision","prices","schema","trial_budget","trials_per_case"]; ["omitted"])),
+    (if (.omitted // [] | type) != "array" then "omitted is not a list" else
+      (.omitted // [] | to_entries[] | .key as $i | .value
+        | if type != "object" then "omitted[\($i)] is not an object" else
+            at("omitted[\($i)]"; keys_exactly(["kind","reason"]; [])),
+            (if (.kind | IN("toil","pr_repair","cve_repair","no_change","missing_input","rejection")) then empty else "omitted[\($i)].kind is not a known case kind" end),
+            (if (.reason | text) and (.reason | length) > 0 then empty else "omitted[\($i)].reason is not a non-empty string" end)
+          end) end),
     (if (.corpus_file | text) then empty else "corpus_file is not a string" end),
     (if (.prices | type) != "object" then "prices is not an object" else
-      at("prices"; .prices | keys_exactly(["cache_read_micros_per_million","cache_write_micros_per_million","currency","fresh_input_micros_per_million","output_micros_per_million"]; [])),
+      at("prices"; .prices | keys_exactly(["cache_read_micros_per_million","cache_write_micros_per_million","currency","fresh_input_micros_per_million","output_micros_per_million","source"]; [])),
+      (if (.prices.source | text) then empty else "prices.source is not a string" end),
       (if (.prices.currency | text) then empty else "prices.currency is not a string" end),
-      (.prices | to_entries[] | select(.key != "currency") | select(.value != null or .key != "cache_write_micros_per_million")
+      (.prices | to_entries[] | select(.key != "currency" and .key != "source") | select(.value != null or .key != "cache_write_micros_per_million")
         | if (.value | whole(9007199254740991)) then empty
           else "prices.\(.key) is not a whole number this script can hold exactly (0 to 9007199254740991)" end)
     end),
@@ -116,8 +124,14 @@ get SEEN '[.arms[] | select((.profile // "") == "")] | length' 'the arm profiles
 [ "$SEEN" = 0 ] || refuse "an arm names no profile"
 
 get CASES '.cases | length' 'the cases'
-get MISSING "$KINDS_REQUIRED - [.cases[].kind] | join(\", \")" 'the case kinds'
-[ -z "$MISSING" ] || refuse "the manifest declares no $MISSING case"
+get SEEN '[(.omitted // [])[].kind] | length == (unique | length)' 'the omitted kinds'
+[ "$SEEN" = true ] || refuse "the manifest declares a kind omitted twice"
+get SEEN '[(.omitted // [])[].kind] - ([(.omitted // [])[].kind] - [.cases[].kind]) | join(", ")' 'the omitted kinds'
+[ -z "$SEEN" ] || refuse "the manifest declares a $SEEN case and also declares that kind omitted"
+get MISSING "$KINDS_REQUIRED - [.cases[].kind] - [(.omitted // [])[].kind] | join(\", \")" 'the case kinds'
+[ -z "$MISSING" ] || refuse "the manifest declares no $MISSING case and does not declare it omitted"
+get OMITTED '[(.omitted // [])[] | "OMITTED: \(.kind): \(.reason)"] | join("\n")' 'the omitted kinds'
+get KINDS_DECLARED '[.cases[].kind] | length' 'the case kinds'
 get SEEN '[.cases[].kind] | length == (unique | length)' 'the case kinds'
 [ "$SEEN" = true ] || refuse "the manifest declares a case kind twice"
 get SEEN '[.cases[] | select(.name == "" or .capability == "")] | length' 'the case names and capabilities'
@@ -152,6 +166,8 @@ positive "$TRIAL" || refuse "trial_budget.max_cost_micros is not a positive whol
 get CURRENCY '.prices.currency' 'the price currency'
 [ -n "$CURRENCY" ] || refuse "prices names no currency"
 get RATES '.prices | "fresh_input \(.fresh_input_micros_per_million), cache_read \(.cache_read_micros_per_million), output \(.output_micros_per_million), cache_write \(.cache_write_micros_per_million // "unverified")"' 'the prices'
+get PRICE_SOURCE '.prices.source' 'the price source'
+[ -n "$PRICE_SOURCE" ] || refuse "prices names no source"
 get CACHE_WRITE '.prices.cache_write_micros_per_million // ""' 'the cache-write price'
 
 get CORPUS_NAME '.corpus_file' 'the corpus file name'
@@ -182,8 +198,8 @@ first_problem(
       elif (keys != ["corpus","name","provenance"]) then "case \(.name) holds keys other than name, corpus and provenance"
       elif (.corpus | type) != "object" or (.corpus | keys) != ["acceptance","case","source"]
         or ([.corpus[] | digest] | all | not) then "case \(.name) pins a corpus that is not three 64-character lowercase hexadecimal digests"
-      elif (.provenance | type) != "object" or (.provenance | keys) != ["input","oracle","repository","revision"]
-        or ([.provenance[] | text] | all | not) then "case \(.name) records provenance that is not a repository, revision, input and oracle"
+      elif (.provenance | type) != "object" or (.provenance | keys) != ["input","oracle","repository","revision","tree"]
+        or ([.provenance[] | text] | all | not) then "case \(.name) records provenance that is not a repository, tree, oracle, input and revision"
       elif (.provenance.revision | test("^[0-9a-f]{40}$") | not) then "case \(.name) records a revision that is not a 40-character Git object id"
       else empty end)
   end)
@@ -212,6 +228,9 @@ echo "MODELS: $CAPABILITIES capabilities, one model configuration each"
 echo "BUDGET:$BUDGET price revision $REVISION"
 echo "TRIAL BUDGET: $TRIAL of a $TRIAL_CEILING-micro ceiling, inside the pilot total $MONEY"
 echo "PRICES: $CURRENCY micros per million tokens: $RATES"
+echo "PRICE SOURCE: $PRICE_SOURCE"
+echo "SCOPE: $KINDS_DECLARED of 6 case kinds declared"
+[ -z "$OMITTED" ] || printf '%s\n' "$OMITTED"
 echo "CORPUS: pinned for $PINNED of $CASES cases"
 [ -z "$GAPS" ] || printf '%s\n' "$GAPS"
 
@@ -244,4 +263,4 @@ NOW_MS=$(( $(date +%s) * 1000 ))
 
 [ "$PINNED" -eq "$CASES" ] || refuse "corpus pinned for $PINNED of $CASES cases; a paid pilot runs only on a fully pinned corpus"
 
-refuse "no trial executor: fiddle has no command that runs one pilot trial under a named arm profile and returns its trial report, and the toil, pull_request and cve_mitigate gates approve no profile but current; 0 of $PLANNED trials can be dispatched"
+refuse "no trial executor: fiddle has no command that runs one pilot trial under a named arm profile and returns its trial report, and the gates approve no profile but current; 0 of $PLANNED trials can be dispatched"

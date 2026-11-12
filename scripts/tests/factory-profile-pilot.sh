@@ -5,9 +5,11 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT="$ROOT/scripts/compare-factory-profiles.sh"
 FIXTURE="$ROOT/tests/fixtures/factory/profile-pilot.json"
 CORPUS="$ROOT/tests/fixtures/factory/profile-pilot-corpus.json"
+CVE="$ROOT/tests/fixtures/factory/cve-pilot.json"
+CVE_CORPUS="$ROOT/tests/fixtures/factory/cve-pilot-corpus.json"
 FAILED=0
 CHECKED=0
-EXPECTED=27
+EXPECTED=34
 
 fail() { echo "factory-profile-pilot: FAIL: $*" >&2; FAILED=$((FAILED + 1)); }
 
@@ -15,6 +17,7 @@ DIR=$(mktemp -d "${TMPDIR:-/tmp}/factory-profile-pilot-XXXXXX") || exit 2
 trap 'rm -rf "$DIR"' EXIT
 
 [ -f "$FIXTURE" ] || { echo "factory-profile-pilot: CANNOT RUN (no manifest at $FIXTURE)" >&2; exit 2; }
+[ -f "$CVE" ] && [ -f "$CVE_CORPUS" ] || { echo "factory-profile-pilot: CANNOT RUN (no CVE pilot manifest or corpus file)" >&2; exit 2; }
 [ -f "$CORPUS" ] || { echo "factory-profile-pilot: CANNOT RUN (no corpus file at $CORPUS)" >&2; exit 2; }
 command -v jq >/dev/null 2>&1 || { echo "factory-profile-pilot: CANNOT RUN (jq is not on PATH)" >&2; exit 2; }
 
@@ -50,9 +53,18 @@ world() {
   echo "$DIR/$name/profile-pilot.json"
 }
 
+cve_world() {
+  local name="$1" manifest_filter="$2"
+  mkdir -p "$DIR/$name"
+  jq "$manifest_filter" "$CVE" > "$DIR/$name/cve-pilot.json" \
+    || { echo "factory-profile-pilot: CANNOT RUN (jq could not build the $name manifest)" >&2; exit 2; }
+  cp "$CVE_CORPUS" "$DIR/$name/" || { echo "factory-profile-pilot: CANNOT RUN (could not copy the CVE corpus)" >&2; exit 2; }
+  echo "$DIR/$name/cve-pilot.json"
+}
+
 PIN='{"source": ("a" * 64), "case": ("b" * 64), "acceptance": ("c" * 64)}'
 OTHER='{"source": ("a" * 64), "case": ("d" * 64), "acceptance": ("c" * 64)}'
-PROVENANCE='{"repository": "fixture", "revision": ("e" * 40), "input": "case.json", "oracle": "fiddle/acceptance"}'
+PROVENANCE='{"repository": "fixture", "tree": "base", "revision": ("e" * 40), "input": "case.json", "oracle": "fiddle/acceptance"}'
 ALL_PINNED_CORPUS=".cases |= map(.corpus = $PIN | .provenance = $PROVENANCE | del(.gap))"
 ALL_PINNED_MANIFEST=".cases |= map(.corpus = $PIN) | .prices.cache_write_micros_per_million = 2500000"
 PRICED='.prices.cache_write_micros_per_million = 2500000'
@@ -116,6 +128,22 @@ expect "a fully prepared manifest is refused at the absent trial executor" 2 "no
   env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$(world prepared "$ALL_PINNED_MANIFEST" "$ALL_PINNED_CORPUS")"
 expect "every refusal of the paid path still reports zero launched trials" 2 "PAID TRIALS LAUNCHED: 0" \
   env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$DIR/prepared/profile-pilot.json"
+
+CVE_TOKENS=$(jq -r '.budget.max_processed_tokens' "$CVE")
+expect "the CVE pilot checks offline and plans 4 x 2 x 2 trials" 0 "= 16 planned trials" \
+  bash "$SCRIPT" --check-manifest "$CVE"
+expect "the CVE pilot pins both of its cases" 0 "CORPUS: pinned for 2 of 2 cases" \
+  bash "$SCRIPT" --check-manifest "$CVE"
+expect "a reduced pilot that drops an omission is refused" 2 "declares no toil case and does not declare it omitted" \
+  bash "$SCRIPT" --check-manifest "$(cve_world drop-omission '.omitted |= map(select(.kind != "toil"))')"
+expect "a kind both declared and omitted is refused" 2 "declares a cve_repair case and also declares that kind omitted" \
+  bash "$SCRIPT" --check-manifest "$(cve_world declared-omitted '.omitted += [{"kind": "cve_repair", "reason": "both"}]')"
+expect "an omission without a reason is refused" 2 "omitted[0].reason is not a non-empty string" \
+  bash "$SCRIPT" --check-manifest "$(cve_world no-reason '.omitted[0].reason = ""')"
+expect "the CVE pilot refuses the old token total" 2 "max_processed_tokens: the operator approves 450000000, below the manifest total $CVE_TOKENS" \
+  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS=450000000 FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$CVE"
+expect "the approved CVE pilot reaches the absent trial executor" 2 "no trial executor" \
+  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$CVE_TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" bash "$SCRIPT" --manifest "$CVE"
 
 CHECKED=$((CHECKED + 1))
 [ ! -e "$CANARY" ] || fail "a run invoked a paid-call tool: $(cat "$CANARY")"

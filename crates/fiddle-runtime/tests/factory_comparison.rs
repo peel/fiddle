@@ -833,6 +833,8 @@ fn pilot_refusal_name(refusal: &PilotRefusal) -> &'static str {
         PilotRefusal::Budget(_) => "budget",
         PilotRefusal::TrialCeiling { .. } => "trial_ceiling",
         PilotRefusal::TrialAboveTotal { .. } => "trial_above_total",
+        PilotRefusal::KindDeclaredAndOmitted(_) => "kind_declared_and_omitted",
+        PilotRefusal::KindOmittedTwice(_) => "kind_omitted_twice",
         PilotRefusal::ModelTwice(_) => "model_twice",
         PilotRefusal::NoModel(_) => "no_model",
         PilotRefusal::NoRegistry(_) => "no_registry",
@@ -2108,4 +2110,73 @@ fn admission_name<T>(outcome: Result<T, AdmissionRefusal>) -> &'static str {
         Err(AdmissionRefusal::Unplanned { .. }) => "unplanned",
         Err(AdmissionRefusal::Overflow(_)) => "overflow",
     }
+}
+
+#[test]
+fn a_reduced_pilot_declares_each_omitted_kind_and_plans_only_its_cases() {
+    let manifest = cve_manifest();
+    let registries = registries(&manifest, &Gate::digest_only());
+    let pilot = Pilot::validate(manifest.clone(), &registries).unwrap();
+    assert_eq!(pilot.planned_trials(), 16);
+    let launch = pilot.launch(&approved_total(&manifest), NOW).unwrap();
+    assert_eq!(
+        *launch.prices().rates(),
+        TokenRates {
+            fresh_input: 2_000_000,
+            cache_read: 100_000,
+            cache_write: 2_500_000,
+            output: 10_000_000,
+        }
+    );
+    let shipped = serde_json::to_value(&manifest).unwrap();
+    type Mutation = fn(&mut Value);
+    let cases: Vec<(&str, Mutation)> = vec![
+        ("as-shipped", |_| {}),
+        ("omission-dropped", |m| {
+            m["omitted"].as_array_mut().unwrap().remove(0);
+        }),
+        ("omitted-and-declared", |m| {
+            m["omitted"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kind": "cve_repair", "reason": "declared too"}));
+        }),
+        ("omitted-twice", |m| {
+            let again = m["omitted"][0].clone();
+            m["omitted"].as_array_mut().unwrap().push(again);
+        }),
+        ("empty-reason", |m| m["omitted"][0]["reason"] = json!("")),
+        ("unknown-key", |m| m["omitted"][0]["extra"] = json!(1)),
+    ];
+    let mut outcomes = serde_json::Map::new();
+    for (name, mutate) in cases {
+        let mut value = shipped.clone();
+        mutate(&mut value);
+        outcomes.insert(name.to_string(), json!(validated(&value, &registries)));
+    }
+    assert_eq!(
+        Value::Object(outcomes),
+        json!({
+            "as-shipped": "validated",
+            "omission-dropped": "kind_missing",
+            "omitted-and-declared": "kind_declared_and_omitted",
+            "omitted-twice": "kind_omitted_twice",
+            "empty-reason": "empty_field",
+            "unknown-key": "malformed",
+        })
+    );
+    let full = shipped_manifest();
+    assert!(full.omitted.is_empty(), "the full pilot omits no kind");
+    let full_pilot = Pilot::validate(full.clone(), &registries_for_full(&full)).unwrap();
+    assert_eq!(full_pilot.planned_trials(), 48);
+}
+
+fn cve_manifest() -> Manifest {
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/factory/cve-pilot.json");
+    Manifest::parse(&std::fs::read(file).unwrap()).unwrap()
+}
+
+fn registries_for_full(manifest: &Manifest) -> BTreeMap<String, Profiles> {
+    registries(manifest, &Gate::digest_only())
 }
