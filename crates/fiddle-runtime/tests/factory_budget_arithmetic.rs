@@ -19,6 +19,8 @@ const REASONING_BESIDE: UsageShape = UsageShape {
     reasoning: ReasoningReport::BesideOutput,
 };
 
+const TOKENS_PER_RATE: u64 = 1_000_000;
+
 #[test]
 fn define_pure_token_and_price_accounting_without_overflow() {
     let measured = exercise(
@@ -50,7 +52,10 @@ fn exercise(input: Value) -> Value {
         output: u64::MAX,
         ..rates
     }
-    .charge(&usage);
+    .charge(&Usage {
+        output: u64::MAX,
+        ..usage
+    });
     let overflow_refused = matches!(past_tokens, Err(BudgetError::Overflow(_)))
         && matches!(past_price, Err(BudgetError::Overflow(_)));
 
@@ -246,15 +251,15 @@ fn arithmetic_at_the_u64_boundary_holds_and_one_past_it_is_refused() {
     }
 
     let unit = TokenRates {
-        fresh_input: 1,
-        cache_read: 1,
-        cache_write: 1,
-        output: 1,
+        fresh_input: TOKENS_PER_RATE,
+        cache_read: TOKENS_PER_RATE,
+        cache_write: TOKENS_PER_RATE,
+        output: TOKENS_PER_RATE,
     };
     assert_eq!(unit.charge(&full), Ok(u64::MAX));
     assert_eq!(
         TokenRates {
-            fresh_input: 2,
+            fresh_input: TOKENS_PER_RATE + 1,
             ..unit
         }
         .charge(&full),
@@ -561,7 +566,7 @@ fn a_reservation_settles_at_the_price_it_recorded_after_the_profile_changes() {
     let encoded = serde_json::to_value(&reservation).unwrap();
     assert_eq!(
         encoded["cost"]["rates"],
-        json!({"fresh_input": 4, "cache_read": 1, "cache_write": 5, "output": 8})
+        json!({"fresh_input": 4_000_000, "cache_read": 1_000_000, "cache_write": 5_000_000, "output": 8_000_000})
     );
     let decoded: fiddle_runtime::factory::budget::Reservation =
         serde_json::from_value(encoded).unwrap();
@@ -571,10 +576,10 @@ fn a_reservation_settles_at_the_price_it_recorded_after_the_profile_changes() {
         profile(
             "r2",
             TokenRates {
-                fresh_input: 40,
-                cache_read: 10,
-                cache_write: 50,
-                output: 80,
+                fresh_input: 40_000_000,
+                cache_read: 10_000_000,
+                cache_write: 50_000_000,
+                output: 80_000_000,
             },
         ),
         ProviderContract {
@@ -751,11 +756,12 @@ fn usage_of(value: &Value) -> Usage {
 }
 
 fn rates_of(value: &Value) -> TokenRates {
+    let per_million = |key| number(value, key) * TOKENS_PER_RATE;
     TokenRates {
-        fresh_input: number(value, "fresh_input"),
-        cache_read: number(value, "cache_read"),
-        cache_write: number(value, "cache_write"),
-        output: number(value, "output"),
+        fresh_input: per_million("fresh_input"),
+        cache_read: per_million("cache_read"),
+        cache_write: per_million("cache_write"),
+        output: per_million("output"),
     }
 }
 
@@ -767,10 +773,10 @@ fn number(value: &Value, key: &str) -> u64 {
 
 fn spec_rates() -> TokenRates {
     TokenRates {
-        fresh_input: 4,
-        cache_read: 1,
-        cache_write: 5,
-        output: 8,
+        fresh_input: 4_000_000,
+        cache_read: 1_000_000,
+        cache_write: 5_000_000,
+        output: 8_000_000,
     }
 }
 
@@ -819,4 +825,51 @@ fn a_contract_that_reports_no_usage_normalizes_every_answer_to_missing() {
         normalize(&reporting(CACHE_BESIDE), &counted),
         Ok(Reported::Usage(_))
     ));
+}
+
+#[test]
+fn rates_are_micros_per_million_tokens_and_a_charge_rounds_up_once() {
+    let rates = TokenRates {
+        fresh_input: 2_000_000,
+        cache_read: 200_000,
+        cache_write: 2_500_000,
+        output: 10_000_000,
+    };
+    let charge = |fresh_input, cache_read, cache_write, output| {
+        rates.charge(&Usage {
+            fresh_input,
+            cache_read,
+            cache_write,
+            output,
+        })
+    };
+    assert_eq!(charge(0, 0, 0, 0), Ok(0));
+    assert_eq!(charge(0, 1_000_000, 0, 0), Ok(200_000));
+    assert_eq!(charge(0, 5, 0, 0), Ok(1));
+    assert_eq!(charge(0, 1, 0, 0), Ok(1));
+    assert_eq!(charge(0, 6, 0, 0), Ok(2));
+    assert_eq!(charge(1, 1, 1, 1), Ok(15));
+    assert_eq!(
+        charge(1_000_000, 1_000_000, 1_000_000, 1_000_000),
+        Ok(14_700_000)
+    );
+    let whole = TokenRates {
+        fresh_input: 0,
+        cache_read: 0,
+        cache_write: 0,
+        output: 1_000_000,
+    };
+    let most = Usage {
+        output: u64::MAX,
+        ..Usage::default()
+    };
+    assert_eq!(whole.charge(&most), Ok(u64::MAX));
+    assert_eq!(
+        TokenRates {
+            output: 1_000_001,
+            ..whole
+        }
+        .charge(&most),
+        Err(BudgetError::Overflow("cost_micros"))
+    );
 }

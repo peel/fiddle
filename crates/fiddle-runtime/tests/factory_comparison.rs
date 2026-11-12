@@ -1144,10 +1144,10 @@ async fn run_pilot() -> Run {
     let pilot = Pilot::validate(manifest.clone(), &registries).unwrap();
     let price_revision = manifest.price_revision.as_str().to_string();
     let rates = TokenRates {
-        fresh_input: 1,
-        cache_read: 1,
-        cache_write: 1,
-        output: 1,
+        fresh_input: 1_000_000,
+        cache_read: 1_000_000,
+        cache_write: 1_000_000,
+        output: 1_000_000,
     };
     let pricing = Pricing::conservative(
         PriceProfile::new(&price_revision, "USD", rates).unwrap(),
@@ -1931,13 +1931,12 @@ fn a_money_limit_is_refused_until_the_cache_write_price_is_supplied() {
     assert_eq!(
         *launch.prices().rates(),
         TokenRates {
-            fresh_input: 2,
-            cache_read: 1,
-            cache_write: 3,
-            output: 10,
+            fresh_input: 2_000_000,
+            cache_read: 200_000,
+            cache_write: 2_500_000,
+            output: 10_000_000,
         },
-        "a rate that is not a whole micro per token rounds up, so a reservation never \
-         underestimates"
+        "the pilot keeps each rate in micros per million tokens, so cache read is not rounded"
     );
     assert_eq!(launch.prices().currency(), "USD");
     assert_eq!(

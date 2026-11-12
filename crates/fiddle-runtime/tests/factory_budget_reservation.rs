@@ -1697,10 +1697,10 @@ fn operator_amendment() -> Amendment {
 
 fn rates() -> TokenRates {
     TokenRates {
-        fresh_input: 4,
-        cache_read: 1,
-        cache_write: 5,
-        output: 8,
+        fresh_input: 4_000_000,
+        cache_read: 1_000_000,
+        cache_write: 5_000_000,
+        output: 8_000_000,
     }
 }
 

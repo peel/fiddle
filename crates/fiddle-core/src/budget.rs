@@ -95,15 +95,19 @@ impl Usage {
 
 impl TokenRates {
     pub fn charge(&self, usage: &Usage) -> Result<u64, BudgetError> {
-        sum(
-            "cost_micros",
-            [
-                product(usage.fresh_input, self.fresh_input)?,
-                product(usage.cache_read, self.cache_read)?,
-                product(usage.cache_write, self.cache_write)?,
-                product(usage.output, self.output)?,
-            ],
-        )
+        let overflow = || BudgetError::Overflow("cost_micros");
+        let scaled = [
+            (usage.fresh_input, self.fresh_input),
+            (usage.cache_read, self.cache_read),
+            (usage.cache_write, self.cache_write),
+            (usage.output, self.output),
+        ]
+        .into_iter()
+        .try_fold(0u128, |total, (tokens, rate)| {
+            total.checked_add(u128::from(tokens) * u128::from(rate))
+        })
+        .ok_or_else(overflow)?;
+        u64::try_from(scaled.div_ceil(1_000_000)).map_err(|_| overflow())
     }
 
     pub fn dearest_input(&self) -> u64 {
@@ -174,12 +178,6 @@ fn within(limit: Limit, wanted: u64, max: Option<u64>) -> Result<(), BudgetError
 fn add(quantity: &'static str, left: u64, right: u64) -> Result<u64, BudgetError> {
     left.checked_add(right)
         .ok_or(BudgetError::Overflow(quantity))
-}
-
-fn product(tokens: u64, rate: u64) -> Result<u64, BudgetError> {
-    tokens
-        .checked_mul(rate)
-        .ok_or(BudgetError::Overflow("cost_micros"))
 }
 
 fn sum<const N: usize>(quantity: &'static str, parts: [u64; N]) -> Result<u64, BudgetError> {

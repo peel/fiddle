@@ -37,14 +37,14 @@ LiteLLM enforces the monthly cost limit. These limits are safety nets.
 
 Model: `claude-sonnet-5-5` for all three capabilities.
 
-| rate | micros per million tokens | micros per token, rounded up |
-| --- | --- | --- |
-| fresh input | 2000000 | 2 |
-| cache read | 200000 | 1 (from 0.2) |
-| cache write | unverified | none |
-| output | 10000000 | 10 |
+| rate | micros per million tokens |
+| --- | --- |
+| fresh input | 2000000 |
+| cache read | 200000 |
+| cache write | unverified |
+| output | 10000000 |
 
-A token rate is a whole number of micros. So the cache-read rate rounds up from 0.2 to 1 for estimates and reservations. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost.
+Every rate is in micros per million tokens. A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost.
 
 ## Prerequisites
 

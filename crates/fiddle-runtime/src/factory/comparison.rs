@@ -40,7 +40,6 @@ const INPUT: &str = "factory.profile_comparison.input";
 const NODE: &str = "profile-comparison";
 const WILSON_Z: f64 = 1.96;
 const UNMEASURED: [&str; 2] = ["harness_setup", "maintenance_effort"];
-const TOKENS_PER_MILLION: u64 = 1_000_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -240,13 +239,12 @@ pub struct Prices {
 }
 
 impl Prices {
-    fn per_token(&self) -> Option<TokenRates> {
-        let rate = |per_million: u64| per_million.div_ceil(TOKENS_PER_MILLION);
+    fn rates(&self) -> Option<TokenRates> {
         Some(TokenRates {
-            fresh_input: rate(self.fresh_input_micros_per_million),
-            cache_read: rate(self.cache_read_micros_per_million),
-            cache_write: rate(self.cache_write_micros_per_million?),
-            output: rate(self.output_micros_per_million),
+            fresh_input: self.fresh_input_micros_per_million,
+            cache_read: self.cache_read_micros_per_million,
+            cache_write: self.cache_write_micros_per_million?,
+            output: self.output_micros_per_million,
         })
     }
 }
@@ -566,7 +564,7 @@ impl Pilot {
         let rates = self
             .manifest
             .prices
-            .per_token()
+            .rates()
             .ok_or(LaunchRefusal::CacheWriteUnpriced)?;
         let prices = PriceProfile::new(
             self.manifest.price_revision.as_str(),

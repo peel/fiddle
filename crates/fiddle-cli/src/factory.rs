@@ -1167,7 +1167,7 @@ fn money(
     if prices.is_none() {
         return Err(Rule::from(
             "factory.budget.max_cost_micros needs a price profile: add [factory.prices] with a \
-             revision, a currency and the four token rates in micros",
+             revision, a currency and the four token rates in micros per million tokens",
         ));
     }
     if provider.is_none() {
@@ -3982,10 +3982,10 @@ mod tests {
         [factory.prices]\n\
         revision = \"2026-10-20\"\n\
         currency = \"USD\"\n\
-        fresh_input = 4\n\
-        cache_read = 1\n\
-        cache_write = 5\n\
-        output = 8\n";
+        fresh_input = 4000000\n\
+        cache_read = 1000000\n\
+        cache_write = 5000000\n\
+        output = 8000000\n";
 
     fn metered_document(budget: &str) -> String {
         format!(
