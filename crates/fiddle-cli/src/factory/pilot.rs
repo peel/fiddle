@@ -107,6 +107,28 @@ pub async fn pilot(
         refused("the document names no [factory.provider], so no request can be bounded")
     })?;
     let clients = Arc::new(Clients::configured(config));
+    let transport = clients.protocol().unwrap_or_default();
+    for model in &pilot.manifest().models {
+        if transport != model.protocol {
+            return Err(refused(format!(
+                "[agent] speaks {}, and the manifest runs `{}` on {}; set protocol = \"{}\" in \
+                 [agent]",
+                transport.name(),
+                model.model,
+                model.protocol.name(),
+                model.protocol.name()
+            )));
+        }
+    }
+    if transport != provider.protocol {
+        return Err(refused(format!(
+            "[agent] speaks {}, and [factory.provider] declares {}; set the same protocol = \
+             \"{}\" in both",
+            transport.name(),
+            provider.protocol.name(),
+            transport.name()
+        )));
+    }
     let named = clients
         .model_name()
         .map_err(|error| refused(error.to_string()))?
@@ -152,7 +174,7 @@ pub async fn pilot(
             models: |_: &_| gateway.model.clone(),
             migration: &pilot_migration,
             reviewer: reviewer.as_ref(),
-            transport: provider.protocol,
+            transport,
             contract: provider.contract,
             dir: &work,
             clock: Arc::new(SystemClock),
@@ -255,6 +277,11 @@ fn stopped_text(stopped: &Stopped) -> String {
             excess.calls,
             excess.processed_tokens,
             excess.cost_micros
+        ),
+        Stopped::Unreached { trial, reason } => format!(
+            "trial {} of the {} arm on `{}` never reached a model, so no later trial was \
+             launched: {reason}",
+            trial.trial, trial.arm, trial.case
         ),
         Stopped::Cancelled { trial } => format!(
             "cancelled before trial {} of the {} arm on `{}`",

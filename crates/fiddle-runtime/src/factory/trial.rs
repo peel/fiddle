@@ -26,7 +26,7 @@ use super::pilot::{pin, CorpusFile, PinError, Pinned, ORACLE_ROOT, PROJECT};
 use super::record::{Purpose, RecordHead};
 use super::record_authority::{Proceeded, RecordAuthority, RecordScope};
 use super::reservation::{envelope_id, open_account, reserve, settle, EnvelopeRequest, Settled};
-use crate::agent::account::{Metering, RequestAccount};
+use crate::agent::account::{Charge, Metering, RequestAccount, Statement};
 use crate::agent::AgentBudget;
 use crate::capability::cve::{GroupMigration, MigrationConfig};
 use crate::cve::factory::{qualify, CveRequest};
@@ -130,6 +130,10 @@ pub enum Stopped {
     },
     Cancelled {
         trial: TrialKey,
+    },
+    Unreached {
+        trial: TrialKey,
+        reason: String,
     },
 }
 
@@ -337,9 +341,13 @@ where
                 )
                 .await;
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let produced = developer.produced(developed);
                 let used = request_account.close();
                 let statement = request_account.statement();
+                let produced = developer.produced(developed, &statement);
+                let unreached = match &produced {
+                    Produced::Unreached { reason } => Some(reason.clone()),
+                    _ => None,
+                };
                 drop(request_account);
                 let entry = ledger.settle(envelope, used).await?;
                 let charged = entry
@@ -365,6 +373,10 @@ where
                     review: Some(reviewer.used()),
                     sensors: Some(developer.sensed()),
                 });
+                if let Some(reason) = unreached {
+                    stopped = Some(Stopped::Unreached { trial: key, reason });
+                    break 'trials;
+                }
                 if let Some(excess) = overrun {
                     stopped = Some(Stopped::Overrun { trial: key, excess });
                     break 'trials;
@@ -782,13 +794,20 @@ impl<M> MigrationDeveloper<'_, M> {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(concluded);
     }
 
-    fn produced(&self, developed: Result<Developed, Abandoned>) -> Produced {
+    fn produced(&self, developed: Result<Developed, Abandoned>, statement: &Statement) -> Produced {
         let concluded = self
             .concluded
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let unreached = statement
+            .requests
+            .iter()
+            .all(|request| request.charge == Charge::Released);
         match (&developed, concluded) {
+            (Err(_), Some(Concluded::Failed(reason))) if unreached => {
+                Produced::Unreached { reason }
+            }
             (Err(abandoned), Some(Concluded::Terminal(kind))) if abandoned.attempts.is_empty() => {
                 Produced::Terminal(kind)
             }

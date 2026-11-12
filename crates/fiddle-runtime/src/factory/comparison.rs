@@ -672,6 +672,14 @@ impl Pilot {
                 .filter(|_| report.trial < self.manifest.trials_per_case)
                 .copied()
                 .ok_or_else(unplanned)?;
+            if let Produced::Unreached { reason } = &report.produced {
+                return Err(ComparisonRefusal::Unreached {
+                    arm: report.arm,
+                    case: report.case.clone(),
+                    trial: report.trial,
+                    reason: reason.clone(),
+                });
+            }
             if !held.insert((report.arm, order, report.trial)) {
                 return Err(ComparisonRefusal::TrialTwice {
                     arm: report.arm,
@@ -769,7 +777,10 @@ impl Pilot {
             (Produced::Developed(developed), TerminalKind::Finished) => {
                 developed.accepted().is_some()
             }
-            (Produced::Developed(_) | Produced::Abandoned { .. }, _) => false,
+            (
+                Produced::Developed(_) | Produced::Abandoned { .. } | Produced::Unreached { .. },
+                _,
+            ) => false,
         };
         let measured = settlement.basis == Basis::Measured
             && statement.held == Spent::default()
@@ -992,6 +1003,9 @@ pub enum Produced {
         error: DevelopmentError,
     },
     Terminal(TerminalKind),
+    Unreached {
+        reason: String,
+    },
 }
 
 impl Produced {
@@ -999,7 +1013,7 @@ impl Produced {
         match self {
             Produced::Developed(developed) => &developed.attempts,
             Produced::Abandoned { attempts, .. } => attempts,
-            Produced::Terminal(_) => &[],
+            Produced::Terminal(_) | Produced::Unreached { .. } => &[],
         }
     }
 }
@@ -1269,6 +1283,17 @@ pub struct TrialReport {
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum ComparisonRefusal {
+    #[error(
+        "trial {trial} of the {arm} arm on `{case}` never reached a model ({reason}), so the \
+         pilot measured nothing about its profile"
+    )]
+    Unreached {
+        arm: Arm,
+        case: String,
+        trial: u32,
+        reason: String,
+    },
+
     #[error("the case `{case}` pins no corpus, so no trial of it can be compared")]
     Unpinned { case: String },
 
@@ -1642,6 +1667,9 @@ enum RawOutcome<'a> {
         terminal: TerminalKind,
         attempts: Vec<RawAttempt<'a>>,
     },
+    Unreached {
+        reason: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -1693,6 +1721,7 @@ fn raw(pilot: &str, trial: &Trial<'_>) -> Result<Vec<u8>, ComparisonRefusal> {
             terminal: *terminal,
             attempts: attempts(),
         },
+        Produced::Unreached { reason } => RawOutcome::Unreached { reason },
     };
     let statement = &report.statement;
     serde_json::to_vec(&RawTrial {

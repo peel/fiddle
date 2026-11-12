@@ -847,6 +847,7 @@ fn pilot_refusal_name(refusal: &PilotRefusal) -> &'static str {
 fn refusal_name(refusal: &ComparisonRefusal) -> String {
     match refusal {
         ComparisonRefusal::Unpinned { .. } => "unpinned".to_string(),
+        ComparisonRefusal::Unreached { .. } => "unreached".to_string(),
         ComparisonRefusal::Unplanned { .. } => "unplanned".to_string(),
         ComparisonRefusal::TrialTwice { .. } => "trial_twice".to_string(),
         ComparisonRefusal::Incomplete { .. } => "incomplete".to_string(),

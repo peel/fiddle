@@ -89,3 +89,120 @@ fn the_pilot_command_refuses_before_any_request_until_every_prerequisite_holds()
         "a refused pilot writes no evidence"
     );
 }
+
+fn example(dir: &Path, edit: impl Fn(String) -> String) -> std::path::PathBuf {
+    let text =
+        std::fs::read_to_string(repo_root().join("tests/fixtures/factory/cve-pilot-fiddle.toml"))
+            .unwrap();
+    let path = dir.join("fiddle.toml");
+    std::fs::write(&path, edit(text)).unwrap();
+    std::fs::create_dir_all(dir.join(".fiddle/pilot/stub")).unwrap();
+    path
+}
+
+fn closed_port() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    format!("http://127.0.0.1:{port}")
+}
+
+fn in_dir(dir: &Path, command: &mut Command, base_url: &str) -> Output {
+    command
+        .current_dir(dir)
+        .env("FIDDLE_PILOT_BASE_URL", base_url)
+        .env("LITELLM_API_KEY", "sk-pilot-example-not-a-key")
+        .output()
+        .unwrap()
+}
+
+fn pilot_in(dir: &Path, config: &Path, evidence: &Path, base_url: &str) -> Output {
+    let root = repo_root();
+    in_dir(
+        dir,
+        Command::new(fiddle_binary())
+            .arg("--config")
+            .arg(config)
+            .arg("pilot")
+            .arg("--manifest")
+            .arg(root.join("tests/fixtures/factory/cve-pilot.json"))
+            .arg("--evidence")
+            .arg(evidence)
+            .arg("--root")
+            .arg(&root)
+            .envs(APPROVED),
+        base_url,
+    )
+}
+
+#[test]
+fn the_example_document_parses_and_a_gateway_no_request_reaches_stops_the_pilot() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = example(dir.path(), |text| text);
+    let checked = in_dir(
+        dir.path(),
+        Command::new(fiddle_binary())
+            .arg("--config")
+            .arg(&config)
+            .args(["config", "check"]),
+        "http://127.0.0.1:1",
+    );
+    assert_eq!(
+        checked.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+
+    let evidence = dir.path().join("evidence");
+    std::fs::create_dir_all(&evidence).unwrap();
+    let ran = pilot_in(dir.path(), &config, &evidence, &closed_port());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(ran.status.code(), Some(10), "{said}");
+    assert!(
+        said.contains("STOPPED") && said.contains("never reached a model"),
+        "{said}"
+    );
+    assert!(!said.contains("COMPARISON"), "{said}");
+    assert!(!evidence.join("comparison.json").exists());
+    assert_eq!(
+        std::fs::read_dir(evidence.join("trials")).unwrap().count(),
+        1,
+        "the unreached trial keeps its record"
+    );
+}
+
+#[test]
+fn an_agent_on_another_protocol_than_the_pilot_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = example(dir.path(), |text| {
+        text.replacen("protocol = \"messages\"\nmax_turns", "max_turns", 1)
+    });
+    let evidence = dir.path().join("evidence");
+    std::fs::create_dir_all(&evidence).unwrap();
+    let ran = pilot_in(dir.path(), &config, &evidence, &closed_port());
+    refused(&ran, "[agent] speaks chat-completions");
+    refused(&ran, "protocol = \"messages\"");
+    assert_eq!(std::fs::read_dir(&evidence).unwrap().count(), 0);
+
+    let other = tempfile::tempdir().unwrap();
+    let config = example(other.path(), |text| {
+        text.replacen(
+            "[factory.provider]\nprotocol = \"messages\"",
+            "[factory.provider]\nprotocol = \"chat-completions\"",
+            1,
+        )
+    });
+    let evidence = other.path().join("evidence");
+    std::fs::create_dir_all(&evidence).unwrap();
+    let ran = pilot_in(other.path(), &config, &evidence, &closed_port());
+    refused(&ran, "[factory.provider] declares chat-completions");
+    assert_eq!(std::fs::read_dir(&evidence).unwrap().count(), 0);
+}

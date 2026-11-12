@@ -30,19 +30,35 @@ The offline check makes no paid call:
 scripts/compare-factory-profiles.sh --check-manifest tests/fixtures/factory/cve-pilot.json
 ```
 
-The paid pilot needs the totals that the operator approves, a fiddle document and an empty evidence directory. Each total must equal the manifest budget. The document needs `[agent]` with `model = "claude-sonnet-5-5"` and the messages protocol, and `[factory]` with `[factory.provider]` (`protocol = "messages"`, `reports_usage = true`, `caps_output = true`). Run it inside `nix develop`, so that `go` and `git` are on the PATH:
+The paid pilot needs the totals that the operator approves, a fiddle document and an empty evidence directory. Each total must equal the manifest budget.
+
+The document is `tests/fixtures/factory/cve-pilot-fiddle.toml`. It holds no secret: `[agent]` reads its base URL from `FIDDLE_PILOT_BASE_URL` and its key from `LITELLM_API_KEY`. It needs every table it names:
+
+| table | what the pilot needs from it |
+| --- | --- |
+| `[project]`, `[stub]`, `[report]` | the document must load; `[stub]` and `[report]` are relative to the working directory |
+| `[agent]` | `model = "claude-sonnet-5-5"` and `protocol = "messages"`; without `protocol` the agent speaks chat-completions, and `fiddle pilot` refuses |
+| `[factory]` | `mode = "observed"`, `record_prefix`, `lease`, `isolation_profile`, `agent_profile` |
+| `[factory.budget]`, `[factory.resources]`, `[factory.context]` | the factory section must load |
+| `[factory.provider]` | `protocol = "messages"`, `reports_usage = true`, `caps_output = true` |
+
+`fiddle pilot` refuses, with exit 2 and before any request, unless `[agent]`, the manifest model and `[factory.provider]` all name the messages protocol. Run the launch from the checkout root, inside `nix develop`, so that `go` and `git` are on the PATH:
 
 ```bash
+mkdir -p .fiddle/pilot/stub /path/to/empty-evidence-dir
 FIDDLE_PILOT_MAX_CALLS=2000 \
 FIDDLE_PILOT_MAX_TOKENS=900000000 \
 FIDDLE_PILOT_MAX_COST_MICROS=90000000 \
-FIDDLE_PILOT_CONFIG=/path/to/fiddle.toml \
+FIDDLE_PILOT_CONFIG=tests/fixtures/factory/cve-pilot-fiddle.toml \
 FIDDLE_PILOT_EVIDENCE=/path/to/empty-evidence-dir \
+FIDDLE_PILOT_BASE_URL=<the LiteLLM base URL> \
 FIDDLE_BIN=target/release/fiddle \
 scripts/compare-factory-profiles.sh --manifest tests/fixtures/factory/cve-pilot.json
 ```
 
-The script checks everything offline, prints `HANDING OFF: 16 planned trials`, and runs `fiddle --config <document> pilot --manifest <manifest> --evidence <dir> --root <checkout>`. `fiddle pilot` checks the same totals again, plus the evidence directory, the provider contract, the model name, the protocol and usage reporting, before its first request. It writes one report per trial under `<dir>/trials`, and `<dir>/comparison.json` when all 16 trials ran. A pilot that stops early exits 10 and names why.
+`LITELLM_API_KEY` must already be set in the environment. The script checks everything offline, prints `HANDING OFF: 16 planned trials`, and runs `fiddle --config <document> pilot --manifest <manifest> --evidence <dir> --root <checkout>`. `fiddle pilot` checks the same totals again, plus the evidence directory, the provider contract, the model name and the protocol, before its first request. It writes one report per trial under `<dir>/trials`, and `<dir>/comparison.json` when all 16 trials ran.
+
+A trial whose every request failed to connect, or that failed before any request, is recorded as `unreached`, with its reason. It is never recorded as a model that produced nothing. The pilot stops after that trial, exits 10 and prints `STOPPED`, and the comparison refuses any set of reports that holds an unreached trial. Any other early stop exits 10 too.
 
 ## Limits
 

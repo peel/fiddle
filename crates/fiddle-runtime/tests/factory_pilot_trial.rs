@@ -505,3 +505,77 @@ async fn a_trial_that_edits_the_oracle_fails_in_every_arm() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_no_request_reaches_stops_the_pilot_and_blocks_the_comparison() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let gateway = fiddle_runtime::gateway::completion_model(
+        Protocol::Messages,
+        fiddle_runtime::gateway::Thinking::Default,
+        &format!("http://127.0.0.1:{port}"),
+        "unused-key".to_string(),
+        "PILOT_TEST_KEY",
+        "claude-sonnet-5-5",
+    )
+    .unwrap();
+    let manifest = manifest();
+    let acceptance = validator().digest().unwrap();
+    let (approval, profiles) = pilot_profiles(acceptance);
+    let registry =
+        Profiles::register(&approval, AgentProfile::current(acceptance), profiles).unwrap();
+    let pilot = Pilot::validate(
+        manifest.clone(),
+        &BTreeMap::from([(CAPABILITY.to_string(), registry)]),
+    )
+    .unwrap();
+    let corpus =
+        CorpusFile::read(&root().join("tests/fixtures/factory/cve-pilot-corpus.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let checker = validator();
+    let ran = run(
+        Arena {
+            pilot: &pilot,
+            root: &root(),
+            corpus: &corpus,
+            guides: &root().join("tests/fixtures/factory/pilot-cve/guides"),
+            validator: &checker,
+            models: |_: &TrialKey| gateway.model.clone(),
+            migration: &pilot_migration,
+            reviewer: &Reviewer,
+            transport: Protocol::Messages,
+            contract: contract(true),
+            dir: dir.path(),
+            clock: Arc::new(SystemClock),
+            cancel: CancellationToken::new(),
+            acceptance_timeout: Duration::from_secs(120),
+        },
+        &approved(&manifest),
+    )
+    .await
+    .unwrap();
+    match &ran.stopped {
+        Some(Stopped::Unreached { trial, reason }) => {
+            assert_eq!(
+                trial,
+                &TrialKey::new(Arm::MinimalFinalGate, "cve-repair", 0)
+            );
+            assert!(!reason.is_empty());
+        }
+        other => panic!("a trial no request reached stops the pilot: {other:?}"),
+    }
+    assert_eq!(ran.reports.len(), 1);
+    assert!(
+        matches!(ran.reports[0].produced, Produced::Unreached { .. }),
+        "the trial keeps its transport failure: {:?}",
+        ran.reports[0].produced
+    );
+    assert_eq!(ran.spent.calls, 0);
+    assert!(matches!(
+        pilot.compare(&ran.reports),
+        Err(ComparisonRefusal::Unreached { .. })
+    ));
+}
