@@ -28,5 +28,6 @@ pub mod scheduler;
 pub mod schema;
 pub mod sources;
 pub mod tool_cache;
+pub mod trial;
 pub mod validate;
 pub mod worker;

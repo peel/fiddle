@@ -1815,3 +1815,66 @@ async fn the_production_seam_lands_a_group_in_a_real_worktree() {
         "and the worktree is clean, so nothing was left staged or unstaged"
     );
 }
+
+#[tokio::test]
+async fn a_guide_and_a_gate_failure_reach_the_request_and_their_absence_changes_nothing() {
+    const GUIDE: &str = "pilot-guide-sentinel-7c1e: edit go.mod and go.sum together";
+    const FAILURE: &str = "pilot-gate-failure-sentinel-42ab: the acceptance check failed";
+    let opening = |model: &MockCompletionModel| {
+        serde_json::to_string(&model.requests()[0]).expect("a CompletionRequest serializes")
+    };
+    let world = migration_world().await;
+    let plain = MockCompletionModel::new(migrates());
+    GroupMigration::new(plain.clone(), world.config())
+        .migrate(
+            &world.workspace(),
+            &world.findings,
+            None,
+            &Default::default(),
+            &[],
+            &[],
+        )
+        .await
+        .expect("a scripted migration completes");
+    let unguided = MockCompletionModel::new(migrates());
+    GroupMigration::new(unguided.clone(), world.config())
+        .guided(vec![])
+        .after_gate_failure(None)
+        .migrate(
+            &world.workspace(),
+            &world.findings,
+            None,
+            &Default::default(),
+            &[],
+            &[],
+        )
+        .await
+        .expect("a scripted migration completes");
+    let guided = MockCompletionModel::new(migrates());
+    GroupMigration::new(guided.clone(), world.config())
+        .guided(vec![GUIDE.to_string()])
+        .after_gate_failure(Some(FAILURE.to_string()))
+        .migrate(
+            &world.workspace(),
+            &world.findings,
+            None,
+            &Default::default(),
+            &[],
+            &[],
+        )
+        .await
+        .expect("a scripted migration completes");
+    let (plain, unguided, guided) = (opening(&plain), opening(&unguided), opening(&guided));
+    assert!(!plain.contains(GUIDE) && !plain.contains(FAILURE));
+    assert_eq!(
+        plain.replace(world.workspace_root().to_string_lossy().as_ref(), ""),
+        unguided.replace(world.workspace_root().to_string_lossy().as_ref(), ""),
+        "no guide and no gate failure leave the production request as it was"
+    );
+    assert!(guided.contains(GUIDE), "the guide text reaches the request");
+    assert!(
+        guided.contains(FAILURE),
+        "the gate failure reaches the request"
+    );
+    assert_ne!(plain, guided);
+}

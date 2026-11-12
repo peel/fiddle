@@ -247,6 +247,11 @@ The scanner reported no advisory against this project, so there is nothing to \
 repair. Your work is what the person above asked for. Make that change, run the \
 check, and report the files you changed.";
 
+const GUIDES_FRAME: &str = "Follow these approved guides for this repair:";
+
+const GATE_FAILURE_FRAME: &str =
+    "Your previous candidate failed the independent acceptance gate. What it reported:";
+
 fn migration_task(
     findings: &[&ProjectedFinding],
     failure: Option<&GenuineFailure>,
@@ -752,14 +757,39 @@ pub struct GroupMigration<M> {
     model: M,
     config: MigrationConfig,
     receipts: Arc<Mutex<ToolReceipts>>,
+    guides: Vec<String>,
+    gate_failure: Option<String>,
 }
 
 impl<M> GroupMigration<M> {
+    pub fn guided(mut self, guides: Vec<String>) -> Self {
+        self.guides = guides;
+        self
+    }
+
+    pub fn after_gate_failure(mut self, failure: Option<String>) -> Self {
+        self.gate_failure = failure;
+        self
+    }
+
+    fn briefed(&self, task: String) -> String {
+        let mut sections = vec![task];
+        if !self.guides.is_empty() {
+            sections.push(format!("{GUIDES_FRAME}\n\n{}", self.guides.join("\n\n")));
+        }
+        if let Some(failure) = &self.gate_failure {
+            sections.push(format!("{GATE_FAILURE_FRAME}\n\n{failure}"));
+        }
+        sections.join("\n\n")
+    }
+
     pub fn new(model: M, config: MigrationConfig) -> Self {
         GroupMigration {
             model,
             config,
             receipts: Arc::new(Mutex::new(ToolReceipts::default())),
+            guides: Vec::new(),
+            gate_failure: None,
         }
     }
 
@@ -785,12 +815,12 @@ where
         asked: &[ChangesRequested],
     ) -> Result<MigrationAttempt, CapabilityError> {
         let findings: Vec<&ProjectedFinding> = findings.iter().collect();
-        let task = format!(
+        let task = self.briefed(format!(
             "{}{}{}",
             migration_task(&findings, failure, said, asked),
             already_failing_sentence(&baseline.failed),
             already_passing_sentence(&baseline.passed)
-        );
+        ));
 
         let bumped: Vec<String> = workspace
             .changed_files()?

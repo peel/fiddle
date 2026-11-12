@@ -1193,6 +1193,10 @@ impl PilotAccount {
         self.spent
     }
 
+    pub fn limits(&self) -> BudgetLimits {
+        self.limits
+    }
+
     pub fn held(&self) -> Spent {
         self.held
     }
@@ -1237,6 +1241,7 @@ pub struct TrialReport {
     pub elapsed_ms: Option<u64>,
     pub sensor_ms: Option<u64>,
     pub interventions: Option<u64>,
+    pub review: Option<Spent>,
 }
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
@@ -1596,6 +1601,7 @@ struct RawTrial<'a> {
     elapsed_ms: Option<u64>,
     sensor_ms: Option<u64>,
     interventions: Option<u64>,
+    review: Option<Spent>,
 }
 
 #[derive(Serialize)]
@@ -1695,6 +1701,7 @@ fn raw(pilot: &str, trial: &Trial<'_>) -> Result<Vec<u8>, ComparisonRefusal> {
         elapsed_ms: report.elapsed_ms,
         sensor_ms: report.sensor_ms,
         interventions: report.interventions,
+        review: report.review,
     })
     .map_err(|error| ComparisonRefusal::Encode(error.to_string()))
 }
