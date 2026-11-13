@@ -70,6 +70,7 @@ async-trait.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 reqwest.workspace = true
+bytes.workspace = true
 base64.workspace = true
 schemars.workspace = true
 time.workspace = true

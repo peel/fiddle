@@ -1894,13 +1894,14 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             manifest,
             evidence,
             root,
+            capture,
         } => {
             let config = config::load(&cli.config)?;
             let cancel = CancellationToken::new();
             cancel_on_interrupt(&cancel);
             println!(
                 "{}",
-                factory::pilot::pilot(&config, manifest, evidence, root, &cancel).await?
+                factory::pilot::pilot(&config, manifest, evidence, root, *capture, &cancel).await?
             );
             Ok(RunOutcome::Completed)
         }

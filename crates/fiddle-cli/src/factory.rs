@@ -3180,10 +3180,11 @@ async fn serve(
             manifest,
             evidence,
             root,
+            capture,
         } => {
             let config = config::load(&cli.config)?;
             let cancel = CancellationToken::new();
-            pilot::pilot(&config, manifest, evidence, root, &cancel)
+            pilot::pilot(&config, manifest, evidence, root, *capture, &cancel)
                 .await
                 .map(|answer| (answer, RunOutcome::Completed))
         }

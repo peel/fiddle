@@ -274,4 +274,10 @@ FIDDLE="${FIDDLE_BIN:-fiddle}"
 command -v "$FIDDLE" >/dev/null 2>&1 || refuse "the fiddle binary '$FIDDLE' is not on PATH; set FIDDLE_BIN"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 echo "HANDING OFF: $PLANNED planned trials to $FIDDLE pilot"
-exec "$FIDDLE" --config "$FIDDLE_PILOT_CONFIG" pilot --manifest "$MANIFEST" --evidence "$FIDDLE_PILOT_EVIDENCE" --root "$ROOT"
+CAPTURE=()
+case "${FIDDLE_PILOT_CAPTURE:-}" in
+  '') ;;
+  1) CAPTURE=(--capture); echo "CAPTURE: every model exchange under $FIDDLE_PILOT_EVIDENCE/capture, without the key" ;;
+  *) refuse "FIDDLE_PILOT_CAPTURE is '$FIDDLE_PILOT_CAPTURE'; set it to 1 to capture, or leave it unset" ;;
+esac
+exec "$FIDDLE" --config "$FIDDLE_PILOT_CONFIG" pilot --manifest "$MANIFEST" --evidence "$FIDDLE_PILOT_EVIDENCE" --root "$ROOT" ${CAPTURE[@]+"${CAPTURE[@]}"}

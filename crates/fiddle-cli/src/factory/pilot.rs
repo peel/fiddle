@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use fiddle_runtime::cve::factory::{pilot_profiles, validator};
 use fiddle_runtime::factory::agent_profile::{AgentProfile, Profiles};
-use fiddle_runtime::factory::comparison::{Manifest, OperatorBudget, Pilot, TrialReport};
+use fiddle_runtime::factory::comparison::{Manifest, OperatorBudget, Pilot, TrialKey, TrialReport};
 use fiddle_runtime::factory::lease::Clock;
 use fiddle_runtime::factory::pilot::CorpusFile;
 use fiddle_runtime::factory::trial::{
     pilot_migration, run, Arena, Stopped, SystemClock, TrialError,
 };
+use fiddle_runtime::gateway::Thinking;
 use tokio_util::sync::CancellationToken;
 
 use super::clients::Clients;
@@ -58,6 +59,7 @@ pub async fn pilot(
     manifest_path: &Path,
     evidence: &Path,
     root: &Path,
+    capture: bool,
     cancel: &CancellationToken,
 ) -> Result<String, FactoryError> {
     let approved = operator_total()?;
@@ -147,8 +149,18 @@ pub async fn pilot(
             model.model
         )));
     }
-    let gateway = clients
-        .model()
+    if clients
+        .thinking()
+        .is_some_and(|thinking| thinking != Thinking::Default)
+    {
+        return Err(refused(
+            "the pilot sends no thinking setting, and [agent] names one; remove `thinking` from \
+             [agent]",
+        ));
+    }
+    let captures = evidence.join("capture");
+    let (model, captured) = clients
+        .captured(capture.then_some(captures.as_path()))
         .map_err(|error| refused(error.to_string()))?;
     let corpus_path = manifest_path
         .parent()
@@ -179,7 +191,12 @@ pub async fn pilot(
             corpus: &corpus,
             guides: &guides,
             validator: &validator(),
-            models: |_: &_| gateway.model.clone(),
+            models: |key: &TrialKey| {
+                if let Some(captured) = &captured {
+                    captured.label(&format!("{}-{}-{}", key.arm.as_str(), key.case, key.trial));
+                }
+                model.clone()
+            },
             migration: &pilot_migration,
             reviewer: reviewer.as_ref(),
             record: &kept,

@@ -41,7 +41,7 @@ use crate::git::GitCli;
 use crate::workspace::declared::{DeclaredCommand, Extend};
 use crate::workspace::{Workspace, WorkspaceCommand, WorkspacePath};
 use rig_core::completion::{
-    CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
+    AssistantContent, CompletionError, CompletionModel, CompletionRequest, CompletionResponse,
 };
 use rig_core::http_client::Error as HttpError;
 use rig_core::streaming::StreamingCompletionResponse;
@@ -882,6 +882,13 @@ where
                     self.faults.push(fault_of(error));
                     return answered;
                 }
+                Ok(response) if unreadable(response) => {
+                    let reason = "the answer carries no usage and no readable content".to_string();
+                    self.faults.push(Fault::Unreadable {
+                        reason: reason.clone(),
+                    });
+                    return Err(CompletionError::ResponseError(reason));
+                }
                 Ok(_) => return answered,
             }
         }
@@ -897,6 +904,15 @@ where
     fn composes_native_output_with_tools(&self) -> bool {
         self.model.composes_native_output_with_tools()
     }
+}
+
+fn unreadable<R>(response: &CompletionResponse<R>) -> bool {
+    let silent = response.choice.iter().all(|content| match content {
+        AssistantContent::Text(text) => text.text.trim().is_empty(),
+        AssistantContent::ToolCall(_) => false,
+        _ => true,
+    });
+    silent && response.usage == rig_core::completion::Usage::new()
 }
 
 fn rate_limited(error: &CompletionError) -> bool {
@@ -940,9 +956,8 @@ fn fault_of(error: &CompletionError) -> Fault {
             status: None,
             reason: "the provider reported an error".to_string(),
         },
-        CompletionError::JsonError(_) | CompletionError::ResponseError(_) => Fault::Provider {
-            status: None,
-            reason: "the provider's answer could not be read".to_string(),
+        CompletionError::JsonError(_) | CompletionError::ResponseError(_) => Fault::Unreadable {
+            reason: "the answer is not a well-formed message".to_string(),
         },
         _ => Fault::Local {
             reason: "the request could not be built".to_string(),

@@ -2,6 +2,7 @@ extern crate self as fiddle_runtime;
 
 pub mod agent;
 pub mod capability;
+pub mod capture;
 pub mod cve;
 pub mod effect;
 pub mod evaluate;

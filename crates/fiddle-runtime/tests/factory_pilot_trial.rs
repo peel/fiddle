@@ -631,6 +631,14 @@ fn closed_port() -> String {
 }
 
 async fn answering(status: u16) -> String {
+    answering_with(
+        status,
+        r#"{"type":"error","error":{"type":"pilot_probe","message":"refused"}}"#,
+    )
+    .await
+}
+
+async fn answering_with(status: u16, body: &'static str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -662,7 +670,6 @@ async fn answering(status: u16) -> String {
                         }
                     }
                 }
-                let body = r#"{"type":"error","error":{"type":"pilot_probe","message":"refused"}}"#;
                 let answer = format!(
                     "HTTP/1.1 {status} Pilot\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -974,4 +981,42 @@ async fn a_trial_whose_settlement_failed_can_still_be_recorded() {
     let record: Value = serde_json::from_slice(&driven.pilot.record(&unsettled).unwrap()).unwrap();
     assert_eq!(record["envelope"]["settlement"], Value::Null, "{record}");
     assert_eq!(record["accepted"], json!(false), "{record}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_200_with_no_usage_and_no_content_is_an_unreadable_provider_answer() {
+    let empty = r#"{"id":"msg_empty","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":""}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
+    let (ran, pilot, recorded) = faulted_by(&answering_with(200, empty).await).await;
+    let ran = ran.unwrap();
+    match &ran.stopped {
+        Some(Stopped::Faulted {
+            fault: Fault::Unreadable { .. },
+            ..
+        }) => {}
+        other => panic!("an unreadable 200 stops the pilot: {other:?}"),
+    }
+    assert_eq!((ran.reports.len(), recorded), (1, 1));
+    assert!(matches!(
+        pilot.compare(&ran.reports),
+        Err(ComparisonRefusal::Faulted { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_well_formed_answer_that_misses_the_report_schema_is_a_model_failure() {
+    let prose = r#"{"id":"msg_prose","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"I moved the module, all done."}],"stop_reason":"end_turn","usage":{"input_tokens":900,"output_tokens":12}}"#;
+    let (ran, _, recorded) = faulted_by(&answering_with(200, prose).await).await;
+    let ran = ran.unwrap();
+    assert_eq!(ran.stopped, None);
+    assert_eq!((ran.reports.len(), recorded), (16, 16));
+    assert!(
+        ran.reports
+            .iter()
+            .all(|report| matches!(report.produced, Produced::ModelFailed { .. })),
+        "{:?}",
+        ran.reports
+            .iter()
+            .map(|report| &report.produced)
+            .collect::<Vec<_>>()
+    );
 }

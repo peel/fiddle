@@ -271,6 +271,27 @@ pub fn completion_model(
     Ok(Gateway { model, redaction })
 }
 
+pub fn captured_messages_model(
+    base_url: &str,
+    api_key: String,
+    variable: &str,
+    model: &str,
+    capture: Option<std::sync::Arc<crate::capture::Capture>>,
+) -> Result<anthropic::completion::CompletionModel<crate::capture::Capturing>, GatewayError> {
+    let unbuilt = || GatewayError {
+        base_url: base_url.to_string(),
+        variable: variable.to_string(),
+    };
+    Ok(anthropic::Client::builder()
+        .http_client(crate::capture::Capturing::new(capture))
+        .api_key(api_key)
+        .base_url(base_url)
+        .build()
+        .map_err(|_| unbuilt())?
+        .completion_model(model)
+        .with_prompt_caching())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

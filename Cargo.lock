@@ -645,6 +645,7 @@ dependencies = [
  "base64",
  "blake3",
  "boon",
+ "bytes",
  "capability-extension",
  "fiddle-core",
  "fiddle-macros",

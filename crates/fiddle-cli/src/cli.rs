@@ -67,6 +67,14 @@ pub enum Command {
             help = "The checkout the corpus file's fixture paths are relative to."
         )]
         root: PathBuf,
+
+        #[arg(
+            long,
+            help = "Keep every model request and response under <evidence>/capture: the status, \
+                    the headers but no credential or cookie, and the bodies, with the key \
+                    scrubbed."
+        )]
+        capture: bool,
     },
 
     #[command(about = "Amend the budget account of an observed factory generation.")]

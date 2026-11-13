@@ -206,3 +206,51 @@ fn an_agent_on_another_protocol_than_the_pilot_is_refused() {
     refused(&ran, "[factory.provider] declares chat-completions");
     assert_eq!(std::fs::read_dir(&evidence).unwrap().count(), 0);
 }
+
+#[test]
+fn a_captured_pilot_keeps_each_exchange_and_never_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = example(dir.path(), |text| text);
+    let evidence = dir.path().join("evidence");
+    std::fs::create_dir_all(&evidence).unwrap();
+    let root = repo_root();
+    let ran = in_dir(
+        dir.path(),
+        Command::new(fiddle_binary())
+            .arg("--config")
+            .arg(&config)
+            .arg("pilot")
+            .arg("--manifest")
+            .arg(root.join("tests/fixtures/factory/cve-pilot.json"))
+            .arg("--evidence")
+            .arg(&evidence)
+            .arg("--root")
+            .arg(&root)
+            .arg("--capture")
+            .envs(APPROVED),
+        &closed_port(),
+    );
+    assert_eq!(ran.status.code(), Some(10));
+    let captured: Vec<(String, String)> = std::fs::read_dir(evidence.join("capture"))
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read_to_string(&path).unwrap(),
+            )
+        })
+        .collect();
+    let names: Vec<&str> = captured.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        names.contains(&"minimal_final_gate-cve-repair-0-000-request.json")
+            && names.contains(&"minimal_final_gate-cve-repair-0-000-response.json"),
+        "{names:?}"
+    );
+    for (name, text) in &captured {
+        assert!(
+            !text.contains("sk-pilot-example-not-a-key"),
+            "{name} holds the key"
+        );
+    }
+}

@@ -9,7 +9,7 @@ CVE="$ROOT/tests/fixtures/factory/cve-pilot.json"
 CVE_CORPUS="$ROOT/tests/fixtures/factory/cve-pilot-corpus.json"
 FAILED=0
 CHECKED=0
-EXPECTED=37
+EXPECTED=39
 
 fail() { echo "factory-profile-pilot: FAIL: $*" >&2; FAILED=$((FAILED + 1)); }
 
@@ -164,6 +164,15 @@ expect "the approved CVE pilot hands its 16 trials to fiddle pilot" 0 "HANDING O
 CHECKED=$((CHECKED + 1))
 [ "$(cat "$HANDOFF" 2>/dev/null)" = "--config $DOCUMENT pilot --manifest $CVE --evidence $EVIDENCE --root $ROOT" ] \
   || fail "the handoff is not the one fiddle pilot command: $(cat "$HANDOFF" 2>/dev/null)"
+mkdir -p "$DIR/captured"
+expect "a captured pilot hands off with --capture" 0 "CAPTURE: every model exchange" \
+  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$CVE_TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" \
+  FIDDLE_PILOT_CONFIG="$DOCUMENT" FIDDLE_PILOT_EVIDENCE="$DIR/captured" FIDDLE_PILOT_CAPTURE=1 bash "$SCRIPT" --manifest "$CVE"
+[ "$(tail -1 "$HANDOFF")" = "--config $DOCUMENT pilot --manifest $CVE --evidence $DIR/captured --root $ROOT --capture" ] \
+  || fail "the captured handoff is not the fiddle pilot command with --capture: $(tail -1 "$HANDOFF")"
+expect "a capture switch other than 1 is refused" 2 "FIDDLE_PILOT_CAPTURE is 'yes'" \
+  env FIDDLE_PILOT_MAX_CALLS="$CALLS" FIDDLE_PILOT_MAX_TOKENS="$CVE_TOKENS" FIDDLE_PILOT_MAX_COST_MICROS="$MONEY" \
+  FIDDLE_PILOT_CONFIG="$DOCUMENT" FIDDLE_PILOT_EVIDENCE="$EVIDENCE" FIDDLE_PILOT_CAPTURE=yes bash "$SCRIPT" --manifest "$CVE"
 
 CHECKED=$((CHECKED + 1))
 [ ! -e "$CANARY" ] || fail "a run invoked a paid-call tool: $(cat "$CANARY")"

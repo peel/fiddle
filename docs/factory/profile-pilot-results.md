@@ -1,7 +1,6 @@
 # Profile pilot results
 
-Status: not run. 0 of 16 planned trials are launched. No result exists, and no profile is promoted.
-The paid path is ready. It waits for the operator to launch it with the approved total.
+Status: paid run 1 (at 6d59f84) launched 16 of 16 trials and is not a result. cve-repair was accepted 0 of 8 and no-change 5 of 8. Every failed trial ended on a report answer from LiteLLM's /v1/messages that carried no usage and no readable content. That is an integration defect, and that run recorded it as model_failed. Such an answer is now an `unreadable` fault, which stops the pilot. No profile is promoted.
 Cites: fiddle-b3ec, fiddle-uk8f, scripts/compare-factory-profiles.sh, scripts/tests/factory-profile-pilot.sh, scripts/test-compare-factory-profiles.sh, tests/fixtures/factory/cve-pilot.json, tests/fixtures/factory/cve-pilot-corpus.json, tests/fixtures/factory/pilot-cve, tests/fixtures/factory/profile-pilot.json, tests/fixtures/factory/profile-pilot-corpus.json, crates/fiddle-runtime/src/factory/comparison.rs, crates/fiddle-runtime/src/factory/pilot.rs, crates/fiddle-runtime/tests/factory_comparison.rs, crates/fiddle-runtime/tests/factory_pilot_corpus.rs, Pilot::launch, PilotAccount, Omission, TRIAL_CEILING_MICROS
 
 ## Scope
@@ -56,7 +55,7 @@ FIDDLE_BIN=target/release/fiddle \
 scripts/compare-factory-profiles.sh --manifest tests/fixtures/factory/cve-pilot.json
 ```
 
-`LITELLM_API_KEY` must already be set in the environment. The script checks everything offline, prints `HANDING OFF: 16 planned trials`, and runs `fiddle --config <document> pilot --manifest <manifest> --evidence <dir> --root <checkout>`. `fiddle pilot` checks the same totals again, plus the evidence directory, the provider contract, the model name and the protocol, before its first request. It writes each trial's report under `<dir>/trials` as soon as that trial ends, and `<dir>/comparison.json` when all 16 trials ran. If the record ledger fails after some trials, the pilot stops with exit 10, and the reports of the trials that ended before it stay on disk. A trial whose settlement failed is recorded too, unsettled and not accepted, before the pilot stops.
+`LITELLM_API_KEY` must already be set in the environment. Add `FIDDLE_PILOT_CAPTURE=1` to keep every model exchange under `<evidence dir>/capture`. Each request writes `<arm>-<case>-<trial>-<index>-request.json` (method, path, headers, body) and `<index>-response.json` (status, headers, body). Authorization, API-key, token, secret and cookie headers are never written, and the key is scrubbed from every captured text. The script checks everything offline, prints `HANDING OFF: 16 planned trials`, and runs `fiddle --config <document> pilot --manifest <manifest> --evidence <dir> --root <checkout>`. `fiddle pilot` checks the same totals again, plus the evidence directory, the provider contract, the model name and the protocol, before its first request. It writes each trial's report under `<dir>/trials` as soon as that trial ends, and `<dir>/comparison.json` when all 16 trials ran. If the record ledger fails after some trials, the pilot stops with exit 10, and the reports of the trials that ended before it stay on disk. A trial whose settlement failed is recorded too, unsettled and not accepted, before the pilot stops.
 
 Every trial ends in one of these outcomes:
 
@@ -65,7 +64,9 @@ Every trial ends in one of these outcomes:
 | `developed` | the attempt produced a candidate, and the oracle and the review judged it | counted; accepted or not |
 | `terminal` | the attempt concluded no_change or needs_input before it changed any file; the pilot never produces rejected | counted against the case's expected disposition |
 | `model_failed` | the model broke the report protocol, gave no answer, ran out of turns, made an undeclared change, edited `fiddle/acceptance`, asked a question after it changed a file, concluded after an evaluated candidate, or submitted a candidate that changed or shadowed the installed oracle while the gate ran | counted as a failure, with its reason |
-| `faulted` | a fault outside the profile: `unreached` (no request reached the provider), `provider` (a sent request failed, with its HTTP status: 401, 404, 429, 5xx), `budget` (the trial budget refused a request before it was sent), `review` (the semantic review could not run), `cancelled`, or `local` (the workspace, the oracle run or the harvest failed on this host) | the pilot stops after this trial with exit 10 and `STOPPED`, and the comparison refuses any set of reports that holds it |
+| `faulted` | a fault outside the profile: `unreached` (no request reached the provider), `provider` (a sent request failed, with its HTTP status: 401, 404, 429, 5xx), `unreadable` (the provider answered 200, and the answer was not a well-formed message, or it carried no usage and no readable content), `budget` (the trial budget refused a request before it was sent), `review` (the semantic review could not run), `cancelled`, or `local` (the workspace, the oracle run or the harvest failed on this host) | the pilot stops after this trial with exit 10 and `STOPPED`, and the comparison refuses any set of reports that holds it |
+
+The line between `unreadable` and `model_failed`: a well-formed message whose text the model wrote but that fails the report schema is `model_failed`. A 200 whose answer has no readable content and no usage, or that does not parse as a message, is `unreadable`. A 200 with readable content and no usage is accepted. It is charged its whole reservation and stays visible as `unreported` in the trial's request statement.
 
 A request that gets no answer within 300 s is a `provider` fault with no status. A 429 is tried up to 3 times, after waits of 2 s and 4 s, and every try is debited to the trial's envelope. A 429 on the third try is a `provider` fault. A sent request that fails keeps its whole reservation as its charge, because the provider may have charged it. Only a request proven unsent (a connection failure) is released. A provider overrun stops the pilot as an overrun, even when the next request is then refused by the budget.
 
@@ -112,6 +113,17 @@ The design gives the on-demand arm its sensor through `Turn.sensors`. The pilot 
 Reason: a `sense` tool through `Turn.sensors` needs a new ability and tool in the agent core that every route shares. The pilot does not change the shared agent core.
 
 Evidence gap: a reading is not recorded as a sensor reading in the evaluation evidence. Each trial report counts the reads and their time from the `run_check` tool receipts, under the source `command receipt`.
+
+## Diagnosis of paid run 1
+
+In paid run 1, every failing trial ends the same way. The tool turns are charged `reported`. Then the report request and its two retries come back charged `unreported`, with an answer the agent reads as empty JSON. The report request differs from a tool turn in what the model answers, not in what fiddle sends. Every request carries `output_config.format = json_schema` (the RepairReport schema), `tool_choice: auto`, the tools, `max_tokens = 8192` and a top-level `cache_control` (`agent/mod.rs` `attempt_briefed`, which sets `output_schema::<RepairReport>()` and `OutputMode::Native` for the repair offer; rig-core 0.41 `providers/anthropic/completion.rs`, which builds `output_config`; `gateway.rs`, which sets `with_prompt_caching()`). The likely causes, most likely first:
+
+1. LiteLLM's handling of Anthropic structured output (`output_config.format`) on `/v1/messages`. If LiteLLM emulates it, for example with its own JSON tool, or routes it through its OpenAI-compatible translation, the final structured answer can come back reshaped. rig's Anthropic parser then reads an empty text block and zero usage. The pattern fits: turns whose answer is a tool call parse with usage, and the failures are the answers that should be the structured report.
+2. The top-level `cache_control` field (automatic prompt caching). LiteLLM may drop it or reshape usage around it. It is less likely, because the tool turns carry the same field and parse.
+3. A content block type that rig drops, with LiteLLM omitting usage. Unlikely, because Anthropic always returns usage, so a missing usage points at the proxy.
+4. The answer hit `max_tokens` with no text. Unlikely: the failing turns took 1 to 8 s.
+
+Nothing in our request is clearly wrong, so no request change is made yet. The next paid run, with `FIDDLE_PILOT_CAPTURE=1`, must show for the first failing report turn: the request body (whether `output_config`, `tool_choice`, `tools` and `cache_control` are present), the response status, the `x-litellm-*` headers (version and the resolved model), and the response body (the content block types, any JSON-tool block, and the usage object). It must also show the same for the final turn of an accepted no-change trial, so the two can be compared. If cause 1 is confirmed, the fix is to send the report schema in the prompt (`OutputMode::Prompted`) for this provider, or to correct the proxy route.
 
 ## Not compared
 
