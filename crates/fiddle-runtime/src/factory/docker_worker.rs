@@ -1622,5 +1622,6 @@ fn removal(error: &WorkspaceError) -> &'static str {
         WorkspaceError::Timeout { .. } => "a command timed out",
         WorkspaceError::Unstartable { .. } => "a program cannot be started",
         WorkspaceError::Cancelled => "the removal was cancelled",
+        WorkspaceError::Guarded { .. } => "a guarded path was written",
     }
 }

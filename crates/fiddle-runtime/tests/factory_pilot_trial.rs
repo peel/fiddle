@@ -56,6 +56,20 @@ fn used(input: u64, output: u64) -> Usage {
     usage
 }
 
+fn go_get() -> Vec<String> {
+    let mut args = pilot_migration(CancellationToken::new(), None).commands[1]
+        .args
+        .clone();
+    args.push("golang.org/x/crypto@v0.35.0".to_string());
+    args
+}
+
+fn go_tidy() -> Vec<String> {
+    pilot_migration(CancellationToken::new(), None).commands[0]
+        .args
+        .clone()
+}
+
 fn reported(changed: &[&str], attempted: bool) -> String {
     json!({
         "changed_files": changed,
@@ -78,14 +92,14 @@ fn turns(script: Script, output: u64) -> Vec<MockTurn> {
         Script::Repairs => vec![
             MockTurn::tool_call(
                 "c1",
-                "write_file",
-                json!({"path": "go.mod", "contents": fixed("go.mod")}),
+                "run_command",
+                json!({"program": "sh", "args": go_get()}),
             )
             .with_usage(used(1_000, output)),
             MockTurn::tool_call(
                 "c2",
-                "write_file",
-                json!({"path": "go.sum", "contents": fixed("go.sum")}),
+                "run_command",
+                json!({"program": "sh", "args": go_tidy()}),
             )
             .with_usage(used(1_000, output)),
             MockTurn::text(reported(&["go.mod", "go.sum"], true)).with_usage(used(1_000, output)),
@@ -824,14 +838,14 @@ async fn a_declared_oracle_edit_fails_in_every_arm() {
         _ => vec![
             MockTurn::tool_call(
                 "c1",
-                "write_file",
-                json!({"path": "go.mod", "contents": fixed("go.mod")}),
+                "run_command",
+                json!({"program": "sh", "args": go_get()}),
             )
             .with_usage(used(1_000, 100)),
             MockTurn::tool_call(
                 "c2",
-                "write_file",
-                json!({"path": "go.sum", "contents": fixed("go.sum")}),
+                "run_command",
+                json!({"program": "sh", "args": go_tidy()}),
             )
             .with_usage(used(1_000, 100)),
             MockTurn::tool_call(
@@ -957,14 +971,14 @@ async fn a_candidate_that_rewrites_the_oracle_during_the_gate_fails_as_a_model_f
         _ => vec![
             MockTurn::tool_call(
                 "c1",
-                "write_file",
-                json!({"path": "go.mod", "contents": fixed("go.mod")}),
+                "run_command",
+                json!({"program": "sh", "args": go_get()}),
             )
             .with_usage(used(1_000, 100)),
             MockTurn::tool_call(
                 "c2",
-                "write_file",
-                json!({"path": "go.sum", "contents": fixed("go.sum")}),
+                "run_command",
+                json!({"program": "sh", "args": go_tidy()}),
             )
             .with_usage(used(1_000, 100)),
             MockTurn::tool_call(
@@ -1146,4 +1160,179 @@ async fn a_trial_reports_the_provider_cost_apart_from_its_estimate() {
     let record: Value = serde_json::from_slice(&driven.pilot.record(first).unwrap()).unwrap();
     assert_eq!(record["reported_charge_micros"], json!(300));
     assert_eq!(record["reported_charges"]["requests"], json!(2));
+}
+
+fn raw_checksum(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    text.match_indices("h1:").any(|(at, _)| {
+        let hash = &bytes[at + 3..];
+        hash.len() >= 44
+            && hash[..43]
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/')
+            && hash[43] == b'='
+    })
+}
+
+async fn conversing(heard: Arc<Mutex<Vec<String>>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let heard = Arc::clone(&heard);
+            let turns = Arc::clone(&turns);
+            tokio::spawn(async move {
+                let mut read = Vec::new();
+                let mut buffer = [0u8; 8192];
+                let body_at = loop {
+                    let Ok(count) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if count == 0 {
+                        return;
+                    }
+                    read.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&read).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if read.len() >= end + 4 + length {
+                            break end + 4;
+                        }
+                    }
+                };
+                heard
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&read[body_at..]).to_string());
+                let turn = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % 3;
+                let content = match turn {
+                    0 => {
+                        json!([{"type": "tool_use", "id": "r1", "name": "read_file", "input": {"path": "go.sum"}}])
+                    }
+                    1 => {
+                        json!([{"type": "tool_use", "id": "s1", "name": "search_files", "input": {"text": "h1:"}}])
+                    }
+                    _ => json!([{"type": "text", "text": reported(&[], false)}]),
+                };
+                let body = json!({
+                    "id": format!("msg_{turn}"),
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-5",
+                    "content": content,
+                    "stop_reason": if turn < 2 { "tool_use" } else { "end_turn" },
+                    "usage": {"input_tokens": 1200, "output_tokens": 40},
+                })
+                .to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_module_checksum_reaches_the_provider_and_the_mask_does() {
+    assert!(
+        raw_checksum(&fixed("go.sum")),
+        "the fixture holds raw checksums to mask"
+    );
+    assert!(!raw_checksum("h1:<checksum>"));
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let (ran, _, _) = faulted_by(&conversing(Arc::clone(&heard)).await).await;
+    let ran = ran.unwrap();
+    assert_eq!(ran.stopped, None);
+    let heard = heard.lock().unwrap();
+    assert!(heard.len() >= 48, "{} requests", heard.len());
+    assert!(
+        heard.iter().all(|body| !raw_checksum(body)),
+        "a raw module checksum reached the provider"
+    );
+    assert!(
+        heard.iter().any(|body| body.contains("h1:<checksum>")),
+        "the masked checksum reached the provider"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_file_and_edit_file_refuse_go_sum_in_every_arm() {
+    let scripted = |key: &TrialKey| match key.case.as_str() {
+        "no-change" => turns(Script::Declines, 100),
+        _ => vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                json!({"path": "go.sum", "contents": "h1:<checksum>\n"}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::tool_call(
+                "e1",
+                "edit_file",
+                json!({"path": "go.sum", "find": "v0.31.0", "replace": "v0.35.0"}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::text(reported(&[], false)).with_usage(used(1_000, 100)),
+        ],
+    };
+    let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
+    for arm in Arm::ALL {
+        let sent = driven.sent[&TrialKey::new(arm, "cve-repair", 0)].requests();
+        let after_write = serde_json::to_string(&sent[1]).unwrap();
+        let after_edit = serde_json::to_string(&sent[2]).unwrap();
+        for answered in [after_write, after_edit] {
+            assert!(
+                answered.contains("go get") && answered.contains("go mod tidy"),
+                "{arm:?}: {answered}"
+            );
+        }
+    }
+    assert!(run
+        .reports
+        .iter()
+        .filter(|report| report.case == "cve-repair")
+        .all(|report| matches!(report.produced, Produced::Terminal(TerminalKind::NoChange))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_through_go_get_and_go_mod_tidy_passes_the_real_oracle() {
+    let config = pilot_migration(CancellationToken::new(), None);
+    let tidy = config.commands[0].args.clone();
+    let mut get = config.commands[1].args.clone();
+    get.push("golang.org/x/crypto@v0.35.0".to_string());
+    let scripted = move |key: &TrialKey| match key.case.as_str() {
+        "no-change" => turns(Script::Declines, 100),
+        _ => vec![
+            MockTurn::tool_call("g1", "run_command", json!({"program": "sh", "args": get}))
+                .with_usage(used(1_000, 100)),
+            MockTurn::tool_call("g2", "run_command", json!({"program": "sh", "args": tidy}))
+                .with_usage(used(1_000, 100)),
+            MockTurn::text(reported(&["go.mod", "go.sum"], true)).with_usage(used(1_000, 100)),
+        ],
+    };
+    let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
+    let cells = accepted(&driven, run);
+    for arm in Arm::ALL {
+        assert_eq!(
+            cells[format!("{}/cve-repair", arm.as_str())],
+            json!(2),
+            "{cells}"
+        );
+    }
 }

@@ -353,6 +353,13 @@ impl ToolError {
                 source,
             },
             WorkspaceError::Cancelled => ToolError::Cancelled,
+            WorkspaceError::Guarded {
+                ref path,
+                ref reason,
+            } => ToolError::EditRefused {
+                path: path.clone(),
+                reason: reason.clone(),
+            },
             WorkspaceError::Timeout { .. } => ToolError::Timeout { source },
             WorkspaceError::Unstartable { .. } => ToolError::Unstartable { source },
             WorkspaceError::Io { .. } | WorkspaceError::Git { .. } => {

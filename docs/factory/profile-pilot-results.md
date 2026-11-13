@@ -136,6 +136,16 @@ Paid run 1's report answers came back as 200s with zero usage. Before run 2, fou
 
 The production CVE route through the same gateway would get the same answer. Today it does not count that answer as a disposition. The agent reads the guardrail text as the repair report, and it fails the report schema. That error becomes `RepairError::Unreported`, then `Stop::Failed`, `RunError::Development`, and finally `FactoryError::Failed` ("the observed run failed: ... the model did not hold up its end"). So the run fails loudly, and it opens no pull request, files no ticket and counts no attempt. But its message blames the model, and the holds of those requests are charged in full as unreported. That route shares the agent core, which the pilot does not change. It needs its own follow-up: classify a zero-input-token answer as a provider interception in the agent, and allow module hashes in the proxy guardrail.
 
+## Workaround: masked module checksums
+
+LiteLLM's `block-api-keys` guardrail intercepts any request that carries a Go module checksum (`h1:` followed by 44 base64 characters), and the proxy cannot change for now. A Go repair cannot avoid reading `go.sum`. So the pilot masks checksums before any request leaves fiddle, in every arm alike:
+
+- Every request the pilot developer sends passes through the pilot's model wrapper. It replaces each `h1:` plus 43 base64 characters plus `=` with `h1:<checksum>`. That covers every tool result (`read_file`, `search_files`, `list_files`, `run_command`, `run_check`), the task, and the gate failure text sent to the after-failure arm. The pattern is exact, so nothing else changes.
+- In the pilot workspace, `write_file` and `edit_file` refuse `go.sum`, with a message to use `go get` or `go mod tidy`. Those declared commands are the only way to change `go.sum`, so a masked placeholder can never be written back. They fetch from the bundled module proxy and update `go.sum` with the real checksums.
+- The production CVE route and the `current` profile do not change. The guard is an opt-in list on `Workspace`, and only the pilot adds to it.
+
+Limit: the mask covers Go module checksums only. Any other string the guardrail takes for a secret, such as another high-entropy token in the fixture or a tool output, would still be intercepted. The trial would then stop the pilot as an `intercepted` fault.
+
 ## Not compared
 
 The design compares a pilot with the ledger baseline only where corpus and contract provenance permit it. This corpus is new and local, and no ledger baseline was recorded on it, so the pilot makes no such comparison.

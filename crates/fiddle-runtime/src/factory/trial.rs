@@ -57,6 +57,12 @@ const FILE_BYTES: u64 = 1 << 20;
 const TOTAL_BYTES: u64 = 8 << 20;
 const SENSOR_TOOL: &str = "run_check";
 const RATE_LIMIT_TRIES: usize = 3;
+const CHECKSUM_PREFIX: &str = "h1:";
+const CHECKSUM_LENGTH: usize = 43;
+const CHECKSUM_MASK: &str = "h1:<checksum>";
+const GO_SUM: &str = "go.sum";
+const GO_SUM_GUARD: &str = "go.sum changes only through the declared commands: run `go get` or \
+     `go mod tidy`, which update it from the module proxy";
 const INTERCEPTED_TEXT: usize = 200;
 const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
 const SENSOR_SOURCE: &str = "command receipt";
@@ -869,6 +875,7 @@ where
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+        let request = masked(request)?;
         let mut wait = self.backoff;
         let mut tried = 1;
         loop {
@@ -939,6 +946,50 @@ fn said<R>(response: &CompletionResponse<R>) -> String {
         "" => "<no text>".to_string(),
         text => text.chars().take(INTERCEPTED_TEXT).collect(),
     }
+}
+
+fn masked(request: CompletionRequest) -> Result<CompletionRequest, CompletionError> {
+    let mut value = serde_json::to_value(&request).map_err(CompletionError::JsonError)?;
+    mask_value(&mut value);
+    serde_json::from_value(value).map_err(CompletionError::JsonError)
+}
+
+fn mask_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(masked) = mask_checksums(text) {
+                *text = masked;
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_value),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(mask_value),
+        _ => {}
+    }
+}
+
+fn mask_checksums(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let base64 = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/';
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut masked = false;
+    for (at, _) in text.match_indices(CHECKSUM_PREFIX) {
+        let hash = at + CHECKSUM_PREFIX.len();
+        let end = hash + CHECKSUM_LENGTH;
+        if at < copied || end >= bytes.len() {
+            continue;
+        }
+        if bytes[hash..end].iter().all(base64) && bytes[end] == b'=' {
+            out.push_str(&text[copied..at]);
+            out.push_str(CHECKSUM_MASK);
+            copied = end + 1;
+            masked = true;
+        }
+    }
+    masked.then(|| {
+        out.push_str(&text[copied..]);
+        out
+    })
 }
 
 fn rate_limited(error: &CompletionError) -> bool {
@@ -1174,6 +1225,10 @@ where
                 self.cancel.clone(),
             )
             .map_err(|error| failed(error.to_string()))?,
+        );
+        workspace.guard(
+            WorkspacePath::parse(GO_SUM).map_err(|error| failed(error.to_string()))?,
+            GO_SUM_GUARD,
         );
         let faults = Faults::default();
         let migration = GroupMigration::new(
@@ -1452,6 +1507,23 @@ mod tests {
             calls.load(Ordering::SeqCst),
             watched.faults.last(),
         )
+    }
+
+    #[test]
+    fn only_a_whole_module_checksum_is_masked() {
+        let hash = "qS416O3BBZfklANMp1rtUoM5/DayUE3z+4cTSjC5GVY=";
+        let line = format!("golang.org/x/crypto v0.31.0 h1:{hash}\nnext h1:{hash}");
+        assert_eq!(
+            mask_checksums(&line),
+            Some("golang.org/x/crypto v0.31.0 h1:<checksum>\nnext h1:<checksum>".to_string())
+        );
+        assert_eq!(mask_checksums("h1:short="), None);
+        assert_eq!(mask_checksums(&format!("h1:{}", &hash[..43])), None);
+        assert_eq!(mask_checksums("no checksum here"), None);
+        assert_eq!(
+            mask_checksums(&format!("x h1:{hash}")),
+            Some("x h1:<checksum>".to_string())
+        );
     }
 
     #[tokio::test]

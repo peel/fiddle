@@ -41,6 +41,9 @@ pub enum WorkspaceError {
 
     #[error("cancelled")]
     Cancelled,
+
+    #[error("path {path} is guarded: {reason}")]
+    Guarded { path: String, reason: String },
 }
 
 pub struct Workspace {
@@ -53,6 +56,7 @@ pub struct Workspace {
     cancel: CancellationToken,
     removed: bool,
     attempt: String,
+    guarded: std::sync::Mutex<Vec<(WorkspacePath, String)>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,6 +118,7 @@ impl Workspace {
             cancel,
             removed: false,
             attempt: attempt.0.clone(),
+            guarded: std::sync::Mutex::new(Vec::new()),
         };
         workspace.snapshot_baseline_ignore()?;
         Ok(workspace)
@@ -299,7 +304,26 @@ impl Workspace {
         })
     }
 
+    pub fn guard(&self, path: WorkspacePath, reason: &str) {
+        self.guarded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((path, reason.to_string()));
+    }
+
     pub fn write(&self, path: &WorkspacePath, contents: &str) -> Result<(), WorkspaceError> {
+        if let Some((_, reason)) = self
+            .guarded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(guarded, _)| guarded == path)
+        {
+            return Err(WorkspaceError::Guarded {
+                path: path.as_str().to_string(),
+                reason: reason.clone(),
+            });
+        }
         let resolved = self.prepared(path, self.resolve(path)?)?;
         std::fs::write(&resolved, contents).map_err(|source| WorkspaceError::Io {
             path: resolved,
@@ -378,6 +402,7 @@ pub fn left_on_disk(error: &WorkspaceError, attempt: &str) -> String {
         WorkspaceError::Cancelled => "the removal was cancelled".to_string(),
         WorkspaceError::Escape { .. }
         | WorkspaceError::NotProject { .. }
+        | WorkspaceError::Guarded { .. }
         | WorkspaceError::Unstartable { .. } => "the removal was refused".to_string(),
     };
     format!(
