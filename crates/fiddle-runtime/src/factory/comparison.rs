@@ -1044,6 +1044,9 @@ pub enum Fault {
     #[error("the provider failed a sent request: {reason}")]
     Provider { status: Option<u16>, reason: String },
 
+    #[error("the provider answered 200 without running the model, saying: {reason}")]
+    Intercepted { reason: String },
+
     #[error("the provider answered 200 with a response fiddle could not read: {reason}")]
     Unreadable { reason: String },
 

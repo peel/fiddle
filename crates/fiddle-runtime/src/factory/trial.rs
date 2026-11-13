@@ -57,6 +57,7 @@ const FILE_BYTES: u64 = 1 << 20;
 const TOTAL_BYTES: u64 = 8 << 20;
 const SENSOR_TOOL: &str = "run_check";
 const RATE_LIMIT_TRIES: usize = 3;
+const INTERCEPTED_TEXT: usize = 200;
 const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
 const SENSOR_SOURCE: &str = "command receipt";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
@@ -882,12 +883,14 @@ where
                     self.faults.push(fault_of(error));
                     return answered;
                 }
-                Ok(response) if unreadable(response) => {
-                    let reason = "the answer carries no usage and no readable content".to_string();
-                    self.faults.push(Fault::Unreadable {
+                Ok(response) if response.usage.input_tokens == 0 => {
+                    let reason = said(response);
+                    self.faults.push(Fault::Intercepted {
                         reason: reason.clone(),
                     });
-                    return Err(CompletionError::ResponseError(reason));
+                    return Err(CompletionError::ResponseError(format!(
+                        "the provider answered without running the model: {reason}"
+                    )));
                 }
                 Ok(_) => return answered,
             }
@@ -906,13 +909,20 @@ where
     }
 }
 
-fn unreadable<R>(response: &CompletionResponse<R>) -> bool {
-    let silent = response.choice.iter().all(|content| match content {
-        AssistantContent::Text(text) => text.text.trim().is_empty(),
-        AssistantContent::ToolCall(_) => false,
-        _ => true,
-    });
-    silent && response.usage == rig_core::completion::Usage::new()
+fn said<R>(response: &CompletionResponse<R>) -> String {
+    let text: String = response
+        .choice
+        .iter()
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    match text.trim() {
+        "" => "<no text>".to_string(),
+        text => text.chars().take(INTERCEPTED_TEXT).collect(),
+    }
 }
 
 fn rate_limited(error: &CompletionError) -> bool {
@@ -1404,7 +1414,11 @@ mod tests {
 
     async fn limited(refusals: usize) -> (bool, usize, Option<Fault>) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let mock = MockCompletionModel::new([MockTurn::text("answered")]);
+        let mut used = rig_core::completion::Usage::new();
+        used.input_tokens = 10;
+        used.output_tokens = 1;
+        used.total_tokens = 11;
+        let mock = MockCompletionModel::new([MockTurn::text("answered").with_usage(used)]);
         let watched = Watched {
             model: Limited {
                 model: mock.clone(),

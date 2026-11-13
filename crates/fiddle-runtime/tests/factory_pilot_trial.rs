@@ -984,16 +984,16 @@ async fn a_trial_whose_settlement_failed_can_still_be_recorded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_200_with_no_usage_and_no_content_is_an_unreadable_provider_answer() {
+async fn a_200_with_no_usage_and_no_content_is_an_intercepted_answer() {
     let empty = r#"{"id":"msg_empty","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":""}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
     let (ran, pilot, recorded) = faulted_by(&answering_with(200, empty).await).await;
     let ran = ran.unwrap();
     match &ran.stopped {
         Some(Stopped::Faulted {
-            fault: Fault::Unreadable { .. },
+            fault: Fault::Intercepted { .. },
             ..
         }) => {}
-        other => panic!("an unreadable 200 stops the pilot: {other:?}"),
+        other => panic!("a 200 no model ran stops the pilot: {other:?}"),
     }
     assert_eq!((ran.reports.len(), recorded), (1, 1));
     assert!(matches!(
@@ -1019,4 +1019,48 @@ async fn a_well_formed_answer_that_misses_the_report_schema_is_a_model_failure()
             .map(|report| &report.produced)
             .collect::<Vec<_>>()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guardrail_answer_with_no_input_tokens_is_intercepted_and_stops_at_once() {
+    let guarded = r#"{"id":"msg_guard","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"text","text":"Potential OpenAI API key detected - do not share secrets with LLMs"}],"stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
+    let (ran, pilot, recorded) = faulted_by(&answering_with(200, guarded).await).await;
+    let ran = ran.unwrap();
+    match &ran.stopped {
+        Some(Stopped::Faulted {
+            trial,
+            fault: Fault::Intercepted { reason },
+        }) => {
+            assert_eq!(
+                trial,
+                &TrialKey::new(Arm::MinimalFinalGate, "cve-repair", 0)
+            );
+            assert!(
+                reason
+                    .contains("Potential OpenAI API key detected - do not share secrets with LLMs"),
+                "{reason}"
+            );
+        }
+        other => panic!("a guardrail answer stops the pilot: {other:?}"),
+    }
+    assert_eq!((ran.reports.len(), recorded), (1, 1));
+    assert!(matches!(
+        pilot.compare(&ran.reports),
+        Err(ComparisonRefusal::Faulted { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_200_that_is_not_a_message_is_unreadable() {
+    let (ran, _, recorded) =
+        faulted_by(&answering_with(200, "<html>proxy page</html>").await).await;
+    let ran = ran.unwrap();
+    match &ran.stopped {
+        Some(Stopped::Faulted {
+            fault: Fault::Unreadable { .. },
+            ..
+        }) => {}
+        other => panic!("a 200 that is not a message stops the pilot: {other:?}"),
+    }
+    assert_eq!((ran.reports.len(), recorded), (1, 1));
 }
