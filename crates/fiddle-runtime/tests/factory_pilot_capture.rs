@@ -8,6 +8,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const KEY: &str = "sk-capture-sentinel-must-never-be-written-7d2c";
 
 async fn echoing() -> String {
+    echoing_with("").await
+}
+
+async fn echoing_with(extra: &'static str) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -50,7 +54,7 @@ async fn echoing() -> String {
                 })
                 .to_string();
                 let answer = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nset-cookie: session={KEY}\r\nx-litellm-model: claude-sonnet-5-5\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nset-cookie: session={KEY}\r\nx-litellm-model: claude-sonnet-5-5\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = stream.write_all(answer.as_bytes()).await;
@@ -87,7 +91,8 @@ async fn a_capture_keeps_each_exchange_and_never_the_key() {
         "claude-sonnet-5-5",
         Some(capture.clone()),
     )
-    .unwrap();
+    .unwrap()
+    .0;
     let request = model
         .completion_request("pilot-capture-question")
         .max_tokens(16)
@@ -123,4 +128,29 @@ async fn a_capture_keeps_each_exchange_and_never_the_key() {
     assert_eq!(response["status"], 200);
     assert_eq!(response["headers"]["x-litellm-model"], "claude-sonnet-5-5");
     assert!(response["body"].as_str().unwrap().contains("msg_capture"));
+}
+
+async fn reported_by(extra: &'static str) -> Vec<Option<u64>> {
+    let (model, costs) = captured_messages_model(
+        &echoing_with(extra).await,
+        KEY.to_string(),
+        "PILOT_CAPTURE_KEY",
+        "claude-sonnet-5-5",
+        None,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let request = model.completion_request("cost").max_tokens(16).build();
+        model.completion(request).await.unwrap();
+    }
+    costs.drain()
+}
+
+#[tokio::test]
+async fn the_litellm_cost_header_is_read_per_request_and_its_absence_stays_unknown() {
+    assert_eq!(
+        reported_by("x-litellm-response-cost: 0.0001234\r\n").await,
+        vec![Some(124), Some(124)]
+    );
+    assert_eq!(reported_by("").await, vec![None, None]);
 }

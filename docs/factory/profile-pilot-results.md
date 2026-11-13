@@ -102,7 +102,14 @@ Model: `claude-sonnet-5-5`. Source: https://platform.claude.com/docs/en/about-cl
 | cache write, 5 minutes | 2500000 |
 | output | 10000000 |
 
-A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost, and the gateway reports none: `reported_charge_micros` is empty for every trial. Every cost in the trial reports and the comparison is an estimate from these rates. The money actually spent comes from LiteLLM's records.
+A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost. LiteLLM reports one on every normal answer, in the `x-litellm-response-cost` header (USD). A blocked answer carries no `x-litellm` header. For each model request, development and review alike, the pilot reads that header, converts it to micros (rounding up), and sums it per trial:
+
+| field | meaning |
+| --- | --- |
+| `reported_charges` | `micros` (the sum of the reported costs), `reported` (how many requests carried the header), `requests` (how many requests the trial sent over HTTP) |
+| `reported_charge_micros` | the trial's reported total, present only when every one of its requests reported a cost; otherwise empty, so a partial sum never looks like a total |
+
+The comparison shows reported and estimated cost side by side, per arm and per cell. The summary prints `SPENT` (the estimate) and `REPORTED` (the sum, on N of M requests). Admission and every budget limit stay on the estimate. A reported cost never changes them.
 
 ## Arms
 

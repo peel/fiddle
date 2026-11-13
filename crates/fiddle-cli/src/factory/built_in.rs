@@ -148,19 +148,26 @@ async fn completed(
     prompt: String,
 ) -> Result<String, String> {
     let gateway = clients.model().map_err(|refusal| refusal.to_string())?;
-    let request = gateway
-        .model
+    asked(gateway.model, account, prompt).await
+}
+
+async fn asked<M>(model: M, account: &RequestAccount, prompt: String) -> Result<String, String>
+where
+    M: rig_core::completion::CompletionModel,
+{
+    let request = model
         .completion_request(prompt)
         .max_tokens(MAX_OUTPUT_TOKENS)
         .build();
-    let answered = account
-        .model(gateway.model)
-        .completion(request)
-        .await
-        .map_err(|error| match Refused::of(&error) {
-            Some(refused) => refused.to_string(),
-            None => "the model request through [agent] failed".to_string(),
-        })?;
+    let answered =
+        account
+            .model(model)
+            .completion(request)
+            .await
+            .map_err(|error| match Refused::of(&error) {
+                Some(refused) => refused.to_string(),
+                None => "the model request through [agent] failed".to_string(),
+            })?;
     Ok(answered
         .choice
         .iter()
@@ -304,29 +311,69 @@ impl SemanticReviewer for ModelReviewer {
                 "the review runs only under an attempt envelope, so it sent no request".to_string(),
             )
         })?;
-        let checks: Vec<String> = request
-            .facts
-            .checks
-            .iter()
-            .map(|check| serde_json::to_string(check).unwrap_or_default())
-            .collect();
-        let prompt = format!(
-            "Review the candidate {} against each clause.\nClauses:\n{}\nChecks:\n{}\n{VERDICT}",
-            request.binding.candidate.object,
-            request.clauses.join("\n"),
-            checks.join("\n")
-        );
-        let answer = completed(&self.clients, account, prompt)
+        let answer = completed(&self.clients, account, review_prompt(request))
             .await
             .map_err(ReviewUnavailable)?;
-        Ok(Judgment {
-            conclusion: match answer.trim().eq_ignore_ascii_case(SATISFIED) {
-                true => Conclusion::Satisfied,
-                false => Conclusion::Unsatisfied,
-            },
-            rationale: answer,
-            uncertainty: "low".to_string(),
-            dispositions: vec![],
-        })
+        Ok(judged(answer))
+    }
+}
+
+fn review_prompt(request: &ReviewRequest<'_>) -> String {
+    let checks: Vec<String> = request
+        .facts
+        .checks
+        .iter()
+        .map(|check| serde_json::to_string(check).unwrap_or_default())
+        .collect();
+    format!(
+        "Review the candidate {} against each clause.\nClauses:\n{}\nChecks:\n{}\n{VERDICT}",
+        request.binding.candidate.object,
+        request.clauses.join("\n"),
+        checks.join("\n")
+    )
+}
+
+fn judged(answer: String) -> Judgment {
+    Judgment {
+        conclusion: match answer.trim().eq_ignore_ascii_case(SATISFIED) {
+            true => Conclusion::Satisfied,
+            false => Conclusion::Unsatisfied,
+        },
+        rationale: answer,
+        uncertainty: "low".to_string(),
+        dispositions: vec![],
+    }
+}
+
+pub fn reviewer_over<M>(model: M) -> Box<dyn SemanticReviewer + Send>
+where
+    M: rig_core::completion::CompletionModel + Clone + Send + Sync + 'static,
+{
+    Box::new(ReviewerOver { model })
+}
+
+struct ReviewerOver<M> {
+    model: M,
+}
+
+#[async_trait::async_trait]
+impl<M> SemanticReviewer for ReviewerOver<M>
+where
+    M: rig_core::completion::CompletionModel + Clone + Send + Sync + 'static,
+{
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+        let account = request.account.ok_or_else(|| {
+            ReviewUnavailable(
+                "the review runs only under an attempt envelope, so it sent no request".to_string(),
+            )
+        })?;
+        let answer = asked(self.model.clone(), account, review_prompt(request))
+            .await
+            .map_err(ReviewUnavailable)?;
+        Ok(judged(answer))
     }
 }

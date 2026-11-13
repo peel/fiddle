@@ -277,19 +277,28 @@ pub fn captured_messages_model(
     variable: &str,
     model: &str,
     capture: Option<std::sync::Arc<crate::capture::Capture>>,
-) -> Result<anthropic::completion::CompletionModel<crate::capture::Capturing>, GatewayError> {
+) -> Result<
+    (
+        anthropic::completion::CompletionModel<crate::capture::Capturing>,
+        crate::capture::Costs,
+    ),
+    GatewayError,
+> {
     let unbuilt = || GatewayError {
         base_url: base_url.to_string(),
         variable: variable.to_string(),
     };
-    Ok(anthropic::Client::builder()
-        .http_client(crate::capture::Capturing::new(capture))
+    let client = crate::capture::Capturing::new(capture);
+    let costs = client.costs();
+    let model = anthropic::Client::builder()
+        .http_client(client)
         .api_key(api_key)
         .base_url(base_url)
         .build()
         .map_err(|_| unbuilt())?
         .completion_model(model)
-        .with_prompt_caching())
+        .with_prompt_caching();
+    Ok((model, costs))
 }
 
 #[cfg(test)]

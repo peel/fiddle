@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fiddle_runtime::agent::AgentBudget;
-use fiddle_runtime::capture::{Capture, Capturing};
+use fiddle_runtime::capture::{Capture, Capturing, Costs};
 use fiddle_runtime::cve::factory::Deployment;
 use fiddle_runtime::effect::EffectContext;
 use fiddle_runtime::gateway::{
@@ -202,6 +202,12 @@ fn resolved<'a, T>(resolved: &'a Resolved<T>, table: &'static str) -> Result<&'a
     }
 }
 
+pub struct Captured {
+    pub model: rig_core::providers::anthropic::completion::CompletionModel<Capturing>,
+    pub capture: Option<Arc<Capture>>,
+    pub costs: Costs,
+}
+
 impl Clients {
     pub fn configured(config: &Config) -> Clients {
         Clients {
@@ -291,23 +297,14 @@ impl Clients {
             .map(|model| model.thinking)
     }
 
-    pub fn captured(
-        &self,
-        capture: Option<&std::path::Path>,
-    ) -> Result<
-        (
-            rig_core::providers::anthropic::completion::CompletionModel<Capturing>,
-            Option<Arc<Capture>>,
-        ),
-        ClientRefusal,
-    > {
+    pub fn captured(&self, capture: Option<&std::path::Path>) -> Result<Captured, ClientRefusal> {
         let model = resolved(&self.model, AGENT_TABLE)?;
         let unbuilt = || ClientRefusal::Unbuilt { table: AGENT_TABLE };
         let capture = capture
             .map(|dir| Capture::new(dir, &model.key))
             .transpose()
             .map_err(|_| unbuilt())?;
-        let built = captured_messages_model(
+        let (built, costs) = captured_messages_model(
             &model.base_url,
             model.key.clone(),
             &model.variable,
@@ -315,7 +312,11 @@ impl Clients {
             capture.clone(),
         )
         .map_err(|_| unbuilt())?;
-        Ok((built, capture))
+        Ok(Captured {
+            model: built,
+            capture,
+            costs,
+        })
     }
 
     pub fn jira(&self) -> Result<JiraHttp, ClientRefusal> {

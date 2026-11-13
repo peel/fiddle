@@ -10,7 +10,7 @@ use fiddle_runtime::factory::agent_profile::{AgentProfile, Profiles, TerminalKin
 use fiddle_runtime::factory::budget::{CacheReport, ProviderContract, ReasoningReport, UsageShape};
 use fiddle_runtime::factory::comparison::{
     AdmissionRefusal, Arm, ComparisonRefusal, Fault, Manifest, OperatorBudget, Pilot, Produced,
-    TrialKey, TrialReport,
+    ReportedCharges, TrialKey, TrialReport,
 };
 use fiddle_runtime::factory::evaluation::{
     Conclusion, Judgment, ReviewRequest, ReviewUnavailable, SemanticReviewer,
@@ -190,6 +190,25 @@ async fn drive_reviewed(
     reports_usage: bool,
     reviewer: &(dyn SemanticReviewer + Sync),
 ) -> Driven {
+    drive_costed(
+        manifest,
+        scripted,
+        transport,
+        reports_usage,
+        reviewer,
+        &Vec::new,
+    )
+    .await
+}
+
+async fn drive_costed(
+    manifest: Manifest,
+    scripted: &(dyn Fn(&TrialKey) -> Vec<MockTurn> + Sync),
+    transport: Protocol,
+    reports_usage: bool,
+    reviewer: &(dyn SemanticReviewer + Sync),
+    reported: &(dyn Fn() -> Vec<Option<u64>> + Sync),
+) -> Driven {
     let acceptance = validator().digest().unwrap();
     let (approval, profiles) = pilot_profiles(acceptance);
     let registry =
@@ -219,6 +238,7 @@ async fn drive_reviewed(
             },
             migration: &pilot_migration,
             reviewer,
+            reported,
             request_timeout: Duration::from_secs(60),
             record: &|_: &TrialReport| {
                 *recorded.lock().unwrap() += 1;
@@ -602,6 +622,7 @@ async fn faulted_within(
             models: |_: &TrialKey| gateway.model.clone(),
             migration: &pilot_migration,
             reviewer: &Reviewer,
+            reported: &Vec::new,
             record: &|_: &TrialReport| {
                 *recorded.lock().unwrap() += 1;
                 Ok(())
@@ -1063,4 +1084,66 @@ async fn a_200_that_is_not_a_message_is_unreadable() {
         other => panic!("a 200 that is not a message stops the pilot: {other:?}"),
     }
     assert_eq!((ran.reports.len(), recorded), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trial_reports_the_provider_cost_apart_from_its_estimate() {
+    let queue = Mutex::new(std::collections::VecDeque::from(vec![
+        vec![Some(100), Some(200)],
+        vec![Some(5), None],
+    ]));
+    let reported = || queue.lock().unwrap().pop_front().unwrap_or_default();
+    let mut manifest = manifest();
+    manifest.budget.max_calls = 7;
+    let driven = drive_costed(
+        manifest,
+        &|_: &TrialKey| turns(Script::Declines, 100),
+        Protocol::Messages,
+        true,
+        &Reviewer,
+        &reported,
+    )
+    .await;
+    let run = driven.run.as_ref().unwrap();
+    let first = &run.reports[0];
+    assert_eq!(first.reported_charge_micros, Some(300));
+    assert_eq!(
+        first.reported_charges,
+        Some(ReportedCharges {
+            micros: 300,
+            reported: 2,
+            requests: 2
+        })
+    );
+    let second = &run.reports[1];
+    assert_eq!(
+        second.reported_charge_micros, None,
+        "1 of 2 requests is not a total"
+    );
+    assert_eq!(
+        second.reported_charges,
+        Some(ReportedCharges {
+            micros: 5,
+            reported: 1,
+            requests: 2
+        })
+    );
+    assert!(run.reports[2..]
+        .iter()
+        .all(|report| report.reported_charge_micros.is_none()));
+    assert!(
+        first.statement.charged.cost_micros > 0,
+        "the estimate stays beside the reported cost"
+    );
+    match &run.stopped {
+        Some(Stopped::Admission { .. }) => {}
+        other => panic!("admission still follows the estimate: {other:?}"),
+    }
+    assert_eq!(
+        run.spent.calls, 7,
+        "the reported cost does not change admission"
+    );
+    let record: Value = serde_json::from_slice(&driven.pilot.record(first).unwrap()).unwrap();
+    assert_eq!(record["reported_charge_micros"], json!(300));
+    assert_eq!(record["reported_charges"]["requests"], json!(2));
 }

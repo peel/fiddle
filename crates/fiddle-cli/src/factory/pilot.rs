@@ -159,7 +159,11 @@ pub async fn pilot(
         ));
     }
     let captures = evidence.join("capture");
-    let (model, captured) = clients
+    let super::clients::Captured {
+        model,
+        capture: captured,
+        costs,
+    } = clients
         .captured(capture.then_some(captures.as_path()))
         .map_err(|error| refused(error.to_string()))?;
     let corpus_path = manifest_path
@@ -168,7 +172,7 @@ pub async fn pilot(
         .join(&pilot.manifest().corpus_file);
     let corpus = CorpusFile::read(&corpus_path).map_err(|error| refused(error.to_string()))?;
     let guides = guides_of(&corpus, root)?;
-    let reviewer = built_in::reviewer(&clients);
+    let reviewer = built_in::reviewer_over(model.clone());
     let work = evidence.join("work");
     let trials = evidence.join("trials");
     for dir in [&work, &trials] {
@@ -200,6 +204,7 @@ pub async fn pilot(
             migration: &pilot_migration,
             reviewer: reviewer.as_ref(),
             record: &kept,
+            reported: &|| costs.drain(),
             request_timeout: REQUEST_TIMEOUT,
             transport,
             contract: provider.contract,
@@ -230,9 +235,10 @@ pub async fn pilot(
             ran.planned
         ),
         format!(
-            "SPENT: {} calls, {} processed tokens, {} micros",
+            "SPENT: {} calls, {} processed tokens, {} micros estimated at the pinned rates",
             ran.spent.calls, ran.spent.processed_tokens, ran.spent.cost_micros
         ),
+        reported_line(&ran.reports),
         format!("EVIDENCE: {}", trials.display()),
         "PROMOTION: none; the production profile stays current".to_string(),
     ];
@@ -255,6 +261,26 @@ pub async fn pilot(
             Ok(lines.join("\n"))
         }
     }
+}
+
+fn reported_line(reports: &[TrialReport]) -> String {
+    let charges = reports
+        .iter()
+        .filter_map(|report| report.reported_charges)
+        .fold(
+            (0u64, 0u64, 0u64),
+            |(micros, reported, requests), charges| {
+                (
+                    micros.saturating_add(charges.micros),
+                    reported + charges.reported,
+                    requests + charges.requests,
+                )
+            },
+        );
+    format!(
+        "REPORTED: {} micros from the provider's x-litellm-response-cost, on {} of {} requests",
+        charges.0, charges.1, charges.2
+    )
 }
 
 fn guides_of(corpus: &CorpusFile, root: &Path) -> Result<PathBuf, FactoryError> {

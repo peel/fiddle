@@ -1251,6 +1251,7 @@ async fn run_pilot() -> Run {
                     interventions: plan.interventions,
                     review: None,
                     sensors: None,
+                    reported_charges: None,
                 });
             }
         }

@@ -57,6 +57,56 @@ impl Capture {
     }
 }
 
+const REPORTED_COST: &str = "x-litellm-response-cost";
+
+#[derive(Clone, Default)]
+pub struct Costs(Arc<Mutex<Vec<Option<u64>>>>);
+
+impl Costs {
+    fn push(&self, cost: Option<u64>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(cost);
+    }
+
+    pub fn drain(&self) -> Vec<Option<u64>> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
+
+pub fn usd_micros(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => (&text[..at], text[at + 1..].parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let plain = |part: &str| part.chars().all(|c| c.is_ascii_digit());
+    if whole.len() + fraction.len() == 0 || !plain(whole) || !plain(fraction) {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}");
+    if digits.len() > 30 {
+        return None;
+    }
+    let value: u128 = digits.parse().ok()?;
+    let scale = exponent
+        .checked_sub(i32::try_from(fraction.len()).ok()?)?
+        .checked_add(6)?;
+    let micros = match scale {
+        scale if scale >= 0 => value.checked_mul(10u128.checked_pow(scale.unsigned_abs())?)?,
+        scale if scale.unsigned_abs() > 38 => u128::from(value > 0),
+        scale => value.div_ceil(10u128.pow(scale.unsigned_abs())),
+    };
+    u64::try_from(micros).ok()
+}
+
 fn kept(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     !["auth", "cookie", "api-key", "token", "secret"]
@@ -82,6 +132,7 @@ fn headers(map: &HeaderMap) -> Value {
 pub struct Capturing {
     inner: reqwest::Client,
     capture: Option<Arc<Capture>>,
+    costs: Costs,
 }
 
 impl Capturing {
@@ -89,7 +140,12 @@ impl Capturing {
         Capturing {
             inner: reqwest::Client::new(),
             capture,
+            costs: Costs::default(),
         }
+    }
+
+    pub fn costs(&self) -> Costs {
+        self.costs.clone()
     }
 }
 
@@ -122,10 +178,18 @@ impl HttpClientExt for Capturing {
         });
         let request = Request::from_parts(parts, body);
         let inner = self.inner.clone();
+        let costs = self.costs.clone();
         async move {
             match inner.send::<Bytes, Bytes>(request).await {
                 Ok(response) => {
                     let (parts, lazy) = response.into_parts();
+                    costs.push(
+                        parts
+                            .headers
+                            .get(REPORTED_COST)
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(usd_micros),
+                    );
                     let bytes = lazy.await?;
                     if let Some((capture, name)) = &named {
                         capture.write(
@@ -142,6 +206,7 @@ impl HttpClientExt for Capturing {
                     Ok(Response::from_parts(parts, body))
                 }
                 Err(error) => {
+                    costs.push(None);
                     if let Some((capture, name)) = &named {
                         let value = match &error {
                             http_client::Error::InvalidStatusCodeWithMessage(status, message) => {
@@ -179,5 +244,24 @@ impl HttpClientExt for Capturing {
         T: Into<Bytes> + WasmCompatSend,
     {
         self.inner.send_streaming(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reported_cost_in_usd_rounds_up_to_whole_micros() {
+        assert_eq!(usd_micros("0.000123"), Some(123));
+        assert_eq!(usd_micros("0.0001231"), Some(124));
+        assert_eq!(usd_micros("1.5e-05"), Some(15));
+        assert_eq!(usd_micros("1.51E-05"), Some(16));
+        assert_eq!(usd_micros("2"), Some(2_000_000));
+        assert_eq!(usd_micros("0"), Some(0));
+        assert_eq!(usd_micros("0.0000001"), Some(1));
+        assert_eq!(usd_micros("-0.1"), None);
+        assert_eq!(usd_micros("free"), None);
+        assert_eq!(usd_micros(""), None);
     }
 }

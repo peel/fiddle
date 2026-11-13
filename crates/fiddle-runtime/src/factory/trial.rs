@@ -14,7 +14,7 @@ use super::artifact::{ArtifactRef, ObjectId, ObjectWriter};
 use super::budget::{EstimatedCost, Pricing, ProviderContract, Reservation};
 use super::comparison::{
     AdmissionRefusal, Arm, CaseSpec, Fault, LaunchRefusal, OperatorBudget, Pilot, Produced,
-    SensorReadings, TrialKey, TrialReport,
+    ReportedCharges, SensorReadings, TrialKey, TrialReport,
 };
 use super::docker_worker::HarvestBounds;
 use super::evaluation::{
@@ -169,6 +169,7 @@ pub struct Arena<'a, F, R: ?Sized> {
         &'a (dyn Fn(CancellationToken, Option<WorkspaceCommand>) -> MigrationConfig + Sync),
     pub reviewer: &'a R,
     pub record: &'a (dyn Fn(&TrialReport) -> Result<(), String> + Sync),
+    pub reported: &'a (dyn Fn() -> Vec<Option<u64>> + Sync),
     pub request_timeout: Duration,
     pub transport: Protocol,
     pub contract: ProviderContract,
@@ -359,6 +360,7 @@ where
                 )
                 .await;
                 let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let charges = reported_charges(&(arena.reported)());
                 let used = request_account.close();
                 let statement = request_account.statement();
                 let produced = developer.produced(developed, reviewer.fault());
@@ -392,12 +394,15 @@ where
                     produced,
                     envelope: entry,
                     statement,
-                    reported_charge_micros: None,
+                    reported_charge_micros: (charges.requests > 0
+                        && charges.reported == charges.requests)
+                        .then_some(charges.micros),
                     elapsed_ms: Some(elapsed),
                     sensor_ms: Some(developer.sensed().ms),
                     interventions: Some(0),
                     review: Some(reviewer.used()),
                     sensors: Some(developer.sensed()),
+                    reported_charges: Some(charges),
                 };
                 (arena.record)(&report).map_err(TrialError::Record)?;
                 if let Some(error) = unsettled {
@@ -475,6 +480,17 @@ pub fn pilot_migration(
         redaction: Redaction::unknown(),
         transcripts: None,
         cancel,
+    }
+}
+
+fn reported_charges(exchanges: &[Option<u64>]) -> ReportedCharges {
+    ReportedCharges {
+        micros: exchanges
+            .iter()
+            .flatten()
+            .fold(0u64, |total, micros| total.saturating_add(*micros)),
+        reported: exchanges.iter().flatten().count() as u64,
+        requests: exchanges.len() as u64,
     }
 }
 

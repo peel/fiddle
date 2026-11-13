@@ -1312,6 +1312,13 @@ fn less(from: &Spent, amount: &Spent) -> Spent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ReportedCharges {
+    pub micros: u64,
+    pub reported: u64,
+    pub requests: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SensorReadings {
     pub source: String,
@@ -1335,6 +1342,7 @@ pub struct TrialReport {
     pub interventions: Option<u64>,
     pub review: Option<Spent>,
     pub sensors: Option<SensorReadings>,
+    pub reported_charges: Option<ReportedCharges>,
 }
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
@@ -1708,6 +1716,7 @@ struct RawTrial<'a> {
     interventions: Option<u64>,
     review: Option<Spent>,
     sensors: Option<&'a SensorReadings>,
+    reported_charges: Option<ReportedCharges>,
 }
 
 #[derive(Serialize)]
@@ -1821,6 +1830,7 @@ fn raw(pilot: &str, trial: &Trial<'_>) -> Result<Vec<u8>, ComparisonRefusal> {
         interventions: report.interventions,
         review: report.review,
         sensors: report.sensors.as_ref(),
+        reported_charges: report.reported_charges,
     })
     .map_err(|error| ComparisonRefusal::Encode(error.to_string()))
 }
