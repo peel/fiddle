@@ -18,9 +18,9 @@ use super::comparison::{
 };
 use super::docker_worker::HarvestBounds;
 use super::evaluation::{
-    develop, Abandoned, Developed, Developer, Development, DevelopmentError, GateFailure, Judgment,
-    NoCandidate, Oracle, ReviewRequest, ReviewUnavailable, SemanticReviewer, TrustedHost, Turn,
-    Validator,
+    develop, Abandoned, AcceptanceError, Developed, Developer, Development, DevelopmentError,
+    GateFailure, Judgment, NoCandidate, Oracle, ReviewRequest, ReviewUnavailable, SemanticReviewer,
+    TrustedHost, Turn, Validator,
 };
 use super::lease::{acquire, AdmissionLease, Admitted, Clock};
 use super::pilot::{pin, CorpusFile, PinError, Pinned, ORACLE_ROOT, PROJECT};
@@ -56,6 +56,8 @@ const CANDIDATE: &str = "fiddle pilot candidate";
 const FILE_BYTES: u64 = 1 << 20;
 const TOTAL_BYTES: u64 = 8 << 20;
 const SENSOR_TOOL: &str = "run_check";
+const RATE_LIMIT_TRIES: usize = 3;
+const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(2);
 const SENSOR_SOURCE: &str = "command receipt";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 const GO: &str =
@@ -166,6 +168,7 @@ pub struct Arena<'a, F, R: ?Sized> {
         &'a (dyn Fn(CancellationToken, Option<WorkspaceCommand>) -> MigrationConfig + Sync),
     pub reviewer: &'a R,
     pub record: &'a (dyn Fn(&TrialReport) -> Result<(), String> + Sync),
+    pub request_timeout: Duration,
     pub transport: Protocol,
     pub contract: ProviderContract,
     pub dir: &'a Path,
@@ -327,7 +330,7 @@ where
                     guides: guided.clone(),
                     cancel: arena.cancel.clone(),
                     concluded: Mutex::new(None),
-                    faults: Faults::default(),
+                    request_timeout: arena.request_timeout,
                 };
                 let reviewer = Metered {
                     inner: arena.reviewer,
@@ -363,14 +366,22 @@ where
                     _ => None,
                 };
                 drop(request_account);
-                let entry = ledger.settle(envelope, used).await?;
-                let charged = entry
-                    .settlement
-                    .as_ref()
-                    .map_or(allowance, |settlement| settlement.charged);
-                let overrun = account
-                    .settle(hold, Some(charged))
-                    .map_err(|refused| TrialError::Ledger(refused.to_string()))?;
+                let (entry, unsettled) = match ledger.settle(envelope, used).await {
+                    Ok(entry) => (entry, None),
+                    Err(error) => (ledger.entry(envelope)?, Some(error)),
+                };
+                let overrun = match unsettled {
+                    Some(_) => None,
+                    None => {
+                        let charged = entry
+                            .settlement
+                            .as_ref()
+                            .map_or(allowance, |settlement| settlement.charged);
+                        account
+                            .settle(hold, Some(charged))
+                            .map_err(|refused| TrialError::Ledger(refused.to_string()))?
+                    }
+                };
                 let report = TrialReport {
                     arm,
                     case: case.spec.name.clone(),
@@ -388,6 +399,9 @@ where
                     sensors: Some(developer.sensed()),
                 };
                 (arena.record)(&report).map_err(TrialError::Record)?;
+                if let Some(error) = unsettled {
+                    return Err(error);
+                }
                 reports.push(report);
                 if let Some(excess) = overrun {
                     stopped = Some(Stopped::Overrun { trial: key, excess });
@@ -723,6 +737,16 @@ impl Ledger {
         Ok(envelope_id(self.generation, self.lease.epoch(), label))
     }
 
+    fn entry(&self, envelope: Digest) -> Result<super::record::ReservationEntry, TrialError> {
+        self.head
+            .record()
+            .reservations
+            .iter()
+            .find(|entry| entry.id == envelope)
+            .cloned()
+            .ok_or_else(|| ledger_refused("settle", "the envelope is not in the record"))
+    }
+
     async fn settle(
         &mut self,
         envelope: Digest,
@@ -802,22 +826,14 @@ impl Faults {
             .last()
             .cloned()
     }
-
-    fn budget(&self) -> Option<Fault> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .rev()
-            .find(|fault| matches!(fault, Fault::Budget { .. }))
-            .cloned()
-    }
 }
 
 #[derive(Clone)]
 struct Watched<M> {
     model: M,
     faults: Faults,
+    timeout: Duration,
+    backoff: Duration,
 }
 
 impl<M> CompletionModel for Watched<M>
@@ -836,11 +852,39 @@ where
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        let answered = self.model.completion(request).await;
-        if let Err(error) = &answered {
-            self.faults.push(fault_of(error));
+        let mut wait = self.backoff;
+        let mut tried = 1;
+        loop {
+            let answered =
+                match tokio::time::timeout(self.timeout, self.model.completion(request.clone()))
+                    .await
+                {
+                    Ok(answered) => answered,
+                    Err(_) => {
+                        let reason = format!(
+                            "the provider sent no answer within {} s",
+                            self.timeout.as_secs()
+                        );
+                        self.faults.push(Fault::Provider {
+                            status: None,
+                            reason: reason.clone(),
+                        });
+                        return Err(CompletionError::ProviderError(reason));
+                    }
+                };
+            match &answered {
+                Err(error) if rate_limited(error) && tried < RATE_LIMIT_TRIES => {
+                    tokio::time::sleep(wait).await;
+                    wait = wait.saturating_mul(2);
+                    tried += 1;
+                }
+                Err(error) => {
+                    self.faults.push(fault_of(error));
+                    return answered;
+                }
+                Ok(_) => return answered,
+            }
         }
-        answered
     }
 
     async fn stream(
@@ -853,6 +897,15 @@ where
     fn composes_native_output_with_tools(&self) -> bool {
         self.model.composes_native_output_with_tools()
     }
+}
+
+fn rate_limited(error: &CompletionError) -> bool {
+    matches!(
+        error,
+        CompletionError::HttpError(
+            HttpError::InvalidStatusCode(status) | HttpError::InvalidStatusCodeWithMessage(status, _),
+        ) if status.as_u16() == 429
+    )
 }
 
 fn fault_of(error: &CompletionError) -> Fault {
@@ -903,9 +956,11 @@ fn classified(error: &CapabilityError, faults: &Faults) -> Concluded {
         | CapabilityError::Agent(AgentError::Unanswered { reason, .. }) => {
             Concluded::ModelFailed(reason.clone())
         }
-        CapabilityError::Agent(AgentError::Bounded { reason }) => match faults.budget() {
-            Some(fault) => Concluded::Faulted(fault),
-            None => Concluded::ModelFailed(reason.clone()),
+        CapabilityError::Agent(AgentError::Bounded { reason }) => match faults.last() {
+            Some(
+                fault @ (Fault::Budget { .. } | Fault::Local { .. } | Fault::Cancelled { .. }),
+            ) => Concluded::Faulted(fault),
+            _ => Concluded::ModelFailed(reason.clone()),
         },
         CapabilityError::Agent(AgentError::Provider { .. }) => {
             Concluded::Faulted(faults.last().unwrap_or(Fault::Provider {
@@ -939,7 +994,7 @@ struct MigrationDeveloper<'a, M> {
     guides: Vec<String>,
     cancel: CancellationToken,
     concluded: Mutex<Option<Concluded>>,
-    faults: Faults,
+    request_timeout: Duration,
 }
 
 impl<M> MigrationDeveloper<'_, M> {
@@ -974,6 +1029,20 @@ impl<M> MigrationDeveloper<'_, M> {
         match (developed, concluded) {
             (_, Some(Concluded::Faulted(fault))) => Produced::Faulted(fault),
             (Ok(developed), _) => Produced::Developed(developed),
+            (
+                Err(Abandoned {
+                    attempts,
+                    error:
+                        DevelopmentError::Acceptance(
+                            error @ (AcceptanceError::OracleChanged(_)
+                            | AcceptanceError::Shadowed(_)),
+                        ),
+                }),
+                _,
+            ) => Produced::ModelFailed {
+                reason: error.to_string(),
+                attempts,
+            },
             (
                 Err(Abandoned {
                     error:
@@ -1065,10 +1134,13 @@ where
             )
             .map_err(|error| failed(error.to_string()))?,
         );
+        let faults = Faults::default();
         let migration = GroupMigration::new(
             Watched {
                 model: account.model(self.model.clone()),
-                faults: self.faults.clone(),
+                faults: faults.clone(),
+                timeout: self.request_timeout,
+                backoff: RATE_LIMIT_BACKOFF,
             },
             (self.migration)(self.cancel.clone(), self.sensor.clone()),
         )
@@ -1100,7 +1172,7 @@ where
             sensed.1 += read.iter().sum::<u64>();
         }
         let attempt = attempt.map_err(|error| {
-            self.conclude(classified(&error, &self.faults));
+            self.conclude(classified(&error, &faults));
             NoCandidate
         })?;
         if let Some(breach) = &attempt.undeclared {
@@ -1113,6 +1185,19 @@ where
             self.conclude(Concluded::ModelFailed(format!(
                 "the attempt edited {}, which the acceptance oracle owns",
                 path.as_str()
+            )));
+            return Err(NoCandidate);
+        }
+        if attempt.report.question().is_some() && !attempt.changed.is_empty() {
+            self.conclude(Concluded::ModelFailed(format!(
+                "the attempt asked after editing {}, and a question is legal only before any \
+                 change",
+                attempt
+                    .changed
+                    .iter()
+                    .map(WorkspacePath::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
             return Err(NoCandidate);
         }
@@ -1207,5 +1292,137 @@ impl<R: SemanticReviewer + ?Sized> SemanticReviewer for Metered<'_, R> {
             };
         }
         judged
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_core::test_utils::{MockCompletionModel, MockTurn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn bounded() -> CapabilityError {
+        CapabilityError::Agent(AgentError::Bounded {
+            reason: "a bound".to_string(),
+        })
+    }
+
+    fn recorded(fault: Option<Fault>) -> Faults {
+        let faults = Faults::default();
+        if let Some(fault) = fault {
+            faults.push(fault);
+        }
+        faults
+    }
+
+    #[test]
+    fn a_bound_takes_the_refusal_its_attempt_recorded() {
+        let local = Fault::Local {
+            reason: "overdue".to_string(),
+        };
+        let budget = Fault::Budget {
+            reason: "money".to_string(),
+        };
+        let cancelled = Fault::Cancelled {
+            reason: "stopped".to_string(),
+        };
+        assert_eq!(
+            classified(&bounded(), &recorded(Some(local.clone()))),
+            Concluded::Faulted(local)
+        );
+        assert_eq!(
+            classified(&bounded(), &recorded(Some(budget.clone()))),
+            Concluded::Faulted(budget)
+        );
+        assert_eq!(
+            classified(&bounded(), &recorded(Some(cancelled.clone()))),
+            Concluded::Faulted(cancelled)
+        );
+        assert_eq!(
+            classified(&bounded(), &recorded(None)),
+            Concluded::ModelFailed("a bound".to_string())
+        );
+    }
+
+    #[derive(Clone)]
+    struct Limited {
+        model: MockCompletionModel,
+        refusals: Arc<AtomicUsize>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl CompletionModel for Limited {
+        type Response = <MockCompletionModel as CompletionModel>::Response;
+        type StreamingResponse = <MockCompletionModel as CompletionModel>::StreamingResponse;
+        type Client = <MockCompletionModel as CompletionModel>::Client;
+
+        fn make(_client: &Self::Client, _model: impl Into<String>) -> Self {
+            unreachable!("built by the test")
+        }
+
+        async fn completion(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let refused = self
+                .refusals
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            match refused {
+                true => Err(CompletionError::HttpError(HttpError::InvalidStatusCode(
+                    reqwest::StatusCode::TOO_MANY_REQUESTS,
+                ))),
+                false => self.model.completion(request).await,
+            }
+        }
+
+        async fn stream(
+            &self,
+            request: CompletionRequest,
+        ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
+            self.model.stream(request).await
+        }
+    }
+
+    async fn limited(refusals: usize) -> (bool, usize, Option<Fault>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mock = MockCompletionModel::new([MockTurn::text("answered")]);
+        let watched = Watched {
+            model: Limited {
+                model: mock.clone(),
+                refusals: Arc::new(AtomicUsize::new(refusals)),
+                calls: Arc::clone(&calls),
+            },
+            faults: Faults::default(),
+            timeout: Duration::from_secs(5),
+            backoff: Duration::from_millis(1),
+        };
+        let request = mock.completion_request("ask").max_tokens(16).build();
+        let answered = watched.completion(request).await.is_ok();
+        (
+            answered,
+            calls.load(Ordering::SeqCst),
+            watched.faults.last(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_is_retried_within_its_bound_and_then_stops() {
+        assert_eq!(limited(2).await, (true, 3, None));
+        let (answered, calls, fault) = limited(5).await;
+        assert_eq!((answered, calls), (false, RATE_LIMIT_TRIES));
+        assert!(
+            matches!(
+                fault,
+                Some(Fault::Provider {
+                    status: Some(429),
+                    ..
+                })
+            ),
+            "{fault:?}"
+        );
     }
 }

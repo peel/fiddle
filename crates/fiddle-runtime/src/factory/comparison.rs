@@ -647,6 +647,27 @@ impl Pilot {
                 case: report.case.clone(),
                 trial: report.trial,
             })?;
+        if report.envelope.settlement.is_none() {
+            let unsettled = Trial {
+                report,
+                case,
+                order,
+                accepted: false,
+                attempts: count(report.produced.attempts().len())?,
+                calls: count(
+                    report
+                        .statement
+                        .requests
+                        .iter()
+                        .filter(|request| request.charge != Charge::Released)
+                        .count(),
+                )?,
+                tokens: None,
+                estimated: None,
+                charged: report.statement.used(),
+            };
+            return raw(&self.manifest.pilot, &unsettled);
+        }
         raw(&self.manifest.pilot, &self.measured(report, case, order)?)
     }
 

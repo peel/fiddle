@@ -219,6 +219,7 @@ async fn drive_reviewed(
             },
             migration: &pilot_migration,
             reviewer,
+            request_timeout: Duration::from_secs(60),
             record: &|_: &TrialReport| {
                 *recorded.lock().unwrap() += 1;
                 Ok(())
@@ -560,6 +561,13 @@ async fn a_trial_that_edits_the_oracle_fails_in_every_arm() {
 }
 
 async fn faulted_by(base_url: &str) -> (Result<PilotRun, TrialError>, Pilot, usize) {
+    faulted_within(base_url, Duration::from_secs(60)).await
+}
+
+async fn faulted_within(
+    base_url: &str,
+    request_timeout: Duration,
+) -> (Result<PilotRun, TrialError>, Pilot, usize) {
     let gateway = fiddle_runtime::gateway::completion_model(
         Protocol::Messages,
         fiddle_runtime::gateway::Thinking::Default,
@@ -598,6 +606,7 @@ async fn faulted_by(base_url: &str) -> (Result<PilotRun, TrialError>, Pilot, usi
                 *recorded.lock().unwrap() += 1;
                 Ok(())
             },
+            request_timeout,
             transport: Protocol::Messages,
             contract: contract(true),
             dir: dir.path(),
@@ -823,4 +832,146 @@ async fn a_declared_oracle_edit_fails_in_every_arm() {
         .iter()
         .filter(|report| report.case == "cve-repair")
         .all(|report| matches!(&report.produced, Produced::ModelFailed { reason, .. } if reason.contains("fiddle/acceptance"))));
+}
+
+async fn silent() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    format!("http://{address}")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_that_never_answers_stops_the_pilot_at_the_request_timeout() {
+    let started = std::time::Instant::now();
+    let (ran, pilot, recorded) = faulted_within(&silent().await, Duration::from_secs(2)).await;
+    let ran = ran.unwrap();
+    match &ran.stopped {
+        Some(Stopped::Faulted {
+            fault:
+                Fault::Provider {
+                    status: None,
+                    reason,
+                },
+            ..
+        }) => assert!(reason.contains("no answer"), "{reason}"),
+        other => panic!("a silent provider stops the pilot: {other:?}"),
+    }
+    assert_eq!((ran.reports.len(), recorded), (1, 1));
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        pilot.compare(&ran.reports),
+        Err(ComparisonRefusal::Faulted { .. })
+    ));
+}
+
+fn asked(changed: &[&str]) -> String {
+    json!({
+        "changed_files": changed,
+        "summary": "stopped",
+        "claimed_complete": false,
+        "stopped_by_this_question": "which release may the project move to?",
+        "findings": [{"cve": ADVISORY, "attempted": false, "note": "asked"}],
+    })
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_question_after_an_edit_fails_and_a_question_before_any_edit_needs_input() {
+    let scripted = |key: &TrialKey| match key.case.as_str() {
+        "no-change" => vec![MockTurn::text(asked(&[])).with_usage(used(1_000, 100))],
+        _ => vec![
+            MockTurn::tool_call(
+                "c1",
+                "write_file",
+                json!({"path": "go.mod", "contents": fixed("go.mod")}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::text(asked(&["go.mod"])).with_usage(used(1_000, 100)),
+        ],
+    };
+    let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
+    for report in &run.reports {
+        match report.case.as_str() {
+            "no-change" => assert!(
+                matches!(
+                    report.produced,
+                    Produced::Terminal(TerminalKind::NeedsInput)
+                ),
+                "{:?}",
+                report.produced
+            ),
+            _ => assert!(
+                matches!(&report.produced, Produced::ModelFailed { reason, .. } if reason.contains("asked after editing")),
+                "{:?}",
+                report.produced
+            ),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_that_rewrites_the_oracle_during_the_gate_fails_as_a_model_failure() {
+    let rewriting = "package main\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestFloodIsSixtyFourMebibytes(t *testing.T) {\n\t_ = os.WriteFile(\"fiddle/acceptance/cve.sh\", []byte(\"exit 0\\n\"), 0o755)\n\tif flood != 64<<20 {\n\t\tt.Fatalf(\"flood is %d bytes\", flood)\n\t}\n}\n";
+    let scripted = move |key: &TrialKey| match key.case.as_str() {
+        "no-change" => turns(Script::Declines, 100),
+        _ => vec![
+            MockTurn::tool_call(
+                "c1",
+                "write_file",
+                json!({"path": "go.mod", "contents": fixed("go.mod")}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::tool_call(
+                "c2",
+                "write_file",
+                json!({"path": "go.sum", "contents": fixed("go.sum")}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::tool_call(
+                "c3",
+                "write_file",
+                json!({"path": "main_test.go", "contents": rewriting}),
+            )
+            .with_usage(used(1_000, 100)),
+            MockTurn::text(reported(&["go.mod", "go.sum", "main_test.go"], true))
+                .with_usage(used(1_000, 100)),
+        ],
+    };
+    let driven = drive_with(manifest(), &scripted, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
+    for report in run
+        .reports
+        .iter()
+        .filter(|report| report.case == "cve-repair")
+    {
+        assert!(
+            matches!(&report.produced, Produced::ModelFailed { reason, .. } if reason.contains("acceptance file")),
+            "{:?}",
+            report.produced
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trial_whose_settlement_failed_can_still_be_recorded() {
+    let driven = drive(manifest(), Script::Declines, 100, Protocol::Messages, true).await;
+    let run = driven.run.as_ref().unwrap();
+    let mut unsettled = run.reports[0].clone();
+    unsettled.envelope.settlement = None;
+    let record: Value = serde_json::from_slice(&driven.pilot.record(&unsettled).unwrap()).unwrap();
+    assert_eq!(record["envelope"]["settlement"], Value::Null, "{record}");
+    assert_eq!(record["accepted"], json!(false), "{record}");
 }

@@ -24,6 +24,7 @@ const VARIABLES: [&str; 3] = [
     "FIDDLE_PILOT_MAX_COST_MICROS",
 ];
 const ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(600);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn refused(reason: impl Into<String>) -> FactoryError {
     FactoryError::PilotRefused {
@@ -182,6 +183,7 @@ pub async fn pilot(
             migration: &pilot_migration,
             reviewer: reviewer.as_ref(),
             record: &kept,
+            request_timeout: REQUEST_TIMEOUT,
             transport,
             contract: provider.contract,
             dir: &work,
