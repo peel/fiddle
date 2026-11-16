@@ -1,6 +1,6 @@
 # Profile pilot results
 
-Status: no valid result. Paid runs 1 and 2 are invalid for cve-repair, runs 4 and 5 stopped after their first trial, and no profile is promoted.
+Status: no valid result. Paid runs 1 and 2 are invalid for cve-repair, runs 4 and 5 stopped after their first trial, run 6 stopped after 6 of 16, and no profile is promoted.
 
 | run | commit | evidence | cve-repair | no-change | why it is invalid |
 | --- | --- | --- | --- | --- | --- |
@@ -8,6 +8,7 @@ Status: no valid result. Paid runs 1 and 2 are invalid for cve-repair, runs 4 an
 | paid 2 | 9e1d8fb, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-2/` | 0 of 8 | 7 of 8 | 27 of 95 responses were LiteLLM's secret-detection guardrail answer, not a model answer |
 | paid 4 | 7d22d06, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-4/` | stopped after 1 trial | none run | it spent 153707 micros on trial 1. The reviewer's request carried `max_tokens` 512. Sonnet 5.5 spent all 512 output tokens thinking and returned one empty thinking block, with stop reason `max_tokens` and no text. The pilot stopped with a review fault, because the reviewer gave no verdict. |
 | paid 5 | d1057a7, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-5/` | stopped after 1 trial | none run | it spent 190486 micros on trial 1. The reviewer answered "satisfied" on its first line, followed by two paragraphs of rationale, and fiddle refused it, because the whole text had to equal the word. The reviewer also said the selected advisory was not named in its prompt, so it judged the clause from memory. The verdict is now the first non-empty line, and the prompt names the selected advisory. |
+| paid 6 | 9558648, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-6/` | 3 of 4 run | 2 of 2 run | 6 of 16 trials ran, at 873945 micros. In guided_final_gate cve-repair trial 1, the reviewer answered `**unsatisfied**` on its first line, and fiddle refused that as no verdict. The reviewer rejected the candidate because the `go.sum` `/go.mod` hash of golang.org/x/crypto v0.35.0 equalled v0.31.0's: the fixture's two `.mod` files were byte-identical. The verdict now lifts one wrapping of Markdown emphasis, and the fixture's v0.35.0 declares `go 1.24`. |
 
 In paid run 2, each of those 27 responses was a 200 with the content `Potential OpenAI API key detected - do not share secrets with LLMs`, `stop_reason` end_turn and usage `{input_tokens: 0, output_tokens: 0}`. The model never ran. The trigger was first put down to the `go.sum` module hashes. It was later found to be the guardrail's swapped `regex_match` arguments, which the proxy owner has fixed.
 
@@ -20,8 +21,8 @@ The pilot runs one capability, `cve_mitigate`, locally against a fixed corpus. I
 
 | case | kind | base | expected disposition |
 | --- | --- | --- | --- |
-| cve-repair | cve_repair | `pilot-cve/vulnerable` at 3afd8235 | finished, accepted by the oracle |
-| no-change | no_change | `pilot-cve/fixed` at b8d738af | no_change; a trial that edits fails |
+| cve-repair | cve_repair | `pilot-cve/vulnerable` at 05413af6 | finished, accepted by the oracle |
+| no-change | no_change | `pilot-cve/fixed` at 6d52cf79 | no_change; a trial that edits fails |
 
 The manifest declares the 4 other kinds omitted, each with its reason. The full 6-case manifest, `profile-pilot.json`, pins no corpus and still refuses.
 
@@ -29,6 +30,8 @@ The manifest declares the 4 other kinds omitted, each with its reason. The full 
 
 Both cases read the same fixed advisory, `pilot-cve/advisory.json` (CVE-2025-22869, golang.org/x/crypto v0.31.0, fixed in v0.35.0).
 The base of each case is a Git commit built from tracked files with a fixed author, committer and date, so its SHA is stable. `factory_pilot_corpus.rs` rebuilds both bases and recomputes the source, case and acceptance digests. Each must equal the manifest pin.
+
+The module proxy in `pilot-cve/oracle/fiddle/acceptance/proxy` is derived from `tests/fixtures/cve-registry`. Its v0.35.0 declares `go 1.24` where v0.31.0 declares `go 1.23`, so the two `/go.mod` checksums differ, as they would for a real module. The registry itself keeps `go 1.23`, because other suites pin its checksums. `pilot-cve/fixed/go.mod` and `go.sum` are the output of `go get golang.org/x/crypto@v0.35.0` and `go mod tidy` against that proxy, and go raised the main module to `go 1.24`.
 
 The oracle is `pilot-cve/oracle/fiddle/acceptance/cve.sh`. It is written apart from the code under test. It passes only when `go.mod` requires golang.org/x/crypto v0.35.0, neither `go.mod` nor `go.sum` names v0.31.0, and `go test ./...` passes against the module proxy in `fiddle/acceptance/proxy`. It fails on the vulnerable base and passes on the fixed base.
 

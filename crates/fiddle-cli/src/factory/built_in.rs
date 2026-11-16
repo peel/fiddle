@@ -34,6 +34,8 @@ const SATISFIED: &str = "satisfied";
 
 const UNSATISFIED: &str = "unsatisfied";
 
+const EMPHASIS: [&str; 5] = ["**", "__", "*", "_", "`"];
+
 const UNANSWERED_TEXT: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -430,6 +432,8 @@ fn judged(answered: Answered) -> Result<Judgment, ReviewUnavailable> {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
+        .map(unwrapped)
+        .map(str::trim)
         .unwrap_or_default();
     let conclusion = match verdict {
         verdict if verdict.eq_ignore_ascii_case(SATISFIED) => Conclusion::Satisfied,
@@ -442,6 +446,15 @@ fn judged(answered: Answered) -> Result<Judgment, ReviewUnavailable> {
         uncertainty: "low".to_string(),
         dispositions: vec![],
     })
+}
+
+fn unwrapped(line: &str) -> &str {
+    EMPHASIS
+        .iter()
+        .find(|mark| {
+            line.len() >= 2 * mark.len() && line.starts_with(**mark) && line.ends_with(**mark)
+        })
+        .map_or(line, |mark| &line[mark.len()..line.len() - mark.len()])
 }
 
 fn unanswered(answered: &Answered) -> String {
@@ -584,6 +597,43 @@ mod tests {
     }
 
     const RUN_5: &str = "satisfied\n\nThe diff only bumps `golang.org/x/crypto` from v0.31.0 to v0.35.0 in `go.mod` and updates the matching `go.sum` entries. v0.35.0 appears to be the fix version for the x/crypto SSH denial-of-service advisory (CVE-2025-22869), though I'm going from memory because the selected advisory isn't named in the prompt. The bump is the minimum that clears it, nothing unrelated is touched, and the acceptance check `fiddle/acceptance/cve.sh` passed.\n\nOne thing looks odd but doesn't change the verdict: the `/go.mod` hash line is identical for v0.31.0 and v0.35.0. The two versions' `go.mod` files probably differ, so that hash may not be genuine. The original `go.sum` was already incomplete for a real module, so this is likely a fixture.";
+
+    const RUN_6: &str = "**unsatisfied**\n\nThe version bump to v0.35.0 is the right target for CVE-2025-22869, and the acceptance check passed. The `go.sum` changes are the problem.\n\n- **Unchanged `/go.mod` hash:** the `golang.org/x/crypto v0.35.0/go.mod` line carries the same hash as v0.31.0 (`SNAjjKjl…`). Two different releases with different `go.mod` contents should not share one. v0.35.0 declares a newer Go version and newer `x/sys` and `x/term` requirements.\n- **Wrong source hash:** from memory, the real v0.35.0 source hash starts `b15kiHdr…`, not the `w6Rb9jHr…` in the diff. I could not verify this against a checksum database.\n- **Missing transitive entries:** the dependency bump would normally also touch `go.sum` entries for `x/sys` and similar modules, and possibly the `go` directive. The diff has neither.\n\nThe `go.sum` entries therefore look wrong or hand-edited, so I can't call the change a clean fix. The passing check may not validate checksums.";
+
+    #[test]
+    fn one_wrapping_of_markdown_emphasis_is_lifted_from_the_verdict() {
+        let said = |text: &str| Answered {
+            text: text.to_string(),
+            ..Answered::default()
+        };
+        let judgment = judged(said(RUN_6)).unwrap();
+        assert_eq!(judgment.conclusion, Conclusion::Unsatisfied);
+        assert_eq!(judgment.rationale, RUN_6);
+        for wrapped in [
+            "**satisfied**",
+            "__satisfied__",
+            "*satisfied*",
+            "_satisfied_",
+            "`satisfied`",
+            "** Satisfied **",
+        ] {
+            assert_eq!(
+                judged(said(wrapped)).map(|judgment| judgment.conclusion),
+                Ok(Conclusion::Satisfied),
+                "{wrapped}"
+            );
+        }
+        for refused in [
+            "**satisfied**, mostly",
+            "**satisfied",
+            "satisfied.",
+            "***satisfied***",
+            "*_satisfied_*",
+            "The change is fine.\n**satisfied**",
+        ] {
+            assert!(judged(said(refused)).is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn the_verdict_is_the_first_line_and_the_whole_text_is_the_rationale() {
