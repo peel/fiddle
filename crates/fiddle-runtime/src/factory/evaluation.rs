@@ -1225,7 +1225,6 @@ fn unprepared(error: WorkspaceError) -> AcceptanceError {
             WorkspaceError::Timeout { .. } => "a command timed out",
             WorkspaceError::Unstartable { .. } => "a program cannot be started",
             WorkspaceError::Cancelled => "the evaluation was cancelled",
-            WorkspaceError::Guarded { .. } => "a guarded path was written",
         }
         .to_string(),
     )
