@@ -172,9 +172,11 @@ pub async fn pilot(
         .join(&pilot.manifest().corpus_file);
     let corpus = CorpusFile::read(&corpus_path).map_err(|error| refused(error.to_string()))?;
     let guides = guides_of(&corpus, root)?;
+    let max_tokens = built_in::output_limit(clients.agent_max_tokens()).map_err(refused)?;
     let reviewer = built_in::reviewer_over(
         model.clone(),
         usize::try_from(factory.context.max_result_bytes).unwrap_or(usize::MAX),
+        max_tokens,
     );
     let work = evidence.join("work");
     let trials = evidence.join("trials");

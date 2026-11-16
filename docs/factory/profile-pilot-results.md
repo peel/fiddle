@@ -1,11 +1,12 @@
 # Profile pilot results
 
-Status: no valid result. Paid runs 1 and 2 are invalid for cve-repair, and no profile is promoted.
+Status: no valid result. Paid runs 1 and 2 are invalid for cve-repair, run 4 stopped after its first trial, and no profile is promoted.
 
 | run | commit | evidence | cve-repair | no-change | why it is invalid |
 | --- | --- | --- | --- | --- | --- |
 | paid 1 | 6d59f84 | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-1/` | 0 of 8 | 5 of 8 | every failed trial ended on a 200 answer with zero usage and no readable report, recorded as model_failed |
 | paid 2 | 9e1d8fb, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-2/` | 0 of 8 | 7 of 8 | 27 of 95 responses were LiteLLM's secret-detection guardrail answer, not a model answer |
+| paid 4 | 7d22d06, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-4/` | stopped after 1 trial | none run | it spent 153707 micros on trial 1. The reviewer's request carried `max_tokens` 512. Sonnet 5.5 spent all 512 output tokens thinking and returned one empty thinking block, with stop reason `max_tokens` and no text. The pilot stopped with a review fault, because the reviewer gave no verdict. |
 
 In paid run 2, each of those 27 responses was a 200 with the content `Potential OpenAI API key detected - do not share secrets with LLMs`, `stop_reason` end_turn and usage `{input_tokens: 0, output_tokens: 0}`. The model never ran. The trigger was first put down to the `go.sum` module hashes. It was later found to be the guardrail's swapped `regex_match` arguments, which the proxy owner has fixed.
 

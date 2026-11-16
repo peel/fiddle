@@ -12,7 +12,7 @@ use fiddle_runtime::factory::registry::{
     CapabilityDefinition, CapabilityDescriptor, ContractRequirements, Registration,
 };
 use rig_core::completion::message::AssistantContent;
-use rig_core::completion::CompletionModel;
+use rig_core::completion::{CompletionModel, CompletionRequest};
 use tokio_util::sync::CancellationToken;
 
 use super::clients::{ClientRefusal, Clients};
@@ -27,8 +27,6 @@ const ACCEPTANCE: &str = "the brief states what the issue and its pull request c
 
 const PROMPT: &str = "Write a brief of one paragraph that states what the issue and the pull \
      request conversation below ask for.";
-
-const MAX_OUTPUT_TOKENS: u64 = 512;
 
 const VERDICT: &str = "Answer with the one word satisfied or unsatisfied.";
 
@@ -150,19 +148,77 @@ async fn completed(
     clients: &Clients,
     account: &RequestAccount,
     prompt: String,
-) -> Result<String, String> {
+) -> Result<Answered, String> {
+    let max_tokens = output_limit(clients.agent_max_tokens())?;
     let gateway = clients.model().map_err(|refusal| refusal.to_string())?;
-    asked(gateway.model, account, prompt).await
+    asked(gateway.model, account, prompt, max_tokens).await
 }
 
-async fn asked<M>(model: M, account: &RequestAccount, prompt: String) -> Result<String, String>
+pub fn output_limit(configured: Option<u64>) -> Result<u64, String> {
+    match configured {
+        Some(0) | None => Err(
+            "[agent] max_tokens is missing or 0, so the request has no output limit and was not \
+             sent"
+                .to_string(),
+        ),
+        Some(max_tokens) => Ok(max_tokens),
+    }
+}
+
+fn review_request<M>(model: &M, prompt: String, max_tokens: u64) -> CompletionRequest
 where
     M: rig_core::completion::CompletionModel,
 {
-    let request = model
+    model
         .completion_request(prompt)
-        .max_tokens(MAX_OUTPUT_TOKENS)
-        .build();
+        .max_tokens(max_tokens)
+        .build()
+}
+
+#[derive(Clone, Debug, Default)]
+struct Answered {
+    text: String,
+    stop_reason: Option<String>,
+    output_tokens: u64,
+    thinking_tokens: u64,
+    thinking_blocks: usize,
+}
+
+fn answered_of<R: serde::Serialize>(
+    response: &rig_core::completion::CompletionResponse<R>,
+) -> Answered {
+    Answered {
+        text: response
+            .choice
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContent::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect(),
+        stop_reason: serde_json::to_value(&response.raw_response)
+            .ok()
+            .and_then(|raw| raw.get("stop_reason")?.as_str().map(str::to_string)),
+        output_tokens: response.usage.output_tokens,
+        thinking_tokens: response.usage.reasoning_tokens,
+        thinking_blocks: response
+            .choice
+            .iter()
+            .filter(|block| matches!(block, AssistantContent::Reasoning(_)))
+            .count(),
+    }
+}
+
+async fn asked<M>(
+    model: M,
+    account: &RequestAccount,
+    prompt: String,
+    max_tokens: u64,
+) -> Result<Answered, String>
+where
+    M: rig_core::completion::CompletionModel,
+{
+    let request = review_request(&model, prompt, max_tokens);
     let answered =
         account
             .model(model)
@@ -172,14 +228,7 @@ where
                 Some(refused) => refused.to_string(),
                 None => "the model request through [agent] failed".to_string(),
             })?;
-    Ok(answered
-        .choice
-        .iter()
-        .filter_map(|block| match block {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect())
+    Ok(answered_of(&answered))
 }
 
 impl BriefStep {
@@ -247,7 +296,8 @@ impl BriefStep {
         );
         let text = completed(&self.clients, account, prompt)
             .await
-            .map_err(StepFailure)?;
+            .map_err(StepFailure)?
+            .text;
         Ok(Brief { text })
     }
 }
@@ -368,39 +418,62 @@ fn bounded(diff: &str, limit: usize) -> Result<&str, ReviewUnavailable> {
     }
 }
 
-fn judged(answer: String) -> Result<Judgment, ReviewUnavailable> {
-    let conclusion = match answer.trim() {
+fn judged(answered: Answered) -> Result<Judgment, ReviewUnavailable> {
+    let conclusion = match answered.text.trim() {
         verdict if verdict.eq_ignore_ascii_case(SATISFIED) => Conclusion::Satisfied,
         verdict if verdict.eq_ignore_ascii_case(UNSATISFIED) => Conclusion::Unsatisfied,
-        _ => {
-            return Err(ReviewUnavailable(format!(
-                "the reviewer gave no verdict: {}",
-                answer
-                    .trim()
-                    .chars()
-                    .take(UNANSWERED_TEXT)
-                    .collect::<String>()
-            )))
-        }
+        _ => return Err(ReviewUnavailable(unanswered(&answered))),
     };
     Ok(Judgment {
         conclusion,
-        rationale: answer,
+        rationale: answered.text,
         uncertainty: "low".to_string(),
         dispositions: vec![],
     })
 }
 
-pub fn reviewer_over<M>(model: M, limit: usize) -> Box<dyn SemanticReviewer + Send>
+fn unanswered(answered: &Answered) -> String {
+    let thinking = match answered.thinking_tokens {
+        0 => String::new(),
+        tokens => format!(" ({tokens} of them thinking)"),
+    };
+    let said = match answered.text.trim() {
+        "" => format!(
+            "the answer held {} thinking block{} and no text",
+            answered.thinking_blocks,
+            if answered.thinking_blocks == 1 {
+                ""
+            } else {
+                "s"
+            }
+        ),
+        text => format!(
+            "the answer was: {}",
+            text.chars().take(UNANSWERED_TEXT).collect::<String>()
+        ),
+    };
+    format!(
+        "the reviewer gave no verdict: stop reason {}, {} output tokens{thinking}; {said}",
+        answered.stop_reason.as_deref().unwrap_or("unknown"),
+        answered.output_tokens
+    )
+}
+
+pub fn reviewer_over<M>(model: M, limit: usize, max_tokens: u64) -> Box<dyn SemanticReviewer + Send>
 where
     M: rig_core::completion::CompletionModel + Clone + Send + Sync + 'static,
 {
-    Box::new(ReviewerOver { model, limit })
+    Box::new(ReviewerOver {
+        model,
+        limit,
+        max_tokens,
+    })
 }
 
 struct ReviewerOver<M> {
     model: M,
     limit: usize,
+    max_tokens: u64,
 }
 
 #[async_trait::async_trait]
@@ -419,7 +492,7 @@ where
             )
         })?;
         let prompt = prompt_of(request, self.limit)?;
-        let answer = asked(self.model.clone(), account, prompt)
+        let answer = asked(self.model.clone(), account, prompt, self.max_tokens)
             .await
             .map_err(ReviewUnavailable)?;
         judged(answer)
@@ -460,23 +533,75 @@ mod tests {
     }
 
     #[test]
+    fn a_thinking_only_reply_cut_by_max_tokens_is_refused_with_its_stop_reason() {
+        let raw: rig_core::providers::anthropic::completion::CompletionResponse =
+            serde_json::from_value(serde_json::json!({
+                "model": "claude-sonnet-5-5",
+                "id": "msg_review",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"}],
+                "stop_reason": "max_tokens",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1800, "output_tokens": 512},
+            }))
+            .unwrap();
+        let response = rig_core::completion::CompletionResponse::try_from(raw).unwrap();
+        let refused = judged(answered_of(&response)).unwrap_err();
+        assert!(
+            refused.0.contains("stop reason max_tokens"),
+            "{}",
+            refused.0
+        );
+        assert!(refused.0.contains("512 output tokens"), "{}", refused.0);
+        assert!(refused.0.contains("1 thinking block"), "{}", refused.0);
+        assert!(!refused.0.trim_end().ends_with(':'), "{}", refused.0);
+    }
+
+    #[test]
+    fn the_review_request_carries_the_configured_output_limit() {
+        let model = rig_core::test_utils::MockCompletionModel::new([]);
+        assert_eq!(
+            review_request(&model, "prompt".to_string(), 8192).max_tokens,
+            Some(8192)
+        );
+        assert!(output_limit(Some(0)).is_err());
+        assert!(output_limit(None).is_err());
+        assert_eq!(output_limit(Some(8192)), Ok(8192));
+    }
+
+    #[test]
     fn only_an_exact_verdict_is_a_judgment() {
         assert_eq!(
-            judged(" Satisfied \n".to_string()).map(|judgment| judgment.conclusion),
+            judged(Answered {
+                text: " Satisfied \n".to_string(),
+                ..Answered::default()
+            })
+            .map(|judgment| judgment.conclusion),
             Ok(Conclusion::Satisfied)
         );
         assert_eq!(
-            judged("UNSATISFIED".to_string()).map(|judgment| judgment.conclusion),
+            judged(Answered {
+                text: "UNSATISFIED".to_string(),
+                ..Answered::default()
+            })
+            .map(|judgment| judgment.conclusion),
             Ok(Conclusion::Unsatisfied)
         );
-        let unavailable =
-            judged("I can't give a verdict, because I don't have the diff".to_string())
-                .unwrap_err();
+        let unavailable = judged(Answered {
+            text: "I can't give a verdict, because I don't have the diff".to_string(),
+            ..Answered::default()
+        })
+        .unwrap_err();
         assert!(
             unavailable.0.contains("I can't give a verdict"),
             "{}",
             unavailable.0
         );
-        assert!(judged("satisfied, mostly".to_string()).is_err());
+        assert!(judged(Answered {
+            text: "satisfied, mostly".to_string(),
+            ..Answered::default()
+        })
+        .is_err());
     }
 }

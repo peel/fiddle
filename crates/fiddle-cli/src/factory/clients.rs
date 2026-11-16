@@ -58,6 +58,7 @@ struct ModelSettings {
     key: String,
     variable: String,
     model: String,
+    max_tokens: u64,
 }
 
 struct JiraSettings {
@@ -226,6 +227,7 @@ impl Clients {
                     key: environment(AGENT_TABLE, "api_key", &agent.api_key.env)?,
                     variable: agent.api_key.env.clone(),
                     model: agent.model.clone(),
+                    max_tokens: agent.max_tokens,
                 })
             }),
             jira: config.jira.as_ref().map(|jira| {
@@ -293,6 +295,13 @@ impl Clients {
             &model.model,
         )
         .map_err(|_| ClientRefusal::Unbuilt { table: AGENT_TABLE })
+    }
+
+    pub fn agent_max_tokens(&self) -> Option<u64> {
+        self.model
+            .as_ref()
+            .and_then(|model| model.as_ref().ok())
+            .map(|model| model.max_tokens)
     }
 
     pub fn result_bytes(&self) -> Option<usize> {
