@@ -209,6 +209,7 @@ struct Case<'a> {
     repository: PathBuf,
     pinned: Pinned,
     finding: ProjectedFinding,
+    subject: Option<String>,
 }
 
 pub async fn run<M, F, R>(
@@ -352,6 +353,7 @@ where
                     &Development {
                         repository: &case.repository,
                         requirements: &case.pinned.request,
+                        subject: case.subject.as_deref(),
                         oracle: &oracle,
                         validator: arena.validator,
                         profile: &selected,
@@ -591,11 +593,15 @@ fn rebuilt<'a, F, R: ?Sized>(arena: &'a Arena<'_, F, R>) -> Result<Vec<Case<'a>>
                 case: spec.name.clone(),
                 reason: error.to_string(),
             })?;
+            let subject = serde_json::from_str(&pinned.input)
+                .ok()
+                .and_then(|input: serde_json::Value| crate::cve::factory::subject_of(&input));
             Ok(Case {
                 spec,
                 repository,
                 pinned,
                 finding,
+                subject,
             })
         })
         .collect()

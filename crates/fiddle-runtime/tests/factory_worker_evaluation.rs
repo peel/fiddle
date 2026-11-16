@@ -880,6 +880,7 @@ fn gate(
     runtime.block_on(accept(
         &Request {
             repository: &world.clone,
+            subject: None,
             candidate,
             requirements: &requirements,
             oracle: &oracle,

@@ -194,6 +194,7 @@ pub struct Judgment {
 
 pub struct ReviewRequest<'a> {
     pub binding: &'a EvaluationBinding,
+    pub subject: Option<&'a str>,
     pub clauses: &'a [String],
     pub facts: &'a RuntimeFacts,
     pub diff: &'a str,
@@ -369,6 +370,7 @@ pub struct Request<'a> {
     pub repository: &'a Path,
     pub candidate: &'a ArtifactRef,
     pub requirements: &'a RequestKey,
+    pub subject: Option<&'a str>,
     pub oracle: &'a Oracle,
     pub validator: &'a Validator,
     pub account: Option<&'a RequestAccount>,
@@ -430,6 +432,7 @@ pub async fn accept(
                 reviewer,
                 &ReviewRequest {
                     binding: &binding,
+                    subject: request.subject,
                     clauses,
                     facts: &facts,
                     diff: &diff,
@@ -633,6 +636,7 @@ pub trait Drafter: Sync {
 pub struct Development<'a> {
     pub repository: &'a Path,
     pub requirements: &'a RequestKey,
+    pub subject: Option<&'a str>,
     pub oracle: &'a Oracle,
     pub validator: &'a Validator,
     pub profile: &'a Selected,
@@ -752,6 +756,7 @@ async fn attempted(
                 repository: development.repository,
                 candidate: &candidate,
                 requirements: development.requirements,
+                subject: development.subject,
                 oracle: development.oracle,
                 validator: development.validator,
                 account: development.account,

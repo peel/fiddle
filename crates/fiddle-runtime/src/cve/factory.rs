@@ -488,6 +488,21 @@ pub enum Unqualified {
     },
 }
 
+pub fn subject_of(input: &Value) -> Option<String> {
+    let request: CveRequest = serde_json::from_value(input.clone()).ok()?;
+    let found = locate(&request).ok()?;
+    let fixed = match &found.fixed_version {
+        Some(fixed) => format!(", fixed in {fixed}"),
+        None => ", with no fixed version named".to_string(),
+    };
+    Some(format!(
+        "{} in {} {}{fixed}",
+        found.cve.as_str(),
+        found.package,
+        found.current
+    ))
+}
+
 pub fn locate(request: &CveRequest) -> Result<ProjectedFinding, Unqualified> {
     let wanted = AdvisoryId::parse(&request.advisory)
         .map_err(|_| Unqualified::Unnamed(request.advisory.clone()))?;

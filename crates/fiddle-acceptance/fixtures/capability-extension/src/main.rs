@@ -107,6 +107,7 @@ fn registrations(_clients: &Arc<Clients>) -> Vec<Registration> {
 
 static GATES: &[Gate] = &[
     Gate {
+        subject: None,
         capability: capability_extension::ANSWER,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::validator,
@@ -117,6 +118,7 @@ static GATES: &[Gate] = &[
         developer: None,
     },
     Gate {
+        subject: None,
         capability: capability_extension::RELEASE,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::validator,
@@ -127,6 +129,7 @@ static GATES: &[Gate] = &[
         developer: None,
     },
     Gate {
+        subject: None,
         capability: capability_extension::METERED,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::validator,
@@ -137,6 +140,7 @@ static GATES: &[Gate] = &[
         developer: Some(metered_drafter),
     },
     Gate {
+        subject: None,
         capability: capability_extension::CHECKED,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::checked_validator,
@@ -147,6 +151,7 @@ static GATES: &[Gate] = &[
         developer: Some(metered_drafter),
     },
     Gate {
+        subject: None,
         capability: capability_extension::LOOKUP,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::validator,
@@ -157,6 +162,7 @@ static GATES: &[Gate] = &[
         developer: Some(lookup_drafter),
     },
     Gate {
+        subject: None,
         capability: capability_extension::SURVEY,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::validator,
@@ -167,6 +173,7 @@ static GATES: &[Gate] = &[
         developer: None,
     },
     Gate {
+        subject: None,
         capability: capability_extension::OVERREACH,
         root: capability_extension::ORACLE_ROOT,
         validator: capability_extension::validator,

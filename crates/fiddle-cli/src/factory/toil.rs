@@ -32,6 +32,7 @@ const WORKFLOWS_DIR: &str = "workflows";
 const TOIL_DOCUMENT: &str = "toil.toml";
 
 pub const GATE: Gate = Gate {
+    subject: None,
     capability: TOIL,
     root: ORACLE_ROOT,
     validator,

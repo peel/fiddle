@@ -852,6 +852,7 @@ impl World {
                 request: RequestKey::derive(&work_key(), REQUIREMENT, &[], &[]).unwrap(),
                 facts,
                 acceptance: Some(Acceptance {
+                    subject: None,
                     oracle: &oracle,
                     validator: &validator,
                     worker: &host,

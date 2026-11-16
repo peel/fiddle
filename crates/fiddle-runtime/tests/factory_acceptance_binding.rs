@@ -380,6 +380,7 @@ impl<'a> Run<'a> {
         let worker = TrustedHost::new(&self.world.scratch, self.timeout, CancellationToken::new());
         let request = Request {
             repository: &self.world.repository,
+            subject: None,
             candidate: &self.candidate,
             requirements: self.requirements,
             oracle: &self.oracle,

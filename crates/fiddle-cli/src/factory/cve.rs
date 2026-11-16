@@ -14,6 +14,7 @@ use super::clients::{ClientRefusal, Clients};
 use super::{built_in, Approved, FactoryError, Gate, Observation, Observing};
 
 pub const GATE: Gate = Gate {
+    subject: Some(cve::subject_of),
     capability: cve::MITIGATE,
     root: cve::ORACLE_ROOT,
     validator: cve::validator,

@@ -1284,3 +1284,47 @@ async fn a_missing_reported_cost_falls_back_to_the_estimate() {
         .sum();
     assert_eq!(run.spent.cost_micros, estimated);
 }
+
+struct Recording(Mutex<Vec<Option<String>>>);
+
+#[async_trait]
+impl SemanticReviewer for Recording {
+    fn debits_account(&self) -> bool {
+        true
+    }
+
+    async fn review(&self, request: &ReviewRequest<'_>) -> Result<Judgment, ReviewUnavailable> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(request.subject.map(str::to_string));
+        Reviewer.review(request).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pilot_reviewer_is_told_the_selected_advisory() {
+    let recording = Recording(Mutex::new(Vec::new()));
+    let mut manifest = manifest();
+    manifest.budget.max_calls = 5;
+    let driven = drive_reviewed(
+        manifest,
+        &|key: &TrialKey| match key.case.as_str() {
+            "no-change" => turns(Script::Declines, 100),
+            _ => turns(Script::Repairs, 100),
+        },
+        Protocol::Messages,
+        true,
+        &recording,
+    )
+    .await;
+    assert!(driven.run.is_ok());
+    let seen = recording.0.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "the review ran");
+    assert!(
+        seen.iter().all(|subject| subject
+            .as_deref()
+            .is_some_and(|subject| subject.contains("CVE-2025-22869"))),
+        "{seen:?}"
+    );
+}

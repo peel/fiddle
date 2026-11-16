@@ -1210,6 +1210,7 @@ async fn run_pilot() -> Run {
                             develop(
                                 &Development {
                                     repository: &repository,
+                                    subject: None,
                                     requirements: &requests[&case.name],
                                     oracle: &oracle,
                                     validator: &gate.validator,

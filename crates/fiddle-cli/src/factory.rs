@@ -663,6 +663,7 @@ struct Opened {
 }
 
 struct Gated {
+    subject: Option<fn(&serde_json::Value) -> Option<String>>,
     oracle: Oracle,
     validator: Validator,
     profile: Selected,
@@ -682,6 +683,7 @@ struct Gated {
 impl Gated {
     fn acceptance(&self) -> runner::Acceptance<'_> {
         runner::Acceptance {
+            subject: self.subject,
             oracle: &self.oracle,
             validator: &self.validator,
             worker: &self.host,
@@ -1209,6 +1211,7 @@ pub type Developing = fn(&Arc<Clients>) -> Box<dyn Drafter + Send>;
 
 pub struct Gate {
     pub capability: &'static str,
+    pub subject: Option<fn(&serde_json::Value) -> Option<String>>,
     pub root: &'static str,
     pub validator: fn() -> Validator,
     pub reviewer: Reviewing,
@@ -1281,6 +1284,7 @@ pub const BUILT_IN: Application = Application {
     facts: &[],
     gates: &[
         Gate {
+            subject: None,
             capability: built_in::BRIEF,
             root: built_in::ORACLE_ROOT,
             validator: built_in::validator,
@@ -1291,6 +1295,7 @@ pub const BUILT_IN: Application = Application {
             developer: None,
         },
         Gate {
+            subject: None,
             capability: pull_request::CAPABILITY,
             root: built_in::ORACLE_ROOT,
             validator: pull_request::validator,
@@ -2077,6 +2082,7 @@ fn gated(
     let profile = selected_profile(&factory.agent_profile, &validator, Some(gate))?;
     let metering = metered(factory, gate, (gate.transport)(clients), &profile)?;
     Ok(Gated {
+        subject: gate.subject,
         oracle: Oracle {
             base,
             root: linked.root.clone(),
@@ -3531,6 +3537,7 @@ mod tests {
 
     const fn gate(capability: &'static str, root: &'static str) -> Gate {
         Gate {
+            subject: None,
             capability,
             root,
             validator: unchecked,
@@ -4119,6 +4126,7 @@ mod tests {
 
     fn metered_gate() -> Gate {
         Gate {
+            subject: None,
             capability: "fixture.metered",
             root: "tests/acceptance",
             validator: unchecked,

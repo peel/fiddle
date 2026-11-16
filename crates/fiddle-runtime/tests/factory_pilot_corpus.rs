@@ -154,3 +154,20 @@ fn copied(from: &Path, to: &Path) {
         }
     }
 }
+
+#[test]
+fn the_cve_route_names_the_selected_advisory_of_its_input() {
+    let input: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("tests/fixtures/factory/pilot-cve/advisory.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    let subject = fiddle_runtime::cve::factory::subject_of(&input).unwrap();
+    assert!(subject.contains("CVE-2025-22869"), "{subject}");
+    assert!(subject.contains("golang.org/x/crypto"), "{subject}");
+    assert!(subject.contains("v0.35.0"), "{subject}");
+    assert_eq!(
+        fiddle_runtime::cve::factory::subject_of(&serde_json::json!({"not": "a cve request"})),
+        None
+    );
+}

@@ -383,6 +383,7 @@ impl SemanticReviewer for ModelReviewer {
 fn prompt_of(request: &ReviewRequest<'_>, limit: usize) -> Result<String, ReviewUnavailable> {
     Ok(review_prompt(
         &request.binding.candidate.object.to_string(),
+        request.subject,
         request.clauses,
         &request.facts.checks,
         bounded(request.diff, limit)?,
@@ -391,6 +392,7 @@ fn prompt_of(request: &ReviewRequest<'_>, limit: usize) -> Result<String, Review
 
 fn review_prompt(
     candidate: &str,
+    subject: Option<&str>,
     clauses: &[String],
     checks: &[fiddle_runtime::factory::evaluation::CheckFact],
     diff: &str,
@@ -399,8 +401,12 @@ fn review_prompt(
         .iter()
         .map(|check| serde_json::to_string(check).unwrap_or_default())
         .collect();
+    let selected = match subject {
+        Some(subject) => format!("The selected advisory: {subject}."),
+        None => "The work names no selected advisory for this review.".to_string(),
+    };
     format!(
-        "Review the candidate {candidate} against each clause.\nClauses:\n{}\nChecks:\n{}\n\
+        "Review the candidate {candidate} against each clause.\n{selected}\nClauses:\n{}\nChecks:\n{}\n\
          The candidate's diff against its base:\n{diff}\n{VERDICT}",
         clauses.join("\n"),
         checks.join("\n")
@@ -419,7 +425,13 @@ fn bounded(diff: &str, limit: usize) -> Result<&str, ReviewUnavailable> {
 }
 
 fn judged(answered: Answered) -> Result<Judgment, ReviewUnavailable> {
-    let conclusion = match answered.text.trim() {
+    let verdict = answered
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let conclusion = match verdict {
         verdict if verdict.eq_ignore_ascii_case(SATISFIED) => Conclusion::Satisfied,
         verdict if verdict.eq_ignore_ascii_case(UNSATISFIED) => Conclusion::Unsatisfied,
         _ => return Err(ReviewUnavailable(unanswered(&answered))),
@@ -516,6 +528,7 @@ mod tests {
         }];
         let prompt = review_prompt(
             "b7075758",
+            None,
             &["the change clears the advisory".to_string()],
             &checks,
             DIFF,
@@ -568,6 +581,41 @@ mod tests {
         assert!(output_limit(Some(0)).is_err());
         assert!(output_limit(None).is_err());
         assert_eq!(output_limit(Some(8192)), Ok(8192));
+    }
+
+    const RUN_5: &str = "satisfied\n\nThe diff only bumps `golang.org/x/crypto` from v0.31.0 to v0.35.0 in `go.mod` and updates the matching `go.sum` entries. v0.35.0 appears to be the fix version for the x/crypto SSH denial-of-service advisory (CVE-2025-22869), though I'm going from memory because the selected advisory isn't named in the prompt. The bump is the minimum that clears it, nothing unrelated is touched, and the acceptance check `fiddle/acceptance/cve.sh` passed.\n\nOne thing looks odd but doesn't change the verdict: the `/go.mod` hash line is identical for v0.31.0 and v0.35.0. The two versions' `go.mod` files probably differ, so that hash may not be genuine. The original `go.sum` was already incomplete for a real module, so this is likely a fixture.";
+
+    #[test]
+    fn the_verdict_is_the_first_line_and_the_whole_text_is_the_rationale() {
+        let said = |text: &str| Answered {
+            text: text.to_string(),
+            ..Answered::default()
+        };
+        let judgment = judged(said(RUN_5)).unwrap();
+        assert_eq!(judgment.conclusion, Conclusion::Satisfied);
+        assert_eq!(judgment.rationale, RUN_5);
+        assert_eq!(
+            judged(said("\n  Unsatisfied\nthe pin is wrong")).map(|judgment| judgment.conclusion),
+            Ok(Conclusion::Unsatisfied)
+        );
+        assert!(judged(said("The change looks right.\nsatisfied")).is_err());
+        assert!(judged(said("   \n  ")).is_err());
+        assert!(judged(said("satisfied, mostly\nsee below")).is_err());
+    }
+
+    #[test]
+    fn the_review_prompt_names_the_selected_advisory_or_says_there_is_none() {
+        let named = review_prompt(
+            "b7075758",
+            Some("CVE-2025-22869 in golang.org/x/crypto v0.31.0, fixed in v0.35.0"),
+            &["the change clears the selected advisory".to_string()],
+            &[],
+            DIFF,
+        );
+        assert!(named.contains("CVE-2025-22869"), "{named}");
+        assert!(named.contains("fixed in v0.35.0"), "{named}");
+        let unnamed = review_prompt("b7075758", None, &[], &[], DIFF);
+        assert!(unnamed.contains("names no selected advisory"), "{unnamed}");
     }
 
     #[test]

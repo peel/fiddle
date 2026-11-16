@@ -1525,6 +1525,7 @@ mod tests {
                 &Reviewer,
                 &ReviewRequest {
                     binding: &binding,
+                    subject: None,
                     clauses: &clauses,
                     facts: &facts,
                     diff: "",

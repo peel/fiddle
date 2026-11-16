@@ -2231,6 +2231,7 @@ fn go_noting(
             request,
             facts: &facts,
             acceptance: accepted.then_some(Acceptance {
+                subject: None,
                 oracle: &oracle,
                 validator: &validator,
                 worker: &host,

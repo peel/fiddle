@@ -199,6 +199,7 @@ pub struct Budget<'a> {
 }
 
 pub struct Acceptance<'a> {
+    pub subject: Option<fn(&Value) -> Option<String>>,
     pub oracle: &'a Oracle,
     pub validator: &'a Validator,
     pub worker: &'a dyn AcceptanceWorker,
@@ -2095,11 +2096,13 @@ async fn developed(
     };
     let first = resumed.as_ref().map_or(0, |resumed| resumed.attempt);
     let account = session.account.clone();
+    let subject = acceptance.subject.and_then(|subject| subject(work.input));
     let developed = session
         .working(develop_from(
             &Development {
                 repository,
                 requirements: &work.request,
+                subject: subject.as_deref(),
                 oracle: acceptance.oracle,
                 validator: acceptance.validator,
                 profile: acceptance.profile,
@@ -3078,12 +3081,14 @@ async fn evaluated(
             .await?;
     }
     let account = session.account.clone();
+    let subject = acceptance.subject.and_then(|subject| subject(work.input));
     let evaluated = session
         .working(accept(
             &Request {
                 repository,
                 candidate,
                 requirements: &work.request,
+                subject: subject.as_deref(),
                 oracle: acceptance.oracle,
                 validator: acceptance.validator,
                 account: account.as_ref(),
