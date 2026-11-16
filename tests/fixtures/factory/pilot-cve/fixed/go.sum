@@ -1,2 +1,2 @@
-golang.org/x/crypto v0.35.0 h1:RmLG3tGj/3RB1gyGVNy+q33RCTpbcH7ep3n5vkrMd1M=
-golang.org/x/crypto v0.35.0/go.mod h1:3Wg21CtFj2d+57n+/tx+sod3v4evvmZFFJAGZ8jNx3o=
+golang.org/x/crypto v0.35.0 h1:3zTivsTlMe0ViAz9wUebvIPGyrGmkGcjwultouDRosQ=
+golang.org/x/crypto v0.35.0/go.mod h1:AaMqfVU0JI4347Yydqt0uQEUXI4OkIemMP5I+ZDvPJc=

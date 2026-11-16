@@ -1,3 +1,3 @@
 module golang.org/x/crypto
 
-go 1.24
+go 1.23.0

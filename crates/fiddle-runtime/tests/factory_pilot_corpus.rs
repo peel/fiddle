@@ -171,3 +171,39 @@ fn the_cve_route_names_the_selected_advisory_of_its_input() {
         None
     );
 }
+
+#[test]
+fn the_fixed_module_files_carry_their_own_checksums() {
+    let module_hash = |tree: &str| {
+        std::fs::read_to_string(
+            root()
+                .join("tests/fixtures/factory/pilot-cve")
+                .join(tree)
+                .join("go.sum"),
+        )
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("/go.mod "))
+        .map(|line| line.rsplit(' ').next().unwrap().to_string())
+        .unwrap()
+    };
+    let vulnerable = module_hash("vulnerable");
+    let fixed = module_hash("fixed");
+    assert_ne!(
+        vulnerable, fixed,
+        "v0.31.0 and v0.35.0 share one /go.mod checksum"
+    );
+    for tree in ["vulnerable", "fixed"] {
+        let manifest = std::fs::read_to_string(
+            root()
+                .join("tests/fixtures/factory/pilot-cve")
+                .join(tree)
+                .join("go.mod"),
+        )
+        .unwrap();
+        assert!(
+            manifest.lines().any(|line| line == "go 1.23.0"),
+            "{tree}: {manifest}"
+        );
+    }
+}
