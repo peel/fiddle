@@ -208,6 +208,10 @@ pub async fn pilot(
             reviewer: reviewer.as_ref(),
             record: &kept,
             reported: &|| costs.drain(),
+            reported_so_far: {
+                let costs = costs.clone();
+                Arc::new(move || costs.total())
+            },
             request_timeout: REQUEST_TIMEOUT,
             transport,
             contract: provider.contract,

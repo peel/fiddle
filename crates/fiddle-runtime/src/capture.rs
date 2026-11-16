@@ -70,6 +70,15 @@ impl Costs {
             .push(cost);
     }
 
+    pub fn total(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .flatten()
+            .fold(0u64, |total, micros| total.saturating_add(*micros))
+    }
+
     pub fn drain(&self) -> Vec<Option<u64>> {
         std::mem::take(
             &mut *self

@@ -93,14 +93,16 @@ LiteLLM enforces the monthly cost limit. These limits are safety nets.
 
 ## Prices
 
-Model: `claude-sonnet-5-5`. Source: https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-12. Revision `anthropic-pricing-2026-11-12`.
+Model: `claude-sonnet-5-5`. The pinned revision is `litellm-billed-2026-11-13`: the rates LiteLLM billed in paid run 3, read from its `x-litellm-response-cost-*` headers.
 
-| rate | micros per million tokens |
-| --- | --- |
-| fresh input | 2000000 |
-| cache read | 100000 |
-| cache write, 5 minutes | 2500000 |
-| output | 10000000 |
+| rate | `litellm-billed-2026-11-13` (pinned) | `anthropic-pricing-2026-11-12` (superseded) |
+| --- | --- | --- |
+| fresh input | 2000000 | 2000000 |
+| cache read | 2000000 | 100000 |
+| cache write | 2000000 | 2500000 (5 minutes) |
+| output | 10000000 | 10000000 |
+
+The superseded revision came from https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11-12. In paid run 3, LiteLLM reported USD 3.061228 over 217 requests, and the estimate at that revision was USD 0.657, about 4.7x low. Run 3's tokens were 1920 input, 1284527 cache read, 72547 cache creation and 34324 output, and LiteLLM billed cache reads at the full input rate. So the pilot now pins the billed rates as a new revision. The old revision's values are kept here and are not edited in place.
 
 A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole micro. Estimates stay apart from reported charges. Only a provider-reported USD charge enters the reported cost. LiteLLM reports one on every normal answer, in the `x-litellm-response-cost` header (USD). A blocked answer carries no `x-litellm` header. For each model request, development and review alike, the pilot reads that header, converts it to micros (rounding up), and sums it per trial:
 
@@ -109,7 +111,7 @@ A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole m
 | `reported_charges` | `micros` (the sum of the reported costs), `reported` (how many requests carried the header), `requests` (how many requests the trial sent over HTTP) |
 | `reported_charge_micros` | the trial's reported total, present only when every one of its requests reported a cost; otherwise empty, so a partial sum never looks like a total |
 
-The comparison shows reported and estimated cost side by side, per arm and per cell. The summary prints `SPENT` (the estimate) and `REPORTED` (the sum, on N of M requests). Admission and every budget limit stay on the estimate. A reported cost never changes them.
+The comparison shows reported and estimated cost side by side, per arm and per cell. The summary prints `SPENT` (the estimate) and `REPORTED` (the sum, on N of M requests). Admission and every budget limit use the larger of the estimate and the reported cost. Each trial settles at the larger of the two, so the pilot total and the next trial's allowance count whichever is higher. Before each request, the pilot compares the reported cost of the trial so far with the trial's money allowance, and stops the trial as a `budget` fault once the reported cost reaches it. A trial or request with no reported cost falls back to the estimate.
 
 ## Arms
 

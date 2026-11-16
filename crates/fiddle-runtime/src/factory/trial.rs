@@ -176,6 +176,7 @@ pub struct Arena<'a, F, R: ?Sized> {
     pub reviewer: &'a R,
     pub record: &'a (dyn Fn(&TrialReport) -> Result<(), String> + Sync),
     pub reported: &'a (dyn Fn() -> Vec<Option<u64>> + Sync),
+    pub reported_so_far: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub request_timeout: Duration,
     pub transport: Protocol,
     pub contract: ProviderContract,
@@ -339,6 +340,8 @@ where
                     cancel: arena.cancel.clone(),
                     concluded: Mutex::new(None),
                     request_timeout: arena.request_timeout,
+                    reported_so_far: Arc::clone(&arena.reported_so_far),
+                    allowance: allowance.cost_micros,
                 };
                 let reviewer = Metered {
                     inner: arena.reviewer,
@@ -382,10 +385,14 @@ where
                 let overrun = match unsettled {
                     Some(_) => None,
                     None => {
-                        let charged = entry
+                        let estimated = entry
                             .settlement
                             .as_ref()
                             .map_or(allowance, |settlement| settlement.charged);
+                        let charged = Spent {
+                            cost_micros: estimated.cost_micros.max(charges.micros),
+                            ..estimated
+                        };
                         account
                             .settle(hold, Some(charged))
                             .map_err(|refused| TrialError::Ledger(refused.to_string()))?
@@ -857,6 +864,8 @@ struct Watched<M> {
     faults: Faults,
     timeout: Duration,
     backoff: Duration,
+    reported_so_far: Arc<dyn Fn() -> u64 + Send + Sync>,
+    allowance: u64,
 }
 
 impl<M> CompletionModel for Watched<M>
@@ -876,6 +885,18 @@ where
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
         let request = masked(request)?;
+        let reported = (self.reported_so_far)();
+        if reported >= self.allowance {
+            let reason = format!(
+                "the provider reported {reported} micros for this trial, which reaches its \
+                 {}-micro allowance",
+                self.allowance
+            );
+            self.faults.push(Fault::Budget {
+                reason: reason.clone(),
+            });
+            return Err(CompletionError::ProviderError(reason));
+        }
         let mut wait = self.backoff;
         let mut tried = 1;
         loop {
@@ -1087,6 +1108,8 @@ struct MigrationDeveloper<'a, M> {
     cancel: CancellationToken,
     concluded: Mutex<Option<Concluded>>,
     request_timeout: Duration,
+    reported_so_far: Arc<dyn Fn() -> u64 + Send + Sync>,
+    allowance: u64,
 }
 
 impl<M> MigrationDeveloper<'_, M> {
@@ -1237,6 +1260,8 @@ where
                 faults: faults.clone(),
                 timeout: self.request_timeout,
                 backoff: RATE_LIMIT_BACKOFF,
+                reported_so_far: Arc::clone(&self.reported_so_far),
+                allowance: self.allowance,
             },
             (self.migration)(self.cancel.clone(), self.sensor.clone()),
         )
@@ -1499,6 +1524,8 @@ mod tests {
             faults: Faults::default(),
             timeout: Duration::from_secs(5),
             backoff: Duration::from_millis(1),
+            reported_so_far: Arc::new(|| 0),
+            allowance: u64::MAX,
         };
         let request = mock.completion_request("ask").max_tokens(16).build();
         let answered = watched.completion(request).await.is_ok();

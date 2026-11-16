@@ -211,6 +211,7 @@ async fn drive_reviewed(
         reports_usage,
         reviewer,
         &Vec::new,
+        Arc::new(|| 0),
     )
     .await
 }
@@ -222,6 +223,7 @@ async fn drive_costed(
     reports_usage: bool,
     reviewer: &(dyn SemanticReviewer + Sync),
     reported: &(dyn Fn() -> Vec<Option<u64>> + Sync),
+    reported_so_far: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> Driven {
     let acceptance = validator().digest().unwrap();
     let (approval, profiles) = pilot_profiles(acceptance);
@@ -253,6 +255,7 @@ async fn drive_costed(
             migration: &pilot_migration,
             reviewer,
             reported,
+            reported_so_far,
             request_timeout: Duration::from_secs(60),
             record: &|_: &TrialReport| {
                 *recorded.lock().unwrap() += 1;
@@ -637,6 +640,7 @@ async fn faulted_within(
             migration: &pilot_migration,
             reviewer: &Reviewer,
             reported: &Vec::new,
+            reported_so_far: Arc::new(|| 0),
             record: &|_: &TrialReport| {
                 *recorded.lock().unwrap() += 1;
                 Ok(())
@@ -1116,6 +1120,7 @@ async fn a_trial_reports_the_provider_cost_apart_from_its_estimate() {
         true,
         &Reviewer,
         &reported,
+        Arc::new(|| 0),
     )
     .await;
     let run = driven.run.as_ref().unwrap();
@@ -1335,4 +1340,93 @@ async fn a_repair_through_go_get_and_go_mod_tidy_passes_the_real_oracle() {
             "{cells}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reported_cost_at_the_trial_cap_stops_the_trial_as_budget() {
+    let driven = drive_costed(
+        manifest(),
+        &|_: &TrialKey| turns(Script::Declines, 100),
+        Protocol::Messages,
+        true,
+        &Reviewer,
+        &|| vec![Some(50_000_000)],
+        Arc::new(|| 50_000_000),
+    )
+    .await;
+    let run = driven.run.as_ref().unwrap();
+    match &run.stopped {
+        Some(Stopped::Faulted {
+            trial,
+            fault: Fault::Budget { reason },
+        }) => {
+            assert_eq!(
+                trial,
+                &TrialKey::new(Arm::MinimalFinalGate, "cve-repair", 0)
+            );
+            assert!(reason.contains("reported"), "{reason}");
+        }
+        other => panic!("a reported cost at the trial cap stops the trial: {other:?}"),
+    }
+    assert_eq!(run.reports.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reported_cost_above_the_estimate_counts_against_the_pilot_total() {
+    let queue = Mutex::new(std::collections::VecDeque::from(vec![
+        vec![Some(49_999_990)],
+        vec![Some(40_000_000)],
+    ]));
+    let reported = || queue.lock().unwrap().pop_front().unwrap_or_default();
+    let driven = drive_costed(
+        manifest(),
+        &|_: &TrialKey| turns(Script::Declines, 100),
+        Protocol::Messages,
+        true,
+        &Reviewer,
+        &reported,
+        Arc::new(|| 0),
+    )
+    .await;
+    let run = driven.run.as_ref().unwrap();
+    assert!(
+        run.reports[0].statement.charged.cost_micros < 89_999_990,
+        "the estimate is far below the reported cost"
+    );
+    assert!(run.spent.cost_micros >= 89_999_990, "{:?}", run.spent);
+    match &run.stopped {
+        Some(Stopped::Faulted {
+            fault: Fault::Budget { .. },
+            ..
+        })
+        | Some(Stopped::Admission { .. }) => {}
+        other => panic!("the next trial stops at the pilot total: {other:?}"),
+    }
+    assert_eq!(
+        run.reports.len(),
+        3,
+        "the third trial is admitted and stopped"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_reported_cost_falls_back_to_the_estimate() {
+    let driven = drive_costed(
+        manifest(),
+        &|_: &TrialKey| turns(Script::Declines, 100),
+        Protocol::Messages,
+        true,
+        &Reviewer,
+        &|| vec![None],
+        Arc::new(|| 0),
+    )
+    .await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!(run.stopped, None);
+    let estimated: u64 = run
+        .reports
+        .iter()
+        .map(|report| report.statement.charged.cost_micros)
+        .sum();
+    assert_eq!(run.spent.cost_micros, estimated);
 }

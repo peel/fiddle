@@ -2127,8 +2127,8 @@ fn a_reduced_pilot_declares_each_omitted_kind_and_plans_only_its_cases() {
         *launch.prices().rates(),
         TokenRates {
             fresh_input: 2_000_000,
-            cache_read: 100_000,
-            cache_write: 2_500_000,
+            cache_read: 2_000_000,
+            cache_write: 2_000_000,
             output: 10_000_000,
         }
     );
