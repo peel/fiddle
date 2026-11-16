@@ -34,6 +34,10 @@ const VERDICT: &str = "Answer with the one word satisfied or unsatisfied.";
 
 const SATISFIED: &str = "satisfied";
 
+const UNSATISFIED: &str = "unsatisfied";
+
+const UNANSWERED_TEXT: usize = 200;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct BriefInput {
     pub issue: String,
@@ -311,49 +315,92 @@ impl SemanticReviewer for ModelReviewer {
                 "the review runs only under an attempt envelope, so it sent no request".to_string(),
             )
         })?;
-        let answer = completed(&self.clients, account, review_prompt(request))
+        let limit = self.clients.result_bytes().ok_or_else(|| {
+            ReviewUnavailable(
+                "the document names no [factory.context] max_result_bytes, so the candidate diff \
+                 has no bound and was not sent"
+                    .to_string(),
+            )
+        })?;
+        let prompt = prompt_of(request, limit)?;
+        let answer = completed(&self.clients, account, prompt)
             .await
             .map_err(ReviewUnavailable)?;
-        Ok(judged(answer))
+        judged(answer)
     }
 }
 
-fn review_prompt(request: &ReviewRequest<'_>) -> String {
-    let checks: Vec<String> = request
-        .facts
-        .checks
+fn prompt_of(request: &ReviewRequest<'_>, limit: usize) -> Result<String, ReviewUnavailable> {
+    Ok(review_prompt(
+        &request.binding.candidate.object.to_string(),
+        request.clauses,
+        &request.facts.checks,
+        bounded(request.diff, limit)?,
+    ))
+}
+
+fn review_prompt(
+    candidate: &str,
+    clauses: &[String],
+    checks: &[fiddle_runtime::factory::evaluation::CheckFact],
+    diff: &str,
+) -> String {
+    let checks: Vec<String> = checks
         .iter()
         .map(|check| serde_json::to_string(check).unwrap_or_default())
         .collect();
     format!(
-        "Review the candidate {} against each clause.\nClauses:\n{}\nChecks:\n{}\n{VERDICT}",
-        request.binding.candidate.object,
-        request.clauses.join("\n"),
+        "Review the candidate {candidate} against each clause.\nClauses:\n{}\nChecks:\n{}\n\
+         The candidate's diff against its base:\n{diff}\n{VERDICT}",
+        clauses.join("\n"),
         checks.join("\n")
     )
 }
 
-fn judged(answer: String) -> Judgment {
-    Judgment {
-        conclusion: match answer.trim().eq_ignore_ascii_case(SATISFIED) {
-            true => Conclusion::Satisfied,
-            false => Conclusion::Unsatisfied,
-        },
-        rationale: answer,
-        uncertainty: "low".to_string(),
-        dispositions: vec![],
+fn bounded(diff: &str, limit: usize) -> Result<&str, ReviewUnavailable> {
+    match diff.len() <= limit {
+        true => Ok(diff),
+        false => Err(ReviewUnavailable(format!(
+            "the candidate diff is {} bytes, above the {limit}-byte result limit of \
+             [factory.context], so it was not sent for review",
+            diff.len()
+        ))),
     }
 }
 
-pub fn reviewer_over<M>(model: M) -> Box<dyn SemanticReviewer + Send>
+fn judged(answer: String) -> Result<Judgment, ReviewUnavailable> {
+    let conclusion = match answer.trim() {
+        verdict if verdict.eq_ignore_ascii_case(SATISFIED) => Conclusion::Satisfied,
+        verdict if verdict.eq_ignore_ascii_case(UNSATISFIED) => Conclusion::Unsatisfied,
+        _ => {
+            return Err(ReviewUnavailable(format!(
+                "the reviewer gave no verdict: {}",
+                answer
+                    .trim()
+                    .chars()
+                    .take(UNANSWERED_TEXT)
+                    .collect::<String>()
+            )))
+        }
+    };
+    Ok(Judgment {
+        conclusion,
+        rationale: answer,
+        uncertainty: "low".to_string(),
+        dispositions: vec![],
+    })
+}
+
+pub fn reviewer_over<M>(model: M, limit: usize) -> Box<dyn SemanticReviewer + Send>
 where
     M: rig_core::completion::CompletionModel + Clone + Send + Sync + 'static,
 {
-    Box::new(ReviewerOver { model })
+    Box::new(ReviewerOver { model, limit })
 }
 
 struct ReviewerOver<M> {
     model: M,
+    limit: usize,
 }
 
 #[async_trait::async_trait]
@@ -371,9 +418,65 @@ where
                 "the review runs only under an attempt envelope, so it sent no request".to_string(),
             )
         })?;
-        let answer = asked(self.model.clone(), account, review_prompt(request))
+        let prompt = prompt_of(request, self.limit)?;
+        let answer = asked(self.model.clone(), account, prompt)
             .await
             .map_err(ReviewUnavailable)?;
-        Ok(judged(answer))
+        judged(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fiddle_runtime::factory::evaluation::CheckFact;
+
+    const DIFF: &str = "diff --git a/go.mod b/go.mod\n-require golang.org/x/crypto v0.31.0\n+require golang.org/x/crypto v0.35.0\n";
+
+    #[test]
+    fn the_review_prompt_carries_the_candidate_diff() {
+        let checks = vec![CheckFact {
+            name: "fiddle/acceptance/cve.sh".to_string(),
+            passed: true,
+            exit_code: Some(0),
+            outcome: "passed",
+        }];
+        let prompt = review_prompt(
+            "b7075758",
+            &["the change clears the advisory".to_string()],
+            &checks,
+            DIFF,
+        );
+        assert!(prompt.contains(DIFF), "{prompt}");
+        assert!(prompt.contains("b7075758") && prompt.contains("clears the advisory"));
+        assert!(prompt.contains(VERDICT));
+    }
+
+    #[test]
+    fn a_diff_over_the_result_limit_is_refused_not_cut() {
+        assert_eq!(bounded(DIFF, DIFF.len()), Ok(DIFF));
+        let refused = bounded(DIFF, DIFF.len() - 1).unwrap_err();
+        assert!(refused.0.contains(&DIFF.len().to_string()), "{}", refused.0);
+    }
+
+    #[test]
+    fn only_an_exact_verdict_is_a_judgment() {
+        assert_eq!(
+            judged(" Satisfied \n".to_string()).map(|judgment| judgment.conclusion),
+            Ok(Conclusion::Satisfied)
+        );
+        assert_eq!(
+            judged("UNSATISFIED".to_string()).map(|judgment| judgment.conclusion),
+            Ok(Conclusion::Unsatisfied)
+        );
+        let unavailable =
+            judged("I can't give a verdict, because I don't have the diff".to_string())
+                .unwrap_err();
+        assert!(
+            unavailable.0.contains("I can't give a verdict"),
+            "{}",
+            unavailable.0
+        );
+        assert!(judged("satisfied, mostly".to_string()).is_err());
     }
 }

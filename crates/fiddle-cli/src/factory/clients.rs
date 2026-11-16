@@ -88,6 +88,7 @@ pub struct Clients {
     jira: Resolved<JiraSettings>,
     github: Resolved<GitHubSettings>,
     cve: Resolved<Deployment>,
+    result_bytes: Option<usize>,
 }
 
 impl std::fmt::Debug for Clients {
@@ -252,6 +253,10 @@ impl Clients {
                     timeout: github.timeout.as_duration(),
                 })
             }),
+            result_bytes: config
+                .factory
+                .as_ref()
+                .and_then(|factory| usize::try_from(factory.context.max_result_bytes).ok()),
             cve: config
                 .orchestration
                 .as_ref()
@@ -288,6 +293,10 @@ impl Clients {
             &model.model,
         )
         .map_err(|_| ClientRefusal::Unbuilt { table: AGENT_TABLE })
+    }
+
+    pub fn result_bytes(&self) -> Option<usize> {
+        self.result_bytes
     }
 
     pub fn thinking(&self) -> Option<Thinking> {

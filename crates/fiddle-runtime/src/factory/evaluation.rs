@@ -196,6 +196,7 @@ pub struct ReviewRequest<'a> {
     pub binding: &'a EvaluationBinding,
     pub clauses: &'a [String],
     pub facts: &'a RuntimeFacts,
+    pub diff: &'a str,
     pub account: Option<&'a RequestAccount>,
 }
 
@@ -424,12 +425,14 @@ pub async fn accept(
         (_, false) => (None, Verdict::Rejected { failed }),
         (SemanticReview::NotDeclared, true) => (None, Verdict::Accepted),
         (SemanticReview::Required { clauses }, true) => {
+            let diff = candidate_diff(request.repository, &facts.base, &facts.candidate)?;
             let judgment = review_within(
                 reviewer,
                 &ReviewRequest {
                     binding: &binding,
                     clauses,
                     facts: &facts,
+                    diff: &diff,
                     account: request.account,
                 },
             )
@@ -862,6 +865,27 @@ fn rules_digest(root: &WorkspacePath, oracle: &[OracleFile]) -> Digest {
         fields.push(&file.content);
     }
     Digest::of_fields(RULES, &fields)
+}
+
+fn candidate_diff(
+    repository: &Path,
+    base: &ObjectId,
+    candidate: &ObjectId,
+) -> Result<String, AcceptanceError> {
+    let patch = git(
+        repository,
+        "diff",
+        &[
+            "diff",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            base.as_str(),
+            candidate.as_str(),
+        ],
+    )?;
+    Ok(String::from_utf8_lossy(&patch).into_owned())
 }
 
 fn changed_files(

@@ -1527,6 +1527,7 @@ mod tests {
                     binding: &binding,
                     clauses: &clauses,
                     facts: &facts,
+                    diff: "",
                     account: Some(&account),
                 },
             ))
