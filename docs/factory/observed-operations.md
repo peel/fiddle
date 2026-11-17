@@ -210,13 +210,13 @@ The amendment must raise at least one limit and lower none (`ReservationError::N
 
 Each record is the branch `<record_prefix>/<work key>` on the `[factory.record]` remote. Retained candidates are parents of the record commits, so they stay reachable while the branch exists. fiddle never deletes a record branch. fiddle also does not protect it: an identity that can push to the remote can move or delete it. A moved branch makes the next update `record_moved`, exit 11.
 
-The store gives Git no token and no SSH agent. Use a local path, a file URL or a remote that needs no credential.
+The store gives Git no token and no SSH agent. An ssh key file under ~/.ssh, or a ~/.netrc entry for an https host other than github.com, can still answer, so the store does not keep every credential away from a remote. Use a local path, a file URL or a remote that needs no credential.
 
 ## Spool retention
 
 The ledger spool belongs to the legacy route. An observed run exports nothing to the ledger, so it neither writes nor flushes the spool.
 
-On the legacy route, the spool is the `[ledger] spool` file, else the file `FACTORY_LEDGER_SPOOL` names (`SPOOL_ENV`). There is no default: configuration load refuses a `[ledger]` table when neither names a spool, and the exporter opens only the spool the configuration resolved. `Spool::locate` in `crates/fiddle-runtime/src/ledger/spool.rs` has a fallback to `$HOME/.factory/spool/<factory>.ndjson`, and no route calls it. A batch is kept there when the ledger cannot answer. Each later export flushes the spool before it posts its own batch. A line leaves the spool only when the ledger takes it. A line the ledger refuses for its content stays. A credential refusal stops the flush and keeps every line. The spool holds at most `MAX_SPOOL_BYTES`, 64 MiB. A batch that would pass the limit is not kept, and the export reports it.
+On the legacy route, the spool is the `[ledger] spool` file, else the file `FACTORY_LEDGER_SPOOL` names (`SPOOL_ENV`). There is no default: configuration load refuses a `[ledger]` table when neither names a spool, and the exporter opens only the spool the configuration resolved. `Spool::locate` in `crates/fiddle-runtime/src/ledger/spool.rs` has a fallback to `$HOME/.factory/spool/<factory>.ndjson`, and no route calls it. A batch is kept in the configured spool when the ledger cannot answer. Each later export flushes the spool before it posts its own batch. A line leaves the spool only when the ledger takes it. A line the ledger refuses for its content stays. A credential refusal stops the flush and keeps every line. The spool holds at most `MAX_SPOOL_BYTES`, 64 MiB. A batch that would pass the limit is not kept, and the export reports it.
 
 ## Roll back to the legacy route
 
