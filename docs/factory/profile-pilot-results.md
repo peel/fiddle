@@ -1,10 +1,10 @@
 # Profile pilot results
 
-Status: paid run 8 is the first valid result, with 15 of 16 trials accepted. It shows no arm better than another, and no profile is promoted. Paid runs 1 and 2 are invalid for cve-repair, runs 4 and 5 stopped after their first trial, run 6 stopped after 6 of 16, and run 7 ran 16 of 16 but rejected every cve-repair candidate over a fixture-forced go line.
+Status: paid run 8 is the first valid result, with 15 of 16 trials accepted. It shows no arm better than another, and no profile is promoted. Paid runs 1, 2 and 3 are invalid for cve-repair, runs 4 and 5 stopped after their first trial, run 6 stopped after 6 of 16, and run 7 ran 16 of 16 but rejected every cve-repair candidate over a fixture-forced go line.
 
 ## Result: paid run 8
 
-Commit 29196ff, capture on, evidence in `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-8/`. 16 of 16 trials ran, exit 0. 169 calls, 1121342 processed tokens, 2507063 micros estimated, and 2507063 micros reported by the provider on 169 of 169 requests. No captured response was a guardrail answer, and the key is in none of the 338 captured files.
+Commit 29196ff, capture on, evidence in `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-8/`. 16 of 16 trials ran, exit 0. 169 calls, 1121342 processed tokens, 2507052 micros estimated at the pinned rates, and 2507063 micros reported by the provider on 169 of 169 requests. The pilot account charged 2507063 micros, the reported cost, because it settles each trial at the larger of its estimate and its reported cost. The run's own summary printed 2507063 as "estimated at the pinned rates". That label was wrong: it was the settled charge, and the summary now says so and prints the estimate on its own line. No captured response was a guardrail answer, and the key is in none of the 338 captured files.
 
 | arm | accepted | cve-repair | no-change | calls | reported micros | reported micros per accepted | 95% Wilson interval, per mille |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -15,14 +15,19 @@ Commit 29196ff, capture on, evidence in `/Users/peel/.local/share/fiddle-loop/uk
 
 The one rejection is minimal_final_gate no-change trial 1: `model_failed`, the turn budget of 40 was exhausted. Its last captured answer was another `run_check` call, so the model was still working when the budget ended; no fault occurred.
 
+guided_on_failure never used its repair in this run: every arm shows 0 retries, because no candidate failed its gate. So run 8 does not test the after-failure cadence.
+
+The comparison.json held in `paid-8/evidence` predates the fix that charges the comparison as the account does. Its `budget.charged.cost_micros` is 2507052, the sum of the estimates. No tool rebuilds a whole comparison from trial records, because the trial records are output only. The budget charge was recomputed offline from the 16 trial files with the account's rule, into `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/logs/k-paid8-budget-recomputed.json`: 169 calls, 1121342 processed tokens, 2507063 micros, within the limits. `paid-8` itself is unchanged.
+
 Every interval overlaps every other, so 4 trials per arm prove no arm better. The guided arms used fewer calls and less money per accepted trial than the minimal arm on these 2 cases. That is an observation on this corpus, not a measured difference. The economy is not claimed: harness setup and maintenance effort are unmeasured.
 
 ## Invalid runs
 
 | run | commit | evidence | cve-repair | no-change | why it is invalid |
 | --- | --- | --- | --- | --- | --- |
-| paid 1 | 6d59f84 | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-1/` | 0 of 8 | 5 of 8 | every failed trial ended on a 200 answer with zero usage and no readable report, recorded as model_failed |
+| paid 1 | 6d59f84 | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-1/` | 0 of 8 | 6 of 8 | every failed trial ended on a 200 answer with zero usage and no readable report, recorded as model_failed |
 | paid 2 | 9e1d8fb, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-2/` | 0 of 8 | 7 of 8 | 27 of 95 responses were LiteLLM's secret-detection guardrail answer, not a model answer |
+| paid 3 | ef0a584, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-3/` | 0 of 8 | 7 of 8 | it ran with the checksum-masking workaround, which was later removed. Its reviewer could not see the candidate diff: all 10 review answers said so, and every non-answer counted as a rejection. Its prices were the superseded revision, so its 657000-micro estimate was about 4.7x below the 3061257 micros reported |
 | paid 4 | 7d22d06, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-4/` | stopped after 1 trial | none run | it spent 153707 micros on trial 1. The reviewer's request carried `max_tokens` 512. Sonnet 5.5 spent all 512 output tokens thinking and returned one empty thinking block, with stop reason `max_tokens` and no text. The pilot stopped with a review fault, because the reviewer gave no verdict. |
 | paid 5 | d1057a7, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-5/` | stopped after 1 trial | none run | it spent 190486 micros on trial 1. The reviewer answered "satisfied" on its first line, followed by two paragraphs of rationale, and fiddle refused it, because the whole text had to equal the word. The reviewer also said the selected advisory was not named in its prompt, so it judged the clause from memory. The verdict is now the first non-empty line, and the prompt names the selected advisory. |
 | paid 6 | 9558648, capture on | `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-6/` | 3 of 4 run | 2 of 2 run | 6 of 16 trials ran, at 873945 micros. In guided_final_gate cve-repair trial 1, the reviewer answered `**unsatisfied**` on its first line, and fiddle refused that as no verdict. The reviewer rejected the candidate because the `go.sum` `/go.mod` hash of golang.org/x/crypto v0.35.0 equalled v0.31.0's: the fixture's two `.mod` files were byte-identical. The verdict now lifts one wrapping of Markdown emphasis, and the fixture's v0.35.0 then declared `go 1.24` (replaced in run 7's fix by `go 1.23.0`). |
@@ -134,7 +139,7 @@ A charge multiplies tokens by rates in 128 bits and rounds up once, to a whole m
 | `reported_charges` | `micros` (the sum of the reported costs), `reported` (how many requests carried the header), `requests` (how many requests the trial sent over HTTP) |
 | `reported_charge_micros` | the trial's reported total, present only when every one of its requests reported a cost; otherwise empty, so a partial sum never looks like a total |
 
-The comparison shows reported and estimated cost side by side, per arm and per cell. The summary prints `SPENT` (the estimate) and `REPORTED` (the sum, on N of M requests). Admission and every budget limit use the larger of the estimate and the reported cost. Each trial settles at the larger of the two, so the pilot total and the next trial's allowance count whichever is higher. Before each request, the pilot compares the reported cost of the trial so far with the trial's money allowance, and stops the trial as a `budget` fault once the reported cost reaches it. A trial or request with no reported cost falls back to the estimate.
+The comparison shows reported and estimated cost side by side, per arm and per cell. The summary prints `SPENT` (the charge the pilot account settled: each trial at the larger of its estimate and its reported cost), `ESTIMATED` (the sum of the estimates at the pinned rates) and `REPORTED` (the sum of the reported costs, on N of M requests). The comparison's `budget.charged` uses the same per-trial charge as the account. Admission and every budget limit use the larger of the estimate and the reported cost. Each trial settles at the larger of the two, so the pilot total and the next trial's allowance count whichever is higher. Before each request, the pilot compares the reported cost of the trial so far with the trial's money allowance, and stops the trial as a `budget` fault once the reported cost reaches it. A trial or request with no reported cost falls back to the estimate.
 
 ## Arms
 

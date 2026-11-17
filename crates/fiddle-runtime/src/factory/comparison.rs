@@ -827,7 +827,14 @@ impl Pilot {
             tokens: measured.then_some(statement.charged.processed_tokens),
             estimated: (measured && envelope.allowance.cost.is_some())
                 .then_some(statement.charged.cost_micros),
-            charged: settlement.charged,
+            charged: Spent {
+                cost_micros: settlement.charged.cost_micros.max(
+                    report
+                        .reported_charges
+                        .map_or(0, |reported| reported.micros),
+                ),
+                ..settlement.charged
+            },
         })
     }
 

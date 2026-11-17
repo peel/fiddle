@@ -1328,3 +1328,36 @@ async fn the_pilot_reviewer_is_told_the_selected_advisory() {
         "{seen:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_comparison_charges_each_trial_as_the_pilot_account_does() {
+    let driven = drive_costed(
+        manifest(),
+        &|_: &TrialKey| turns(Script::Declines, 100),
+        Protocol::Messages,
+        true,
+        &Reviewer,
+        &|| vec![Some(100_000)],
+        Arc::new(|| 0),
+    )
+    .await;
+    let run = driven.run.as_ref().unwrap();
+    assert_eq!((run.reports.len(), run.stopped.clone()), (16, None));
+    let estimated: u64 = run
+        .reports
+        .iter()
+        .map(|report| report.statement.charged.cost_micros)
+        .sum();
+    assert!(
+        run.spent.cost_micros > estimated,
+        "{} {estimated}",
+        run.spent.cost_micros
+    );
+    let comparison = driven.pilot.compare(&run.reports).unwrap();
+    let summary = serde_json::to_value(comparison.summary()).unwrap();
+    assert_eq!(
+        summary["budget"]["charged"]["cost_micros"],
+        json!(run.spent.cost_micros),
+        "the comparison charges what the pilot account charged"
+    );
+}

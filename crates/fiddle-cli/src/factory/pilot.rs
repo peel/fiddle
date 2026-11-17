@@ -244,9 +244,11 @@ pub async fn pilot(
             ran.planned
         ),
         format!(
-            "SPENT: {} calls, {} processed tokens, {} micros estimated at the pinned rates",
+            "SPENT: {} calls, {} processed tokens, {} micros charged to the pilot account, each \
+             trial at the larger of its estimate and its reported cost",
             ran.spent.calls, ran.spent.processed_tokens, ran.spent.cost_micros
         ),
+        estimated_line(&ran.reports),
         reported_line(&ran.reports),
         format!("EVIDENCE: {}", trials.display()),
         "PROMOTION: none; the production profile stays current".to_string(),
@@ -270,6 +272,16 @@ pub async fn pilot(
             Ok(lines.join("\n"))
         }
     }
+}
+
+fn estimated_line(reports: &[TrialReport]) -> String {
+    let estimated = reports.iter().fold(0u64, |total, report| {
+        total.saturating_add(report.statement.charged.cost_micros)
+    });
+    format!(
+        "ESTIMATED: {estimated} micros at the pinned rates, over {} trials",
+        reports.len()
+    )
 }
 
 fn reported_line(reports: &[TrialReport]) -> String {
