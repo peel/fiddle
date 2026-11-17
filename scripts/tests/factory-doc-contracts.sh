@@ -34,8 +34,8 @@ grep -aoE '[A-Za-z_][A-Za-z0-9_]*' "$corpus" | sort -u > "$words"
 declare -A known=() dotted=() existing=() spelled=()
 while IFS= read -r word; do known[$word]=1; done < "$words"
 [ "${#known[@]}" -gt 1000 ] || { echo "CANNOT RUN: the code gave ${#known[@]} identifiers, too few to resolve a citation" >&2; exit 2; }
-(cd "$root" && git ls-files -co --exclude-standard) > "$files"
-(cd "$root" && git ls-files -co --exclude-standard | sed -n 's|/[^/]*$||p' | sort -u) > "$scratch/dirs"
+(cd "$root" && git ls-files) > "$files"
+(cd "$root" && git ls-files | sed -n 's|/[^/]*$||p' | sort -u) > "$scratch/dirs"
 while IFS= read -r path; do existing[$path]=1; done < <(cat "$files" "$scratch/dirs")
 code_files=$(wc -l < "$scratch/code-files" | tr -d ' ')
 perl -0ne 'while (/#\[arg\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?(\w+)\s*:/g) { my ($a, $n) = ($1, $2); if ($a =~ /\blong\s*=\s*"([^"]+)"/) { print "--$1\n" } elsif ($a =~ /\blong\b/) { (my $f = $n) =~ s/_/-/g; print "--$f\n" } }' \
@@ -161,7 +161,7 @@ check_cites() {
     if is_path "$entry" && [[ "$entry" == *::* ]]; then
       fail "$label: Cites: $entry: a path cannot carry a symbol"
     elif is_path "$entry"; then
-      path_exists "$entry" || fail "$label: Cites: $entry names no file in the repository"
+      path_exists "$entry" || fail "$label: Cites: $entry names no file or directory that git tracks"
     elif ! resolves_as_code "$entry"; then
       fail "$label: Cites: $entry resolves to nothing in the code"
     fi
@@ -177,7 +177,7 @@ check_body() {
       fail "$label: the body names $token: a path cannot carry a symbol"
     elif is_path "$token"; then
       checked=$((checked + 1))
-      path_exists "$token" || fail "$label: the body names $token, and no such file exists"
+      path_exists "$token" || fail "$label: the body names $token, and git tracks no such file or directory"
     elif [[ "$token" =~ ^(--[a-z][a-z0-9-]*)( [^ ]+)?$ ]]; then
       checked=$((checked + 1))
       is_flag "${BASH_REMATCH[1]}" || fail "$label: the body names the flag ${BASH_REMATCH[1]}, which is neither a clap argument of $cli_source nor a quoted argument in the code"
@@ -237,7 +237,7 @@ check_toml() {
     grep -qxF -- "$part" "$scratch/schema-keys" \
       || fail "$label: a fenced TOML block names $part, which SCHEMA_KEYS in crates/fiddle-cli/src/config.rs does not hold"
   done < <(block toml "$file" \
-    | perl -ne 's/\s+#.*$//; if (/^\s*\[\[?\s*([^\]"\x27]+?)\s*\]\]?\s*$/) { print "$_\n" for map { s/^\s+|\s+$//gr } split /\./, $1 } elsif (/^\s*([A-Za-z0-9_.-]+)\s*=/) { print "$_\n" for split /\./, $1 }')
+    | perl -ne 's/^((?:[^"\x27#]|"[^"]*"|\x27[^\x27]*\x27)*)#.*$/$1/; if (/^\s*\[\[?\s*([^\]"\x27]+?)\s*\]\]?\s*$/) { print "$_\n" for map { s/^\s+|\s+$//gr } split /\./, $1 } elsif (/^\s*([A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*)\s*=/) { print "$_\n" for split /\s*\.\s*/, $1 }')
 }
 
 check_commands() {
@@ -309,9 +309,9 @@ check() {
   [ "$present" -eq 1 ] || return 0
   require "$runtime" 'fiddle-macros' "runtime: the architecture does not name fiddle-macros"
   require "$operations" 'unresolved_effect' "operations: the recovery guide does not name unresolved_effect"
-  require "$runtime" 'decisions/096-observed-capability-records-and-extension-boundaries\.md' \
+  require "$runtime" '\]\([^)]*decisions/096-observed-capability-records-and-extension-boundaries\.md(#[^)]*)?\)' \
     "runtime: the architecture does not link ADR 096"
-  require "$runtime" 'decisions/097-agent-profiles-and-independent-acceptance\.md' \
+  require "$runtime" '\]\([^)]*decisions/097-agent-profiles-and-independent-acceptance\.md(#[^)]*)?\)' \
     "runtime: the architecture does not link ADR 097"
   require "$system" 'factory-observed-runtime\.md' "system: SYSTEM.md does not link the observed runtime architecture"
   require "$system" 'observed-operations\.md' "system: SYSTEM.md does not link the operator guide"
@@ -346,20 +346,20 @@ echo "derived: $(wc -l < "$scratch/exits" | tr -d ' ') exit codes from $exit_sou
 cat <<'RULES'
 rules:
   code: the *.rs, *.toml and *.sh files that git tracks or would track in the root Cargo.toml and under crates/, scripts/, tests/, workflows/ and .config/, without this script and without target/ directories.
-  path: a backticked span or Cites entry that starts with crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/; it must name a tracked file or a directory of one, and it must not carry ::.
+  path: a backticked span or Cites entry that starts with crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/; it must name a file that git tracks (git ls-files) or a directory that holds one, and it must not carry ::.
   qualified name: a span of segments joined by ::, each segment a letter or _ followed by letters, digits, _ or -, with optional . joins; the whole span must appear in the code bounded by characters other than letters, digits and _.
   bare name without - or .: a letter or _ followed by letters, digits or _; it must be a word of the code.
-  bare name with - or .: segments joined by . whose characters are letters, digits, _ or -, starting with a letter or _; it must appear in the code bounded by characters other than letters, digits, _, - and .
+  bare name with - or .: segments joined by ., each segment a letter or _ followed by letters, digits, _ or -; it must appear in the code bounded by characters other than letters, digits, _, - and .
   flag: a span --x or --x value, with x a lowercase letter followed by lowercase letters, digits or -; --x must be a clap argument of crates/fiddle-cli/src/cli.rs or appear in the code as the quoted argument "--x"; the value is not checked.
   table: a span [a.b] or [a.b] key, of lowercase letters and _ joined by .; each part and the key must be in SCHEMA_KEYS of crates/fiddle-cli/src/config.rs.
   fenced block: a block between two lines that start, after optional blanks, with ``` or ~~~; its language is the first word after the opening fence, with or without a blank before it.
   fenced fiddle command: in a fenced block, after joining \ continuations and removing a $ prompt and VAR=value prefixes, each --token on a fiddle line must be a clap argument.
-  fenced toml: in a fenced block of language toml, after removing a blank and a # and what follows them, each part of a [table] or [[table]] line and each part of a bare or dotted key before = must be in SCHEMA_KEYS, matched exactly; quoted keys and the keys inside an inline table are not read.
+  fenced toml: in a fenced block of language toml, after removing a # and what follows it, outside quotes, with or without a blank before it, each part of a [table] or [[table]] line and each part of a bare or dotted key before =, with optional blanks around each ., must be in SCHEMA_KEYS, matched exactly; quoted keys and the keys inside an inline table are not read.
   recipe imports: each use statement in a fenced block of language rust of the runtime document must equal, after whitespace is collapsed, a use statement of the capability-extension fixture.
   exit table: a row is a line that starts, after optional blanks, with | and a number between optional blanks and |; each exit that crates/fiddle-cli/src/exit.rs writes, and EXIT_INTERRUPTED in crates/fiddle-cli/src/main.rs, has exactly one row, and no row names another exit.
   diagnostic table: each fiddle::factory code has exactly one row, with the exit that FactoryError::exit gives it.
   presence: each of the four documents and SYSTEM.md exists and is not empty, and each of the four documents carries a Cites: line.
-  required text: the runtime document names fiddle-macros, links decisions/096-observed-capability-records-and-extension-boundaries.md and decisions/097-agent-profiles-and-independent-acceptance.md, and names profile-pilot-results.md; the operator guide names unresolved_effect; SYSTEM.md names factory-observed-runtime.md and observed-operations.md.
+  required text: the runtime document names fiddle-macros, holds a Markdown link ](…) whose target ends in decisions/096-observed-capability-records-and-extension-boundaries.md and one whose target ends in decisions/097-agent-profiles-and-independent-acceptance.md, with an optional #fragment, and names profile-pilot-results.md; the operator guide names unresolved_effect; SYSTEM.md names factory-observed-runtime.md and observed-operations.md.
   link: each Markdown link target outside a fenced block that is not http:, https:, mailto: or # must name an existing file or directory, relative to its document, after # and what follows it are removed.
   skip rule: every other backticked span is skipped, for example 2h (starts with a digit), - (a lone -), and spans that hold a space, a quote, a bracket other than a table, a <placeholder>, a *, a trailing :, or a / outside the path prefixes (fiddle/meta).
 RULES
@@ -439,7 +439,7 @@ controls=(
   "cited-symbol-absent~records~fails~Cites: NoSuchCapabilityRegistrar resolves to nothing in the code~s/^(Cites:[^\\n]*)/\$1, NoSuchCapabilityRegistrar/m"
   "cited-path-absent~runtime~fails~Cites: crates/fiddle-runtime/src/factory/absent.rs names no file~s/^(Cites:[^\\n]*)/\$1, crates\\/fiddle-runtime\\/src\\/factory\\/absent.rs/m"
   "body-symbol-absent~profiles~fails~\`ProfilePromoter\`, which resolves to nothing~s/\\z/\\nThe runtime calls \`ProfilePromoter\`.\\n/"
-  "body-path-absent~operations~fails~names crates/fiddle-cli/src/recover.rs, and no such file~s/\\z/\\nSee \`crates\\/fiddle-cli\\/src\\/recover.rs\`.\\n/"
+  "body-path-absent~operations~fails~names crates/fiddle-cli/src/recover.rs, and git tracks no such file~s/\\z/\\nSee \`crates\\/fiddle-cli\\/src\\/recover.rs\`.\\n/"
   "link-absent~runtime~fails~the link absent-guide.md resolves to no file~s/\\z/\\nSee [the guide](absent-guide.md).\\n/"
   "path-with-symbol~records~fails~a path cannot carry a symbol~s/^(Cites:[^\\n]*)/\$1, crates\\/fiddle-runtime\\/src\\/factory\\/record.rs::NoSuchSym/m"
   "command-flag-word~operations~fails~passes --pub~s/\\z/\\n\`\`\`bash\\nfiddle run jira:X --pub\\n\`\`\`\\n/"
@@ -461,6 +461,11 @@ controls=(
   "exit-row-tight~operations~fails~row for exit 14, which~s/\\z/\\n|14|tight|\\n/"
   "command-indented-fence~operations~fails~passes --json2~s/\\z/\\n  \`\`\`bash\\n  fiddle run jira:X --json2\\n  \`\`\`\\n/"
   "command-tilde-fence~operations~fails~passes --json3~s/\\z/\\n~~~bash\\nfiddle run jira:X --json3\\n~~~\\n/"
+  "adr-link-backticked~runtime~fails~does not link ADR 096~s/\[ADR 096\]\(decisions\/096-observed-capability-records-and-extension-boundaries\.md\)/ADR 096 (\`docs\/technical\/decisions\/096-observed-capability-records-and-extension-boundaries.md\`)/"
+  "path-untracked~runtime~fails~names scripts/tests/factory-doc-untracked-control.sh, and git tracks no such file~s/\\z/\\nSee \`scripts\/tests\/factory-doc-untracked-control.sh\`.\\n/"
+  "fenced-toml-tight-comment~operations~fails~a fenced TOML block names bogus~s/\\z/\\n\`\`\`toml\\n[factory.bogus]#x\\n\`\`\`\\n/"
+  "fenced-toml-spaced-dots~operations~fails~a fenced TOML block names dollars~s/\\z/\\n\`\`\`toml\\n[factory]\\nmax . dollars = 1\\n\`\`\`\\n/"
+  "exit-row-130-missing~operations~fails~gives exit 130, and the exit table has no row~s/^\\| 130 \\|[^\\n]*\\n//m"
   "flag-absent~operations~fails~passes --max-dollars~s/\\z/\\n\`\`\`bash\\nfiddle budget raise jira:X --max-dollars 5\\n\`\`\`\\n/"
   "exit-row-extra~operations~fails~row for exit 13, which~s/\\z/\\n| 13 | invented |\\n/"
   "exit-row-missing~operations~fails~gives exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
@@ -475,6 +480,11 @@ controls=(
   "recipe-import-differs~runtime~fails~no use statement of the fixture is that text~s/use fiddle_runtime::effect::EffectDescriptor;/use fiddle_runtime::effect::{EffectDescriptor, Executor};/"
   "system-unlinked~system~fails~does not link the operator guide~s/observed-operations\\.md/observed-ops.md/g"
 )
+
+untracked_control="$root/scripts/tests/factory-doc-untracked-control.sh"
+[ -e "$untracked_control" ] && { echo "CANNOT RUN: $untracked_control already exists" >&2; exit 2; }
+: > "$untracked_control"
+trap 'rm -rf "$scratch"; rm -f "$untracked_control"' EXIT
 
 passed=0
 total=${#controls[@]}
