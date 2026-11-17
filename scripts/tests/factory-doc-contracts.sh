@@ -93,35 +93,82 @@ cites_of() {
     | sed -e 's/^[[:blank:]]*//' -e 's/[[:blank:]]*$//' | grep -v '^$' || true
 }
 
-declaring_files() {
-  local owner=$1
-  case "$owner" in
-    *.rs) grep -E "(^|/)${owner//./\\.}\$" "$scratch/code-files" ;;
-    [a-z]*)
-      grep -E "(^|/)${owner}(\\.rs\$|/)" "$scratch/code-files"
-      grep -E "^crates/${owner//_/-}/src/" "$scratch/code-files"
-      grep -E "^crates/fiddle-acceptance/fixtures/${owner//_/-}/src/" "$scratch/code-files" ;;
-    *) (cd "$root" && xargs grep -lE "(struct|enum|trait|type|union) ${owner}\\b|impl(<[^>]*>)? ([A-Za-z_:<>, ]+ for )?${owner}\\b" < "$scratch/code-files" 2>/dev/null) ;;
-  esac
+crate_source() {
+  local name=${1//_/-}
+  if [ -f "$root/crates/$name/Cargo.toml" ]; then
+    echo "crates/$name/src/"
+  elif [ -f "$root/crates/fiddle-acceptance/fixtures/$name/Cargo.toml" ]; then
+    echo "crates/fiddle-acceptance/fixtures/$name/src/"
+  fi
+}
+
+under_prefix() {
+  local file=$1 segment first=1 base
+  shift
+  for segment in "$@"; do
+    if [ "$first" -eq 1 ]; then
+      first=0
+      base=$(crate_source "$segment")
+      if [ -n "$base" ]; then
+        [[ "$file" == "$base"* ]] || return 1
+        continue
+      fi
+    fi
+    [[ "/$file" == */"$segment"/* ]] || return 1
+  done
+}
+
+any_file_holds() {
+  local pattern=$1 file
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    if grep -aqE -- "$pattern" "$root/$file"; then
+      cat >/dev/null
+      return 0
+    fi
+  done
+  return 1
 }
 
 qualified() {
-  local token=$1 leaf=${1##*::} rest owner file
+  local token=$1 leaf=${1##*::} rest owner base file
+  local -a prefix=()
   rest=${token%::*}
   owner=${rest##*::}
-  local memo="$owner::$leaf"
-  if [ -z "${owned[$memo]:-}" ]; then
-    owned[$memo]=no
-    while IFS= read -r file; do
-      [ -n "$file" ] || continue
-      if grep -aqw -- "$leaf" "$root/$file"; then owned[$memo]=yes; break; fi
-    done < <(declaring_files "$owner" | sort -u)
-    if [ "${owned[$memo]}" = no ] && [[ "$owner" =~ ^[a-z_]+$ ]] && [[ "$rest" != *::* ]] \
-      && (cd "$root" && grep -qE "^${owner//_/-}( |\\.| *=)" Cargo.toml crates/*/Cargo.toml); then
-      owned[$memo]=dependency
-    fi
+  if [[ "$rest" == *::* ]]; then
+    local before=${rest%::*}
+    read -r -a prefix <<<"${before//::/ }"
   fi
-  [ "${owned[$memo]}" != no ]
+  if [ -n "${owned[$token]:-}" ]; then
+    [ "${owned[$token]}" = yes ]
+    return
+  fi
+  owned[$token]=no
+  local word="(^|[^A-Za-z0-9_])${leaf}([^A-Za-z0-9_]|\$)"
+  local declared="(fn|struct|enum|trait|type|const|static|mod|union|macro_rules!) ${leaf}([^A-Za-z0-9_]|\$)|proc_macro_derive\(${leaf}([^A-Za-z0-9_]|\$)|pub use [^;]*${word}"
+  base=$(crate_source "$owner")
+  if [[ "$owner" == *.rs ]]; then
+    grep -E "(^|/)${owner//./\\.}\$" "$scratch/code-files" | while IFS= read -r file; do
+      if under_prefix "$file" "${prefix[@]}"; then echo "$file"; fi
+    done | any_file_holds "$word" && owned[$token]=yes
+  elif [ "${token%%::*}" = fiddle ] && [ -z "$(crate_source fiddle)" ]; then
+    grep -aqF -- "$token" "$corpus" && owned[$token]=yes
+  elif [ -n "$base" ]; then
+    grep -E "^${base}" "$scratch/code-files" | any_file_holds "$declared" && owned[$token]=yes
+  elif [[ "$owner" =~ ^[a-z_]+$ ]] && (cd "$root" && grep -qE "^${owner//_/-}( |\\.| *=)" Cargo.toml crates/*/Cargo.toml); then
+    if grep -aqF -- "$owner::$leaf" "$corpus" \
+      || grep -aqE -- "use ${owner}::\\{[^}]*${word}" "$corpus"; then
+      owned[$token]=yes
+    fi
+  elif [[ "$owner" =~ ^[A-Z] ]]; then
+    (cd "$root" && xargs grep -lE "(struct|enum|trait|type|union) ${owner}\\b|impl(<[^>]*>)? ([A-Za-z_:<>, ]+ for )?${owner}\\b" < "$scratch/code-files" 2>/dev/null) \
+      | any_file_holds "$word" && owned[$token]=yes
+  else
+    grep -E "(^|/)${owner}(\\.rs\$|/)" "$scratch/code-files" | while IFS= read -r file; do
+      if under_prefix "$file" "${prefix[@]}"; then echo "$file"; fi
+    done | any_file_holds "$word" && owned[$token]=yes
+  fi
+  [ "${owned[$token]}" = yes ]
 }
 
 resolves_as_code() {
@@ -363,6 +410,10 @@ controls=(
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
   "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
   "qualifier-wrong~runtime~fails~\`ClaimPhase::Exhausted\`, which resolves to nothing~s/\\z/\\nA claim may be \`ClaimPhase::Exhausted\`.\\n/"
+  "crate-qualifier-wrong~runtime~fails~\`fiddle_core::compare_store\`, which resolves to nothing~s/\\z/\\nThe core offers \`fiddle_core::compare_store\`.\\n/"
+  "dependency-qualifier-wrong~runtime~fails~\`serde::ClaimPhase\`, which resolves to nothing~s/\\z/\\nA phase is \`serde::ClaimPhase\`.\\n/"
+  "module-qualifier-wrong~runtime~fails~\`legacy::compare_store\`, which resolves to nothing~s/\\z/\\nAdoption calls \`legacy::compare_store\`.\\n/"
+  "file-qualifier-wrong~runtime~fails~\`exit.rs::compare_store\`, which resolves to nothing~s/\\z/\\nThe exit is \`exit.rs::compare_store\`.\\n/"
   "system-unlinked~system~fails~does not link the operator guide~s/observed-operations\\.md/observed-ops.md/g"
 )
 
