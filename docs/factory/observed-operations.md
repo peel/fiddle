@@ -88,7 +88,7 @@ A second `run` of a finished generation, whose every node is retained and valid,
 | --- | --- | --- |
 | 0 | the run completed, or it retained its outputs | nothing |
 | 2 | the input, the document, the assembly or a profile is refused | correct the document or the arguments |
-| 10 | the run waits: for a person, for a budget, for a join, for an unresolved effect, or for checks or integration of its pull request; or the pilot stopped before its last trial | act on the reason, then run again |
+| 10 | the run waits: for a person, for a budget, for a join, for an unresolved effect, or for checks or integration of its pull request; or the pilot stopped before its last trial | act on the reason, then run again; for `record_awaiting` and `tail_awaiting` see Approvals, because no route records a human decision |
 | 11 | a read or a write can succeed later | run again when the store or the source answers |
 | 12 | independent acceptance or the agent rejected the candidate, or the checks of the published pull request failed | read `rejection`, and `completion` when it is set |
 | 20 | the run failed, and a repeat as invoked fails the same way | read the reason |
@@ -169,7 +169,7 @@ Completion suspends the run. Only `github.pull_request` links a completion. Afte
 
 The run suspends with `unresolved_effect` in two cases.
 
-1. A claimed dispatch did not answer, and an inspection of the destination proved neither arrival nor absence. The claim stays `unknown` in the record.
+1. A claimed dispatch did not answer, or a later inspection of the destination proved neither arrival nor absence. A first run whose dispatch gets no answer suspends without an inspection. The claim stays `unknown` in the record.
 2. A legacy result is ambiguous: the destination holds two or more results under the legacy identity, or one result whose resource, payload or state differs.
 
 A legacy identity that names another effect than the observed proposal does not suspend. The run fails with `fiddle::factory::failed` and exit 20, and nothing is written.
@@ -182,13 +182,15 @@ To resolve it, read the destination at those references, then run again. The nex
 - the destination proves that nothing arrived, behind the bar the dispatch carried: the claim becomes `proven_not_sent`, and one dispatch follows;
 - anything else: the run suspends again with `unresolved_effect`.
 
-A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous. With no result, the tail writes the effect only if the legacy approval still answers the same effect, payload and head; otherwise the run waits with `tail_awaiting`, exit 10, until a fresh approval answers the changed proposal.
+A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous. With no result, the tail writes the effect once. When the legacy facts carry an approval whose effect, payload or head has changed, the tail writes nothing and the run waits with `tail_awaiting`, exit 10. This build has no route that answers that wait: the tail takes an approval only from the legacy facts of the destination, so a rerun waits again. No built-in destination supplies a legacy approval: the CVE filing and publication, the pull request answer and the forge publication each pass none.
 
 This build has no command that writes a claim phase. Lease expiry does not release an `applying` claim (`persist_effect_claims_before_dispatch_and_preserve_unknown_delivery`). `an_answer_that_never_arrives_is_unknown_and_is_never_redispatched` holds that a second run of an `unknown` claim suspends again and sends nothing. `adopt_verified_legacy_outputs_without_duplicating_effects` holds that an ambiguous or mismatched legacy result is not adopted.
 
 ## Approvals
 
-An approval binds one proposal: the request, the channel, the question, the deciders, the candidate, the effect, the payload and the facts. A changed candidate or payload is a new proposal, and the old approval does not apply. A redirect is recorded, and every later reply to that proposal is refused. A legacy approval is carried only when the effect, the payload and the head are unchanged. When one changed, the run waits with `tail_awaiting` for a fresh approval.
+An approval binds one proposal: the request, the channel, the question, the deciders, the candidate, the effect, the payload and the facts. A changed candidate or payload is a new proposal, and the old approval does not apply. A redirect is recorded, and every later reply to that proposal is refused. A legacy approval is carried only when the effect, the payload and the head are unchanged. When one changed, the run waits with `tail_awaiting`, and no route answers that wait.
+
+This build has no route that asks a person for an approval or records one. `decide` in `crates/fiddle-runtime/src/factory/decision.rs` has no caller outside the tests. A tail effect that needs a human decision, by its minimum or by a `require_human` rule, waits with `tail_awaiting`. A record update under a `require_human` rule waits with `record_awaiting`. A rerun waits again. A deployment rule only strengthens an effect's minimum. So an `allow` rule in `[github.policy]`, or `policy = "allow"` in `[factory.record]`, lets an effect with an automatic minimum go on, and an effect whose minimum is human goes on only with a matching legacy approval from its destination, which no built-in destination supplies.
 
 ## Raise a budget
 
@@ -216,7 +218,7 @@ The store gives Git no token and no SSH agent. An ssh key file under ~/.ssh, or 
 
 The ledger spool belongs to the legacy route. An observed run exports nothing to the ledger, so it neither writes nor flushes the spool.
 
-On the legacy route, the spool is the `[ledger] spool` file, else the file `FACTORY_LEDGER_SPOOL` names (`SPOOL_ENV`). There is no default: configuration load refuses a `[ledger]` table when neither names a spool, and the exporter opens only the spool the configuration resolved. `Spool::locate` in `crates/fiddle-runtime/src/ledger/spool.rs` has a fallback to `$HOME/.factory/spool/<factory>.ndjson`, and no route calls it. A batch is kept in the configured spool when the ledger cannot answer. Each later export flushes the spool before it posts its own batch. A line leaves the spool only when the ledger takes it. A line the ledger refuses for its content stays. A credential refusal stops the flush and keeps every line. The spool holds at most `MAX_SPOOL_BYTES`, 64 MiB. A batch that would pass the limit is not kept, and the export reports it.
+On the legacy route, the spool is the `[ledger] spool` file, else the file `FACTORY_LEDGER_SPOOL` names (`SPOOL_ENV`). There is no default: configuration load refuses a `[ledger]` table when neither names a spool, and the exporter opens only the spool the configuration resolved. `Spool::locate` in `crates/fiddle-runtime/src/ledger/spool.rs` has a fallback to `$HOME/.factory/spool/<factory>.ndjson`, and no route calls it. A batch is kept in the configured spool when the ledger cannot answer. Each later export flushes the spool before it posts its own batch. A line leaves the spool only when the ledger takes it. A line the ledger refuses for its content stays. A credential refusal, or an answer the ledger cannot give, stops the flush: that line and every later line stay, and the lines delivered earlier in the same flush leave the spool. The spool holds at most `MAX_SPOOL_BYTES`, 64 MiB. A batch that would pass the limit is not kept, and the export reports it.
 
 ## Roll back to the legacy route
 
