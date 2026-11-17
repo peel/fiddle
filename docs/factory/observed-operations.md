@@ -1,0 +1,210 @@
+# Observed-route operations
+
+Status: read off the source at c90237d. The exit table and the diagnostic table are compared with `crates/fiddle-cli/src/exit.rs` and `crates/fiddle-cli/src/factory.rs` by `scripts/tests/factory-doc-contracts.sh`.
+Cites: crates/fiddle-cli/src/exit.rs, crates/fiddle-cli/src/factory.rs, crates/fiddle-cli/src/cli.rs, crates/fiddle-cli/src/main.rs, crates/fiddle-runtime/src/factory/claim.rs, crates/fiddle-runtime/src/factory/legacy.rs, crates/fiddle-runtime/src/factory/git_record.rs, crates/fiddle-runtime/src/factory/reservation.rs, crates/fiddle-runtime/src/ledger/spool.rs, scripts/tests/factory-doc-contracts.sh, FactoryError, UNRESOLVED_EFFECT, BUDGET_EXHAUSTED, MAX_SPOOL_BYTES, SPOOL_ENV, ReservationError::NotAnIncrease, route, Route, run_outcome
+
+This guide tells an operator how to select, run, inspect and recover an observed route. [factory-observed-runtime.md](../technical/factory-observed-runtime.md) describes the runtime. [observed-acceptance.md](observed-acceptance.md) describes how the route is verified.
+
+## Select the route
+
+A `[factory]` table in the document selects the observed route for `inspect`, `run` and `budget raise`. Remove the table to go back to the legacy routes. fiddle reads no other switch.
+
+The table needs every key below. A key the schema does not define is refused. A limit of 0 is refused. Each refusal is exit 2 at load.
+
+| key | value |
+| --- | --- |
+| `mode` | `"observed"`, the only value |
+| `record_prefix` | the branch namespace of the records, such as `"fiddle/meta"`: segments of lowercase letters, digits, `_` and `-` |
+| `lease` | the admission term, such as `"5m"` |
+| `isolation_profile` | `"trusted-host"` or `"confined"` |
+| `agent_profile` | a profile id the gate approves, such as `"current"` |
+| `[factory.budget]` | `max_calls`, `max_processed_tokens`, `deadline`, `verification_calls`; optional `max_cost_micros`, `verification_tokens`, `verification_cost_micros` |
+| `[factory.resources]` | `model_requests`, `commands`, `provider_requests` |
+| `[factory.context]` | `max_prompt_tokens`, `max_result_bytes`, `max_repeated_queries`; optional `reuse` |
+
+The unit tests of `crates/fiddle-cli/src/factory.rs` load this table:
+
+```toml
+[factory]
+mode = "observed"
+record_prefix = "fiddle/meta"
+lease = "5m"
+isolation_profile = "trusted-host"
+agent_profile = "current"
+[factory.budget]
+max_calls = 64
+max_processed_tokens = 2000000
+deadline = "2h"
+verification_calls = 8
+[factory.resources]
+model_requests = 3
+commands = 2
+provider_requests = 3
+[factory.context]
+max_prompt_tokens = 32000
+max_result_bytes = 16384
+max_repeated_queries = 3
+```
+
+These tables are optional. `run` refuses without `[factory.record]`. A gated capability refuses without `[factory.acceptance]`.
+
+| table | value |
+| --- | --- |
+| `[factory.record]` | `repository`, a local clone; `remote`; optional `policy`, default `allow` |
+| `[factory.acceptance]` | `base`, the full commit name that holds the approved acceptance files |
+| `[factory.provider]` | `protocol`, `reports_usage`, `caps_output` |
+| `[factory.prices]` | `revision`, `currency`, and the four rates in micros per million tokens |
+| `[factory.confined]` | `image`, `cpus`, `memory_bytes`, `pids`, `tmp_bytes`; optional `caches` |
+
+`verification_calls` above `max_calls` is refused. `max_cost_micros` is refused without `[factory.prices]`, `[factory.provider]` and `verification_cost_micros`. `strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits` holds these refusals.
+
+`config check` loads the same document and lists the record namespace on the remote. It reads no record of a work.
+
+## The supported routes
+
+The `fiddle` binary links four observed capabilities. Each needs `--capability` and `--input`. An observed route never selects a capability from the scheme.
+
+| capability | reference | `--input` |
+| --- | --- | --- |
+| `toil` | a `jira:` reference | `{}` |
+| `github.pull_request` | a `pr:` reference | `{"pull_request": <number>}` |
+| `fiddle.cve` | `cve`, and no other | `{"scan": <scanner document>, "advisory": "<id>"}` |
+| `fiddle.brief` | a reference for the work; the input names the issue and the pull request | `{"issue": "<key>", "pull_request": <number>}` |
+
+```bash
+fiddle --config fiddle.toml inspect jira:ISP-1 --capability toil --input '{}' --json
+fiddle --config fiddle.toml run jira:ISP-1 --capability toil --input '{}' --json
+```
+
+`inspect` reads only. It reads the record in a throwaway repository, takes no lease, reserves no budget and asks no model. Its schema is `fiddle.inspect.v1`. `run` prints `fiddle.run.v1`, with `outcome` set to `retained`, `suspended` or `rejected`.
+
+A second `run` of a finished generation reuses each retained output and asks no model. The generation does not change when a pull request is closed or opened, so a new pull request does not reset the budget.
+
+## Exit codes
+
+`exit::code` writes every number. The legacy route uses the same numbers.
+
+| code | meaning | what to do |
+| --- | --- | --- |
+| 0 | the run completed, or it retained its outputs | nothing |
+| 2 | the input, the document or the assembly is refused; nothing was sent | correct the document or the arguments |
+| 10 | the run waits: for a person, for a budget, for a join or for an unresolved effect | act on the reason, then run again |
+| 11 | a read or a write can succeed later | run again when the store or the source answers |
+| 12 | independent acceptance or the agent rejected the candidate | read the rejection; the effects did not run |
+| 20 | the run failed, and a repeat as invoked fails the same way | read the reason |
+
+## Diagnostic codes
+
+Each refusal prints its code. The table gives the exit that `FactoryError::exit` assigns.
+
+| code | exit | cause |
+| --- | --- | --- |
+| `fiddle::factory::unselected` | 2 | an extension binary got a document without `[factory]` |
+| `fiddle::factory::input_without_factory` | 2 | `--input` on a document without `[factory]` |
+| `fiddle::factory::unnamed` | 2 | `--capability` or `--input` is absent |
+| `fiddle::factory::input_unreadable` | 2 | `--input` is not one JSON value |
+| `fiddle::factory::effects` | 2 | the linked effect descriptors do not install |
+| `fiddle::factory::assembly` | 2 | a duplicate capability id, an unknown effect or a contract that does not derive |
+| `fiddle::factory::gate` | 2 | a gate has no capability, a second gate or a bad acceptance root |
+| `fiddle::factory::acceptance_unconfigured` | 2 | a gated capability and no `[factory.acceptance]` |
+| `fiddle::factory::dispatch` | 2 | an unknown capability id, an input the type refuses, or a capability that cannot be constructed |
+| `fiddle::factory::identity` | 2 | an identity of the work does not derive |
+| `fiddle::factory::client_unresolved` | 2 | a table names a variable that is unset or empty |
+| `fiddle::factory::unserved` | 2 | `config check` on an extension binary |
+| `fiddle::factory::worker_unavailable` | 2 | the confined preflight failed: Docker, the pinned image or a cache |
+| `fiddle::factory::confined_unfinished` | 2 | `confined` passed its preflight, and this build cannot run it |
+| `fiddle::factory::record_unconfigured` | 2 | `run` without `[factory.record]` |
+| `fiddle::factory::unsupported_form` | 2 | an agent step and no linked gate |
+| `fiddle::factory::unready` | 2 | a required fact is not bound |
+| `fiddle::factory::metering_refused` | 2 | a metered gate and no `[factory.provider]` or verification reserve |
+| `fiddle::factory::profile_refused` | 2 | the gate does not approve the selected profile, or cannot run it |
+| `fiddle::factory::pilot_refused` | 2 | `fiddle pilot` cannot start |
+| `fiddle::factory::amendment_refused` | 2 | `budget raise` lowers a limit, raises none, names no operator or reason, or gives a deadline that does not parse |
+| `fiddle::factory::budget_unserved` | 2 | `budget raise` on a document without `[factory]` |
+| `fiddle::factory::ineligible` | 2 | the route does not take this work |
+| `fiddle::factory::unobservable` | 2 | the capability cannot observe this reference |
+| `fiddle::factory::record_refused` | 2 | the namespace, the remote or the repository is refused |
+| `fiddle::factory::record_unavailable` | 11 | the record repository or the remote does not answer |
+| `fiddle::factory::record_moved` | 11 | another writer moved the record during this run |
+| `fiddle::factory::facts_unavailable` | 11 | a fact source cannot be read now |
+| `fiddle::factory::tail_incomplete` | 11 | a destination did not answer, or proved that nothing was sent |
+| `fiddle::factory::admission_held` | 11 | another worker holds the lease of the generation |
+| `fiddle::factory::candidate_displaced` | 11 | the candidate moved before delivery; nothing was claimed |
+| `fiddle::factory::scratch_unavailable` | 11 | the scratch directory under `[report] dir` cannot be made |
+| `fiddle::factory::rejected` | 12 | independent acceptance rejected the candidate |
+| `fiddle::factory::record_awaiting` | 10 | the record update waits for a human decision |
+| `fiddle::factory::tail_awaiting` | 10 | an effect waits for a human decision |
+| `fiddle::factory::join_waiting` | 10 | a fan-out join waits for open lanes |
+| `fiddle::factory::pilot_stopped` | 10 | the pilot stopped before its last trial |
+| `fiddle::factory::budget_exhausted` | 10 | the generation budget is spent |
+| `fiddle::factory::record_denied` | 20 | policy denies the record update, or the remote refuses the push |
+| `fiddle::factory::record_corrupt` | 20 | the stored record does not decode as this work |
+| `fiddle::factory::failed` | 20 | any other failure; the reason names it |
+
+## Suspensions
+
+A suspended run exits 10. Its `suspension.reason` in `fiddle.run.v1` is one of these.
+
+| reason | meaning |
+| --- | --- |
+| `unresolved_effect` | the destination does not prove whether an effect arrived, or a legacy result does not match |
+| `needs_input` | the agent stopped on a question |
+| `budget_exhausted` | the account cannot pay the next request |
+
+## Resolve an unresolved effect
+
+The run suspends with `unresolved_effect` in two cases.
+
+1. A claimed dispatch did not answer, and an inspection of the destination proved neither arrival nor absence. The claim stays `unknown` in the record.
+2. A legacy result is ambiguous: the destination holds two or more results under the legacy identity, or one result whose resource, payload or state differs.
+
+`suspension.inspection` names what to read. For a claim it gives `<record ref>@<revision>` and `claim:<id>`. For a legacy refusal it gives `legacy:<effect id>` and each `held:<reference>@<payload hash>`.
+
+To resolve it, read the destination at those references, then run again. The next run never dispatches an `applying` or `unknown` claim again. It inspects the destination once more:
+
+- the destination holds the result: the claim becomes `committed`, and the tail goes on;
+- the destination proves that nothing arrived, behind the bar the dispatch carried: the claim becomes `proven_not_sent`, and one dispatch follows;
+- anything else: the run suspends again with `unresolved_effect`.
+
+A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous.
+
+This build has no command that writes a claim phase. Lease expiry does not release an `applying` claim. `an_answer_that_never_arrives_is_unknown_and_is_never_redispatched` and `adopt_verified_legacy_outputs_without_duplicating_effects` hold this behavior.
+
+## Approvals
+
+An approval binds one proposal: the request, the channel, the question, the deciders, the candidate, the effect, the payload and the facts. A changed candidate or payload is a new proposal, and the old approval does not apply. A redirect is recorded, and every later reply to that proposal is refused. A legacy approval is carried only when the effect, the payload and the head are unchanged.
+
+## Raise a budget
+
+A spent account suspends the run with `budget_exhausted`, exit 10. A run never raises its own limits. An operator raises them:
+
+```bash
+fiddle --config fiddle.toml budget raise jira:ISP-1 --capability toil --input '{}' --operator "<name>" --reason "<why>" --max-calls 60 --json
+```
+
+The amendment must raise at least one limit and lower none (`ReservationError::NotAnIncrease`). `--deadline` counts from now, such as `2h`. Other limits are `--max-processed-tokens` and `--max-cost-micros`. The record keeps each amendment with its operator and reason. The output schema is `fiddle.budget.v1`. Then run again. An envelope settled as unknown stays charged in full.
+
+## Select isolation and a profile
+
+`isolation_profile` is explicit. `trusted-host` runs commands on this host. `confined` checks Docker, the image, the bounds and each cache, and then refuses with `fiddle::factory::confined_unfinished`. Use `trusted-host` until a build runs the tools and the gate in the worker.
+
+`agent_profile` names one profile that the linked gate approves. `current` is always approved. The `fiddle.cve` gate also runs `minimal`. A profile never changes the acceptance gate.
+
+## The record namespace
+
+Each record is the branch `<record_prefix>/<work key>` on the `[factory.record]` remote. Retained candidates are parents of the record commits, so they stay reachable while the branch exists. fiddle never deletes a record branch. fiddle also does not protect it: an identity that can push to the remote can move or delete it. A moved branch makes the next update `record_moved`, exit 11.
+
+The store passes no credential to Git. Use a local path, a file URL or a remote that needs no credential.
+
+## Spool retention
+
+The ledger spool belongs to the legacy route. An observed run exports nothing to the ledger, so it neither writes nor flushes the spool.
+
+On the legacy route, the spool is the `[ledger] spool` file, else the file `FACTORY_LEDGER_SPOOL` names (`SPOOL_ENV`). A batch is kept there when the ledger cannot answer. Each later export flushes the spool before it posts its own batch. A line leaves the spool only when the ledger takes it. A line the ledger refuses for its content stays. A credential refusal stops the flush and keeps every line. The spool holds at most `MAX_SPOOL_BYTES`, 64 MiB. A batch that would pass the limit is not kept, and the export reports it.
+
+## Roll back to the legacy route
+
+1. Remove the `[factory]` table from the document.
+2. Run `fiddle run <reference>` as before. The scheme selects the capability again.
+
+The legacy route reads no record. It observes the tracker and the forge as before. The record branches stay on the remote, and a later observed run reads them again. `routes_without_a_factory_table_keep_their_legacy_contract` holds the legacy contract.

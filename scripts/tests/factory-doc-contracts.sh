@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+self="scripts/tests/factory-doc-contracts.sh"
+
+runtime_doc="docs/technical/factory-observed-runtime.md"
+operations_doc="docs/factory/observed-operations.md"
+records_adr="docs/technical/decisions/096-observed-capability-records-and-extension-boundaries.md"
+profiles_adr="docs/technical/decisions/097-agent-profiles-and-independent-acceptance.md"
+system_doc="docs/technical/SYSTEM.md"
+exit_source="crates/fiddle-cli/src/exit.rs"
+factory_source="crates/fiddle-cli/src/factory.rs"
+cli_source="crates/fiddle-cli/src/cli.rs"
+
+for tool in git grep awk perl sed sort comm mktemp cmp; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "CANNOT RUN: $tool is not on the PATH" >&2; exit 2; }
+done
+for source in "$exit_source" "$factory_source" "$cli_source" scripts/check-adr-cites.sh; do
+  [ -s "$root/$source" ] || { echo "CANNOT RUN: $source is absent, so nothing can be derived from it" >&2; exit 2; }
+done
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+
+corpus="$scratch/corpus"
+words="$scratch/words"
+files="$scratch/files"
+(cd "$root" && git ls-files -co --exclude-standard -- crates scripts tests workflows .config \
+  | grep -vxF "$self" | grep -v '/target/' ) > "$scratch/code-files"
+[ -s "$scratch/code-files" ] || { echo "CANNOT RUN: no code file to resolve a citation against" >&2; exit 2; }
+(cd "$root" && while IFS= read -r file; do cat -- "$file" 2>/dev/null; printf '\n'; done < "$scratch/code-files") > "$corpus"
+grep -aoE '[A-Za-z_][A-Za-z0-9_]*' "$corpus" | sort -u > "$words"
+declare -A known=() dotted=() existing=()
+while IFS= read -r word; do known[$word]=1; done < "$words"
+[ "${#known[@]}" -gt 1000 ] || { echo "CANNOT RUN: the code gave ${#known[@]} identifiers, too few to resolve a citation" >&2; exit 2; }
+(cd "$root" && git ls-files -co --exclude-standard) > "$files"
+(cd "$root" && git ls-files -co --exclude-standard | sed -n 's|/[^/]*$||p' | sort -u) > "$scratch/dirs"
+while IFS= read -r path; do existing[$path]=1; done < <(cat "$files" "$scratch/dirs")
+code_files=$(wc -l < "$scratch/code-files" | tr -d ' ')
+
+awk '/^pub const [A-Z_]*: u8 = [0-9]+;/ { gsub(/;/, "", $NF); print $NF } /=> [0-9]+,?$/ { gsub(/,/, "", $NF); print $NF }' \
+  "$root/$exit_source" | sort -un > "$scratch/exits"
+grep -oE 'code\(fiddle::factory::[a-z_]+\)' "$root/$factory_source" \
+  | sed -e 's/^code(//' -e 's/)$//' | sort -u > "$scratch/diagnostics"
+[ "$(wc -l < "$scratch/exits")" -ge 6 ] || { echo "CANNOT RUN: $exit_source gave fewer than 6 exit codes, so the exit table cannot be compared" >&2; exit 2; }
+[ "$(wc -l < "$scratch/diagnostics")" -ge 30 ] || { echo "CANNOT RUN: $factory_source gave fewer than 30 diagnostic codes" >&2; exit 2; }
+
+failures=()
+checked=0
+
+fail() {
+  failures+=("$1")
+}
+
+prose() {
+  awk '/^```/ { fenced = !fenced; next } !fenced' "$1"
+}
+
+fenced() {
+  awk '/^```/ { fenced = !fenced; next } fenced' "$1"
+}
+
+cites_of() {
+  grep -m1 '^Cites:' "$1" | sed 's/^Cites:[[:blank:]]*//' | tr ',' '\n' \
+    | sed -e 's/^[[:blank:]]*//' -e 's/[[:blank:]]*$//' | grep -v '^$' || true
+}
+
+resolves_as_code() {
+  local token=$1 leaf=${1##*::}
+  case "$leaf" in
+    *.*|*-*)
+      if [ -z "${dotted[$leaf]:-}" ]; then
+        if grep -aqF -- "$leaf" "$corpus"; then dotted[$leaf]=yes; else dotted[$leaf]=no; fi
+      fi
+      [ "${dotted[$leaf]}" = yes ] ;;
+    *) [ -n "${known[$leaf]:-}" ] ;;
+  esac
+}
+
+is_path() {
+  case "$1" in
+    crates/*|scripts/*|docs/*|tests/*|workflows/*|skills/*|hooks/*|.config/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+path_exists() {
+  local path=${1%%::*}
+  path=${path%/}
+  [ -n "${existing[$path]:-}" ]
+}
+
+check_cites() {
+  local label=$1 file=$2 entry count=0
+  while IFS= read -r entry; do
+    count=$((count + 1))
+    checked=$((checked + 1))
+    if is_path "$entry"; then
+      path_exists "$entry" || fail "$label: Cites: $entry names no file in the repository"
+    elif ! resolves_as_code "$entry"; then
+      fail "$label: Cites: $entry resolves to nothing in the code"
+    fi
+  done < <(cites_of "$file")
+  [ "$count" -gt 0 ] || fail "$label: has no Cites: line"
+}
+
+check_body() {
+  local label=$1 file=$2 origin=$3 token target
+  while IFS= read -r token; do
+    checked=$((checked + 1))
+    if is_path "$token"; then
+      path_exists "$token" || fail "$label: the body names $token, and no such file exists"
+    elif [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_]*((::|\.)[A-Za-z_][A-Za-z0-9_]*)*$ ]]; then
+      resolves_as_code "$token" || fail "$label: the body names \`$token\`, which resolves to nothing in the code"
+    fi
+  done < <(prose "$file" | grep -oE '`[^`]+`' | tr -d '`' | sort -u)
+  while IFS= read -r target; do
+    checked=$((checked + 1))
+    target=${target%%#*}
+    [ -n "$target" ] || continue
+    [ -e "$origin/$target" ] || fail "$label: the link $target resolves to no file"
+  done < <(prose "$file" | grep -oE '\]\([^)]+\)' | sed -e 's/^](//' -e 's/)$//' | grep -vE '^(https?:|mailto:|#)' || true)
+}
+
+check_commands() {
+  local label=$1 file=$2 flag field
+  while IFS= read -r flag; do
+    checked=$((checked + 1))
+    field=${flag#--}
+    field=${field//-/_}
+    grep -qwF -- "$field" "$root/$cli_source" \
+      || fail "$label: a fiddle command passes $flag, and $cli_source defines no such argument"
+  done < <(fenced "$file" | grep -E '^[[:blank:]]*(nix develop -c )?fiddle ' | grep -oE -- '--[a-z][a-z-]*' | sort -u)
+}
+
+check_exits() {
+  local file=$1 code
+  grep -oE '^\| [0-9]+ \|' "$file" | grep -oE '[0-9]+' | sort -un > "$scratch/documented-exits"
+  while IFS= read -r code; do
+    checked=$((checked + 1))
+    grep -qxF "$code" "$scratch/documented-exits" \
+      || fail "operations: $exit_source writes exit $code, and the exit table has no row for it"
+  done < "$scratch/exits"
+  while IFS= read -r code; do
+    checked=$((checked + 1))
+    grep -qxF "$code" "$scratch/exits" \
+      || fail "operations: the exit table has a row for exit $code, which $exit_source never writes"
+  done < "$scratch/documented-exits"
+}
+
+check_diagnostics() {
+  local file=$1 code
+  while IFS= read -r code; do
+    checked=$((checked + 1))
+    grep -qF -- "\`$code\`" "$file" \
+      || fail "operations: $factory_source declares $code, and the operator table does not name it"
+  done < "$scratch/diagnostics"
+}
+
+require() {
+  local file=$1 pattern=$2 reason=$3
+  checked=$((checked + 1))
+  grep -qE -- "$pattern" "$file" || fail "$reason"
+}
+
+check() {
+  local runtime=$1 operations=$2 records=$3 profiles=$4 system=$5
+  failures=()
+  checked=0
+  local label file origin present=1
+  for entry in "runtime|$runtime|$runtime_doc" "operations|$operations|$operations_doc" \
+    "adr-096|$records|$records_adr" "adr-097|$profiles|$profiles_adr" "system|$system|$system_doc"; do
+    IFS='|' read -r label file origin <<<"$entry"
+    checked=$((checked + 1))
+    if [ ! -s "$file" ]; then
+      fail "$label: $origin is absent or empty"
+      present=0
+    fi
+  done
+  [ "$present" -eq 1 ] || return 0
+  require "$runtime" 'fiddle-macros' "runtime: the architecture does not name fiddle-macros"
+  require "$operations" 'unresolved_effect' "operations: the recovery guide does not name unresolved_effect"
+  require "$runtime" 'decisions/096-observed-capability-records-and-extension-boundaries\.md' \
+    "runtime: the architecture does not link ADR 096"
+  require "$runtime" 'decisions/097-agent-profiles-and-independent-acceptance\.md' \
+    "runtime: the architecture does not link ADR 097"
+  require "$system" 'factory-observed-runtime\.md' "system: SYSTEM.md does not link the observed runtime architecture"
+  require "$system" 'observed-operations\.md' "system: SYSTEM.md does not link the operator guide"
+  require "$runtime" 'profile-pilot-results\.md' "runtime: the economics are not cited to the measured pilot result"
+  for entry in "runtime|$runtime|$runtime_doc" "operations|$operations|$operations_doc" \
+    "adr-096|$records|$records_adr" "adr-097|$profiles|$profiles_adr"; do
+    IFS='|' read -r label file origin <<<"$entry"
+    check_cites "$label" "$file"
+    check_body "$label" "$file" "$(dirname "$root/$origin")"
+    check_commands "$label" "$file"
+  done
+  check_exits "$operations"
+  check_diagnostics "$operations"
+}
+
+report() {
+  local label=$1
+  if [ "${#failures[@]}" -eq 0 ]; then
+    echo "$label: holds, $checked checks"
+  else
+    echo "$label: fails, ${#failures[@]} of $checked checks"
+    printf '  - %s\n' "${failures[@]}"
+  fi
+}
+
+echo "derived: $(wc -l < "$scratch/exits" | tr -d ' ') exit codes from $exit_source, $(wc -l < "$scratch/diagnostics" | tr -d ' ') diagnostic codes from $factory_source, $code_files code files"
+
+check "$root/$runtime_doc" "$root/$operations_doc" "$root/$records_adr" "$root/$profiles_adr" "$root/$system_doc"
+report "documents"
+documents_failed=${#failures[@]}
+documents_checked=$checked
+
+cites_output=$(cd "$root" && scripts/check-adr-cites.sh 2>&1) && cites_status=0 || cites_status=$?
+echo "check-adr-cites: exit $cites_status: $(printf '%s\n' "$cites_output" | tail -1)"
+
+if [ "$documents_failed" -ne 0 ] || [ "$cites_status" -ne 0 ]; then
+  [ "$cites_status" -eq 0 ] || printf '%s\n' "$cites_output" | sed 's/^/  - /'
+  echo "FACTORY DOC CONTRACTS: FAIL"
+  exit 1
+fi
+
+mkdir -p "$scratch/copies"
+copy_all() {
+  cp "$root/$runtime_doc" "$scratch/copies/runtime.md"
+  cp "$root/$operations_doc" "$scratch/copies/operations.md"
+  cp "$root/$records_adr" "$scratch/copies/records.md"
+  cp "$root/$profiles_adr" "$scratch/copies/profiles.md"
+  cp "$root/$system_doc" "$scratch/copies/system.md"
+}
+
+control() {
+  local name=$1 target=$2 expected=$3 reason=$4 expr=$5
+  copy_all
+  local copy="$scratch/copies/$target.md"
+  if ! perl -0pi -e "$expr" "$copy"; then
+    echo "control $name: the mutation did not run"
+    return 1
+  fi
+  local original
+  case "$target" in
+    runtime) original="$root/$runtime_doc" ;;
+    operations) original="$root/$operations_doc" ;;
+    records) original="$root/$records_adr" ;;
+    profiles) original="$root/$profiles_adr" ;;
+    system) original="$root/$system_doc" ;;
+  esac
+  if cmp -s "$copy" "$original" && [ "$name" != unchanged ]; then
+    echo "control $name: the mutation changed nothing, so it tests nothing"
+    return 1
+  fi
+  check "$scratch/copies/runtime.md" "$scratch/copies/operations.md" "$scratch/copies/records.md" \
+    "$scratch/copies/profiles.md" "$scratch/copies/system.md"
+  if [ "$expected" = holds ]; then
+    if [ "${#failures[@]}" -eq 0 ]; then
+      echo "control $name: holds as expected"
+      return 0
+    fi
+    echo "control $name: expected holds, got fails"
+    printf '  - %s\n' "${failures[@]}"
+    return 1
+  fi
+  local failure
+  for failure in "${failures[@]}"; do
+    if [[ "$failure" == *"$reason"* ]]; then
+      echo "control $name: fails for its reason ($failure)"
+      return 0
+    fi
+  done
+  echo "control $name: expected the reason \"$reason\", got none of it"
+  [ "${#failures[@]}" -eq 0 ] || printf '  - %s\n' "${failures[@]}"
+  return 1
+}
+
+controls=(
+  "unchanged~runtime~holds~~s/\\A//"
+  "empty-runtime~runtime~fails~is absent or empty~s/.*//s"
+  "no-macros~runtime~fails~does not name fiddle-macros~s/fiddle-macros/fiddle-derive/g"
+  "no-unresolved~operations~fails~does not name unresolved_effect~s/unresolved_effect/unknown_effect/g"
+  "cited-symbol-absent~records~fails~Cites: NoSuchCapabilityRegistrar resolves to nothing in the code~s/^(Cites:[^\\n]*)/\$1, NoSuchCapabilityRegistrar/m"
+  "cited-path-absent~runtime~fails~Cites: crates/fiddle-runtime/src/factory/absent.rs names no file~s/^(Cites:[^\\n]*)/\$1, crates\\/fiddle-runtime\\/src\\/factory\\/absent.rs/m"
+  "body-symbol-absent~profiles~fails~\`ProfilePromoter\`, which resolves to nothing~s/\\z/\\nThe runtime calls \`ProfilePromoter\`.\\n/"
+  "body-path-absent~operations~fails~names crates/fiddle-cli/src/recover.rs, and no such file~s/\\z/\\nSee \`crates\\/fiddle-cli\\/src\\/recover.rs\`.\\n/"
+  "link-absent~runtime~fails~the link absent-guide.md resolves to no file~s/\\z/\\nSee [the guide](absent-guide.md).\\n/"
+  "flag-absent~operations~fails~passes --max-dollars~s/\\z/\\n\`\`\`bash\\nfiddle budget raise jira:X --max-dollars 5\\n\`\`\`\\n/"
+  "exit-row-extra~operations~fails~row for exit 13, which~s/\\z/\\n| 13 | invented |\\n/"
+  "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
+  "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
+  "system-unlinked~system~fails~does not link the operator guide~s/observed-operations\\.md/observed-ops.md/g"
+)
+
+passed=0
+total=${#controls[@]}
+for entry in "${controls[@]}"; do
+  IFS='~' read -r name target expected reason expr <<<"$entry"
+  if control "$name" "$target" "$expected" "$reason" "$expr"; then
+    passed=$((passed + 1))
+  fi
+done
+
+echo "documents: $documents_checked of $documents_checked checks hold"
+echo "controls: $passed of $total as expected"
+if [ "$passed" -ne "$total" ]; then
+  echo "FACTORY DOC CONTRACTS: FAIL"
+  exit 1
+fi
+echo "FACTORY DOC CONTRACTS: PASS"

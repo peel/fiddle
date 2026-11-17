@@ -1,6 +1,6 @@
 # 022 — An absent `--capability` resolves through the scheme
 
-Status: accepted; amended 2026-10-08 so `pr` selects `pull_request`; amended 2026-10-15 so only `pull_request` runs over `pr`
+Status: accepted; amended 2026-10-08 so `pr` selects `pull_request`; amended 2026-10-15 so only `pull_request` runs over `pr`; amended 2026-11-17 by [096](096-observed-capability-records-and-extension-boundaries.md) so a document with `[factory]` names its capability
 Cites: Selection::resolve, Selection::default_for, Selection::Toil, Selection::Checks, CapabilityOverAPullRequest, only_pull_request_works_a_pull_request, crates/fiddle-acceptance/tests/pull_request.rs::every_capability_but_pull_request_is_refused_over_a_pull_request_before_any_request, crates/fiddle-acceptance/tests/pull_request.rs::checks_over_a_pull_request_a_member_asked_to_change_is_refused_and_pushes_nothing, workflows/checks.toml, selected_workflow, SelectedWorkflow, build_capability, InvocationScheme, crates/fiddle-acceptance/tests/capability_selection.rs, crates/fiddle-acceptance/tests/cve_mitigation.rs::a_reference_that_is_not_cve_still_selects_the_deterministic_capability, crates/fiddle-acceptance/tests/cve_mitigation.rs::a_run_over_a_trackerless_reference_is_not_a_failed_run
 Retired: ToilOverAPullRequest, toil_over_a_pull_request_is_refused_and_checks_over_one_runs
 
@@ -13,6 +13,8 @@ It replaces an invariant nobody had written down: absent means `stub_mark`. Two 
 ## Decision
 
 Resolve an absent `--capability` through the reference's scheme. Keep `--capability` an explicit override for every scheme and every value. One row per scheme, and this table is the authority:
+
+> Not under a `[factory]` table. There `inspect`, `run` and `budget raise` need `--capability` and `--input`, and an absent one is `fiddle::factory::unnamed`, exit 2. [096](096-observed-capability-records-and-extension-boundaries.md)
 
 | scheme | absent `--capability` selects |
 | --- | --- |

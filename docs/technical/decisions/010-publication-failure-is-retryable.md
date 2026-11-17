@@ -1,6 +1,6 @@
 # 010 — A publication failure is retryable, and the journal records the intent first
 
-Status: accepted
+Status: accepted; amended 2026-11-17 by [096](096-observed-capability-records-and-extension-boundaries.md), which keeps an observed route's work in a Git record and not in the journal
 Cites: fiddle_runtime::attempt, journal::JOURNAL_DIR, RunOutcome::Retryable, RunOutcome::Failed, exit_code_for
 
 ## Context
@@ -10,6 +10,8 @@ M0's `fiddle run` executed a capability and then published a bundle, with the cr
 ## Decision
 
 Put the whole attempt behind one entry point in `fiddle-runtime`, leaving `fiddle-cli` arguments, rendering and exit codes. Journal the attempt's intent before the capability mutates anything, and refuse a capability whose intent cannot be recorded. Report a publication failure that an operator can correct as `Retryable`, and exit 11.
+
+> An observed route writes no journal and no bundle. It writes the record, and a claimed effect is `applying` there before it dispatches. [096](096-observed-capability-records-and-extension-boundaries.md)
 
 ## Consequences
 
