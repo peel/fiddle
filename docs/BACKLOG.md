@@ -3389,3 +3389,16 @@ state, and under which budget.
 Origin: implementation (bean `fiddle-ulnr`, 9.e iteration 3)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #effects
+
+### 2026-11-17 — The no-credential message says more than the store stops
+`NO_CREDENTIAL_PATH` in `crates/fiddle-cli/src/factory.rs` tells the operator that a remote that needs
+a credential cannot answer. The 2026-10-18 corrections in this file argue that an ssh key file under
+~/.ssh, or a ~/.netrc entry for an https host other than github.com, can still answer. The runtime
+doc, the operator guide and ADR 096 now say so, and the message does not.
+
+Action: make the message say what the store withholds (a token and the SSH agent) and not that every
+credential is stopped, with the test that pins its text.
+
+Origin: evaluation (bean `fiddle-cezi`, 9.g iteration 13)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #credentials

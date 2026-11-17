@@ -182,13 +182,13 @@ To resolve it, read the destination at those references, then run again. The nex
 - the destination proves that nothing arrived, behind the bar the dispatch carried: the claim becomes `proven_not_sent`, and one dispatch follows;
 - anything else: the run suspends again with `unresolved_effect`.
 
-A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous.
+A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous. With no result, the tail writes the effect only if the legacy approval still answers the same effect, payload and head; otherwise the run waits with `tail_awaiting`, exit 10, until a fresh approval answers the changed proposal.
 
 This build has no command that writes a claim phase. Lease expiry does not release an `applying` claim (`persist_effect_claims_before_dispatch_and_preserve_unknown_delivery`). `an_answer_that_never_arrives_is_unknown_and_is_never_redispatched` holds that a second run of an `unknown` claim suspends again and sends nothing. `adopt_verified_legacy_outputs_without_duplicating_effects` holds that an ambiguous or mismatched legacy result is not adopted.
 
 ## Approvals
 
-An approval binds one proposal: the request, the channel, the question, the deciders, the candidate, the effect, the payload and the facts. A changed candidate or payload is a new proposal, and the old approval does not apply. A redirect is recorded, and every later reply to that proposal is refused. A legacy approval is carried only when the effect, the payload and the head are unchanged.
+An approval binds one proposal: the request, the channel, the question, the deciders, the candidate, the effect, the payload and the facts. A changed candidate or payload is a new proposal, and the old approval does not apply. A redirect is recorded, and every later reply to that proposal is refused. A legacy approval is carried only when the effect, the payload and the head are unchanged. When one changed, the run waits with `tail_awaiting` for a fresh approval.
 
 ## Raise a budget
 
