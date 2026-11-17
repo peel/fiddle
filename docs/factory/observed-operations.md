@@ -1,6 +1,6 @@
 # Observed-route operations
 
-Status: read off the source at c90237d. The exit table and the diagnostic table are compared with `crates/fiddle-cli/src/exit.rs` and `crates/fiddle-cli/src/factory.rs` by `scripts/tests/factory-doc-contracts.sh`.
+Status: read off the source at 94d4009. The exit table and the diagnostic table are compared, codes and exits, with `crates/fiddle-cli/src/exit.rs` and `FactoryError::exit` in `crates/fiddle-cli/src/factory.rs` by `scripts/tests/factory-doc-contracts.sh`.
 Cites: crates/fiddle-cli/src/exit.rs, crates/fiddle-cli/src/factory.rs, crates/fiddle-cli/src/cli.rs, crates/fiddle-cli/src/main.rs, crates/fiddle-runtime/src/factory/claim.rs, crates/fiddle-runtime/src/factory/legacy.rs, crates/fiddle-runtime/src/factory/git_record.rs, crates/fiddle-runtime/src/factory/reservation.rs, crates/fiddle-runtime/src/ledger/spool.rs, scripts/tests/factory-doc-contracts.sh, FactoryError, UNRESOLVED_EFFECT, BUDGET_EXHAUSTED, MAX_SPOOL_BYTES, SPOOL_ENV, ReservationError::NotAnIncrease, route, Route, run_outcome
 
 This guide tells an operator how to select, run, inspect and recover an observed route. [factory-observed-runtime.md](../technical/factory-observed-runtime.md) describes the runtime. [observed-acceptance.md](observed-acceptance.md) describes how the route is verified.
@@ -88,9 +88,9 @@ A second `run` of a finished generation reuses each retained output and asks no 
 | --- | --- | --- |
 | 0 | the run completed, or it retained its outputs | nothing |
 | 2 | the input, the document or the assembly is refused; nothing was sent | correct the document or the arguments |
-| 10 | the run waits: for a person, for a budget, for a join or for an unresolved effect | act on the reason, then run again |
+| 10 | the run waits: for a person, for a budget, for a join, for an unresolved effect, or for checks or integration of its pull request | act on the reason, then run again |
 | 11 | a read or a write can succeed later | run again when the store or the source answers |
-| 12 | independent acceptance or the agent rejected the candidate | read the rejection; the effects did not run |
+| 12 | independent acceptance or the agent rejected the candidate, or the checks of the published pull request failed | read `rejection`, and `completion` when it is set |
 | 20 | the run failed, and a repeat as invoked fails the same way | read the reason |
 
 ## Diagnostic codes
@@ -143,13 +143,26 @@ Each refusal prints its code. The table gives the exit that `FactoryError::exit`
 
 ## Suspensions
 
-A suspended run exits 10. Its `suspension.reason` in `fiddle.run.v1` is one of these.
+A run suspends in two ways, and each exits 10.
+
+A step suspends the run. Then `suspension.reason` in `fiddle.run.v1` is one of these.
 
 | reason | meaning |
 | --- | --- |
 | `unresolved_effect` | the destination does not prove whether an effect arrived, or a legacy result does not match |
 | `needs_input` | the agent stopped on a question |
 | `budget_exhausted` | the account cannot pay the next request |
+
+Completion suspends the run. Only `github.pull_request` links a completion. After its tail, it reads the checks of the pull request. Then `suspension` is null, and the `code` of the `reason` in `completion` names the cause. `Completion::outcome` maps each code to an outcome:
+
+| `code` | `outcome` | exit |
+| --- | --- | --- |
+| `awaiting_checks`, `checks_interrupted`, `checks_stale`, `checks_missing`, `awaiting_integration` | `suspended` | 10 |
+| `checks_unreadable` | `retained` | 11 |
+| `candidate_rejected`, `review_unsatisfied`, `checks_failed` | `rejected` | 12 |
+| `not_produced`, `not_evaluated`, `evaluation_unbound`, `not_published`, `publication_unbound`, `checks_unobserved`, `checks_config_changed`, `checks_unrecognized`, `integration_unbound` | `retained` | 20 |
+
+`outcome` is `retained` for the exit 11 and exit 20 rows, because `run_outcome` names only `suspended` and `rejected` apart. Read the exit code and `completion`, not `outcome` alone. A rerun after a person acts on the checks asks no model. `human_blocked_checks_suspend_without_repeating_paid_work` holds the `awaiting_checks` and `checks_failed` rows; the other rows are untested through the CLI.
 
 ## Resolve an unresolved effect
 

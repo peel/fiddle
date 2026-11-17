@@ -43,11 +43,38 @@ awk '/^pub const [A-Z_]*: u8 = [0-9]+;/ { gsub(/;/, "", $NF); print $NF } /=> [0
   "$root/$exit_source" | sort -un > "$scratch/exits"
 grep -oE 'code\(fiddle::factory::[a-z_]+\)' "$root/$factory_source" \
   | sed -e 's/^code(//' -e 's/)$//' | sort -u > "$scratch/diagnostics"
+cat > "$scratch/exits.pl" <<'PERL'
+my ($exit_rs, $factory_rs) = @ARGV;
+open my $e, '<', $exit_rs or die; my %const; my %num;
+while (<$e>) {
+  $const{$1} = $2 if /pub const ([A-Z_]+): u8 = (\d+);/;
+  if (/=>\s*([A-Z_0-9]+),?\s*$/) { my $v = $1; $v = $const{$v} if exists $const{$v}; $num{$_} = $v for /Exit::([A-Za-z]+)\b(?!\()/g; }
+}
+open my $f, '<', $factory_rs or die; my $src = do { local $/; <$f> };
+my ($enum) = $src =~ /pub enum FactoryError \{(.*?)\n\}/s or die "no FactoryError\n";
+my %code; my $pending;
+for (split /\n/, $enum) {
+  $pending = $1 if /code\(fiddle::factory::(\w+)\)/;
+  if (/^    ([A-Z]\w*)\b/ && defined $pending) { $code{$1} = $pending; undef $pending; }
+}
+my ($body) = $src =~ /pub fn exit\(&self\) -> Exit<'static> \{(.*?)\n    \}\n/s or die "no exit fn\n";
+my @seen;
+for (split /\n/, $body) {
+  push @seen, $1 while /FactoryError::(\w+)/g;
+  if (/=> Exit::(\w+)/) { my $n = $num{$1}; die "Exit::$1 has no number\n" unless defined $n;
+    for my $v (@seen) { print "fiddle::factory::$code{$v} $n\n" if exists $code{$v}; } @seen = (); }
+}
+PERL
+perl "$scratch/exits.pl" "$root/$exit_source" "$root/$factory_source" | sort -u > "$scratch/diagnostic-exits" \
+  || { echo "CANNOT RUN: FactoryError::exit in $factory_source cannot be read" >&2; exit 2; }
+[ "$(wc -l < "$scratch/diagnostic-exits")" -eq "$(wc -l < "$scratch/diagnostics")" ] \
+  || { echo "CANNOT RUN: FactoryError::exit assigns $(wc -l < "$scratch/diagnostic-exits") of $(wc -l < "$scratch/diagnostics") diagnostic codes an exit" >&2; exit 2; }
 [ "$(wc -l < "$scratch/exits")" -ge 6 ] || { echo "CANNOT RUN: $exit_source gave fewer than 6 exit codes, so the exit table cannot be compared" >&2; exit 2; }
 [ "$(wc -l < "$scratch/diagnostics")" -ge 30 ] || { echo "CANNOT RUN: $factory_source gave fewer than 30 diagnostic codes" >&2; exit 2; }
 
 failures=()
 checked=0
+skipped=0
 
 fail() {
   failures+=("$1")
@@ -108,11 +135,14 @@ check_cites() {
 check_body() {
   local label=$1 file=$2 origin=$3 token target
   while IFS= read -r token; do
-    checked=$((checked + 1))
     if is_path "$token"; then
+      checked=$((checked + 1))
       path_exists "$token" || fail "$label: the body names $token, and no such file exists"
     elif [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_]*((::|\.)[A-Za-z_][A-Za-z0-9_]*)*$ ]]; then
+      checked=$((checked + 1))
       resolves_as_code "$token" || fail "$label: the body names \`$token\`, which resolves to nothing in the code"
+    else
+      skipped=$((skipped + 1))
     fi
   done < <(prose "$file" | grep -oE '`[^`]+`' | tr -d '`' | sort -u)
   while IFS= read -r target; do
@@ -150,12 +180,16 @@ check_exits() {
 }
 
 check_diagnostics() {
-  local file=$1 code
-  while IFS= read -r code; do
+  local file=$1 code exit_code row
+  while read -r code exit_code; do
     checked=$((checked + 1))
-    grep -qF -- "\`$code\`" "$file" \
-      || fail "operations: $factory_source declares $code, and the operator table does not name it"
-  done < "$scratch/diagnostics"
+    row=$(grep -F -- "| \`$code\` |" "$file" | head -1)
+    if [ -z "$row" ]; then
+      fail "operations: $factory_source declares $code, and the operator table does not name it"
+    elif [[ "$row" != "| \`$code\` | $exit_code |"* ]]; then
+      fail "operations: FactoryError::exit gives $code exit $exit_code, and the operator table gives another"
+    fi
+  done < "$scratch/diagnostic-exits"
 }
 
 require() {
@@ -168,6 +202,7 @@ check() {
   local runtime=$1 operations=$2 records=$3 profiles=$4 system=$5
   failures=()
   checked=0
+  skipped=0
   local label file origin present=1
   for entry in "runtime|$runtime|$runtime_doc" "operations|$operations|$operations_doc" \
     "adr-096|$records|$records_adr" "adr-097|$profiles|$profiles_adr" "system|$system|$system_doc"; do
@@ -202,7 +237,7 @@ check() {
 report() {
   local label=$1
   if [ "${#failures[@]}" -eq 0 ]; then
-    echo "$label: holds, $checked checks"
+    echo "$label: holds, $checked checks, $skipped backtick spans skipped as neither a path nor a symbol"
   else
     echo "$label: fails, ${#failures[@]} of $checked checks"
     printf '  - %s\n' "${failures[@]}"
@@ -215,6 +250,7 @@ check "$root/$runtime_doc" "$root/$operations_doc" "$root/$records_adr" "$root/$
 report "documents"
 documents_failed=${#failures[@]}
 documents_checked=$checked
+documents_skipped=$skipped
 
 cites_output=$(cd "$root" && scripts/check-adr-cites.sh 2>&1) && cites_status=0 || cites_status=$?
 echo "check-adr-cites: exit $cites_status: $(printf '%s\n' "$cites_output" | tail -1)"
@@ -291,6 +327,7 @@ controls=(
   "exit-row-extra~operations~fails~row for exit 13, which~s/\\z/\\n| 13 | invented |\\n/"
   "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
+  "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
   "system-unlinked~system~fails~does not link the operator guide~s/observed-operations\\.md/observed-ops.md/g"
 )
 
@@ -303,7 +340,7 @@ for entry in "${controls[@]}"; do
   fi
 done
 
-echo "documents: $documents_checked of $documents_checked checks hold"
+echo "documents: $documents_checked of $documents_checked checks hold; $documents_skipped backtick spans were not checked"
 echo "controls: $passed of $total as expected"
 if [ "$passed" -ne "$total" ]; then
   echo "FACTORY DOC CONTRACTS: FAIL"

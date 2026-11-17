@@ -1,19 +1,19 @@
 # The observed capability runtime
 
-Status: read off the source at c90237d and checked with `cargo metadata`. Each claim names the test that holds it, or says that no test holds it.
+Status: read off the source at 94d4009 and checked with `cargo metadata`. Each section names the tests that hold its claims. A claim that no test holds is marked "untested", and fiddle read it off the source.
 Cites: crates/fiddle-core/Cargo.toml, crates/fiddle-macros/src/lib.rs, crates/fiddle-macros/src/capability.rs, crates/fiddle-runtime/src/factory/registry.rs, crates/fiddle-runtime/src/factory/record.rs, crates/fiddle-runtime/src/factory/git_record.rs, crates/fiddle-runtime/src/factory/record_authority.rs, crates/fiddle-runtime/src/factory/lease.rs, crates/fiddle-runtime/src/factory/claim.rs, crates/fiddle-runtime/src/factory/effect_delivery.rs, crates/fiddle-runtime/src/factory/decision.rs, crates/fiddle-runtime/src/factory/legacy.rs, crates/fiddle-runtime/src/factory/reservation.rs, crates/fiddle-runtime/src/factory/budget.rs, crates/fiddle-runtime/src/factory/agent_profile.rs, crates/fiddle-runtime/src/factory/worker.rs, crates/fiddle-runtime/src/factory/docker_worker.rs, crates/fiddle-cli/src/factory.rs, crates/fiddle-cli/src/factory/built_in.rs, crates/fiddle-cli/src/exit.rs, crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs, crates/fiddle-acceptance/fixtures/capability-extension/src/main.rs, crates/fiddle-acceptance/tests/crate_boundary.rs, CORE_FORBIDDEN, CapabilityDefinition, CapabilityDescriptor, CapabilityRegistry, Registration, Application, Gate, Observing, WorkRecord, RecordHead, CompareResult, AuthorizedRecordUpdate, RECORD_UPDATED, AdmissionLease, ClaimPhase, DeliveryClass, Proposal, Approval, BudgetLimits, Usage, PriceProfile, AgentProfile, DevelopmentFeedback, TerminalKind, IsolationProfile, CONFINED_UNFINISHED, NO_CREDENTIAL_PATH, UNRESOLVED_EFFECT
 
 This document describes how fiddle runs a capability on an observed route. [observed-operations.md](../factory/observed-operations.md) tells an operator how to run and recover it. [ADR 096](decisions/096-observed-capability-records-and-extension-boundaries.md) records why the record and the extension boundary have this shape. [ADR 097](decisions/097-agent-profiles-and-independent-acceptance.md) records why a profile cannot change acceptance.
 
 ## Where the observed route starts
 
-A document with a `[factory]` table selects the observed route. `route` in `crates/fiddle-cli/src/factory.rs` looks only for the table. A document without it runs the legacy routes, unchanged, with the `fiddle.run.v0` and `fiddle.inspect.v0` schemas. An observed route answers with `fiddle.inspect.v1`, `fiddle.run.v1` and `fiddle.budget.v1`.
+A document with a `[factory]` table selects the observed route. `route` in `crates/fiddle-cli/src/factory.rs` looks only for the table. A document without it runs the legacy routes, unchanged, with the `fiddle.run.v0` and `fiddle.inspect.v0` schemas. An observed route answers with `fiddle.inspect.v1`, `fiddle.run.v1` and `fiddle.budget.v1`. `routes_without_a_factory_table_keep_their_legacy_contract` holds the legacy schemas, and `run_linked_observed_capabilities_from_fiddle_with_deployment_clients` and `a_brief_suspended_on_budget_is_raised_through_fiddle_and_reruns_to_retained` hold the three observed ones.
 
 The `fiddle` binary serves the observed route through `BUILT_IN`. An extension binary serves it through its own `Application` and `fiddle_cli::factory::main`.
 
 ## The crates
 
-`cargo metadata` gives these normal dependencies at c90237d.
+`cargo metadata` gives these normal dependencies at 94d4009. `crate_boundary.rs` holds the edges that the next paragraph names; the other rows are untested.
 
 | crate | depends on | holds |
 | --- | --- | --- |
@@ -37,41 +37,43 @@ The `fiddle` binary serves the observed route through `BUILT_IN`. An extension b
 
 The worked example is `Echo` in `crates/fiddle-acceptance/fixtures/capability-extension/src/lib.rs`. Its binary is `crates/fiddle-acceptance/fixtures/capability-extension/src/main.rs`.
 
+0. Make a crate that depends on `fiddle-runtime` and `fiddle-cli`, and on `serde`, `serde_json`, `schemars`, `tokio` and `async-trait`. The fixture manifest `crates/fiddle-acceptance/fixtures/capability-extension/Cargo.toml` is the example. Import the derive as `fiddle_runtime::factory::registry::Capability`, which re-exports `fiddle_macros::Capability`, beside `ContractRequirements`, `EffectAuthority`, `Registration` and `ResourceClaim` from the same module.
 1. Declare the input and the output types. Each derives `serde::Serialize`, `serde::Deserialize` and `schemars::JsonSchema`. `EchoInput` and `EchoOutput` are the example.
 2. Write each step as a `PureStep` with `requirements` and `run`. `Repeat` is the example. A step names its facts, its effect authority, its resources and its acceptance in `ContractRequirements`.
 3. Derive the capability. `Echo` carries `#[derive(Capability)]` and `#[capability(id = "fixture.echo", version = 1, input = EchoInput, output = EchoOutput)]`. Its inherent `requirements` and `compose` return the contract and the `Plan`.
 4. Declare each effect that the capability names as an `EffectDescriptor`. `PUBLISH_EFFECT` is the example. A capability that names an effect no linked descriptor holds does not assemble (`AssemblyError::UnknownEffect`).
-5. Register the capability with `Registration::new`. `registrations` in the fixture returns `Registration::new(|| Ok(Echo))` with the others.
+5. Register the capability with `Registration::new`. `registrations` in the fixture returns `Registration::new(|| Ok(Echo))` with the others. The `Application` field needs the signature `fn(&Arc<Clients>) -> Vec<Registration>`; the fixture `main.rs` wraps the library list in `fn registrations(_clients: &Arc<Clients>) -> Vec<Registration>`. `Clients` is `fiddle_cli::factory::Clients`.
+5a. Bind each required fact. A step that names `fixture.text` in `ContractRequirements::facts` runs only when a source binds it. The fixture links `static FACTS: &[FactSource] = &[FactSource { fact: TEXT_FACT, path: "facts/fixture.text" }]`, and fiddle reads that file under `[stub] root`. Without a bound fact, `run` refuses with `fiddle::factory::unready`. `a_node_that_requires_a_stub_fact_runs_from_the_cli` and `a_missing_fact_is_unavailable_and_invalidates_while_a_bound_fact_clears_it` hold this.
 6. Assemble the binary. `APPLICATION` in the fixture `main.rs` is an `Application` with `effects`, `registrations`, `facts`, `gates` and `observing`. Its `main` calls `fiddle_cli::factory::main`.
 7. Link a `Gate` for a capability whose plan has an agent step. Without one, `run` refuses the plan with `fiddle::factory::unsupported_form`. Link an `Observing` entry for a capability that reads live facts.
 
-The extension edits no file in `fiddle-core`, `fiddle-runtime` or `fiddle-cli`. `CapabilityRegistry::assemble` checks the registrations at startup: a duplicate id, an unknown effect or a contract that does not derive refuses with exit 2. `CapabilityRegistry::compose` dispatches by id through the descriptor. No `match` lists the capabilities. A fact in `Application` `facts` is read from a file under `[stub] root`.
+The extension edits no file in `fiddle-core`, `fiddle-runtime` or `fiddle-cli`. `CapabilityRegistry::assemble` checks the registrations at startup: a duplicate id, an unknown effect or a contract that does not derive refuses with exit 2 (untested through the CLI). `CapabilityRegistry::compose` dispatches by id through the descriptor. No `match` lists the capabilities.
 
 `no_crate_on_the_routing_path_links_the_extension` holds that core, runtime and the CLI do not link the extension. `the_core_binary_does_not_link_the_extension` holds that `fiddle` cannot name `fixture.echo`. `expose_read_only_plan_inspection_and_extension_cli_acceptance` runs `inspect` on the extension binary.
 
-The built-in routes use the same mechanism. `registrations` in `crates/fiddle-cli/src/factory/built_in.rs` registers `fiddle.brief`, `github.pull_request`, `fiddle.cve` and `toil`, and `BUILT_IN` links their gates and sources. Adding a capability to the `fiddle` binary edits that assembly. It edits no route match.
+The built-in routes use the same mechanism. `registrations` in `crates/fiddle-cli/src/factory/built_in.rs` registers `fiddle.brief`, `github.pull_request`, `fiddle.cve` and `toil`, and `BUILT_IN` links their gates and sources. Adding a capability to the `fiddle` binary edits that assembly. It edits no route match (untested for the `fiddle` binary; `compose_toil_through_the_observed_runtime` holds the core half).
 
 ## The record
 
-Each work has one record. `RecordStore::record_ref` names it `refs/heads/<factory.record_prefix>/<work key>` on the remote that `[factory.record]` names. The work key is `WorkKey::derive` of the project name and the invocation reference. The prefix is configuration: the tests use `fiddle/meta`, and fiddle sets no default.
+Each work has one record. `RecordStore::record_ref` names it `refs/heads/<factory.record_prefix>/<work key>` on the remote that `[factory.record]` names. The work key is `WorkKey::derive` of the project name and the invocation reference. The prefix is configuration: the tests use `fiddle/meta`, and fiddle sets no default. `conditionally_publish_one_git_metadata_ref` reads the record at that ref.
 
-A record commit holds `record.json` and an `artifacts` directory. JSON and evidence artifacts are blobs in that directory. Its first parent is the previous record commit. Each retained candidate commit is another parent, so a fetch of the record also fetches every candidate it retains. The first record that retains a candidate gets an empty genesis commit as its first parent. fiddle writes each commit with a fixed author and date.
+A record commit holds `record.json` and an `artifacts` directory. JSON and evidence artifacts are blobs in that directory. Its first parent is the previous record commit. Each retained candidate commit is another parent, so a fetch of the record also fetches every candidate it retains. The first record that retains a candidate gets an empty genesis commit as its first parent. `conditionally_publish_one_git_metadata_ref` holds the layout after `git gc --prune=now`: the first-parent chain decodes, it ends at a root commit, each candidate is a parent, and each JSON artifact is in `artifacts`. fiddle writes each commit with a fixed author and date (untested).
 
-`WorkRecord` holds `schema`, `work`, `generations`, `outputs`, `leases`, `reservations`, `claims`, `accounts` and `slots`. The schema is `fiddle.record.v1`. `WorkRecord::decode` refuses an unknown field, a duplicate entry and a document over `MAX_RECORD_BYTES`, 1 MiB.
+`WorkRecord` holds `schema`, `work`, `generations`, `outputs`, `leases`, `reservations`, `claims`, `accounts` and `slots`. The schema is `fiddle.record.v1`. `WorkRecord::decode` refuses malformed JSON, another schema, a duplicate entry and a document over `MAX_RECORD_BYTES`, 1 MiB. `refuse_malformed_unbounded_duplicated_and_unreadable_records_and_artifacts` holds these. It also refuses an unknown field, through `deny_unknown_fields` (untested).
 
 `RecordStore::compare_store` pushes with `--force-with-lease` against the expected revision. A moved ref is `CompareResult::Conflict`, and the caller reads `RecordHead` again. `conditionally_publish_one_git_metadata_ref` holds this against real Git.
 
-The store refuses a repository that takes its Git directory or its objects from another repository, except a linked worktree. It refuses a remote that a `url.*.insteadOf` rule or a configured remote of the same name can rewrite. `allowed_remote` accepts an absolute local path, a file URL, an https URL with no user information, an ssh URL and an scp-like address. The store passes no token and no SSH agent to Git (`NO_CREDENTIAL_PATH`). So a remote that needs a credential is unavailable in this build.
+The store refuses a repository that takes its Git directory or its objects from another repository, except a linked worktree. `a_redirected_repository_is_refused_and_its_corrected_twin_is_retained` and `a_linked_worktree_is_stored_and_a_borrowed_one_is_refused` hold this. It refuses a remote that a `url.*.insteadOf` rule or a configured remote of the same name can rewrite (`a_config_rewrite_or_alias_of_the_remote_is_refused`). `allowed_remote` accepts an absolute local path, a file URL, an https URL with no user information, an ssh URL and an scp-like address (`only_an_allowed_remote_form_opens_and_nothing_else_runs_git`). The store passes no token and no SSH agent to Git, because `record_git` builds its client with an empty token (untested). So a remote that needs a credential is unavailable in this build. `only_a_remote_reached_over_a_network_is_told_it_has_no_credential` holds the message (`NO_CREDENTIAL_PATH`).
 
-fiddle does not protect the record namespace on the remote. Any identity that can push to the remote can move a record ref. A moved ref is a conflict, and a record of another work is `StoreError::ForeignRecord`.
+fiddle does not protect the record namespace on the remote (untested: no code path checks remote permissions). Any identity that can push to the remote can move a record ref. A moved ref is a conflict, and a record of another work is `StoreError::ForeignRecord` (untested).
 
 ## Every record write is an authorized effect
 
 Each record update passes the effect executor as `factory.record_updated` (`RECORD_UPDATED`), with an Automatic minimum. The rule is the stricter of `[factory.record]` `policy` and the `[github.policy]` row. `AuthorizedRecordUpdate` binds the work, the expected revision, the digest of the new record, the namespace, the repository and the remote. The record update traces to no journal, so bookkeeping does not record itself. `DeliveryEffects::link` refuses `factory.record_updated` and `ledger.records_appended` as claimed effects. `authorize_record_updates_without_recursive_bookkeeping` and `the_record_update_is_a_registered_automatic_effect` hold this.
 
-A denied update, a store that cannot be read and a record that does not decode stop the run before a paid request or an effect. `an_unavailable_store_stops_observed_work_and_never_spells_the_remote_user` holds this. The record store is `pub(crate)`, and a grant cannot be built outside the runtime. `an_external_crate_cannot_write_a_record_without_a_grant` holds both as compile refusals. An agent step gets workspace tools. It gets no store and no client.
+A denied update, a store that cannot be read and a record that does not decode stop the run before a paid request or an effect. `an_unavailable_store_stops_observed_work_and_never_spells_the_remote_user` holds this. The record store is `pub(crate)`, and a grant cannot be built outside the runtime. `an_external_crate_cannot_write_a_record_without_a_grant` holds both as compile refusals. An agent step gets workspace tools. It gets no store and no client (untested beyond the two compile refusals).
 
-An observed route writes no attempt journal and no report bundle. The record takes their place. `[report] dir` holds only the acceptance and edit scratch directories.
+An observed route writes no attempt journal and no report bundle (untested: `crates/fiddle-cli/src/factory.rs` names neither). The record takes their place. `[report] dir` holds only the acceptance and edit scratch directories.
 
 ## Admission and epochs
 
@@ -106,7 +108,7 @@ An observed tail adopts a legacy result only when the destination holds exactly 
 
 `GenerationId::of` hashes the request key, which holds no pull request. A restart and a new pull request keep the same account. `run_integrated_restart_races_and_required_live_acceptance` holds this through the CLI.
 
-A money limit needs `[factory.prices]` and a conservative `[factory.provider]` contract. `PriceProfile` holds a revision, a currency, and fresh-input, cache-read, cache-write and output rates in micros per million tokens. `Pricing::conservative` refuses a provider that does not report usage for each request or cannot cap the output. An operator raises the limits with `fiddle budget raise`. The run never raises them.
+A money limit needs `[factory.prices]` and a conservative `[factory.provider]` contract (`strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits`). `PriceProfile` holds a revision, a currency, and fresh-input, cache-read, cache-write and output rates in micros per million tokens (`rates_are_micros_per_million_tokens_and_a_charge_rounds_up_once`, `a_reservation_prices_every_input_token_at_the_dearest_input_rate_and_keeps_the_revision`). `Pricing::conservative` refuses a provider that does not report usage for each request or cannot cap the output (`a_money_limit_needs_a_conservative_provider_contract`). An operator raises the limits with `fiddle budget raise`. The run never raises them (`only_an_explicit_increase_by_a_named_operator_amends_the_account`).
 
 ## Agent profiles and acceptance
 
@@ -128,7 +130,7 @@ The ledger adapter is direct HTTP through `LedgerClient` (ADR 095). Only the leg
 
 ## Exit codes
 
-`exit::code` in `crates/fiddle-cli/src/exit.rs` writes every number. `exit_code_for` in `crates/fiddle-cli/src/main.rs` classifies a legacy refusal, and `FactoryError::exit` classifies an observed refusal. [observed-operations.md](../factory/observed-operations.md) lists each code.
+`exit::code` in `crates/fiddle-cli/src/exit.rs` writes every number. `each_fan_out_refusal_maps_to_its_own_error_and_exit` and three unit tests beside it hold the mapping of observed refusals. `exit_code_for` in `crates/fiddle-cli/src/main.rs` classifies a legacy refusal, and `FactoryError::exit` classifies an observed refusal. [observed-operations.md](../factory/observed-operations.md) lists each code.
 
 ## What is not verified
 
