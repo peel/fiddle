@@ -27,7 +27,7 @@ corpus="$scratch/corpus"
 words="$scratch/words"
 files="$scratch/files"
 (cd "$root" && git ls-files -co --exclude-standard -- crates scripts tests workflows .config \
-  | grep -vxF "$self" | grep -v '/target/' ) > "$scratch/code-files"
+  | grep -vxF "$self" | grep -v '/target/' | grep -E '\.(rs|toml|sh)$' ) > "$scratch/code-files"
 [ -s "$scratch/code-files" ] || { echo "CANNOT RUN: no code file to resolve a citation against" >&2; exit 2; }
 (cd "$root" && while IFS= read -r file; do cat -- "$file" 2>/dev/null; printf '\n'; done < "$scratch/code-files") > "$corpus"
 grep -aoE '[A-Za-z_][A-Za-z0-9_]*' "$corpus" | sort -u > "$words"
@@ -38,6 +38,12 @@ while IFS= read -r word; do known[$word]=1; done < "$words"
 (cd "$root" && git ls-files -co --exclude-standard | sed -n 's|/[^/]*$||p' | sort -u) > "$scratch/dirs"
 while IFS= read -r path; do existing[$path]=1; done < <(cat "$files" "$scratch/dirs")
 code_files=$(wc -l < "$scratch/code-files" | tr -d ' ')
+perl -0ne 'while (/#\[arg\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub\s+)?(\w+)\s*:/g) { my ($a, $n) = ($1, $2); if ($a =~ /\blong\s*=\s*"([^"]+)"/) { print "--$1\n" } elsif ($a =~ /\blong\b/) { (my $f = $n) =~ s/_/-/g; print "--$f\n" } }' \
+  "$root/$cli_source" | sort -u > "$scratch/flags"
+[ "$(wc -l < "$scratch/flags")" -ge 10 ] || { echo "CANNOT RUN: $cli_source gave fewer than 10 clap arguments" >&2; exit 2; }
+awk '/^const SCHEMA_KEYS: &\[&str\] = &\[/ { inside = 1; next } inside && /^\];/ { inside = 0 } inside' "$root/crates/fiddle-cli/src/config.rs" \
+  | grep -oE '"[a-z_]+"' | tr -d '"' | sort -u > "$scratch/schema-keys"
+[ "$(wc -l < "$scratch/schema-keys")" -ge 50 ] || { echo "CANNOT RUN: SCHEMA_KEYS in crates/fiddle-cli/src/config.rs gave fewer than 50 keys" >&2; exit 2; }
 
 awk '/^pub const [A-Z_]*: u8 = [0-9]+;/ { gsub(/;/, "", $NF); print $NF } /=> [0-9]+,?$/ { gsub(/,/, "", $NF); print $NF }' \
   "$root/$exit_source" | sort -un > "$scratch/exits"
@@ -129,7 +135,8 @@ is_path() {
 }
 
 path_exists() {
-  local path=${1%%::*}
+  local path=$1
+  [[ "$path" == *::* ]] && return 1
   path=${path%/}
   [ -n "${existing[$path]:-}" ]
 }
@@ -139,7 +146,9 @@ check_cites() {
   while IFS= read -r entry; do
     count=$((count + 1))
     checked=$((checked + 1))
-    if is_path "$entry"; then
+    if is_path "$entry" && [[ "$entry" == *::* ]]; then
+      fail "$label: Cites: $entry: a path cannot carry a symbol"
+    elif is_path "$entry"; then
       path_exists "$entry" || fail "$label: Cites: $entry names no file in the repository"
     elif ! resolves_as_code "$entry"; then
       fail "$label: Cites: $entry resolves to nothing in the code"
@@ -151,9 +160,18 @@ check_cites() {
 check_body() {
   local label=$1 file=$2 origin=$3 token target
   while IFS= read -r token; do
-    if is_path "$token"; then
+    if is_path "$token" && [[ "$token" == *::* ]]; then
+      checked=$((checked + 1))
+      fail "$label: the body names $token: a path cannot carry a symbol"
+    elif is_path "$token"; then
       checked=$((checked + 1))
       path_exists "$token" || fail "$label: the body names $token, and no such file exists"
+    elif [[ "$token" =~ ^(--[a-z][a-z0-9-]*)( [^ ]+)?$ ]]; then
+      checked=$((checked + 1))
+      is_flag "${BASH_REMATCH[1]}" || fail "$label: the body names the flag ${BASH_REMATCH[1]}, which is neither a clap argument of $cli_source nor a quoted argument in the code"
+    elif [[ "$token" =~ ^\[([a-z_]+(\.[a-z_]+)*)\]( ([a-z_]+))?$ ]]; then
+      checked=$((checked + 1))
+      is_table "${BASH_REMATCH[1]}" "${BASH_REMATCH[4]}" || fail "$label: the body names the table $token, and SCHEMA_KEYS in crates/fiddle-cli/src/config.rs does not hold each of its keys"
     elif [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_-]*((::|\.)[A-Za-z_][A-Za-z0-9_-]*)*$ ]]; then
       checked=$((checked + 1))
       resolves_as_code "$token" || fail "$label: the body names \`$token\`, which resolves to nothing in the code"
@@ -184,13 +202,22 @@ check_imports() {
   [ "$count" -gt 0 ] || fail "runtime: the recipe shows no use statement to compare with the fixture"
 }
 
+is_flag() {
+  grep -qxF -- "$1" "$scratch/flags" || grep -aqF -- "\"$1\"" "$corpus"
+}
+
+is_table() {
+  local path=$1 key=$2 segment
+  for segment in ${path//./ } $key; do
+    grep -qxF -- "$segment" "$scratch/schema-keys" || return 1
+  done
+}
+
 check_commands() {
   local label=$1 file=$2 flag field
   while IFS= read -r flag; do
     checked=$((checked + 1))
-    field=${flag#--}
-    field=${field//-/_}
-    grep -qwF -- "$field" "$root/$cli_source" \
+    grep -qxF -- "$flag" "$scratch/flags" \
       || fail "$label: a fiddle command passes $flag, and $cli_source defines no such argument"
   done < <(fenced "$file" | grep -E '^[[:blank:]]*(nix develop -c )?fiddle ' | grep -oE -- '--[a-z][a-z-]*' | sort -u)
 }
@@ -211,11 +238,14 @@ check_exits() {
 }
 
 check_diagnostics() {
-  local file=$1 code exit_code row
+  local file=$1 code exit_code row rows
   while read -r code exit_code; do
     checked=$((checked + 1))
+    rows=$(grep -cF -- "| \`$code\` |" "$file" || true)
     row=$(grep -F -- "| \`$code\` |" "$file" | head -1)
-    if [ -z "$row" ]; then
+    if [ "$rows" -gt 1 ]; then
+      fail "operations: the operator table names $code in $rows rows"
+    elif [ -z "$row" ]; then
       fail "operations: $factory_source declares $code, and the operator table does not name it"
     elif [[ "$row" != "| \`$code\` | $exit_code |"* ]]; then
       fail "operations: FactoryError::exit gives $code exit $exit_code, and the operator table gives another"
@@ -269,7 +299,7 @@ check() {
 report() {
   local label=$1
   if [ "${#failures[@]}" -eq 0 ]; then
-    echo "$label: holds, $checked checks (qualified names: verbatim in code; bare names: the word exists in code, path not checked), $skipped backtick spans skipped as neither a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/ nor one name of letters, digits, _ and - joined by :: or ."
+    echo "$label: holds, $checked checks (qualified names: verbatim in code; bare names: the word exists in code, path not checked; flags: a clap argument or a quoted argument in the code, value not checked; tables: each key in SCHEMA_KEYS), $skipped backtick spans skipped as not a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/, not one name of letters, digits, _ and - joined by :: or ., not a flag with an optional value, and not a TOML table with an optional key"
   else
     echo "$label: fails, ${#failures[@]} of $checked checks"
     printf '  - %s\n' "${failures[@]}"
@@ -358,6 +388,11 @@ controls=(
   "body-symbol-absent~profiles~fails~\`ProfilePromoter\`, which resolves to nothing~s/\\z/\\nThe runtime calls \`ProfilePromoter\`.\\n/"
   "body-path-absent~operations~fails~names crates/fiddle-cli/src/recover.rs, and no such file~s/\\z/\\nSee \`crates\\/fiddle-cli\\/src\\/recover.rs\`.\\n/"
   "link-absent~runtime~fails~the link absent-guide.md resolves to no file~s/\\z/\\nSee [the guide](absent-guide.md).\\n/"
+  "path-with-symbol~records~fails~a path cannot carry a symbol~s/^(Cites:[^\\n]*)/\$1, crates\\/fiddle-runtime\\/src\\/factory\\/record.rs::NoSuchSym/m"
+  "command-flag-word~operations~fails~passes --pub~s/\\z/\\n\`\`\`bash\\nfiddle run jira:X --pub\\n\`\`\`\\n/"
+  "diagnostic-duplicate-row~operations~fails~names fiddle::factory::record_moved in 2 rows~s/\\z/\\n| \`fiddle::factory::record_moved\` | 2 | duplicate |\\n/"
+  "prose-flag-invented~runtime~fails~the flag --max-dollars, which~s/\\z/\\nPass \`--max-dollars\`.\\n/"
+  "prose-table-invented~runtime~fails~the table [factory.limits], and SCHEMA_KEYS~s/\\z/\\nSee \`[factory.limits]\`.\\n/"
   "flag-absent~operations~fails~passes --max-dollars~s/\\z/\\n\`\`\`bash\\nfiddle budget raise jira:X --max-dollars 5\\n\`\`\`\\n/"
   "exit-row-extra~operations~fails~row for exit 13, which~s/\\z/\\n| 13 | invented |\\n/"
   "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
@@ -382,7 +417,7 @@ for entry in "${controls[@]}"; do
   fi
 done
 
-echo "documents: $documents_checked of $documents_checked checks hold (qualified names: verbatim in code; bare names: the word exists in code, path not checked); $documents_skipped backtick spans were not checked, each neither a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/ nor one name of letters, digits, _ and - joined by :: or ."
+echo "documents: $documents_checked of $documents_checked checks hold (qualified names: verbatim in code; bare names: the word exists in code, path not checked; flags: a clap argument or a quoted argument in the code, value not checked; tables: each key in SCHEMA_KEYS); $documents_skipped backtick spans were not checked, each not a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/, not one name of letters, digits, _ and - joined by :: or ., not a flag with an optional value, and not a TOML table with an optional key"
 echo "controls: $passed of $total as expected"
 if [ "$passed" -ne "$total" ]; then
   echo "FACTORY DOC CONTRACTS: FAIL"
