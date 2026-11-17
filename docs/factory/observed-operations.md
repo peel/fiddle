@@ -82,7 +82,7 @@ A second `run` of a finished generation reuses each retained output and asks no 
 
 ## Exit codes
 
-`exit::code` writes every number. The legacy route uses the same numbers.
+`exit::code` maps every run outcome and every refusal to its number, and the legacy route uses the same numbers. A second interrupt exits 130 directly, through `EXIT_INTERRUPTED` in `crates/fiddle-cli/src/main.rs`. A usage error that clap finds while it parses the arguments exits with clap's own code, and this table does not list it.
 
 | code | meaning | what to do |
 | --- | --- | --- |
@@ -92,6 +92,7 @@ A second `run` of a finished generation reuses each retained output and asks no 
 | 11 | a read or a write can succeed later | run again when the store or the source answers |
 | 12 | independent acceptance or the agent rejected the candidate, or the checks of the published pull request failed | read `rejection`, and `completion` when it is set |
 | 20 | the run failed, and a repeat as invoked fails the same way | read the reason |
+| 130 | a second interrupt stopped `fiddle pilot`, or a legacy `inspect` or `run`, at once; the first one cancelled the attempt | run again |
 
 ## Diagnostic codes
 

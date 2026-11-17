@@ -46,7 +46,10 @@ awk '/^const SCHEMA_KEYS: &\[&str\] = &\[/ { inside = 1; next } inside && /^\];/
 [ "$(wc -l < "$scratch/schema-keys")" -ge 50 ] || { echo "CANNOT RUN: SCHEMA_KEYS in crates/fiddle-cli/src/config.rs gave fewer than 50 keys" >&2; exit 2; }
 
 awk '/^pub const [A-Z_]*: u8 = [0-9]+;/ { gsub(/;/, "", $NF); print $NF } /=> [0-9]+,?$/ { gsub(/,/, "", $NF); print $NF }' \
-  "$root/$exit_source" | sort -un > "$scratch/exits"
+  "$root/$exit_source" > "$scratch/exits-written"
+grep -oE '^const EXIT_INTERRUPTED: i32 = [0-9]+;' "$root/crates/fiddle-cli/src/main.rs" | sed -E 's/.*= ([0-9]+);/\1/' > "$scratch/exit-interrupted"
+[ -s "$scratch/exit-interrupted" ] || { echo "CANNOT RUN: crates/fiddle-cli/src/main.rs defines no EXIT_INTERRUPTED" >&2; exit 2; }
+sort -un "$scratch/exits-written" "$scratch/exit-interrupted" > "$scratch/exits"
 grep -oE 'code\(fiddle::factory::[a-z_]+\)' "$root/$factory_source" \
   | sed -e 's/^code(//' -e 's/)$//' | sort -u > "$scratch/diagnostics"
 cat > "$scratch/exits.pl" <<'PERL'
@@ -75,7 +78,7 @@ perl "$scratch/exits.pl" "$root/$exit_source" "$root/$factory_source" | sort -u 
   || { echo "CANNOT RUN: FactoryError::exit in $factory_source cannot be read" >&2; exit 2; }
 [ "$(wc -l < "$scratch/diagnostic-exits")" -eq "$(wc -l < "$scratch/diagnostics")" ] \
   || { echo "CANNOT RUN: FactoryError::exit assigns $(wc -l < "$scratch/diagnostic-exits") of $(wc -l < "$scratch/diagnostics") diagnostic codes an exit" >&2; exit 2; }
-[ "$(wc -l < "$scratch/exits")" -ge 6 ] || { echo "CANNOT RUN: $exit_source gave fewer than 6 exit codes, so the exit table cannot be compared" >&2; exit 2; }
+[ "$(wc -l < "$scratch/exits")" -ge 7 ] || { echo "CANNOT RUN: $exit_source and EXIT_INTERRUPTED gave fewer than 7 exit codes, so the exit table cannot be compared" >&2; exit 2; }
 [ "$(wc -l < "$scratch/diagnostics")" -ge 30 ] || { echo "CANNOT RUN: $factory_source gave fewer than 30 diagnostic codes" >&2; exit 2; }
 
 failures=()
@@ -87,11 +90,20 @@ fail() {
 }
 
 prose() {
-  awk '/^```/ { fenced = !fenced; next } !fenced' "$1"
+  awk '/^[ \t]*(```|~~~)/ { fenced = !fenced; next } !fenced' "$1"
 }
 
 fenced() {
-  awk '/^```/ { fenced = !fenced; next } fenced' "$1"
+  block "" "$1"
+}
+
+block() {
+  awk -v want="$1" '
+    /^[ \t]*(```|~~~)/ {
+      if (!inside) { inside = 1; lang = $0; sub(/^[ \t]*(```|~~~)[ \t]*/, "", lang); sub(/[ \t].*$/, "", lang) } else { inside = 0 }
+      next
+    }
+    inside && (want == "" || lang == want)' "$2"
 }
 
 cites_of() {
@@ -198,7 +210,7 @@ check_imports() {
     checked=$((checked + 1))
     grep -qxF -- "$statement" "$scratch/fixture-uses" \
       || fail "runtime: the recipe imports \"$statement\", and no use statement of the fixture is that text"
-  done < <(awk '/^```rust/ { inside = 1; next } /^```/ { inside = 0 } inside' "$file" | uses_of)
+  done < <(block rust "$file" | uses_of)
   [ "$count" -gt 0 ] || fail "runtime: the recipe shows no use statement to compare with the fixture"
 }
 
@@ -224,8 +236,8 @@ check_toml() {
     checked=$((checked + 1))
     grep -qxF -- "$part" "$scratch/schema-keys" \
       || fail "$label: a fenced TOML block names $part, which SCHEMA_KEYS in crates/fiddle-cli/src/config.rs does not hold"
-  done < <(awk '/^```toml/ { inside = 1; next } /^```/ { inside = 0 } inside' "$file" \
-    | perl -ne 'if (/^\s*\[+([a-z_.]+)\]+\s*$/) { print "$_\n" for split /\./, $1 } elsif (/^\s*([A-Za-z0-9_-]+)\s*=/) { print "$1\n" }')
+  done < <(block toml "$file" \
+    | perl -ne 's/\s+#.*$//; if (/^\s*\[\[?\s*([^\]"\x27]+?)\s*\]\]?\s*$/) { print "$_\n" for map { s/^\s+|\s+$//gr } split /\./, $1 } elsif (/^\s*([A-Za-z0-9_.-]+)\s*=/) { print "$_\n" for split /\./, $1 }')
 }
 
 check_commands() {
@@ -239,7 +251,7 @@ check_commands() {
 
 check_exits() {
   local file=$1 code
-  grep -oE '^\| [0-9]+ \|' "$file" | grep -oE '[0-9]+' | sort -n > "$scratch/exit-rows"
+  grep -oE '^[[:blank:]]*\|[[:blank:]]*[0-9]+[[:blank:]]*\|' "$file" | grep -oE '[0-9]+' | sort -n > "$scratch/exit-rows"
   sort -un "$scratch/exit-rows" > "$scratch/documented-exits"
   while read -r rows code; do
     checked=$((checked + 1))
@@ -248,12 +260,12 @@ check_exits() {
   while IFS= read -r code; do
     checked=$((checked + 1))
     grep -qxF "$code" "$scratch/documented-exits" \
-      || fail "operations: $exit_source writes exit $code, and the exit table has no row for it"
+      || fail "operations: $exit_source or EXIT_INTERRUPTED gives exit $code, and the exit table has no row for it"
   done < "$scratch/exits"
   while IFS= read -r code; do
     checked=$((checked + 1))
     grep -qxF "$code" "$scratch/exits" \
-      || fail "operations: the exit table has a row for exit $code, which $exit_source never writes"
+      || fail "operations: the exit table has a row for exit $code, which neither $exit_source nor EXIT_INTERRUPTED gives"
   done < "$scratch/documented-exits"
 }
 
@@ -330,7 +342,7 @@ report() {
 cat "$root/crates/fiddle-acceptance/fixtures/capability-extension/src/"*.rs | uses_of | sort -u > "$scratch/fixture-uses"
 [ -s "$scratch/fixture-uses" ] || { echo "CANNOT RUN: the capability-extension fixture gave no use statement" >&2; exit 2; }
 
-echo "derived: $(wc -l < "$scratch/exits" | tr -d ' ') exit codes from $exit_source, $(wc -l < "$scratch/diagnostics" | tr -d ' ') diagnostic codes from $factory_source, $code_files code files"
+echo "derived: $(wc -l < "$scratch/exits" | tr -d ' ') exit codes from $exit_source and EXIT_INTERRUPTED in crates/fiddle-cli/src/main.rs, $(wc -l < "$scratch/diagnostics" | tr -d ' ') diagnostic codes from $factory_source, $code_files code files"
 cat <<'RULES'
 rules:
   code: the *.rs, *.toml and *.sh files that git tracks or would track in the root Cargo.toml and under crates/, scripts/, tests/, workflows/ and .config/, without this script and without target/ directories.
@@ -340,11 +352,15 @@ rules:
   bare name with - or .: segments joined by . whose characters are letters, digits, _ or -, starting with a letter or _; it must appear in the code bounded by characters other than letters, digits, _, - and .
   flag: a span --x or --x value, with x a lowercase letter followed by lowercase letters, digits or -; --x must be a clap argument of crates/fiddle-cli/src/cli.rs or appear in the code as the quoted argument "--x"; the value is not checked.
   table: a span [a.b] or [a.b] key, of lowercase letters and _ joined by .; each part and the key must be in SCHEMA_KEYS of crates/fiddle-cli/src/config.rs.
+  fenced block: a block between two lines that start, after optional blanks, with ``` or ~~~; its language is the first word after the opening fence, with or without a blank before it.
   fenced fiddle command: in a fenced block, after joining \ continuations and removing a $ prompt and VAR=value prefixes, each --token on a fiddle line must be a clap argument.
-  fenced toml: in a ```toml block, each [table] part and each key must be in SCHEMA_KEYS.
-  recipe imports: each use statement in a ```rust block of the runtime document must equal, after whitespace is collapsed, a use statement of the capability-extension fixture.
-  exit table: each exit that crates/fiddle-cli/src/exit.rs writes has exactly one row, and no row names another exit.
+  fenced toml: in a fenced block of language toml, after removing a blank and a # and what follows them, each part of a [table] or [[table]] line and each part of a bare or dotted key before = must be in SCHEMA_KEYS, matched exactly; quoted keys and the keys inside an inline table are not read.
+  recipe imports: each use statement in a fenced block of language rust of the runtime document must equal, after whitespace is collapsed, a use statement of the capability-extension fixture.
+  exit table: a row is a line that starts, after optional blanks, with | and a number between optional blanks and |; each exit that crates/fiddle-cli/src/exit.rs writes, and EXIT_INTERRUPTED in crates/fiddle-cli/src/main.rs, has exactly one row, and no row names another exit.
   diagnostic table: each fiddle::factory code has exactly one row, with the exit that FactoryError::exit gives it.
+  presence: each of the four documents and SYSTEM.md exists and is not empty, and each of the four documents carries a Cites: line.
+  required text: the runtime document names fiddle-macros, links decisions/096-observed-capability-records-and-extension-boundaries.md and decisions/097-agent-profiles-and-independent-acceptance.md, and names profile-pilot-results.md; the operator guide names unresolved_effect; SYSTEM.md names factory-observed-runtime.md and observed-operations.md.
+  link: each Markdown link target outside a fenced block that is not http:, https:, mailto: or # must name an existing file or directory, relative to its document, after # and what follows it are removed.
   skip rule: every other backticked span is skipped, for example 2h (starts with a digit), - (a lone -), and spans that hold a space, a quote, a bracket other than a table, a <placeholder>, a *, a trailing :, or a / outside the path prefixes (fiddle/meta).
 RULES
 
@@ -436,9 +452,18 @@ controls=(
   "hyphen-inside-word~runtime~fails~\`new-privileges\`, which resolves to nothing~s/\\z/\\nSee \`new-privileges\`.\\n/"
   "dot-inside-word~runtime~fails~\`fiddle.record\`, which resolves to nothing~s/\\z/\\nSee \`fiddle.record\`.\\n/"
   "fenced-toml-key~operations~fails~a fenced TOML block names max_dollars~s/\\z/\\n\`\`\`toml\\n[factory]\\nmax_dollars = 5\\n\`\`\`\\n/"
+  "fenced-toml-table-case~operations~fails~a fenced TOML block names Limits~s/\\z/\\n\`\`\`toml\\n[factory.Limits]\\n\`\`\`\\n/"
+  "fenced-toml-table-digit~operations~fails~a fenced TOML block names limits2~s/\\z/\\n\`\`\`toml\\n[factory.limits2]\\n\`\`\`\\n/"
+  "fenced-toml-comment~operations~fails~a fenced TOML block names limits,~s/\\z/\\n\`\`\`toml\\n[factory.limits] # bounds\\n\`\`\`\\n/"
+  "fenced-toml-dotted-key~operations~fails~a fenced TOML block names max_dollars~s/\\z/\\n\`\`\`toml\\n[factory]\\nbudget.max_dollars = 1\\n\`\`\`\\n/"
+  "fenced-toml-spaced-fence~operations~fails~a fenced TOML block names max_dollars~s/\\z/\\n\`\`\` toml\\n[factory]\\nmax_dollars = 1\\n\`\`\`\\n/"
+  "exit-row-padded~operations~fails~row for exit 13, which~s/\\z/\\n|  13 | padded |\\n/"
+  "exit-row-tight~operations~fails~row for exit 14, which~s/\\z/\\n|14|tight|\\n/"
+  "command-indented-fence~operations~fails~passes --json2~s/\\z/\\n  \`\`\`bash\\n  fiddle run jira:X --json2\\n  \`\`\`\\n/"
+  "command-tilde-fence~operations~fails~passes --json3~s/\\z/\\n~~~bash\\nfiddle run jira:X --json3\\n~~~\\n/"
   "flag-absent~operations~fails~passes --max-dollars~s/\\z/\\n\`\`\`bash\\nfiddle budget raise jira:X --max-dollars 5\\n\`\`\`\\n/"
   "exit-row-extra~operations~fails~row for exit 13, which~s/\\z/\\n| 13 | invented |\\n/"
-  "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
+  "exit-row-missing~operations~fails~gives exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
   "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
   "dotted-substring~runtime~fails~\`factory.record_update\`, which resolves to nothing~s/\\z/\\nSee \`factory.record_update\`.\\n/"

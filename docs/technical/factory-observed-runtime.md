@@ -21,7 +21,7 @@ The `fiddle` binary serves the observed route through `BUILT_IN`. An extension b
 | `fiddle-macros` | `proc-macro2`, `quote`, `syn` | the derives `Capability`, `Effect` and `VariantCount` |
 | `fiddle-runtime` | `fiddle-core`, `fiddle-macros`, `rig-core`, `rig-agent`, `reqwest`, `tokio` and others | descriptors, plans, the record store, leases, claims, budgets, agent profiles, workers, adapters |
 | `fiddle-cli` | `fiddle-core`, `fiddle-runtime`, `clap`, `toml` and others | configuration, application assembly, rendering, the exit codes |
-| `capability-extension` | `fiddle-cli`, `fiddle-runtime` | a statically linked extension, used as a fixture |
+| `capability-extension` | `fiddle-cli`, `fiddle-runtime`, and the external crates `async-trait`, `rig-core`, `serde`, `serde_json`, `schemars` and `tokio` | a statically linked extension, used as a fixture |
 
 `fiddle_core_has_no_runtime_or_io_dependencies_anywhere_in_its_closure` walks the closure of `fiddle-core`. It fails on each name in `CORE_FORBIDDEN`: `tokio`, `rig-core`, `rig-agent`, `reqwest`, `hyper`, `mio`, `fiddle-runtime`, `fiddle-cli` and `capability-extension`. It also asserts that `fiddle-macros` and `blake3` are in that closure. `fiddle_core_performs_no_process_or_filesystem_access` greps the sources of `fiddle-core` for process, file, network, environment and clock calls. `no_crate_on_the_routing_path_links_the_extension` asserts that the extension links `fiddle-runtime` and `fiddle-cli`.
 
@@ -140,7 +140,7 @@ The ledger adapter is direct HTTP through `LedgerClient` (ADR 095). Only the leg
 
 ## Exit codes
 
-`exit::code` in `crates/fiddle-cli/src/exit.rs` writes every number. `each_fan_out_refusal_maps_to_its_own_error_and_exit` and `each_admission_and_claim_failure_maps_to_its_own_error_and_exit` hold the exit of the refusals they list. `exit_code_for` in `crates/fiddle-cli/src/main.rs` classifies a legacy refusal, and `exit` in `FactoryError` classifies an observed refusal. [observed-operations.md](../factory/observed-operations.md) lists each code.
+`exit::code` in `crates/fiddle-cli/src/exit.rs` maps every run outcome and every refusal to its number. A second interrupt exits 130 directly (`EXIT_INTERRUPTED` in `crates/fiddle-cli/src/main.rs`), and a usage error that clap finds exits with clap's own code. `each_fan_out_refusal_maps_to_its_own_error_and_exit` and `each_admission_and_claim_failure_maps_to_its_own_error_and_exit` hold the exit of the refusals they list. `exit_code_for` in `crates/fiddle-cli/src/main.rs` classifies a legacy refusal, and `exit` in `FactoryError` classifies an observed refusal. [observed-operations.md](../factory/observed-operations.md) lists each code.
 
 ## What is not verified
 
