@@ -93,12 +93,10 @@ cites_of() {
     | sed -e 's/^[[:blank:]]*//' -e 's/[[:blank:]]*$//' | grep -v '^$' || true
 }
 
-perl -0ne 'while (/\buse\s+([^;{]*?)::\{([^;]*?)\}\s*;/gs) { my ($path, $group) = ($1, $2); $path =~ s/\s+//g; for my $item (split /,/, $group) { $item =~ s/^\s+|\s+$//g; $item =~ s/\s+as\s+\w+$//; print "${path}::$item\n" if $item =~ /^\w+$/; } }' < "$corpus" | sort -u > "$scratch/grouped"
-
 verbatim() {
   local token=$1
   if [ -z "${spelled[$token]:-}" ]; then
-    if grep -aqwF -- "$token" "$corpus" || grep -qxF -- "$token" "$scratch/grouped"; then
+    if grep -aqwF -- "$token" "$corpus"; then
       spelled[$token]=yes
     else
       spelled[$token]=no
@@ -116,7 +114,7 @@ resolves_as_code() {
   case "$leaf" in
     *.*|*-*)
       if [ -z "${dotted[$leaf]:-}" ]; then
-        if grep -aqF -- "$leaf" "$corpus"; then dotted[$leaf]=yes; else dotted[$leaf]=no; fi
+        if grep -aqwF -- "$leaf" "$corpus"; then dotted[$leaf]=yes; else dotted[$leaf]=no; fi
       fi
       [ "${dotted[$leaf]}" = yes ] ;;
     *) [ -n "${known[$leaf]:-}" ] ;;
@@ -365,6 +363,7 @@ controls=(
   "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
   "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
+  "dotted-substring~runtime~fails~\`factory.record_update\`, which resolves to nothing~s/\\z/\\nSee \`factory.record_update\`.\\n/"
   "invented-module-member~runtime~fails~\`fiddle_runtime::factory::PureStep\`, which resolves to nothing~s/\\z/\\nSee \`fiddle_runtime::factory::PureStep\`.\\n/"
   "invented-crate-path~runtime~fails~\`fiddle_core::FactoryError::exit\`, which resolves to nothing~s/\\z/\\nSee \`fiddle_core::FactoryError::exit\`.\\n/"
   "invented-type-member~runtime~fails~\`FactoryError::String\`, which resolves to nothing~s/\\z/\\nSee \`FactoryError::String\`.\\n/"
