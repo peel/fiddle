@@ -31,7 +31,7 @@ files="$scratch/files"
 [ -s "$scratch/code-files" ] || { echo "CANNOT RUN: no code file to resolve a citation against" >&2; exit 2; }
 (cd "$root" && while IFS= read -r file; do cat -- "$file" 2>/dev/null; printf '\n'; done < "$scratch/code-files") > "$corpus"
 grep -aoE '[A-Za-z_][A-Za-z0-9_]*' "$corpus" | sort -u > "$words"
-declare -A known=() dotted=() existing=()
+declare -A known=() dotted=() existing=() owned=()
 while IFS= read -r word; do known[$word]=1; done < "$words"
 [ "${#known[@]}" -gt 1000 ] || { echo "CANNOT RUN: the code gave ${#known[@]} identifiers, too few to resolve a citation" >&2; exit 2; }
 (cd "$root" && git ls-files -co --exclude-standard) > "$files"
@@ -93,8 +93,42 @@ cites_of() {
     | sed -e 's/^[[:blank:]]*//' -e 's/[[:blank:]]*$//' | grep -v '^$' || true
 }
 
+declaring_files() {
+  local owner=$1
+  case "$owner" in
+    *.rs) grep -E "(^|/)${owner//./\\.}\$" "$scratch/code-files" ;;
+    [a-z]*)
+      grep -E "(^|/)${owner}(\\.rs\$|/)" "$scratch/code-files"
+      grep -E "^crates/${owner//_/-}/src/" "$scratch/code-files"
+      grep -E "^crates/fiddle-acceptance/fixtures/${owner//_/-}/src/" "$scratch/code-files" ;;
+    *) (cd "$root" && xargs grep -lE "(struct|enum|trait|type|union) ${owner}\\b|impl(<[^>]*>)? ([A-Za-z_:<>, ]+ for )?${owner}\\b" < "$scratch/code-files" 2>/dev/null) ;;
+  esac
+}
+
+qualified() {
+  local token=$1 leaf=${1##*::} rest owner file
+  rest=${token%::*}
+  owner=${rest##*::}
+  local memo="$owner::$leaf"
+  if [ -z "${owned[$memo]:-}" ]; then
+    owned[$memo]=no
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      if grep -aqw -- "$leaf" "$root/$file"; then owned[$memo]=yes; break; fi
+    done < <(declaring_files "$owner" | sort -u)
+    if [ "${owned[$memo]}" = no ] && [[ "$owner" =~ ^[a-z_]+$ ]] && [[ "$rest" != *::* ]] \
+      && (cd "$root" && grep -qE "^${owner//_/-}( |\\.| *=)" Cargo.toml crates/*/Cargo.toml); then
+      owned[$memo]=dependency
+    fi
+  fi
+  [ "${owned[$memo]}" != no ]
+}
+
 resolves_as_code() {
   local token=$1 leaf=${1##*::}
+  if [[ "$token" == *::* ]] && ! qualified "$token"; then
+    return 1
+  fi
   case "$leaf" in
     *.*|*-*)
       if [ -z "${dotted[$leaf]:-}" ]; then
@@ -328,6 +362,7 @@ controls=(
   "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
   "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
+  "qualifier-wrong~runtime~fails~\`ClaimPhase::Exhausted\`, which resolves to nothing~s/\\z/\\nA claim may be \`ClaimPhase::Exhausted\`.\\n/"
   "system-unlinked~system~fails~does not link the operator guide~s/observed-operations\\.md/observed-ops.md/g"
 )
 

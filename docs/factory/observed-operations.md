@@ -1,6 +1,6 @@
 # Observed-route operations
 
-Status: read off the source at 94d4009. The exit table and the diagnostic table are compared, codes and exits, with `crates/fiddle-cli/src/exit.rs` and `FactoryError::exit` in `crates/fiddle-cli/src/factory.rs` by `scripts/tests/factory-doc-contracts.sh`.
+Status: read off the source at e436837. A sentence that names a test is held by an assertion in that test; a sentence that names no test claims nothing about a test. The exit table and the diagnostic table are compared, codes and exits, with `crates/fiddle-cli/src/exit.rs` and `FactoryError::exit` in `crates/fiddle-cli/src/factory.rs` by `scripts/tests/factory-doc-contracts.sh`.
 Cites: crates/fiddle-cli/src/exit.rs, crates/fiddle-cli/src/factory.rs, crates/fiddle-cli/src/cli.rs, crates/fiddle-cli/src/main.rs, crates/fiddle-runtime/src/factory/claim.rs, crates/fiddle-runtime/src/factory/legacy.rs, crates/fiddle-runtime/src/factory/git_record.rs, crates/fiddle-runtime/src/factory/reservation.rs, crates/fiddle-runtime/src/ledger/spool.rs, scripts/tests/factory-doc-contracts.sh, FactoryError, UNRESOLVED_EFFECT, BUDGET_EXHAUSTED, MAX_SPOOL_BYTES, SPOOL_ENV, ReservationError::NotAnIncrease, route, Route, run_outcome
 
 This guide tells an operator how to select, run, inspect and recover an observed route. [factory-observed-runtime.md](../technical/factory-observed-runtime.md) describes the runtime. [observed-acceptance.md](observed-acceptance.md) describes how the route is verified.
@@ -56,7 +56,7 @@ These tables are optional. `run` refuses without `[factory.record]`. A gated cap
 | `[factory.prices]` | `revision`, `currency`, and the four rates in micros per million tokens |
 | `[factory.confined]` | `image`, `cpus`, `memory_bytes`, `pids`, `tmp_bytes`; optional `caches` |
 
-`verification_calls` above `max_calls` is refused. `max_cost_micros` is refused without `[factory.prices]`, `[factory.provider]` and `verification_cost_micros`. `strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits` holds these refusals.
+`verification_calls` above `max_calls` is refused. `max_cost_micros` is refused without `[factory.prices]`, `[factory.provider]` and `verification_cost_micros`. `strict_factory_selection_refuses_unknown_zero_and_inconsistent_limits` holds, through `config check`, the refusal of an unknown key, a zero limit, `verification_calls` above `max_calls`, and `max_cost_micros` without `[factory.prices]`.
 
 `config check` loads the same document and lists the record namespace on the remote. It reads no record of a work.
 
@@ -162,7 +162,7 @@ Completion suspends the run. Only `github.pull_request` links a completion. Afte
 | `candidate_rejected`, `review_unsatisfied`, `checks_failed` | `rejected` | 12 |
 | `not_produced`, `not_evaluated`, `evaluation_unbound`, `not_published`, `publication_unbound`, `checks_unobserved`, `checks_config_changed`, `checks_unrecognized`, `integration_unbound` | `retained` | 20 |
 
-`outcome` is `retained` for the exit 11 and exit 20 rows, because `run_outcome` names only `suspended` and `rejected` apart. Read the exit code and `completion`, not `outcome` alone. A rerun after a person acts on the checks asks no model. `human_blocked_checks_suspend_without_repeating_paid_work` holds the `awaiting_checks` and `checks_failed` rows; the other rows are untested through the CLI.
+`outcome` is `retained` for the exit 11 and exit 20 rows, because `run_outcome` names only `suspended` and `rejected` apart. Read the exit code and `completion`, not `outcome` alone. A rerun after a person acts on the checks asks no model. `human_blocked_checks_suspend_without_repeating_paid_work` holds `awaiting_checks` with exit 10 and `checks_failed` with exit 12, and that the rerun asks no model. `compose_pull_request_and_checks_work_with_exact_head_evidence` holds `checks_stale` and `checks_missing` with exit 10, and `checks_unreadable` with exit 11.
 
 ## Resolve an unresolved effect
 
@@ -181,7 +181,7 @@ To resolve it, read the destination at those references, then run again. The nex
 
 A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous.
 
-This build has no command that writes a claim phase. Lease expiry does not release an `applying` claim. `an_answer_that_never_arrives_is_unknown_and_is_never_redispatched` and `adopt_verified_legacy_outputs_without_duplicating_effects` hold this behavior.
+This build has no command that writes a claim phase. Lease expiry does not release an `applying` claim (`persist_effect_claims_before_dispatch_and_preserve_unknown_delivery`). `an_answer_that_never_arrives_is_unknown_and_is_never_redispatched` holds that a second run of an `unknown` claim suspends again and sends nothing. `adopt_verified_legacy_outputs_without_duplicating_effects` holds that an ambiguous or mismatched legacy result is not adopted.
 
 ## Approvals
 
@@ -220,4 +220,4 @@ On the legacy route, the spool is the `[ledger] spool` file, else the file `FACT
 1. Remove the `[factory]` table from the document.
 2. Run `fiddle run <reference>` as before. The scheme selects the capability again.
 
-The legacy route reads no record. It observes the tracker and the forge as before. The record branches stay on the remote, and a later observed run reads them again. `routes_without_a_factory_table_keep_their_legacy_contract` holds the legacy contract.
+The legacy route reads no record. It observes the tracker and the forge as before. The record branches stay on the remote, and a later observed run reads them again. `routes_without_a_factory_table_keep_their_legacy_contract` holds that `fiddle inspect` without `[factory]` answers `fiddle.inspect.v0` and refuses `--input` with exit 2.

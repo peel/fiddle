@@ -863,6 +863,45 @@ fn a_node_that_requires_a_stub_fact_runs_from_the_cli() {
     );
 }
 
+const ECHO: &str = "fixture.echo";
+
+#[test]
+fn a_run_whose_stub_fact_is_absent_waits_for_it_before_any_request_or_record() {
+    let world = World::new(true);
+    let input = json!({"text": "echoed", "times": 2}).to_string();
+    let ran = world.launch_as(
+        capability_extension_binary(),
+        &[
+            "run",
+            REFERENCE,
+            "--capability",
+            ECHO,
+            "--input",
+            &input,
+            "--json",
+        ],
+        &[],
+    );
+    assert_eq!(
+        json!({
+            "exit": ran.code,
+            "facts_unavailable": ran.stderr.contains("fiddle::factory::facts_unavailable"),
+            "names_the_fact": ran.stderr.contains("fixture.text"),
+            "paid": world.gateway.served(),
+            "records": world.record_refs().len(),
+        }),
+        json!({
+            "exit": 11,
+            "facts_unavailable": true,
+            "names_the_fact": true,
+            "paid": 0,
+            "records": 0,
+        }),
+        "stderr = {}",
+        ran.stderr
+    );
+}
+
 #[test]
 fn budget_raise_over_a_missing_document_reports_the_read_error() {
     let dir = tempfile::tempdir().unwrap();
