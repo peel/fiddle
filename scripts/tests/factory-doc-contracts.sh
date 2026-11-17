@@ -345,7 +345,7 @@ rules:
   recipe imports: each use statement in a ```rust block of the runtime document must equal, after whitespace is collapsed, a use statement of the capability-extension fixture.
   exit table: each exit that crates/fiddle-cli/src/exit.rs writes has exactly one row, and no row names another exit.
   diagnostic table: each fiddle::factory code has exactly one row, with the exit that FactoryError::exit gives it.
-  skip rule: every other backticked span is skipped, for example 2h (starts with a digit), - (a lone -), and spans that hold a space, a quote, a bracket other than a table, a <placeholder>, a * or a trailing :.
+  skip rule: every other backticked span is skipped, for example 2h (starts with a digit), - (a lone -), and spans that hold a space, a quote, a bracket other than a table, a <placeholder>, a *, a trailing :, or a / outside the path prefixes (fiddle/meta).
 RULES
 
 check "$root/$runtime_doc" "$root/$operations_doc" "$root/$records_adr" "$root/$profiles_adr" "$root/$system_doc"
