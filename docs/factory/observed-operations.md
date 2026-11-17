@@ -88,7 +88,7 @@ A second `run` of a finished generation, whose every node is retained and valid,
 | --- | --- | --- |
 | 0 | the run completed, or it retained its outputs | nothing |
 | 2 | the input, the document, the assembly or a profile is refused | correct the document or the arguments |
-| 10 | the run waits: for a person, for a budget, for a join, for an unresolved effect, or for checks or integration of its pull request; or the pilot stopped before its last trial | act on the reason, then run again; for `record_awaiting` and `tail_awaiting` see Approvals, because no route records a human decision |
+| 10 | the run waits: for a person, for a budget, for a join, for an unresolved effect, or for checks or integration of its pull request; or the pilot stopped before its last trial | act on the reason, then run again; for `record_awaiting` and `tail_awaiting` see Approvals, because no observed route records a human decision |
 | 11 | a read or a write can succeed later | run again when the store or the source answers |
 | 12 | independent acceptance or the agent rejected the candidate, or the checks of the published pull request failed | read `rejection`, and `completion` when it is set |
 | 20 | the run failed, and a repeat as invoked fails the same way | read the reason |
@@ -176,25 +176,25 @@ A legacy identity that names another effect than the observed proposal does not 
 
 `suspension.inspection` names what to read. For a claim it gives `<record ref>@<revision>` and `claim:<id>`. For a legacy refusal it gives `<record ref>@<revision>`, or `absent` in place of the revision when no record exists yet, then `legacy:<effect id>` and each `held:<reference>@<payload hash>`.
 
-To resolve it, read the destination at those references, then run again. The next run never dispatches an `applying` or `unknown` claim again. It inspects the destination once more:
+To resolve it, read the destination at those references, then run again. The next observed run never dispatches an `applying` or `unknown` claim again. It inspects the destination once more:
 
 - the destination holds the result: the claim becomes `committed`, and the tail goes on;
 - the destination proves that nothing arrived, behind the bar the dispatch carried: the claim becomes `proven_not_sent`, and one dispatch follows;
 - anything else: the run suspends again with `unresolved_effect`.
 
-A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous. With no result, the tail writes the effect once. When the legacy facts carry an approval whose effect, payload or head has changed, the tail writes nothing and the run waits with `tail_awaiting`, exit 10. This build has no route that answers that wait: the tail takes an approval only from the legacy facts of the destination, so a rerun waits again. No built-in destination supplies a legacy approval: the CVE filing and publication, the pull request answer and the forge publication each pass none.
+A legacy refusal resolves when the destination holds exactly one matching result, or none. Nothing is adopted or written while it stays ambiguous. With no result, the tail writes the effect once. When the legacy facts carry an approval whose effect, payload or head has changed, the tail writes nothing and the run waits with `tail_awaiting`, exit 10. No observed route answers that wait: the tail takes an approval only from the legacy facts of the destination, so a rerun waits again. No built-in observed destination supplies a legacy approval: the CVE filing and publication, the pull request answer and the forge publication each pass none.
 
 This build has no command that writes a claim phase. Lease expiry does not release an `applying` claim (`persist_effect_claims_before_dispatch_and_preserve_unknown_delivery`). `an_answer_that_never_arrives_is_unknown_and_is_never_redispatched` holds that a second run of an `unknown` claim suspends again and sends nothing. `adopt_verified_legacy_outputs_without_duplicating_effects` holds that an ambiguous or mismatched legacy result is not adopted.
 
 ## Approvals
 
-An approval binds one proposal: the request, the channel, the question, the deciders, the candidate, the effect, the payload and the facts. A changed candidate or payload is a new proposal, and the old approval does not apply. A redirect is recorded, and every later reply to that proposal is refused. A legacy approval is carried only when the effect, the payload and the head are unchanged. When one changed, the run waits with `tail_awaiting`, and no route answers that wait.
+An approval binds one proposal: the request, the channel, the question, the deciders, the candidate, the effect, the payload and the facts. A changed candidate or payload is a new proposal, and the old approval does not apply. A redirect is recorded, and every later reply to that proposal is refused. A legacy approval is carried only when the effect, the payload and the head are unchanged. When one changed, the run waits with `tail_awaiting`, and no observed route answers that wait.
 
-This build has no route that asks a person for an approval or records one. `decide` in `crates/fiddle-runtime/src/factory/decision.rs` has no caller outside the tests. A tail effect that needs a human decision, by its minimum or by a `require_human` rule, waits with `tail_awaiting`. A record update under a `require_human` rule waits with `record_awaiting`. A rerun waits again. A deployment rule only strengthens an effect's minimum. So an `allow` rule in `[github.policy]`, or `policy = "allow"` in `[factory.record]`, lets an effect with an automatic minimum go on, and an effect whose minimum is human goes on only with a matching legacy approval from its destination, which no built-in destination supplies.
+No observed route asks a person for an approval or records one. `decide` in `crates/fiddle-runtime/src/factory/decision.rs` has no caller outside the tests. The legacy `propose_change` route still asks a person: it publishes a decision request on the issue or the pull request that the invocation names, and a later run acts on the reply through its own decision path, for `ensure_pull_request_ready`, whose minimum is human. A tail effect that needs a human decision, by its minimum or by a `require_human` rule, waits with `tail_awaiting`. A record update under a `require_human` rule waits with `record_awaiting`. A rerun waits again. A deployment rule only strengthens an effect's minimum. A tail effect takes its rule from its `[github.policy]` row, and `allow` when that row or the `[github]` table is absent. The record update takes the stricter of `policy` in `[factory.record]` and the `[github.policy]` row for `factory.record_updated`, so both must allow it. An effect with an automatic minimum goes on when its rule is `allow`. An effect whose minimum is human goes on only with a matching legacy approval from its destination, which no built-in observed destination supplies.
 
 ## Raise a budget
 
-A spent account suspends the run with `budget_exhausted`, exit 10. A run never raises its own limits. An operator raises them:
+A spent account suspends the run with `budget_exhausted`, exit 10. An observed run never raises its own limits. An operator raises them:
 
 ```bash
 fiddle --config fiddle.toml budget raise jira:ISP-1 --capability toil --input '{}' --operator "<name>" --reason "<why>" --max-calls 60 --json

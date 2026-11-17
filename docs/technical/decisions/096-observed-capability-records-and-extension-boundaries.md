@@ -11,7 +11,7 @@ fiddle-cezi, task 9.g of epic fiddle-uk8f. The legacy routes keep an attempt jou
 
 **Keep the accepted outputs, leases, reservations, claims, accounts and slots of one work in one Git record branch, and write it only by a conditional push through the `factory.record_updated` effect. Declare a capability with `#[derive(Capability)]`, register it in the `Application` of a binary, and dispatch it by id. Keep `fiddle-core` to shared values and pure rules.**
 
-The record is `refs/heads/<factory.record_prefix>/<work key>`. A commit holds `record.json`, and an `artifacts` directory of JSON and evidence blobs when the record retains any, and each retained candidate commit is a parent. `compare_store` in `RecordStore` pushes with `--force-with-lease`, and a moved ref is `CompareResult::Conflict`. A claimed effect writes `ClaimPhase::Applying` before it dispatches. A run never dispatches an `Applying` or `Unknown` claim again, and an inspection that proves nothing suspends with `UNRESOLVED_EFFECT`.
+The record is `refs/heads/<factory.record_prefix>/<work key>`. A commit holds `record.json`, and an `artifacts` directory of JSON and evidence blobs when the record retains any, and each retained candidate commit is a parent. `compare_store` in `RecordStore` pushes with `--force-with-lease`, and a moved ref is `CompareResult::Conflict`. A claimed effect writes `ClaimPhase::Applying` before it dispatches. An observed run never dispatches an `Applying` or `Unknown` claim again, and an inspection that proves nothing suspends with `UNRESOLVED_EFFECT`.
 
 ## Consequences
 
