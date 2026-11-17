@@ -43,6 +43,30 @@ awk '/^pub const [A-Z_]*: u8 = [0-9]+;/ { gsub(/;/, "", $NF); print $NF } /=> [0
   "$root/$exit_source" | sort -un > "$scratch/exits"
 grep -oE 'code\(fiddle::factory::[a-z_]+\)' "$root/$factory_source" \
   | sed -e 's/^code(//' -e 's/)$//' | sort -u > "$scratch/diagnostics"
+cat > "$scratch/members.pl" <<'PERL'
+my ($owner, $member) = @ARGV;
+chomp(my @files = <STDIN>);
+my $head = qr/(?:(?:struct|enum|trait|union)\s+\Q$owner\E\b|impl\b(?:\s*<[^>{]*>)?\s+(?:[A-Za-z_][\w:<>, ]*\s+for\s+)?\Q$owner\E\b)[^;{]*\{/;
+for my $file (@files) {
+  open my $in, '<', $file or next;
+  my $src = do { local $/; <$in> };
+  $src =~ s{r(#*)".*?"\1}{""}gs;
+  $src =~ s{"(?:\\.|[^"\\])*"}{""}gs;
+  $src =~ s{'(?:\\.|[^'\\])'}{''}g;
+  $src =~ s{//[^\n]*}{}g;
+  while ($src =~ /$head/g) {
+    my ($start, $depth, $i) = (pos($src), 1, pos($src));
+    while ($depth > 0 && $i < length $src) {
+      my $c = substr($src, $i++, 1);
+      $depth++ if $c eq '{';
+      $depth-- if $c eq '}';
+    }
+    my $body = substr($src, $start, $i - $start);
+    if ($body =~ /(?<![\w])\Q$member\E(?![\w])/) { print "$file\n"; exit 0; }
+  }
+}
+exit 1;
+PERL
 cat > "$scratch/exits.pl" <<'PERL'
 my ($exit_rs, $factory_rs) = @ARGV;
 open my $e, '<', $exit_rs or die; my %const; my %num;
@@ -161,8 +185,9 @@ qualified() {
       owned[$token]=yes
     fi
   elif [[ "$owner" =~ ^[A-Z] ]]; then
-    (cd "$root" && xargs grep -lE "(struct|enum|trait|type|union) ${owner}\\b|impl(<[^>]*>)? ([A-Za-z_:<>, ]+ for )?${owner}\\b" < "$scratch/code-files" 2>/dev/null) \
-      | any_file_holds "$word" && owned[$token]=yes
+    if (cd "$root" && perl "$scratch/members.pl" "$owner" "$leaf" < "$scratch/code-files" >/dev/null); then
+      owned[$token]=yes
+    fi
   else
     grep -E "(^|/)${owner}(\\.rs\$|/)" "$scratch/code-files" | while IFS= read -r file; do
       if under_prefix "$file" "${prefix[@]}"; then echo "$file"; fi
@@ -410,6 +435,7 @@ controls=(
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
   "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
   "qualifier-wrong~runtime~fails~\`ClaimPhase::Exhausted\`, which resolves to nothing~s/\\z/\\nA claim may be \`ClaimPhase::Exhausted\`.\\n/"
+  "type-member-wrong~runtime~fails~\`FactoryError::Exhausted\`, which resolves to nothing~s/\\z/\\nA refusal may be \`FactoryError::Exhausted\`.\\n/"
   "crate-qualifier-wrong~runtime~fails~\`fiddle_core::compare_store\`, which resolves to nothing~s/\\z/\\nThe core offers \`fiddle_core::compare_store\`.\\n/"
   "dependency-qualifier-wrong~runtime~fails~\`serde::ClaimPhase\`, which resolves to nothing~s/\\z/\\nA phase is \`serde::ClaimPhase\`.\\n/"
   "module-qualifier-wrong~runtime~fails~\`legacy::compare_store\`, which resolves to nothing~s/\\z/\\nAdoption calls \`legacy::compare_store\`.\\n/"
