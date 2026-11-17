@@ -1,6 +1,23 @@
 # Profile pilot results
 
-Status: no valid result. Paid runs 1 and 2 are invalid for cve-repair, runs 4 and 5 stopped after their first trial, run 6 stopped after 6 of 16, run 7 ran 16 of 16 but rejected every cve-repair candidate over a fixture-forced go line, and no profile is promoted.
+Status: paid run 8 is the first valid result, with 15 of 16 trials accepted. It shows no arm better than another, and no profile is promoted. Paid runs 1 and 2 are invalid for cve-repair, runs 4 and 5 stopped after their first trial, run 6 stopped after 6 of 16, and run 7 ran 16 of 16 but rejected every cve-repair candidate over a fixture-forced go line.
+
+## Result: paid run 8
+
+Commit 29196ff, capture on, evidence in `/Users/peel/.local/share/fiddle-loop/uk8f/b3ec/paid-8/`. 16 of 16 trials ran, exit 0. 169 calls, 1121342 processed tokens, 2507063 micros estimated, and 2507063 micros reported by the provider on 169 of 169 requests. No captured response was a guardrail answer, and the key is in none of the 338 captured files.
+
+| arm | accepted | cve-repair | no-change | calls | reported micros | reported micros per accepted | 95% Wilson interval, per mille |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| minimal_final_gate | 3 of 4 | 2 of 2 | 1 of 2 | 68 | 1087931 | 362643 | 300 to 955 |
+| guided_final_gate | 4 of 4 | 2 of 2 | 2 of 2 | 40 | 583155 | 145788 | 510 to 1000 |
+| guided_on_demand | 4 of 4 | 2 of 2 | 2 of 2 | 29 | 391347 | 97836 | 510 to 1000 |
+| guided_on_failure | 4 of 4 | 2 of 2 | 2 of 2 | 32 | 444630 | 111157 | 510 to 1000 |
+
+The one rejection is minimal_final_gate no-change trial 1: `model_failed`, the turn budget of 40 was exhausted. Its last captured answer was another `run_check` call, so the model was still working when the budget ended; no fault occurred.
+
+Every interval overlaps every other, so 4 trials per arm prove no arm better. The guided arms used fewer calls and less money per accepted trial than the minimal arm on these 2 cases. That is an observation on this corpus, not a measured difference. The economy is not claimed: harness setup and maintenance effort are unmeasured.
+
+## Invalid runs
 
 | run | commit | evidence | cve-repair | no-change | why it is invalid |
 | --- | --- | --- | --- | --- | --- |
