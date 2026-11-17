@@ -26,7 +26,7 @@ trap 'rm -rf "$scratch"' EXIT
 corpus="$scratch/corpus"
 words="$scratch/words"
 files="$scratch/files"
-(cd "$root" && git ls-files -co --exclude-standard -- crates scripts tests workflows .config \
+(cd "$root" && git ls-files -co --exclude-standard -- Cargo.toml crates scripts tests workflows .config \
   | grep -vxF "$self" | grep -v '/target/' | grep -E '\.(rs|toml|sh)$' ) > "$scratch/code-files"
 [ -s "$scratch/code-files" ] || { echo "CANNOT RUN: no code file to resolve a citation against" >&2; exit 2; }
 (cd "$root" && while IFS= read -r file; do cat -- "$file" 2>/dev/null; printf '\n'; done < "$scratch/code-files") > "$corpus"
@@ -120,7 +120,7 @@ resolves_as_code() {
   case "$leaf" in
     *.*|*-*)
       if [ -z "${dotted[$leaf]:-}" ]; then
-        if grep -aqwF -- "$leaf" "$corpus"; then dotted[$leaf]=yes; else dotted[$leaf]=no; fi
+        if grep -aqE -- "(^|[^A-Za-z0-9_.-])${leaf//./\\.}(\$|[^A-Za-z0-9_.-])" "$corpus"; then dotted[$leaf]=yes; else dotted[$leaf]=no; fi
       fi
       [ "${dotted[$leaf]}" = yes ] ;;
     *) [ -n "${known[$leaf]:-}" ] ;;
@@ -213,18 +213,38 @@ is_table() {
   done
 }
 
+commands() {
+  perl -0pe 's/\\\n[ \t]*/ /g' | sed -E -e 's/^[[:blank:]]*\$ //' -e 's/^[[:blank:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:blank:]]*[[:blank:]]+)+//' \
+    | grep -E '^[[:blank:]]*(nix develop -c )?fiddle( |$)' || true
+}
+
+check_toml() {
+  local label=$1 file=$2 part
+  while IFS= read -r part; do
+    checked=$((checked + 1))
+    grep -qxF -- "$part" "$scratch/schema-keys" \
+      || fail "$label: a fenced TOML block names $part, which SCHEMA_KEYS in crates/fiddle-cli/src/config.rs does not hold"
+  done < <(awk '/^```toml/ { inside = 1; next } /^```/ { inside = 0 } inside' "$file" \
+    | perl -ne 'if (/^\s*\[+([a-z_.]+)\]+\s*$/) { print "$_\n" for split /\./, $1 } elsif (/^\s*([A-Za-z0-9_-]+)\s*=/) { print "$1\n" }')
+}
+
 check_commands() {
   local label=$1 file=$2 flag field
   while IFS= read -r flag; do
     checked=$((checked + 1))
     grep -qxF -- "$flag" "$scratch/flags" \
       || fail "$label: a fiddle command passes $flag, and $cli_source defines no such argument"
-  done < <(fenced "$file" | grep -E '^[[:blank:]]*(nix develop -c )?fiddle ' | grep -oE -- '--[a-z][a-z-]*' | sort -u)
+  done < <(fenced "$file" | commands | grep -oE -- '--[A-Za-z0-9][A-Za-z0-9-]*' | sort -u)
 }
 
 check_exits() {
   local file=$1 code
-  grep -oE '^\| [0-9]+ \|' "$file" | grep -oE '[0-9]+' | sort -un > "$scratch/documented-exits"
+  grep -oE '^\| [0-9]+ \|' "$file" | grep -oE '[0-9]+' | sort -n > "$scratch/exit-rows"
+  sort -un "$scratch/exit-rows" > "$scratch/documented-exits"
+  while read -r rows code; do
+    checked=$((checked + 1))
+    fail "operations: the exit table has $rows rows for exit $code"
+  done < <(uniq -c "$scratch/exit-rows" | awk '$1 > 1')
   while IFS= read -r code; do
     checked=$((checked + 1))
     grep -qxF "$code" "$scratch/documented-exits" \
@@ -290,6 +310,7 @@ check() {
     check_cites "$label" "$file"
     check_body "$label" "$file" "$(dirname "$root/$origin")"
     check_commands "$label" "$file"
+    check_toml "$label" "$file"
   done
   check_imports "$runtime"
   check_exits "$operations"
@@ -299,7 +320,7 @@ check() {
 report() {
   local label=$1
   if [ "${#failures[@]}" -eq 0 ]; then
-    echo "$label: holds, $checked checks (qualified names: verbatim in code; bare names: the word exists in code, path not checked; flags: a clap argument or a quoted argument in the code, value not checked; tables: each key in SCHEMA_KEYS), $skipped backtick spans skipped as not a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/, not one name of letters, digits, _ and - joined by :: or ., not a flag with an optional value, and not a TOML table with an optional key"
+    echo "$label: holds, $checked checks and $skipped backtick spans skipped by the skip rule"
   else
     echo "$label: fails, ${#failures[@]} of $checked checks"
     printf '  - %s\n' "${failures[@]}"
@@ -310,6 +331,22 @@ cat "$root/crates/fiddle-acceptance/fixtures/capability-extension/src/"*.rs | us
 [ -s "$scratch/fixture-uses" ] || { echo "CANNOT RUN: the capability-extension fixture gave no use statement" >&2; exit 2; }
 
 echo "derived: $(wc -l < "$scratch/exits" | tr -d ' ') exit codes from $exit_source, $(wc -l < "$scratch/diagnostics" | tr -d ' ') diagnostic codes from $factory_source, $code_files code files"
+cat <<'RULES'
+rules:
+  code: the *.rs, *.toml and *.sh files that git tracks or would track in the root Cargo.toml and under crates/, scripts/, tests/, workflows/ and .config/, without this script and without target/ directories.
+  path: a backticked span or Cites entry that starts with crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/; it must name a tracked file or a directory of one, and it must not carry ::.
+  qualified name: a span of segments joined by ::, each segment a letter or _ followed by letters, digits, _ or -, with optional . joins; the whole span must appear in the code bounded by characters other than letters, digits and _.
+  bare name without - or .: a letter or _ followed by letters, digits or _; it must be a word of the code.
+  bare name with - or .: segments joined by . whose characters are letters, digits, _ or -, starting with a letter or _; it must appear in the code bounded by characters other than letters, digits, _, - and .
+  flag: a span --x or --x value, with x a lowercase letter followed by lowercase letters, digits or -; --x must be a clap argument of crates/fiddle-cli/src/cli.rs or appear in the code as the quoted argument "--x"; the value is not checked.
+  table: a span [a.b] or [a.b] key, of lowercase letters and _ joined by .; each part and the key must be in SCHEMA_KEYS of crates/fiddle-cli/src/config.rs.
+  fenced fiddle command: in a fenced block, after joining \ continuations and removing a $ prompt and VAR=value prefixes, each --token on a fiddle line must be a clap argument.
+  fenced toml: in a ```toml block, each [table] part and each key must be in SCHEMA_KEYS.
+  recipe imports: each use statement in a ```rust block of the runtime document must equal, after whitespace is collapsed, a use statement of the capability-extension fixture.
+  exit table: each exit that crates/fiddle-cli/src/exit.rs writes has exactly one row, and no row names another exit.
+  diagnostic table: each fiddle::factory code has exactly one row, with the exit that FactoryError::exit gives it.
+  skip rule: every other backticked span is skipped, for example 2h (starts with a digit), - (a lone -), and spans that hold a space, a quote, a bracket other than a table, a <placeholder>, a * or a trailing :.
+RULES
 
 check "$root/$runtime_doc" "$root/$operations_doc" "$root/$records_adr" "$root/$profiles_adr" "$root/$system_doc"
 report "documents"
@@ -393,6 +430,12 @@ controls=(
   "diagnostic-duplicate-row~operations~fails~names fiddle::factory::record_moved in 2 rows~s/\\z/\\n| \`fiddle::factory::record_moved\` | 2 | duplicate |\\n/"
   "prose-flag-invented~runtime~fails~the flag --max-dollars, which~s/\\z/\\nPass \`--max-dollars\`.\\n/"
   "prose-table-invented~runtime~fails~the table [factory.limits], and SCHEMA_KEYS~s/\\z/\\nSee \`[factory.limits]\`.\\n/"
+  "command-flag-prefix~operations~fails~passes --json2~s/\\z/\\n\`\`\`bash\\nfiddle run jira:X --json2\\n\`\`\`\\n/"
+  "command-flag-continued~operations~fails~passes --dry-run~s/\\z/\\n\`\`\`bash\\n\\$ FIDDLE_X=1 fiddle run jira:X \\\\\\n  --dry-run\\n\`\`\`\\n/"
+  "exit-row-duplicate~operations~fails~the exit table has 2 rows for exit 12~s/\\z/\\n| 12 | again |\\n/"
+  "hyphen-inside-word~runtime~fails~\`new-privileges\`, which resolves to nothing~s/\\z/\\nSee \`new-privileges\`.\\n/"
+  "dot-inside-word~runtime~fails~\`fiddle.record\`, which resolves to nothing~s/\\z/\\nSee \`fiddle.record\`.\\n/"
+  "fenced-toml-key~operations~fails~a fenced TOML block names max_dollars~s/\\z/\\n\`\`\`toml\\n[factory]\\nmax_dollars = 5\\n\`\`\`\\n/"
   "flag-absent~operations~fails~passes --max-dollars~s/\\z/\\n\`\`\`bash\\nfiddle budget raise jira:X --max-dollars 5\\n\`\`\`\\n/"
   "exit-row-extra~operations~fails~row for exit 13, which~s/\\z/\\n| 13 | invented |\\n/"
   "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
@@ -417,7 +460,7 @@ for entry in "${controls[@]}"; do
   fi
 done
 
-echo "documents: $documents_checked of $documents_checked checks hold (qualified names: verbatim in code; bare names: the word exists in code, path not checked; flags: a clap argument or a quoted argument in the code, value not checked; tables: each key in SCHEMA_KEYS); $documents_skipped backtick spans were not checked, each not a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/, not one name of letters, digits, _ and - joined by :: or ., not a flag with an optional value, and not a TOML table with an optional key"
+echo "documents: $documents_checked of $documents_checked checks hold; $documents_skipped backtick spans were skipped by the skip rule"
 echo "controls: $passed of $total as expected"
 if [ "$passed" -ne "$total" ]; then
   echo "FACTORY DOC CONTRACTS: FAIL"
