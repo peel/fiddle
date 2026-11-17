@@ -5,7 +5,7 @@ Cites: crates/fiddle-runtime/src/factory/agent_profile.rs, crates/fiddle-runtime
 
 ## Context
 
-`fiddle-cezi`, task 9.g of epic `fiddle-uk8f`. Epic `fiddle-uk8f` compares producer profiles before it chooses a default: guides, and when feedback arrives. A profile that could add a tool, skip a check or weaken the review would make a cheap arm look good by accepting weaker work.
+fiddle-cezi, task 9.g of epic fiddle-uk8f. Epic fiddle-uk8f compares producer profiles before it chooses a default: guides, and when feedback arrives. A profile that could add a tool, skip a check or weaken the review would make a cheap arm look good by accepting weaker work.
 
 ## Decision
 

@@ -5,7 +5,7 @@ Cites: crates/fiddle-runtime/src/factory/record.rs, crates/fiddle-runtime/src/fa
 
 ## Context
 
-`fiddle-cezi`, task 9.g of epic `fiddle-uk8f`. The legacy routes keep an attempt journal and a report bundle on the host, and they derive the next step from external objects. After a partial failure, a run repeated the creative work, and each capability added a constant to `fiddle-core` and a scheme row to the CLI (ADR 022).
+fiddle-cezi, task 9.g of epic fiddle-uk8f. The legacy routes keep an attempt journal and a report bundle on the host, and they derive the next step from external objects. After a partial failure, a run repeated the creative work, and each capability added a constant to `fiddle-core` and a scheme row to the CLI (ADR 022).
 
 ## Decision
 

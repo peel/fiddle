@@ -154,7 +154,7 @@ check_body() {
     if is_path "$token"; then
       checked=$((checked + 1))
       path_exists "$token" || fail "$label: the body names $token, and no such file exists"
-    elif [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_]*((::|\.)[A-Za-z_][A-Za-z0-9_]*)*$ ]]; then
+    elif [[ "$token" =~ ^[A-Za-z_][A-Za-z0-9_-]*((::|\.)[A-Za-z_][A-Za-z0-9_-]*)*$ ]]; then
       checked=$((checked + 1))
       resolves_as_code "$token" || fail "$label: the body names \`$token\`, which resolves to nothing in the code"
     else
@@ -269,7 +269,7 @@ check() {
 report() {
   local label=$1
   if [ "${#failures[@]}" -eq 0 ]; then
-    echo "$label: holds, $checked checks (qualified names: verbatim in code; bare names: the word exists in code, path not checked), $skipped backtick spans skipped as neither a path nor a symbol"
+    echo "$label: holds, $checked checks (qualified names: verbatim in code; bare names: the word exists in code, path not checked), $skipped backtick spans skipped as neither a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/ nor one name of letters, digits, _ and - joined by :: or ."
   else
     echo "$label: fails, ${#failures[@]} of $checked checks"
     printf '  - %s\n' "${failures[@]}"
@@ -364,6 +364,7 @@ controls=(
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
   "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
   "dotted-substring~runtime~fails~\`factory.record_update\`, which resolves to nothing~s/\\z/\\nSee \`factory.record_update\`.\\n/"
+  "hyphenated-invented~runtime~fails~\`fiddle-corez\`, which resolves to nothing~s/\\z/\\nSee \`fiddle-corez\`.\\n/"
   "invented-module-member~runtime~fails~\`fiddle_runtime::factory::PureStep\`, which resolves to nothing~s/\\z/\\nSee \`fiddle_runtime::factory::PureStep\`.\\n/"
   "invented-crate-path~runtime~fails~\`fiddle_core::FactoryError::exit\`, which resolves to nothing~s/\\z/\\nSee \`fiddle_core::FactoryError::exit\`.\\n/"
   "invented-type-member~runtime~fails~\`FactoryError::String\`, which resolves to nothing~s/\\z/\\nSee \`FactoryError::String\`.\\n/"
@@ -381,7 +382,7 @@ for entry in "${controls[@]}"; do
   fi
 done
 
-echo "documents: $documents_checked of $documents_checked checks hold (qualified names: verbatim in code; bare names: the word exists in code, path not checked); $documents_skipped backtick spans were not checked"
+echo "documents: $documents_checked of $documents_checked checks hold (qualified names: verbatim in code; bare names: the word exists in code, path not checked); $documents_skipped backtick spans were not checked, each neither a path under crates/, scripts/, docs/, tests/, workflows/, skills/, hooks/ or .config/ nor one name of letters, digits, _ and - joined by :: or ."
 echo "controls: $passed of $total as expected"
 if [ "$passed" -ne "$total" ]; then
   echo "FACTORY DOC CONTRACTS: FAIL"
