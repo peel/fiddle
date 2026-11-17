@@ -1,6 +1,6 @@
 # Observed-route operations
 
-Status: read off the source at e436837. A sentence that names a test is held by an assertion in that test; a sentence that names no test claims nothing about a test. The exit table and the diagnostic table are compared, codes and exits, with `crates/fiddle-cli/src/exit.rs` and `FactoryError::exit` in `crates/fiddle-cli/src/factory.rs` by `scripts/tests/factory-doc-contracts.sh`.
+Status: read off the source at 045cc5d. A sentence that names a test is held by an assertion in that test; a sentence that names no test claims nothing about a test. `scripts/tests/factory-doc-contracts.sh` compares the exit table with `crates/fiddle-cli/src/exit.rs`, and the codes and exits of the diagnostic table with the `exit` function of `FactoryError` in `crates/fiddle-cli/src/factory.rs`. It checks the names in this guide: qualified names: verbatim in code; bare names: the word exists in code, path not checked.
 Cites: crates/fiddle-cli/src/exit.rs, crates/fiddle-cli/src/factory.rs, crates/fiddle-cli/src/cli.rs, crates/fiddle-cli/src/main.rs, crates/fiddle-runtime/src/factory/claim.rs, crates/fiddle-runtime/src/factory/legacy.rs, crates/fiddle-runtime/src/factory/git_record.rs, crates/fiddle-runtime/src/factory/reservation.rs, crates/fiddle-runtime/src/ledger/spool.rs, scripts/tests/factory-doc-contracts.sh, FactoryError, UNRESOLVED_EFFECT, BUDGET_EXHAUSTED, MAX_SPOOL_BYTES, SPOOL_ENV, ReservationError::NotAnIncrease, route, Route, run_outcome
 
 This guide tells an operator how to select, run, inspect and recover an observed route. [factory-observed-runtime.md](../technical/factory-observed-runtime.md) describes the runtime. [observed-acceptance.md](observed-acceptance.md) describes how the route is verified.
@@ -95,7 +95,7 @@ A second `run` of a finished generation reuses each retained output and asks no 
 
 ## Diagnostic codes
 
-Each refusal prints its code. The table gives the exit that `FactoryError::exit` assigns.
+Each refusal prints its code. The table gives the exit that `exit` in `FactoryError` assigns.
 
 | code | exit | cause |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ A step suspends the run. Then `suspension.reason` in `fiddle.run.v1` is one of t
 | `needs_input` | the agent stopped on a question |
 | `budget_exhausted` | the account cannot pay the next request |
 
-Completion suspends the run. Only `github.pull_request` links a completion. After its tail, it reads the checks of the pull request. Then `suspension` is null, and the `code` of the `reason` in `completion` names the cause. `Completion::outcome` maps each code to an outcome:
+Completion suspends the run. Only `github.pull_request` links a completion. After its tail, it reads the checks of the pull request. Then `suspension` is null, and the `code` of the `reason` in `completion` names the cause. `outcome` in `Completion` maps each code to an outcome:
 
 | `code` | `outcome` | exit |
 | --- | --- | --- |

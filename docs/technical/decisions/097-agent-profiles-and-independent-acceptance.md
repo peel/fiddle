@@ -11,7 +11,7 @@ Cites: crates/fiddle-runtime/src/factory/agent_profile.rs, crates/fiddle-runtime
 
 **Approve each `AgentProfile` against the acceptance digest of the gate, and refuse a profile that offers a tool, a sensor or a repair the capability does not approve. Keep `IsolationProfile` a separate, required key. Never promote a profile from model output or from a pilot.**
 
-`DevelopmentFeedback` is `FinalGate`, `OnDemand` or `OnFailure`. Only `OnDemand` names sensors (`ProfileRefusal::Withheld`). Only `OnFailure` allows repairs, and it needs at least one (`ProfileRefusal::Cadence`). A profile approved against another gate is refused at registration and at admission (`ProfileRefusal::Gate`, `Selected::admit`). An agent ends with one `TerminalKind`: `Finished`, `NoChange`, `NeedsInput` or `Rejected`, each with a typed payload.
+`DevelopmentFeedback` is `FinalGate`, `OnDemand` or `OnFailure`. Only `OnDemand` names sensors (`ProfileRefusal::Withheld`). Only `OnFailure` allows repairs, and it needs at least one (`ProfileRefusal::Cadence`). A profile approved against another gate is refused at registration and at admission (`ProfileRefusal::Gate`, `admit` in `Selected`). An agent ends with one `TerminalKind`: `Finished`, `NoChange`, `NeedsInput` or `Rejected`, each with a typed payload.
 
 ## Consequences
 

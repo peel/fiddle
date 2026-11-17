@@ -31,7 +31,7 @@ files="$scratch/files"
 [ -s "$scratch/code-files" ] || { echo "CANNOT RUN: no code file to resolve a citation against" >&2; exit 2; }
 (cd "$root" && while IFS= read -r file; do cat -- "$file" 2>/dev/null; printf '\n'; done < "$scratch/code-files") > "$corpus"
 grep -aoE '[A-Za-z_][A-Za-z0-9_]*' "$corpus" | sort -u > "$words"
-declare -A known=() dotted=() existing=() owned=()
+declare -A known=() dotted=() existing=() spelled=()
 while IFS= read -r word; do known[$word]=1; done < "$words"
 [ "${#known[@]}" -gt 1000 ] || { echo "CANNOT RUN: the code gave ${#known[@]} identifiers, too few to resolve a citation" >&2; exit 2; }
 (cd "$root" && git ls-files -co --exclude-standard) > "$files"
@@ -43,30 +43,6 @@ awk '/^pub const [A-Z_]*: u8 = [0-9]+;/ { gsub(/;/, "", $NF); print $NF } /=> [0
   "$root/$exit_source" | sort -un > "$scratch/exits"
 grep -oE 'code\(fiddle::factory::[a-z_]+\)' "$root/$factory_source" \
   | sed -e 's/^code(//' -e 's/)$//' | sort -u > "$scratch/diagnostics"
-cat > "$scratch/members.pl" <<'PERL'
-my ($owner, $member) = @ARGV;
-chomp(my @files = <STDIN>);
-my $head = qr/(?:(?:struct|enum|trait|union)\s+\Q$owner\E\b|impl\b(?:\s*<[^>{]*>)?\s+(?:[A-Za-z_][\w:<>, ]*\s+for\s+)?\Q$owner\E\b)[^;{]*\{/;
-for my $file (@files) {
-  open my $in, '<', $file or next;
-  my $src = do { local $/; <$in> };
-  $src =~ s{r(#*)".*?"\1}{""}gs;
-  $src =~ s{"(?:\\.|[^"\\])*"}{""}gs;
-  $src =~ s{'(?:\\.|[^'\\])'}{''}g;
-  $src =~ s{//[^\n]*}{}g;
-  while ($src =~ /$head/g) {
-    my ($start, $depth, $i) = (pos($src), 1, pos($src));
-    while ($depth > 0 && $i < length $src) {
-      my $c = substr($src, $i++, 1);
-      $depth++ if $c eq '{';
-      $depth-- if $c eq '}';
-    }
-    my $body = substr($src, $start, $i - $start);
-    if ($body =~ /(?<![\w])\Q$member\E(?![\w])/) { print "$file\n"; exit 0; }
-  }
-}
-exit 1;
-PERL
 cat > "$scratch/exits.pl" <<'PERL'
 my ($exit_rs, $factory_rs) = @ARGV;
 open my $e, '<', $exit_rs or die; my %const; my %num;
@@ -117,89 +93,25 @@ cites_of() {
     | sed -e 's/^[[:blank:]]*//' -e 's/[[:blank:]]*$//' | grep -v '^$' || true
 }
 
-crate_source() {
-  local name=${1//_/-}
-  if [ -f "$root/crates/$name/Cargo.toml" ]; then
-    echo "crates/$name/src/"
-  elif [ -f "$root/crates/fiddle-acceptance/fixtures/$name/Cargo.toml" ]; then
-    echo "crates/fiddle-acceptance/fixtures/$name/src/"
-  fi
-}
+perl -0ne 'while (/\buse\s+([^;{]*?)::\{([^;]*?)\}\s*;/gs) { my ($path, $group) = ($1, $2); $path =~ s/\s+//g; for my $item (split /,/, $group) { $item =~ s/^\s+|\s+$//g; $item =~ s/\s+as\s+\w+$//; print "${path}::$item\n" if $item =~ /^\w+$/; } }' < "$corpus" | sort -u > "$scratch/grouped"
 
-under_prefix() {
-  local file=$1 segment first=1 base
-  shift
-  for segment in "$@"; do
-    if [ "$first" -eq 1 ]; then
-      first=0
-      base=$(crate_source "$segment")
-      if [ -n "$base" ]; then
-        [[ "$file" == "$base"* ]] || return 1
-        continue
-      fi
+verbatim() {
+  local token=$1
+  if [ -z "${spelled[$token]:-}" ]; then
+    if grep -aqwF -- "$token" "$corpus" || grep -qxF -- "$token" "$scratch/grouped"; then
+      spelled[$token]=yes
+    else
+      spelled[$token]=no
     fi
-    [[ "/$file" == */"$segment"/* ]] || return 1
-  done
-}
-
-any_file_holds() {
-  local pattern=$1 file
-  while IFS= read -r file; do
-    [ -n "$file" ] || continue
-    if grep -aqE -- "$pattern" "$root/$file"; then
-      cat >/dev/null
-      return 0
-    fi
-  done
-  return 1
-}
-
-qualified() {
-  local token=$1 leaf=${1##*::} rest owner base file
-  local -a prefix=()
-  rest=${token%::*}
-  owner=${rest##*::}
-  if [[ "$rest" == *::* ]]; then
-    local before=${rest%::*}
-    read -r -a prefix <<<"${before//::/ }"
   fi
-  if [ -n "${owned[$token]:-}" ]; then
-    [ "${owned[$token]}" = yes ]
-    return
-  fi
-  owned[$token]=no
-  local word="(^|[^A-Za-z0-9_])${leaf}([^A-Za-z0-9_]|\$)"
-  local declared="(fn|struct|enum|trait|type|const|static|mod|union|macro_rules!) ${leaf}([^A-Za-z0-9_]|\$)|proc_macro_derive\(${leaf}([^A-Za-z0-9_]|\$)|pub use [^;]*${word}"
-  base=$(crate_source "$owner")
-  if [[ "$owner" == *.rs ]]; then
-    grep -E "(^|/)${owner//./\\.}\$" "$scratch/code-files" | while IFS= read -r file; do
-      if under_prefix "$file" "${prefix[@]}"; then echo "$file"; fi
-    done | any_file_holds "$word" && owned[$token]=yes
-  elif [ "${token%%::*}" = fiddle ] && [ -z "$(crate_source fiddle)" ]; then
-    grep -aqF -- "$token" "$corpus" && owned[$token]=yes
-  elif [ -n "$base" ]; then
-    grep -E "^${base}" "$scratch/code-files" | any_file_holds "$declared" && owned[$token]=yes
-  elif [[ "$owner" =~ ^[a-z_]+$ ]] && (cd "$root" && grep -qE "^${owner//_/-}( |\\.| *=)" Cargo.toml crates/*/Cargo.toml); then
-    if grep -aqF -- "$owner::$leaf" "$corpus" \
-      || grep -aqE -- "use ${owner}::\\{[^}]*${word}" "$corpus"; then
-      owned[$token]=yes
-    fi
-  elif [[ "$owner" =~ ^[A-Z] ]]; then
-    if (cd "$root" && perl "$scratch/members.pl" "$owner" "$leaf" < "$scratch/code-files" >/dev/null); then
-      owned[$token]=yes
-    fi
-  else
-    grep -E "(^|/)${owner}(\\.rs\$|/)" "$scratch/code-files" | while IFS= read -r file; do
-      if under_prefix "$file" "${prefix[@]}"; then echo "$file"; fi
-    done | any_file_holds "$word" && owned[$token]=yes
-  fi
-  [ "${owned[$token]}" = yes ]
+  [ "${spelled[$token]}" = yes ]
 }
 
 resolves_as_code() {
   local token=$1 leaf=${1##*::}
-  if [[ "$token" == *::* ]] && ! qualified "$token"; then
-    return 1
+  if [[ "$token" == *::* ]]; then
+    verbatim "$token"
+    return
   fi
   case "$leaf" in
     *.*|*-*)
@@ -257,6 +169,21 @@ check_body() {
     [ -n "$target" ] || continue
     [ -e "$origin/$target" ] || fail "$label: the link $target resolves to no file"
   done < <(prose "$file" | grep -oE '\]\([^)]+\)' | sed -e 's/^](//' -e 's/)$//' | grep -vE '^(https?:|mailto:|#)' || true)
+}
+
+uses_of() {
+  perl -0ne 'while (/^[ \t]*(use\s[^;]*;)/gms) { my $u = $1; $u =~ s/\s+/ /g; $u =~ s/\{ /{/g; $u =~ s/,? \}/}/g; print "$u\n"; }'
+}
+
+check_imports() {
+  local file=$1 statement count=0
+  while IFS= read -r statement; do
+    count=$((count + 1))
+    checked=$((checked + 1))
+    grep -qxF -- "$statement" "$scratch/fixture-uses" \
+      || fail "runtime: the recipe imports \"$statement\", and no use statement of the fixture is that text"
+  done < <(awk '/^```rust/ { inside = 1; next } /^```/ { inside = 0 } inside' "$file" | uses_of)
+  [ "$count" -gt 0 ] || fail "runtime: the recipe shows no use statement to compare with the fixture"
 }
 
 check_commands() {
@@ -336,6 +263,7 @@ check() {
     check_body "$label" "$file" "$(dirname "$root/$origin")"
     check_commands "$label" "$file"
   done
+  check_imports "$runtime"
   check_exits "$operations"
   check_diagnostics "$operations"
 }
@@ -343,12 +271,15 @@ check() {
 report() {
   local label=$1
   if [ "${#failures[@]}" -eq 0 ]; then
-    echo "$label: holds, $checked checks, $skipped backtick spans skipped as neither a path nor a symbol"
+    echo "$label: holds, $checked checks (qualified names: verbatim in code; bare names: the word exists in code, path not checked), $skipped backtick spans skipped as neither a path nor a symbol"
   else
     echo "$label: fails, ${#failures[@]} of $checked checks"
     printf '  - %s\n' "${failures[@]}"
   fi
 }
+
+cat "$root/crates/fiddle-acceptance/fixtures/capability-extension/src/"*.rs | uses_of | sort -u > "$scratch/fixture-uses"
+[ -s "$scratch/fixture-uses" ] || { echo "CANNOT RUN: the capability-extension fixture gave no use statement" >&2; exit 2; }
 
 echo "derived: $(wc -l < "$scratch/exits" | tr -d ' ') exit codes from $exit_source, $(wc -l < "$scratch/diagnostics" | tr -d ' ') diagnostic codes from $factory_source, $code_files code files"
 
@@ -434,12 +365,11 @@ controls=(
   "exit-row-missing~operations~fails~writes exit 12, and the exit table has no row~s/^\\| 12 \\|/| twelve |/mg"
   "diagnostic-missing~operations~fails~declares fiddle::factory::record_moved, and the operator table~s/fiddle::factory::record_moved/fiddle::factory::record_shifted/g"
   "diagnostic-exit-wrong~operations~fails~gives fiddle::factory::record_moved exit 11, and the operator table gives another~s/(\`fiddle::factory::record_moved\` \\| )11/\${1}2/"
-  "qualifier-wrong~runtime~fails~\`ClaimPhase::Exhausted\`, which resolves to nothing~s/\\z/\\nA claim may be \`ClaimPhase::Exhausted\`.\\n/"
-  "type-member-wrong~runtime~fails~\`FactoryError::Exhausted\`, which resolves to nothing~s/\\z/\\nA refusal may be \`FactoryError::Exhausted\`.\\n/"
-  "crate-qualifier-wrong~runtime~fails~\`fiddle_core::compare_store\`, which resolves to nothing~s/\\z/\\nThe core offers \`fiddle_core::compare_store\`.\\n/"
-  "dependency-qualifier-wrong~runtime~fails~\`serde::ClaimPhase\`, which resolves to nothing~s/\\z/\\nA phase is \`serde::ClaimPhase\`.\\n/"
-  "module-qualifier-wrong~runtime~fails~\`legacy::compare_store\`, which resolves to nothing~s/\\z/\\nAdoption calls \`legacy::compare_store\`.\\n/"
-  "file-qualifier-wrong~runtime~fails~\`exit.rs::compare_store\`, which resolves to nothing~s/\\z/\\nThe exit is \`exit.rs::compare_store\`.\\n/"
+  "invented-module-member~runtime~fails~\`fiddle_runtime::factory::PureStep\`, which resolves to nothing~s/\\z/\\nSee \`fiddle_runtime::factory::PureStep\`.\\n/"
+  "invented-crate-path~runtime~fails~\`fiddle_core::FactoryError::exit\`, which resolves to nothing~s/\\z/\\nSee \`fiddle_core::FactoryError::exit\`.\\n/"
+  "invented-type-member~runtime~fails~\`FactoryError::String\`, which resolves to nothing~s/\\z/\\nSee \`FactoryError::String\`.\\n/"
+  "invented-crate-member~runtime~fails~\`fiddle_runtime::Echo\`, which resolves to nothing~s/\\z/\\nSee \`fiddle_runtime::Echo\`.\\n/"
+  "recipe-import-differs~runtime~fails~no use statement of the fixture is that text~s/use fiddle_runtime::effect::EffectDescriptor;/use fiddle_runtime::effect::{EffectDescriptor, Executor};/"
   "system-unlinked~system~fails~does not link the operator guide~s/observed-operations\\.md/observed-ops.md/g"
 )
 
@@ -452,7 +382,7 @@ for entry in "${controls[@]}"; do
   fi
 done
 
-echo "documents: $documents_checked of $documents_checked checks hold; $documents_skipped backtick spans were not checked"
+echo "documents: $documents_checked of $documents_checked checks hold (qualified names: verbatim in code; bare names: the word exists in code, path not checked); $documents_skipped backtick spans were not checked"
 echo "controls: $passed of $total as expected"
 if [ "$passed" -ne "$total" ]; then
   echo "FACTORY DOC CONTRACTS: FAIL"
