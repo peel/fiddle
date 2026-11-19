@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+FACTORY="identities"
+HOME_REPOSITORY="snowplow-incubator/snowplow-identities"
+EXPORT_SOURCE="crates/fiddle-runtime/src/ledger/client.rs"
+LEGACY_SCHEMA="fiddle.run.v0"
+TOTAL=10
+
+cannot() { echo "live-factory-ledger: CANNOT RUN: $*" >&2; exit 2; }
+fail() { echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
+note() { echo "live-factory-ledger: $*"; }
+
+case "$#:${1:-}" in
+  0:) MODE=live ;;
+  1:--check-prerequisites) MODE=check ;;
+  *) cannot "the only argument is --check-prerequisites; with no argument the script runs the live lane. The argument is not repeated here" ;;
+esac
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)" || cannot "the repository root does not resolve"
+
+PRESENT=0
+COUNTED=0
+MISSING=()
+
+record() {
+  local name=$1 verdict=$2 detail=$3
+  COUNTED=$((COUNTED + 1))
+  if [ "$verdict" = present ]; then
+    PRESENT=$((PRESENT + 1))
+  else
+    MISSING+=("$name")
+  fi
+  note "prerequisite $name: $verdict: $detail"
+}
+
+on_path() {
+  local tool=$1
+  if command -v "$tool" >/dev/null 2>&1; then
+    record "$tool" present "$(command -v "$tool")"
+  else
+    record "$tool" missing "not on the PATH"
+  fi
+}
+
+ledger_value() {
+  awk -v want="$2" '
+    /^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[[[:space:]]*ledger[[:space:]]*\][[:space:]]*(#.*)?$/); next }
+    inside {
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      key = line
+      sub(/[[:space:]]*=.*$/, "", key)
+      if (key != want) next
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      if (line ~ /^"[^"]*"[[:space:]]*(#.*)?$/) { sub(/^"/, "", line); sub(/".*$/, "", line); print line; exit }
+      print "<not a plain string>"; exit
+    }
+  ' "$1"
+}
+
+has_table() {
+  awk -v want="$2" '
+    BEGIN { top = 1 }
+    /^[[:space:]]*\[/ {
+      header = $0
+      sub(/#.*$/, "", header)
+      gsub(/[[:space:]]/, "", header)
+      gsub(/[][]/, "", header)
+      if (header == want || index(header, want ".") == 1) { found = 1 }
+      top = 0
+      next
+    }
+    top && $0 ~ "^[[:space:]]*" want "[[:space:]]*[=.]" { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1"
+}
+
+workspace_fixture() {
+  awk '
+    /^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\]/); next }
+    inside && /^[[:space:]]*fixture[[:space:]]*=[[:space:]]*"[^"]*"/ { line = $0; sub(/^[^"]*"/, "", line); sub(/".*$/, "", line); print line; exit }
+  ' "$1"
+}
+
+check_fiddle() {
+  if ! command -v fiddle >/dev/null 2>&1; then
+    record fiddle missing "not on the PATH"
+    return
+  fi
+  local version revision
+  version=$(fiddle --version 2>/dev/null) || { record fiddle missing "fiddle --version did not answer"; return; }
+  revision=$(printf '%s\n' "$version" | sed -n 's/^fiddle [^ ]* (\([0-9a-f]\{40\}\))$/\1/p')
+  if [ -z "$revision" ]; then
+    record fiddle missing "fiddle --version names no 40-digit source revision, so whether it holds the ledger export is unknown"
+  elif ! command -v git >/dev/null 2>&1; then
+    record fiddle missing "git is not on the PATH, so revision $revision cannot be read"
+  elif ! git -C "$ROOT" cat-file -e "$revision^{commit}" 2>/dev/null; then
+    record fiddle missing "revision $revision is not in this repository, so whether it holds the ledger export is unknown"
+  elif ! git -C "$ROOT" cat-file -e "$revision:$EXPORT_SOURCE" 2>/dev/null; then
+    record fiddle missing "revision $revision has no $EXPORT_SOURCE, so it holds no ledger export"
+  else
+    BUILD="$version"
+    record fiddle present "$(command -v fiddle), revision $revision holds $EXPORT_SOURCE"
+  fi
+}
+
+check_token() {
+  if [ -n "${FACTORY_LEDGER_TOKEN:-}" ] && [ -n "${FACTORY_LEDGER_TOKEN//[[:space:]]/}" ]; then
+    record FACTORY_LEDGER_TOKEN present "set"
+  else
+    record FACTORY_LEDGER_TOKEN missing "unset"
+  fi
+}
+
+check_url() {
+  local url=${FACTORY_LEDGER_URL:-}
+  local rest authority
+  if [ -z "$url" ]; then
+    record FACTORY_LEDGER_URL missing "unset"
+    return
+  fi
+  rest=${url#*://}
+  authority=${rest%%[/?#]*}
+  case "$authority" in
+    *@*) record FACTORY_LEDGER_URL missing "names a user name or a password; a credential travels only as the bearer token, and the URL is not repeated here"; return ;;
+  esac
+  case "$url" in
+    https://?*) ;;
+    *) record FACTORY_LEDGER_URL missing "not https; the token travels over https only"; return ;;
+  esac
+  [ -n "$authority" ] || { record FACTORY_LEDGER_URL missing "names no host"; return; }
+  BASE_URL=${url%/}
+  record FACTORY_LEDGER_URL present "$BASE_URL"
+}
+
+check_invocation() {
+  local invocation=${FIDDLE_LEDGER_LIVE_INVOCATION:-}
+  if [ -z "$invocation" ]; then
+    record FIDDLE_LEDGER_LIVE_INVOCATION missing "unset"
+    return
+  fi
+  if [[ "$invocation" =~ ^jira:[A-Z][A-Z0-9]*-[1-9][0-9]*$ ]]; then
+    QUEUE_WANTED=toil
+  elif [ "$invocation" = cve ]; then
+    QUEUE_WANTED=cve
+  elif [[ "$invocation" =~ ^pr:[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+#[1-9][0-9]*$ ]]; then
+    QUEUE_WANTED=steer
+  else
+    record FIDDLE_LEDGER_LIVE_INVOCATION missing "not jira:<KEY>, cve or pr:<owner>/<repo>#<number>, the three routes the $FACTORY declaration reads"
+    return
+  fi
+  record FIDDLE_LEDGER_LIVE_INVOCATION present "$invocation, on the queue $QUEUE_WANTED"
+}
+
+check_config() {
+  local config=${FIDDLE_LEDGER_CONFIG:-}
+  local actor queue trigger endpoint token
+  if [ -z "$config" ]; then
+    record FIDDLE_LEDGER_CONFIG missing "unset; name the deployment document the live run loads"
+    return
+  fi
+  [ -f "$config" ] || { record FIDDLE_LEDGER_CONFIG missing "$config is not a file"; return; }
+  if has_table "$config" factory; then
+    record FIDDLE_LEDGER_CONFIG missing "the document has a [factory] table, so fiddle runs the observed route, and an observed run exports nothing to the ledger"
+    return
+  fi
+  has_table "$config" ledger || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger] table, so the run exports nothing"; return; }
+  has_table "$config" ledger.outcomes || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger.outcomes] table, so every outcome is unexported"; return; }
+  actor=$(ledger_value "$config" actor)
+  queue=$(ledger_value "$config" queue)
+  trigger=$(ledger_value "$config" trigger)
+  endpoint=$(ledger_value "$config" endpoint)
+  token=$(ledger_value "$config" token)
+  [ "$actor" = "$FACTORY" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] actor is ${actor:-absent}, not $FACTORY"; return; }
+  case "$trigger" in
+    ""|manual) ;;
+    *) record FIDDLE_LEDGER_CONFIG missing "[ledger] trigger is $trigger, and the declaration keeps manual"; return ;;
+  esac
+  [ -z "$endpoint" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] writes endpoint, so the run would not use FACTORY_LEDGER_URL"; return; }
+  if [ -n "$token" ] || grep -qE '^[[:space:]]*token[[:space:]]*=' <(awk '/^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[[[:space:]]*ledger[[:space:]]*\]/); next } inside' "$config"); then
+    record FIDDLE_LEDGER_CONFIG missing "[ledger] writes token, so the run would not use FACTORY_LEDGER_TOKEN"
+    return
+  fi
+  if [ -n "${QUEUE_WANTED:-}" ] && [ "$queue" != "$QUEUE_WANTED" ]; then
+    record FIDDLE_LEDGER_CONFIG missing "[ledger] queue is ${queue:-absent}, and ${FIDDLE_LEDGER_LIVE_INVOCATION} runs on the queue $QUEUE_WANTED"
+    return
+  fi
+  [ -n "$queue" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] names no queue"; return; }
+  CONFIG="$config"
+  CONFIG_QUEUE="$queue"
+  record FIDDLE_LEDGER_CONFIG present "$config: legacy route, [ledger] actor $actor, queue $queue, trigger ${trigger:-manual by default}"
+}
+
+check_spool() {
+  local written=""
+  [ -n "${CONFIG:-}" ] && written=$(ledger_value "$CONFIG" spool)
+  if [ -n "$written" ]; then
+    record spool present "[ledger] spool $written"
+  elif [ -n "${FACTORY_LEDGER_SPOOL:-}" ]; then
+    record spool present "FACTORY_LEDGER_SPOOL $FACTORY_LEDGER_SPOOL"
+  else
+    record spool missing "neither [ledger] spool nor FACTORY_LEDGER_SPOOL names one, and fiddle has no default spool"
+  fi
+}
+
+check_declaration() {
+  local clone=${FIDDLE_LEDGER_DECLARATION:-}
+  local top origin branch tip name
+  if [ -z "$clone" ]; then
+    record declaration missing "FIDDLE_LEDGER_DECLARATION is unset; name a local clone of $HOME_REPOSITORY"
+    return
+  fi
+  command -v git >/dev/null 2>&1 || { record declaration missing "git is not on the PATH, so the clone cannot be read"; return; }
+  [ -d "$clone" ] || { record declaration missing "FIDDLE_LEDGER_DECLARATION is not a directory"; return; }
+  top=$(git -C "$clone" rev-parse --show-toplevel 2>/dev/null) || { record declaration missing "FIDDLE_LEDGER_DECLARATION is not a git clone"; return; }
+  origin=$(git -C "$clone" remote get-url origin 2>/dev/null) || { record declaration missing "the clone has no origin remote"; return; }
+  case "$origin" in
+    *"$HOME_REPOSITORY"|*"$HOME_REPOSITORY".git|*"$HOME_REPOSITORY"/|*"$HOME_REPOSITORY".git/) ;;
+    *) record declaration missing "the origin of the clone is not $HOME_REPOSITORY"; return ;;
+  esac
+  branch=$(git -C "$clone" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) \
+    || { record declaration missing "origin/HEAD is not set in the clone, so its default branch is unknown; run git remote set-head origin --auto"; return; }
+  tip=$(git -C "$clone" rev-parse --verify --quiet "$branch^{commit}") || { record declaration missing "$branch does not resolve in the clone"; return; }
+  name=$(git -C "$clone" show "$branch:.factory/factory.yaml" 2>/dev/null | sed -n 's/^name:[[:space:]]*//p' | head -1)
+  [ -n "$name" ] || { record declaration missing "$branch:.factory/factory.yaml is absent or names no factory, so no declaration is applied"; return; }
+  [ "$name" = "$FACTORY" ] || { record declaration missing "$branch:.factory/factory.yaml names the factory $name, not $FACTORY"; return; }
+  git -C "$clone" cat-file -e "$branch:.factory/agents/$FACTORY.yaml" 2>/dev/null \
+    || { record declaration missing "$branch:.factory/agents/$FACTORY.yaml is absent, so the agent fiddle writes as is not declared"; return; }
+  if git -C "$clone" grep -q -F APPROVER-TO-BE-NAMED "$branch" -- .factory 2>/dev/null; then
+    record declaration missing "$branch:.factory still holds APPROVER-TO-BE-NAMED, so the operator has not named the approver"
+    return
+  fi
+  DECLARATION_CLONE="$top"
+  DECLARATION_BRANCH="$branch"
+  DECLARATION_TIP="$tip"
+  record declaration present "$branch:.factory names $FACTORY at $tip, as of the last fetch of the clone; the live lane checks the remote again"
+}
+
+on_path jq
+on_path curl
+on_path git
+check_fiddle
+check_token
+check_url
+check_invocation
+check_config
+check_spool
+check_declaration
+
+[ "$COUNTED" -eq "$TOTAL" ] || cannot "the script counted $COUNTED prerequisites and expects $TOTAL"
+
+note "route: legacy. The lane loads a document with no [factory] table, because only the legacy route of fiddle run exports a ledger batch; an observed run exports nothing"
+note "scope: the declaration line reads the clone at its last fetch. That the ledger holds a factory token for $FACTORY is checked only by the live lane, with GET /v1/whoami"
+
+if [ "$PRESENT" -ne "$TOTAL" ]; then
+  ABSENT_NAMES=$(printf '%s, ' "${MISSING[@]}")
+  ABSENT_NAMES=${ABSENT_NAMES%, }
+  note "$PRESENT of $TOTAL prerequisites present; missing: $ABSENT_NAMES"
+  cannot "$((TOTAL - PRESENT)) of $TOTAL prerequisites are missing ($ABSENT_NAMES), so the lane does not start"
+fi
+note "$PRESENT of $TOTAL prerequisites present"
+[ "$MODE" = check ] && exit 0
+
+[[ "$FACTORY_LEDGER_TOKEN" =~ ^[!-~]+$ ]] && [[ "$FACTORY_LEDGER_TOKEN" != *[\"\\]* ]] \
+  || cannot "the token cannot be sent as a bearer header"
+
+umask 077
+EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/live-factory-ledger-XXXXXX") || cannot "no evidence directory can be made"
+note "evidence $EVIDENCE"
+
+holds_token() { grep -qF -f <(printf '%s\n' "$FACTORY_LEDGER_TOKEN") "$1"; }
+
+ledger() {
+  local method=$1 route=$2 out=$3 body=${4:-}
+  local -a data=()
+  [ -n "$body" ] && data=(--header 'Content-Type: application/json' --data-binary "@$body")
+  HTTP_STATUS=""
+  printf 'header = "Authorization: Bearer %s"\n' "$FACTORY_LEDGER_TOKEN" \
+    | curl --config - --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
+        --request "$method" --header 'Accept: application/json' "${data[@]}" \
+        --output "$out" --write-out '%{http_code}' "$BASE_URL/$route" > "$out.status" 2> "$out.curl"
+  local rc=$?
+  if [ -f "$out" ] && holds_token "$out"; then
+    rm -f "$out"
+    cannot "the ledger echoed the token in its answer to $method /$route; the answer was deleted"
+  fi
+  HTTP_STATUS=$(cat "$out.status" 2>/dev/null)
+  return "$rc"
+}
+
+REMOTE_TIP=$(git -C "$DECLARATION_CLONE" ls-remote origin "refs/heads/${DECLARATION_BRANCH#origin/}" 2>/dev/null | cut -f1)
+[ -n "$REMOTE_TIP" ] || cannot "the origin of the declaration clone did not answer for ${DECLARATION_BRANCH#origin/}"
+[ "$REMOTE_TIP" = "$DECLARATION_TIP" ] || cannot "the clone holds $DECLARATION_TIP and the remote holds $REMOTE_TIP; fetch the clone and check again"
+
+ledger GET v1/whoami "$EVIDENCE/whoami.json" || cannot "the ledger did not answer GET /v1/whoami ($(head -c 300 "$EVIDENCE/whoami.json.curl" 2>/dev/null))"
+[ "$HTTP_STATUS" = 200 ] || cannot "GET /v1/whoami answered HTTP $HTTP_STATUS"
+KIND=$(jq -r '.kind // empty' "$EVIDENCE/whoami.json" 2>/dev/null)
+SUBJECT=$(jq -r '.subject // empty' "$EVIDENCE/whoami.json" 2>/dev/null)
+[ "$KIND" = factory ] || cannot "GET /v1/whoami answered a token of kind ${KIND:-none}; the lane writes only with a factory token"
+[ "$SUBJECT" = "$FACTORY" ] || cannot "GET /v1/whoami answered the factory ${SUBJECT:-none}, not $FACTORY"
+note "whoami: kind $KIND, subject $SUBJECT"
+
+fiddle --config "$CONFIG" config check --json > "$EVIDENCE/config-check.json" 2> "$EVIDENCE/config-check.stderr"
+RC=$?
+[ "$RC" -eq 0 ] || cannot "fiddle config check exited $RC; read $EVIDENCE/config-check.stderr"
+jq -e --arg factory "$FACTORY" --arg queue "$CONFIG_QUEUE" \
+  '(.factory == null) and .ledger.identity.factory == $factory and .ledger.actor == $factory and .ledger.queue == $queue' \
+  "$EVIDENCE/config-check.json" >/dev/null \
+  || cannot "fiddle config check does not report the legacy route, the factory $FACTORY, the actor $FACTORY and the queue $CONFIG_QUEUE"
+
+FIXTURE=$(workspace_fixture "$CONFIG")
+FIXTURE_REVISION=unknown
+[ -n "$FIXTURE" ] && FIXTURE_REVISION=$(git -C "$FIXTURE" rev-parse HEAD 2>/dev/null || echo unknown)
+
+STARTED=$(date -u +%s)
+STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+fiddle --config "$CONFIG" run "$FIDDLE_LEDGER_LIVE_INVOCATION" --json > "$EVIDENCE/run.json" 2> "$EVIDENCE/run.stderr"
+RUN_EXIT=$?
+FINISHED=$(date -u +%s)
+note "fiddle run $FIDDLE_LEDGER_LIVE_INVOCATION exited $RUN_EXIT after $((FINISHED - STARTED)) s"
+
+jq -e --arg schema "$LEGACY_SCHEMA" '.schema == $schema and (.export | type) == "object"' "$EVIDENCE/run.json" >/dev/null 2>&1 \
+  || fail "the run printed no $LEGACY_SCHEMA report with an export; read $EVIDENCE/run.stderr"
+EXPORT_STATUS=$(jq -r '.export.status' "$EVIDENCE/run.json")
+[ "$EXPORT_STATUS" = delivered ] \
+  || fail "the export is $EXPORT_STATUS, not delivered: $(jq -c '{refusal: .export.refusal, http_status: .export.http_status, reason: .export.reason, diagnostics: .export.diagnostics}' "$EVIDENCE/run.json")"
+RUN_ID=$(jq -r '.activation.run_id // empty' "$EVIDENCE/run.json")
+[ -n "$RUN_ID" ] || fail "the run report has no activation.run_id"
+WRITTEN=$(jq -c '.export.records' "$EVIDENCE/run.json")
+SENT=$(jq '.export.records | length' "$EVIDENCE/run.json")
+[ "$SENT" -gt 0 ] || fail "the export delivered no record id"
+
+ledger GET "v1/records?run_id=$RUN_ID&limit=1000" "$EVIDENCE/records.json" || fail "the ledger did not answer GET /v1/records for run $RUN_ID"
+[ "$HTTP_STATUS" = 200 ] || fail "GET /v1/records answered HTTP $HTTP_STATUS"
+READ=$(jq '.records | length' "$EVIDENCE/records.json" 2>/dev/null) || fail "GET /v1/records answered no records array"
+[ "$READ" -lt 1000 ] || fail "GET /v1/records filled its limit of 1000, so the read may be incomplete"
+ABSENT=$(jq -c --argjson want "$WRITTEN" '$want - [.records[].id]' "$EVIDENCE/records.json")
+[ "$ABSENT" = "[]" ] || fail "the ledger holds $((SENT - $(jq 'length' <<<"$ABSENT"))) of $SENT records the export named; absent: $ABSENT"
+FOREIGN=$(jq --arg factory "$FACTORY" --argjson want "$WRITTEN" '[.records[] | select(.id | IN($want[])) | select(.written_by != $factory)] | length' "$EVIDENCE/records.json")
+[ "$FOREIGN" -eq 0 ] || fail "$FOREIGN of $SENT records were written by another subject than $FACTORY"
+note "records: $SENT of $SENT written ids read back for run $RUN_ID, each written by $FACTORY"
+
+jq --argjson want "$WRITTEN" '{records: [.records[] | select(.id | IN($want[])) | del(.seq, .recorded_at, .written_by, .factory)]}' \
+  "$EVIDENCE/records.json" > "$EVIDENCE/replay.json"
+ledger POST v1/records "$EVIDENCE/replay-answer.json" "$EVIDENCE/replay.json" || fail "the ledger did not answer the replay"
+[ "$HTTP_STATUS" = 200 ] || fail "the replay answered HTTP $HTTP_STATUS: $(head -c 300 "$EVIDENCE/replay-answer.json")"
+ACCEPTED=$(jq -r '.accepted' "$EVIDENCE/replay-answer.json")
+DUPLICATES=$(jq -r '.duplicates' "$EVIDENCE/replay-answer.json")
+[ "$ACCEPTED" = 0 ] && [ "$DUPLICATES" = "$SENT" ] \
+  || fail "the replay of $SENT records answered $ACCEPTED accepted and $DUPLICATES duplicates, not 0 and $SENT"
+note "replay: 0 accepted, $DUPLICATES of $SENT duplicates"
+
+jq -n \
+  --slurpfile run "$EVIDENCE/run.json" \
+  --arg invocation "$FIDDLE_LEDGER_LIVE_INVOCATION" \
+  --arg factory "$FACTORY" \
+  --arg queue "$CONFIG_QUEUE" \
+  --arg build "$BUILD" \
+  --arg fixture "${FIXTURE:-unknown}" \
+  --arg fixture_revision "$FIXTURE_REVISION" \
+  --arg declaration "$DECLARATION_BRANCH at $DECLARATION_TIP" \
+  --arg started_at "$STARTED_AT" \
+  --argjson wall_seconds "$((FINISHED - STARTED))" \
+  --argjson run_exit "$RUN_EXIT" \
+  --argjson read "$SENT" \
+  --argjson accepted "$ACCEPTED" \
+  --argjson duplicates "$DUPLICATES" '
+  $run[0] as $r
+  | ($r.activation.usage // []) as $usage
+  | {
+      provenance: {
+        invocation: $invocation, factory: $factory, actor: $factory, queue: $queue,
+        build: $build, models: [$usage[].model], fixture: $fixture,
+        fixture_revision: $fixture_revision, declaration: $declaration,
+        run_id: $r.activation.run_id, attempt_id: $r.activation.attempt_id,
+        report: ($r.report // "unknown"), started_at: $started_at
+      },
+      outcome: {
+        exit: $run_exit, domain: $r.outcome, class: $r.activation.outcome.class,
+        ledger: ($r.export.ledger_outcome // "unknown"), milestone: "unknown"
+      },
+      usage: {
+        wall_seconds: $wall_seconds,
+        calls: ([$usage[].calls] | add // 0),
+        unreported_calls: ([$usage[].unreported_calls] | add // 0),
+        input_tokens: ([$usage[].input_tokens] | add // 0),
+        cache_read_tokens: ([$usage[].cache_read_tokens] | add // 0),
+        cache_write_tokens: ([$usage[].cache_write_tokens] | add // 0),
+        output_tokens: ([$usage[].output_tokens] | add // 0),
+        per_model: $usage,
+        estimated_usd: ($r.activation.estimated_cost // "unknown"),
+        reported_usd: (if ($usage | length) > 0 and all($usage[]; .reported_cost == "complete")
+                       then ([$usage[].reported_usd] | add) else "unknown" end),
+        retries: "unknown",
+        sensor_seconds: "unknown"
+      },
+      ledger: {
+        status: $r.export.status, records: $read, read_back: $read,
+        replay: {accepted: $accepted, duplicates: $duplicates}
+      }
+    }' > "$EVIDENCE/baseline.json" || fail "the baseline report could not be written"
+holds_token "$EVIDENCE/baseline.json" && { rm -f "$EVIDENCE/baseline.json"; fail "the baseline report held the token and was deleted"; }
+
+note "PASS: baseline written to $EVIDENCE/baseline.json (run $RUN_ID, $SENT of $SENT records read back, replay 0 accepted and $DUPLICATES of $SENT duplicates)"
