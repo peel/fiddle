@@ -85,6 +85,10 @@ toolbox "$scratch/bin/exit-grep" grep
 stub_fiddle "$scratch/bin/exit-grep" "$revision"
 printf '#!/bin/sh\nfor last; do :; done\ncase "$last" in *config-check*) echo "grep: refuses config-check files for the contract" >&2; exit 2 ;; esac\nexec "%s" "$@"\n' "$(command -v grep)" > "$scratch/bin/exit-grep/grep"
 chmod +x "$scratch/bin/exit-grep/grep"
+toolbox "$scratch/bin/broken-find" find
+stub_fiddle "$scratch/bin/broken-find" "$revision" clean
+printf '#!/bin/sh\necho "find: a broken find for the contract" >&2\nexit 2\n' > "$scratch/bin/broken-find/find"
+chmod +x "$scratch/bin/broken-find/find"
 toolbox "$scratch/bin/no-grep" grep
 stub_fiddle "$scratch/bin/no-grep" "$revision"
 toolbox "$scratch/bin/no-find" find
@@ -303,9 +307,9 @@ refusal grep-absent no-grep "" "prerequisite grep: missing: not on the PATH" gre
 refusal find-absent no-find "" "prerequisite find: missing: not on the PATH" find
 refusal url-no-host full "FACTORY_LEDGER_URL=https://:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
 refusal url-empty-brackets full "FACTORY_LEDGER_URL=https://[]:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
-refusal url-dots full "FACTORY_LEDGER_URL=https://...:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
-refusal url-blank full "FACTORY_LEDGER_URL=https:// " "prerequisite FACTORY_LEDGER_URL: missing: holds a blank" FACTORY_LEDGER_URL
-refusal url-port-word full "FACTORY_LEDGER_URL=https://h:x" "prerequisite FACTORY_LEDGER_URL: missing: has a port that is not all digits" FACTORY_LEDGER_URL
+refusal url-blank full "FACTORY_LEDGER_URL=https:// " "prerequisite FACTORY_LEDGER_URL: missing: holds a blank or a control character" FACTORY_LEDGER_URL
+refusal url-bracket-nonhex full "FACTORY_LEDGER_URL=https://[zz]:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
+refusal url-bracket-nocolon full "FACTORY_LEDGER_URL=https://[ledger]" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
 case_env < <(with "FACTORY_LEDGER_URL=https://[::1]:8443/ledger")
 run_case url-bracketed-host full check "${vars[@]}"
 ok=yes; why=""
@@ -430,6 +434,18 @@ said live-scan-refused-at-exit "grep could not read" || { ok=no; why="$why; the 
 left=$(find "$scratch/case/live-scan-refused-at-exit/tmp" -name 'live-factory-ledger-list-*' | wc -l | tr -d ' ')
 [ "$left" -eq 0 ] || { ok=no; why="$why; the refusal inside the exit scan left $left scan lists"; }
 verdict "control live-scan-refused-at-exit" "$ok" "${why#; }"
+
+: > "$scratch/listener/requests"
+case_env < <(with "FACTORY_LEDGER_URL=$listener/correct")
+run_case live-find-broken broken-find live "${vars[@]}" "CURL_CA_BUNDLE=$scratch/listener/cert.pem"
+controls=$((controls + 1))
+ok=yes; why=""
+exited live-find-broken 1 || { ok=no; why="exit $(cat "$scratch/case/live-find-broken/exit"), not 1"; }
+grep -q '^POST /correct/v1/records' "$scratch/listener/requests" || { ok=no; why="$why; the replay did not reach the listener, so the case stops before the scan before PASS"; }
+lines=$(cat "$scratch/case/live-find-broken/stdout" "$scratch/case/live-find-broken/stderr" | grep -c 'find could not list')
+[ "$lines" -eq 1 ] || { ok=no; why="$why; the find refusal is printed $lines times, not once"; }
+said live-find-broken "PASS" && { ok=no; why="$why; it printed PASS"; }
+verdict "control live-find-broken" "$ok" "${why#; }"
 
 old_bash_note=""
 if [ "$old_bash_runs" = yes ]; then

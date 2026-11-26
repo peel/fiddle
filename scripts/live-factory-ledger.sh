@@ -143,18 +143,18 @@ check_url() {
     *) record FACTORY_LEDGER_URL missing "not https; the token travels over https only"; return ;;
   esac
   case "$url" in
-    *[[:space:]]*) record FACTORY_LEDGER_URL missing "holds a blank, and the URL is not repeated here"; return ;;
+    *[[:space:][:cntrl:]]*) record FACTORY_LEDGER_URL missing "holds a blank or a control character, and the URL is not repeated here"; return ;;
   esac
-  local bracketed='^\[([0-9A-Fa-f:.]*)\](:(.*))?$' plain='^([^:]*)(:(.*))?$' port_part="" port=""
-  if [[ "$authority" =~ $bracketed ]] || [[ "$authority" =~ $plain ]]; then
-    host=${BASH_REMATCH[1]}
-    port_part=${BASH_REMATCH[2]}
-    port=${BASH_REMATCH[3]}
-  else
-    host=""
-  fi
-  [[ "$host" =~ [0-9A-Za-z] ]] || { record FACTORY_LEDGER_URL missing "names no host"; return; }
-  [ -z "$port_part" ] || [[ "$port" =~ ^[0-9]+$ ]] || { record FACTORY_LEDGER_URL missing "has a port that is not all digits"; return; }
+  local bracketed='^\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\](:[0-9]+)?$'
+  case "$authority" in
+    "["*)
+      [[ "$authority" =~ $bracketed ]] \
+        || { record FACTORY_LEDGER_URL missing "names no host: a host in [ and ] holds only hexadecimal digits, : and ., with at least one :"; return; } ;;
+    *)
+      host=$authority
+      [[ "$host" =~ ^(.*):[0-9]*$ ]] && host=${BASH_REMATCH[1]}
+      [ -n "$host" ] || { record FACTORY_LEDGER_URL missing "names no host"; return; } ;;
+  esac
   BASE_URL=${url%/}
   record FACTORY_LEDGER_URL present "$BASE_URL"
 }

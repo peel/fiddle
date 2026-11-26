@@ -43,7 +43,7 @@ items. It does not use the network.
 | `find` | on the PATH. The token scan uses it |
 | `fiddle` | on the PATH, and the revision that `fiddle --version` prints is in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
 | `FACTORY_LEDGER_TOKEN` | set and not blank. The script prints only "set" or "unset" |
-| `FACTORY_LEDGER_URL` | set, `https`, with no `@` and no blank anywhere, and with a host that holds a letter or a digit. A host in `[` and `]` holds only hexadecimal digits, `:` and `.`. A port, when the URL names one, holds only digits. The check reads the text of the URL and does not resolve the host. The script does not repeat a URL that fails the check |
+| `FACTORY_LEDGER_URL` | set, starts with `https://`, and has no `@`, no blank and no control character. The host part is the text after `https://` and before the first `/`, `?` or `#`. When it starts with `[`, it is `[`, hexadecimal digits, `:` and `.` with at least one `:`, then `]`, then an optional `:` and digits. Otherwise, when it ends with `:` and zero or more digits, the script removes them, and the rest is not empty. The check tests the text only. In the live lane, `GET /v1/whoami` is what shows that the host answers. The script does not repeat a URL that fails the check |
 | `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:<KEY>`, `cve` or `pr:<owner>/<repo>#<number>`. These are the routes of the queues `toil`, `cve` and `steer` |
 | `FIDDLE_LEDGER_CONFIG` | a file with no `[factory]` table, a `[ledger]` table and a `[ledger.outcomes]` table. `[ledger]` has `actor = "identities"`, the queue of the invocation, a `manual` trigger or none, and no `endpoint` and no `token` |
 | `spool` | `[ledger] spool`, or `FACTORY_LEDGER_SPOOL` |
@@ -110,7 +110,9 @@ that holds it, and reports how many. The script does not print the stderr of
 `fiddle run` or of `fiddle config check`. These two scans find a token in
 them. When `grep` or `find` cannot read a file or a directory, the script
 stops once, because it cannot tell whether the file holds the token. It does
-not scan again at exit. It deletes its scan list on every path. The script writes no secret, starts no workflow and changes no
+not scan again at exit. It deletes its scan list when it exits. A signal that
+stops the script during the exit scan can leave the list. The list holds file
+names, not the token. The script writes no secret, starts no workflow and changes no
 declaration.
 
 Exit codes: 0 is a written baseline. 2 is a refusal before `fiddle run`
