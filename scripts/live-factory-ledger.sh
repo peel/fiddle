@@ -9,7 +9,7 @@ FACTORY="identities"
 HOME_REPOSITORY="snowplow-incubator/snowplow-identities"
 EXPORT_SOURCE="crates/fiddle-runtime/src/ledger/client.rs"
 LEGACY_SCHEMA="fiddle.run.v0"
-TOTAL=10
+TOTAL=12
 
 RUN_STARTED=0
 cannot() {
@@ -124,7 +124,7 @@ check_token() {
 
 check_url() {
   local url=${FACTORY_LEDGER_URL:-}
-  local rest authority
+  local rest authority host
   if [ -z "$url" ]; then
     record FACTORY_LEDGER_URL missing "unset"
     return
@@ -138,7 +138,9 @@ check_url() {
     https://?*) ;;
     *) record FACTORY_LEDGER_URL missing "not https; the token travels over https only"; return ;;
   esac
-  [ -n "$authority" ] || { record FACTORY_LEDGER_URL missing "names no host"; return; }
+  host=$authority
+  [[ "$host" =~ ^(.*):[0-9]*$ ]] && host=${BASH_REMATCH[1]}
+  [ -n "$host" ] || { record FACTORY_LEDGER_URL missing "names no host"; return; }
   BASE_URL=${url%/}
   record FACTORY_LEDGER_URL present "$BASE_URL"
 }
@@ -249,6 +251,8 @@ check_declaration() {
 on_path jq
 on_path curl
 on_path git
+on_path grep
+on_path find
 check_fiddle
 check_token
 check_url
@@ -278,17 +282,38 @@ umask 077
 EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/live-factory-ledger-XXXXXX") || cannot "no evidence directory can be made"
 note "evidence $EVIDENCE"
 
-holds_token() { grep -qF -f <(printf '%s\n' "$FACTORY_LEDGER_TOKEN") "$1"; }
+holds_token() {
+  grep -qF -f <(printf '%s\n' "$FACTORY_LEDGER_TOKEN") "$1"
+  case $? in
+    0) return 0 ;;
+    1) return 1 ;;
+  esac
+  cannot "grep could not read $1 for the token, so whether it holds the token is unknown"
+}
+
+leaks() {
+  local file list
+  SCANNED=0
+  LEAKED=0
+  list=$(mktemp "${TMPDIR:-/tmp}/live-factory-ledger-list-XXXXXX") || cannot "no file list for the token scan can be made"
+  find "$EVIDENCE" -type f -print0 > "$list" \
+    || { rm -f "$list"; cannot "find could not list the files the script wrote, so whether one holds the token is unknown"; }
+  while IFS= read -r -d '' file; do
+    SCANNED=$((SCANNED + 1))
+    if holds_token "$file"; then
+      rm -f "$file"
+      LEAKED=$((LEAKED + 1))
+    fi
+  done < "$list"
+  rm -f "$list"
+}
 
 sweep() {
-  local status=$? file leaked=0 scanned=0
+  local status=$?
   [ -n "${EVIDENCE:-}" ] && [ -d "$EVIDENCE" ] || exit "$status"
-  while IFS= read -r -d '' file; do
-    scanned=$((scanned + 1))
-    holds_token "$file" && { rm -f "$file"; leaked=$((leaked + 1)); }
-  done < <(find "$EVIDENCE" -type f -print0)
-  [ "$leaked" -eq 0 ] && exit "$status"
-  echo "live-factory-ledger: FAIL: $leaked of $scanned files the script wrote held the token and were deleted" >&2
+  leaks
+  [ "$LEAKED" -eq 0 ] && exit "$status"
+  echo "live-factory-ledger: FAIL: $LEAKED of $SCANNED files the script wrote held the token and were deleted" >&2
   [ "$RUN_STARTED" -eq 1 ] && exit 1
   exit 2
 }
@@ -309,11 +334,11 @@ ledger() {
   HTTP_STATUS=""
   printf 'header = "Authorization: Bearer %s"\n' "$FACTORY_LEDGER_TOKEN" \
     | curl -q --config - --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
-        --request "$method" --header 'Accept: application/json' "${data[@]}" \
+        --request "$method" --header 'Accept: application/json' ${data[@]+"${data[@]}"} \
         --output "$out" --write-out '%{http_code}' "$BASE_URL/$route" > "$out.status" 2> "$out.curl"
   local rc=$?
   scrubbed "$out" "$out.curl" "$out.status" \
-    || cannot "a file of the request $method /$route held the token; the files of that request were deleted"
+    || cannot "a file of the request $method /$route held the token; each file of that request that held it was deleted"
   HTTP_STATUS=$(cat "$out.status" 2>/dev/null)
   return "$rc"
 }
@@ -435,6 +460,7 @@ jq -n \
         }
       }
     }' > "$EVIDENCE/baseline.json" || fail "the baseline report could not be written"
-holds_token "$EVIDENCE/baseline.json" && { rm -f "$EVIDENCE/baseline.json"; fail "the baseline report held the token and was deleted"; }
+leaks
+[ "$LEAKED" -eq 0 ] || fail "$LEAKED of $SCANNED files the script wrote held the token and were deleted"
 
 note "PASS: baseline written to $EVIDENCE/baseline.json (run $RUN_ID, $SENT of $SENT records read back, read-back replay 0 accepted and $DUPLICATES of $SENT duplicates)"

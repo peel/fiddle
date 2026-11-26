@@ -24,6 +24,13 @@ probe=$?
 
 sentinel="LEDGER-SENTINEL-$$-7f3a9c2e1b6d"
 
+old_bash=${FIDDLE_CONTRACT_OLD_BASH:-/bin/bash}
+old_version=$("$old_bash" -c 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"' 2>/dev/null) \
+  || { echo "CANNOT RUN: $old_bash does not run; set FIDDLE_CONTRACT_OLD_BASH to a bash older than 4.4" >&2; exit 2; }
+read -r old_major old_minor <<<"$old_version"
+[ "$old_major" -lt 4 ] || { [ "$old_major" -eq 4 ] && [ "$old_minor" -lt 4 ]; } \
+  || { echo "CANNOT RUN: $old_bash is bash $old_major.$old_minor, not older than 4.4, so the empty-array control tests nothing; set FIDDLE_CONTRACT_OLD_BASH" >&2; exit 2; }
+
 tools=(bash env awk sed grep tr mktemp date cat dirname basename rm mkdir wc head tail sort cut find git jq curl)
 
 toolbox() {
@@ -42,10 +49,14 @@ stub_fiddle() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$scratch/fiddle-calls"
 if [ "\${1:-}" = "--version" ]; then echo "fiddle 0.1.0 ($shown)"; exit 0; fi
-[ "$delivers" = yes ] || exit 97
+[ "$delivers" = no ] && exit 97
 case "\${3:-}" in
-  config) printf 'a leaking build prints %s\n' "\$FACTORY_LEDGER_TOKEN" >&2; echo '{"schema":"fiddle.config.v0","ledger":{"identity":{"kind":"factory","factory":"identities"},"actor":"identities","queue":"toil"}}' ;;
-  run) echo '{"schema":"fiddle.run.v0","export":{"status":"delivered","records":["00000000-0000-4000-8000-000000000001"]},"activation":{"run_id":"00000000-0000-4000-8000-000000000002"}}' ;;
+  config)
+    [ "$delivers" = config-leak ] && printf 'a leaking build prints %s\n' "\$FACTORY_LEDGER_TOKEN" >&2
+    echo '{"schema":"fiddle.config.v0","ledger":{"identity":{"kind":"factory","factory":"identities"},"actor":"identities","queue":"toil"}}' ;;
+  run)
+    [ "$delivers" = run-leak ] && printf 'a leaking build prints %s\n' "\$FACTORY_LEDGER_TOKEN" >&2
+    echo '{"schema":"fiddle.run.v0","export":{"status":"delivered","records":["00000000-0000-4000-8000-000000000001"]},"activation":{"run_id":"00000000-0000-4000-8000-000000000002"}}' ;;
   *) exit 97 ;;
 esac
 STUB
@@ -59,7 +70,17 @@ stub_fiddle "$scratch/bin/no-curl" "$revision"
 toolbox "$scratch/bin/old-fiddle"
 stub_fiddle "$scratch/bin/old-fiddle" "0000000000000000000000000000000000000000"
 toolbox "$scratch/bin/delivers"
-stub_fiddle "$scratch/bin/delivers" "$revision" yes
+stub_fiddle "$scratch/bin/delivers" "$revision" config-leak
+toolbox "$scratch/bin/run-leak"
+stub_fiddle "$scratch/bin/run-leak" "$revision" run-leak
+toolbox "$scratch/bin/no-grep" grep
+stub_fiddle "$scratch/bin/no-grep" "$revision"
+toolbox "$scratch/bin/no-find" find
+stub_fiddle "$scratch/bin/no-find" "$revision"
+toolbox "$scratch/bin/broken-grep" grep
+stub_fiddle "$scratch/bin/broken-grep" "$revision"
+printf '#!/bin/sh\necho "grep: a broken grep for the contract" >&2\nexit 2\n' > "$scratch/bin/broken-grep/grep"
+chmod +x "$scratch/bin/broken-grep/grep"
 
 mkdir -p "$scratch/listener"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
@@ -72,8 +93,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def answer(self):
         with open(log, "a") as out:
             out.write(self.requestline + " " + ",".join(self.headers.keys()) + "\n")
-        if self.path.startswith("/v1/whoami"):
+        if self.path.endswith("/v1/whoami"):
             body = b'{"kind":"factory","subject":"identities"}'
+        elif self.path.startswith("/correct/v1/records") and self.command == "GET":
+            body = b'{"records":[{"id":"00000000-0000-4000-8000-000000000001","type":"run.started","run_id":"00000000-0000-4000-8000-000000000002","occurred_at":"2026-11-26T00:00:00Z","actor":"identities","harness":"fiddle","seq":1,"recorded_at":"2026-11-26T00:00:01Z","written_by":"identities"}],"next":1}'
+        elif self.path.startswith("/correct/v1/records"):
+            body = b'{"accepted":0,"duplicates":1}'
         else:
             body = ('{"records":[],"echo":"%s"}' % self.headers.get("Authorization", "")).encode()
         self.send_response(200)
@@ -183,6 +208,7 @@ verdict() {
 }
 
 shell_flags=()
+shell=bash
 curlrc=no
 run_case() {
   local name=$1 bin=$2 mode=$3; shift 3
@@ -193,7 +219,7 @@ run_case() {
   local -a args=()
   [ "$mode" = check ] && args=(--check-prerequisites)
   env -i "HOME=$dir/home" "PATH=$scratch/bin/$bin" "TMPDIR=$dir/tmp" "$@" \
-    bash "${shell_flags[@]}" "$script" "${args[@]}" > "$dir/stdout" 2> "$dir/stderr"
+    "$shell" ${shell_flags[@]+"${shell_flags[@]}"} "$script" "${args[@]}" > "$dir/stdout" 2> "$dir/stderr"
   echo $? > "$dir/exit"
   cp "$scratch/fiddle-calls" "$dir/fiddle-calls"
 }
@@ -227,7 +253,7 @@ refusal() {
   exited "$name" 2 || { ok=no; why="exit $(cat "$scratch/case/$name/exit"), not 2"; }
   said "$name" "$line" || { ok=no; why="$why; no line \"$line\""; }
   said "$name" "missing: $missing" || { ok=no; why="$why; the summary does not name $missing"; }
-  said "$name" "10 of 10 prerequisites present" && { ok=no; why="$why; it also claims every prerequisite"; }
+  said "$name" "12 of 12 prerequisites present" && { ok=no; why="$why; it also claims every prerequisite"; }
   verdict "control $name" "$ok" "${why#; }"
 }
 
@@ -235,7 +261,7 @@ case_env < <(with "")
 run_case all-present full check "${vars[@]}"
 ok=yes; why=""
 exited all-present 0 || { ok=no; why="exit $(cat "$scratch/case/all-present/exit"), not 0"; }
-said all-present "10 of 10 prerequisites present" || { ok=no; why="$why; no \"10 of 10 prerequisites present\""; }
+said all-present "12 of 12 prerequisites present" || { ok=no; why="$why; no \"12 of 12 prerequisites present\""; }
 said all-present "prerequisite FACTORY_LEDGER_TOKEN: present: set" || { ok=no; why="$why; the token line does not say set"; }
 said all-present "route: legacy" || { ok=no; why="$why; the route the lane uses is not named"; }
 verdict "all prerequisites present" "$ok" "${why#; }"
@@ -261,6 +287,9 @@ refusal declaration-unset full "FIDDLE_LEDGER_DECLARATION" "prerequisite declara
 refusal declaration-placeholder full "FIDDLE_LEDGER_DECLARATION=$placeholder" "prerequisite declaration: missing: origin/main:.factory still holds APPROVER-TO-BE-NAMED" declaration
 refusal fiddle-without-export old-fiddle "" "prerequisite fiddle: missing: revision 0000000000000000000000000000000000000000 is not in this repository" fiddle
 refusal curl-absent no-curl "" "prerequisite curl: missing: not on the PATH" curl
+refusal grep-absent no-grep "" "prerequisite grep: missing: not on the PATH" grep
+refusal find-absent no-find "" "prerequisite find: missing: not on the PATH" find
+refusal url-no-host full "FACTORY_LEDGER_URL=https://:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
 
 case_env < <(with "FACTORY_LEDGER_TOKEN")
 run_case live-token-unset full live "${vars[@]}"
@@ -278,7 +307,7 @@ run_case live-ledger-closed full live "${vars[@]}"
 controls=$((controls + 1))
 ok=yes; why=""
 exited live-ledger-closed 2 || { ok=no; why="exit $(cat "$scratch/case/live-ledger-closed/exit"), not 2"; }
-said live-ledger-closed "10 of 10 prerequisites present" || { ok=no; why="$why; the prerequisites did not all hold, so the case does not reach the ledger"; }
+said live-ledger-closed "12 of 12 prerequisites present" || { ok=no; why="$why; the prerequisites did not all hold, so the case does not reach the ledger"; }
 said live-ledger-closed "CANNOT RUN: the ledger did not answer GET /v1/whoami" || { ok=no; why="$why; the refusal does not name whoami"; }
 said live-ledger-closed "PASS" && { ok=no; why="$why; it printed PASS"; }
 said live-ledger-closed "baseline written" && { ok=no; why="$why; it printed a baseline success line"; }
@@ -293,7 +322,7 @@ xtrace() {
   local ok=yes why=""
   exited "$name" 2 || { ok=no; why="exit $(cat "$scratch/case/$name/exit"), not 2"; }
   said "$name" "CANNOT RUN: xtrace is on" || { ok=no; why="$why; the refusal does not name xtrace"; }
-  said "$name" "10 of 10 prerequisites present" && { ok=no; why="$why; it ran the checks under a trace"; }
+  said "$name" "12 of 12 prerequisites present" && { ok=no; why="$why; it ran the checks under a trace"; }
   grep -qF -- "$sentinel" "$scratch/case/$name/stdout" "$scratch/case/$name/stderr" && { ok=no; why="$why; the token is in the output"; }
   verdict "control $name" "$ok" "${why#; }"
 }
@@ -323,7 +352,7 @@ curlrc_case() {
 curlrc_case live-curlrc-closed "$closed"
 curlrc_case live-curlrc-listener "$listener"
 
-case_env < <(with "FACTORY_LEDGER_URL=$listener")
+case_env < <(with "FACTORY_LEDGER_URL=$listener/echo")
 run_case live-after-run delivers live "${vars[@]}" "CURL_CA_BUNDLE=$scratch/listener/cert.pem"
 controls=$((controls + 1))
 ok=yes; why=""
@@ -333,8 +362,40 @@ said live-after-run "FAIL: a file of the request GET /v1/records" || { ok=no; wh
 said live-after-run "files the script wrote held the token and were deleted" || { ok=no; why="$why; the exit sweep did not delete the config check stderr that held the token"; }
 said live-after-run "CANNOT RUN" && { ok=no; why="$why; it printed CANNOT RUN after the run started"; }
 said live-after-run "PASS" && { ok=no; why="$why; it printed PASS"; }
-grep -q '^GET /v1/records' "$scratch/listener/requests" || { ok=no; why="$why; the records request did not reach the listener"; }
+grep -q '^GET /echo/v1/records' "$scratch/listener/requests" || { ok=no; why="$why; the records request did not reach the listener"; }
 verdict "control live-after-run" "$ok" "${why#; }"
+
+: > "$scratch/listener/requests"
+case_env < <(with "FACTORY_LEDGER_URL=$listener/correct")
+run_case live-leak-before-pass run-leak live "${vars[@]}" "CURL_CA_BUNDLE=$scratch/listener/cert.pem"
+controls=$((controls + 1))
+ok=yes; why=""
+exited live-leak-before-pass 1 || { ok=no; why="exit $(cat "$scratch/case/live-leak-before-pass/exit"), not 1"; }
+grep -q '^POST /correct/v1/records' "$scratch/listener/requests" || { ok=no; why="$why; the replay did not reach the listener, so the case stops before the PASS line"; }
+grep -qF "PASS" "$scratch/case/live-leak-before-pass/stdout" && { ok=no; why="$why; stdout holds a PASS line"; }
+said live-leak-before-pass "files the script wrote held the token and were deleted" || { ok=no; why="$why; no FAIL line for the leaked run stderr"; }
+verdict "control live-leak-before-pass" "$ok" "${why#; }"
+
+case_env < <(with "FACTORY_LEDGER_URL=$closed")
+run_case live-grep-broken broken-grep live "${vars[@]}"
+controls=$((controls + 1))
+ok=yes; why=""
+exited live-grep-broken 2 || { ok=no; why="exit $(cat "$scratch/case/live-grep-broken/exit"), not 2"; }
+said live-grep-broken "CANNOT RUN: grep could not read" || { ok=no; why="$why; the refusal does not name grep"; }
+said live-grep-broken "PASS" && { ok=no; why="$why; it printed PASS"; }
+verdict "control live-grep-broken" "$ok" "${why#; }"
+
+shell=$old_bash
+case_env < <(with "FACTORY_LEDGER_URL=$closed")
+run_case live-old-bash full live "${vars[@]}"
+shell=bash
+controls=$((controls + 1))
+ok=yes; why=""
+exited live-old-bash 2 || { ok=no; why="exit $(cat "$scratch/case/live-old-bash/exit"), not 2"; }
+said live-old-bash "12 of 12 prerequisites present" || { ok=no; why="$why; the checks did not all hold under bash $old_major.$old_minor"; }
+said live-old-bash "the ledger did not answer GET /v1/whoami (curl: (7)" || { ok=no; why="$why; curl did not try the request under bash $old_major.$old_minor"; }
+said live-old-bash "unbound variable" && { ok=no; why="$why; bash $old_major.$old_minor stopped on an unbound variable"; }
+verdict "control live-old-bash (bash $old_major.$old_minor)" "$ok" "${why#; }"
 
 scanned=0
 leaked=()

@@ -30,8 +30,8 @@ not `fiddle.run.v0` with an `export` object.
 ## Prerequisites
 
 `scripts/live-factory-ledger.sh --check-prerequisites` checks each item. It
-prints one line for each item, then "N of 10 prerequisites present". It exits
-0 only when all 10 are present. Otherwise it exits 2 and names the missing
+prints one line for each item, then "N of 12 prerequisites present". It exits
+0 only when all 12 are present. Otherwise it exits 2 and names the missing
 items. It does not use the network.
 
 | name | what the script checks |
@@ -39,9 +39,11 @@ items. It does not use the network.
 | `jq` | on the PATH |
 | `curl` | on the PATH |
 | `git` | on the PATH |
+| `grep` | on the PATH. The token scan uses it |
+| `find` | on the PATH. The token scan uses it |
 | `fiddle` | on the PATH, and the revision that `fiddle --version` prints is in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
 | `FACTORY_LEDGER_TOKEN` | set and not blank. The script prints only "set" or "unset" |
-| `FACTORY_LEDGER_URL` | set, `https`, with a host, and with no `@` anywhere. The script does not repeat a URL that fails the check |
+| `FACTORY_LEDGER_URL` | set, `https`, with no `@` anywhere, and with a host that is not empty when the `:port` is removed. The script does not repeat a URL that fails the check |
 | `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:<KEY>`, `cve` or `pr:<owner>/<repo>#<number>`. These are the routes of the queues `toil`, `cve` and `steer` |
 | `FIDDLE_LEDGER_CONFIG` | a file with no `[factory]` table, a `[ledger]` table and a `[ledger.outcomes]` table. `[ledger]` has `actor = "identities"`, the queue of the invocation, a `manual` trigger or none, and no `endpoint` and no `token` |
 | `spool` | `[ledger] spool`, or `FACTORY_LEDGER_SPOOL` |
@@ -64,38 +66,47 @@ script adds `FIDDLE_LEDGER_LIVE_INVOCATION`, `FIDDLE_LEDGER_CONFIG` and
 
 `scripts/live-factory-ledger.sh` with no argument:
 
-1. Checks the 10 prerequisites, and exits 2 when one is missing.
+1. Checks the 12 prerequisites, and exits 2 when one is missing.
 2. Refuses a token that cannot be sent as a bearer header.
-3. Refuses when the declaration clone is behind its remote.
-4. Reads `GET /v1/whoami`. It refuses unless the answer is kind `factory` and
-   subject `identities`.
-5. Runs `fiddle config check --json`. It refuses unless the report shows no
+3. Refuses when the remote of the declaration clone does not answer, or holds
+   a different commit than the clone.
+4. Reads `GET /v1/whoami`. It refuses unless the ledger answers HTTP 200 with
+   kind `factory` and subject `identities`.
+5. Runs `fiddle config check --json`. It refuses unless the command exits 0
+   and the report shows no
    `[factory]` table, the factory `identities`, the actor `identities` and the
    queue of the invocation.
 6. Runs `fiddle run <invocation> --json` once, and measures the wall time.
-7. Fails unless the report is `fiddle.run.v0` and `export.status` is
-   `delivered`.
-8. Reads `GET /v1/records?run_id=<run id>`. It fails unless every id in
-   `export.records` is there and each was written by `identities`.
+7. Fails unless the report is `fiddle.run.v0` with an `export` object,
+   `export.status` is `delivered`, the report has an `activation.run_id`, and
+   `export.records` names at least one id.
+8. Reads `GET /v1/records?run_id=<run id>&limit=1000`. It fails unless the
+   ledger answers HTTP 200 with fewer than 1000 records, every id in
+   `export.records` is there, and each was written by `identities`.
 9. Posts those records again, without the server fields `seq`, `recorded_at`,
    `written_by` and `factory`. It fails unless the ledger answers
-   `{accepted: 0, duplicates: N}` for N records. The replay sends the content
+   HTTP 200 and `{accepted: 0, duplicates: N}` for N records. The replay sends the content
    that the ledger returned, not the bytes that fiddle sent. When the two
    differ, the ledger answers 409, refuses the whole batch, and the lane fails.
    `baseline.json` records this as `replay.form` `read-back`. The replay
    proves that the ledger holds each record it returned for the run, and takes
    that content again as a duplicate. It does not prove that the batch fiddle
    sent, byte for byte, replays as a duplicate.
-10. Writes `baseline.json` to its evidence directory and prints the path.
+10. Writes `baseline.json` to its evidence directory.
+11. Reads each file it wrote for the token. It fails when one holds it.
+    Otherwise it prints PASS and the path of `baseline.json`.
 
 The script refuses to start when xtrace is on, from `bash -x` or from
 `SHELLOPTS`, because a trace prints the token. The token goes to curl on
 standard input, never as an argument. curl gets `-q` first, so it reads no
 `.curlrc`. After each request, the script reads the answer, the status and
-the curl diagnostics for the token. When one holds it, the script deletes the
-files of that request and stops. When the script exits, it reads each file it
-wrote for the token, and deletes and reports each file that holds it. The
-script writes no secret, starts no workflow and changes no declaration.
+the curl diagnostics for the token. When one holds it, the script deletes each
+file of that request that holds it, and stops. Before PASS and again when the
+script exits, it reads each file it wrote for the token, deletes each file
+that holds it, and reports how many. When `grep` or `find` cannot read a file
+or a directory, the script stops, because it cannot tell whether the file
+holds the token. The script writes no secret, starts no workflow and changes no
+declaration.
 
 Exit codes: 0 is a written baseline. 2 is a refusal before `fiddle run`
 starts. After `fiddle run` starts, every failure is 1.
