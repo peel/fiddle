@@ -57,33 +57,48 @@ on_path() {
   fi
 }
 
-TOML_FACTS='
+TOML_VERDICT='
 import json, sys, tomllib
+path, factory, wanted, invocation = sys.argv[1:5]
+def answer(verdict, detail, spool=None, fixture=None):
+    print(json.dumps({"config": verdict, "detail": detail, "spool": spool, "fixture": fixture}))
+    sys.exit(0)
+def clean(text):
+    return isinstance(text, str) and text != "" and all(32 <= ord(c) != 127 for c in text)
 try:
-    with open(sys.argv[1], "rb") as source:
+    with open(path, "rb") as source:
         document = tomllib.load(source)
 except Exception:
-    print(json.dumps({"error": "unreadable"}))
-    sys.exit(0)
-def kind(value):
-    return "absent" if value is None else ("table" if isinstance(value, dict) else "other")
+    answer("missing", "the document is not valid TOML, and its text is not repeated here")
+if "factory" in document:
+    answer("missing", "the document has a factory table or key, so fiddle runs the observed route, and an observed run exports nothing to the ledger")
 ledger = document.get("ledger")
-ledger = ledger if isinstance(ledger, dict) else {}
+if not isinstance(ledger, dict):
+    answer("missing", "the document has no [ledger] table, so the run exports nothing")
+if not isinstance(ledger.get("outcomes"), dict):
+    answer("missing", "the document has no [ledger.outcomes] table, so every outcome is unexported")
+wrong = [key for key in ("actor", "queue", "trigger", "spool") if key in ledger and not isinstance(ledger[key], str)]
+if wrong:
+    answer("missing", "[ledger] " + ", ".join(wrong) + " is not a string")
+if "endpoint" in ledger:
+    answer("missing", "[ledger] has an endpoint key in some form, so the run would not use FACTORY_LEDGER_URL")
+if "token" in ledger:
+    answer("missing", "[ledger] has a token key in some form, so the run would not use FACTORY_LEDGER_TOKEN")
+actor, queue, trigger = ledger.get("actor"), ledger.get("queue"), ledger.get("trigger")
+if actor != factory:
+    answer("missing", "[ledger] actor is " + json.dumps(actor) + ", not " + json.dumps(factory))
+if trigger is not None and trigger != "manual":
+    answer("missing", "[ledger] trigger is present and is not manual, and the declaration keeps manual")
+if queue is None or queue == "":
+    answer("missing", "[ledger] names no queue")
+if wanted and queue != wanted:
+    answer("missing", "[ledger] queue is " + json.dumps(queue) + ", and " + invocation + " runs on the queue " + wanted)
+spool = ledger.get("spool")
 workspace = document.get("workspace")
-workspace = workspace if isinstance(workspace, dict) else {}
-facts = {
-    "factory": "factory" in document,
-    "ledger": kind(document.get("ledger")),
-    "outcomes": kind(ledger.get("outcomes")),
-    "endpoint": "endpoint" in ledger,
-    "token": "token" in ledger,
-    "not_strings": [key for key in ("actor", "queue", "trigger", "spool") if key in ledger and not isinstance(ledger[key], str)],
-}
-for key in ("actor", "queue", "trigger", "spool"):
-    facts[key] = ledger[key] if isinstance(ledger.get(key), str) else None
-fixture = workspace.get("fixture")
-facts["fixture"] = fixture if isinstance(fixture, str) else None
-print(json.dumps(facts))
+fixture = workspace.get("fixture") if isinstance(workspace, dict) else None
+answer("present", "legacy route, [ledger] actor " + json.dumps(actor) + ", queue " + json.dumps(queue) + ", trigger " + (json.dumps(trigger) if trigger is not None else "manual by default"),
+       json.dumps(spool) if isinstance(spool, str) and spool != "" else None,
+       fixture if clean(fixture) else None)
 '
 
 check_fiddle() {
@@ -94,8 +109,8 @@ check_fiddle() {
   local version revision
   version=$(fiddle --version 2>/dev/null) || { record fiddle missing "fiddle --version did not answer"; return; }
   revision=$(printf '%s\n' "$version" | sed -n 's/^fiddle [^ ]* (\([0-9a-f]\{40\}\))$/\1/p')
-  if [ -z "$revision" ]; then
-    record fiddle missing "fiddle --version names no 40-digit source revision, so whether it holds the ledger export is unknown"
+  if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+    record fiddle missing "fiddle --version names no single 40-digit source revision, so whether it holds the ledger export is unknown"
   elif ! command -v git >/dev/null 2>&1; then
     record fiddle missing "git is not on the PATH, so revision $revision cannot be read"
   elif ! git -C "$ROOT" cat-file -e "$revision^{commit}" 2>/dev/null; then
@@ -187,7 +202,7 @@ check_invocation() {
 
 check_config() {
   local config=${FIDDLE_LEDGER_CONFIG:-}
-  local facts actor queue trigger wrong
+  local verdict
   if [ -z "$config" ]; then
     record FIDDLE_LEDGER_CONFIG missing "unset; name the deployment document the live run loads"
     return
@@ -195,42 +210,22 @@ check_config() {
   [ -f "$config" ] || { record FIDDLE_LEDGER_CONFIG missing "$config is not a file"; return; }
   command -v jq >/dev/null 2>&1 && python3 -I -c 'import tomllib' >/dev/null 2>&1 \
     || { record FIDDLE_LEDGER_CONFIG missing "jq or python3 with tomllib is absent, so the document cannot be read"; return; }
-  facts=$(python3 -I -c "$TOML_FACTS" "$config" 2>/dev/null) && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$facts" \
+  verdict=$(python3 -I -c "$TOML_VERDICT" "$config" "$FACTORY" "${QUEUE_WANTED:-}" "${FIDDLE_LEDGER_LIVE_INVOCATION:-}" 2>/dev/null) \
+    && jq -e '.config == "present" or .config == "missing"' >/dev/null 2>&1 <<<"$verdict" \
     || { record FIDDLE_LEDGER_CONFIG missing "python3 could not read the document"; return; }
-  fact() { jq -r "$1" <<<"$facts"; }
-  [ "$(fact '.error // empty')" = "" ] || { record FIDDLE_LEDGER_CONFIG missing "the document is not valid TOML, and its text is not repeated here"; return; }
-  if [ "$(fact .factory)" = true ]; then
-    record FIDDLE_LEDGER_CONFIG missing "the document has a factory table or key, so fiddle runs the observed route, and an observed run exports nothing to the ledger"
+  if ! jq -e '.config == "present"' >/dev/null <<<"$verdict"; then
+    record FIDDLE_LEDGER_CONFIG missing "$(jq -r .detail <<<"$verdict")"
     return
   fi
-  [ "$(fact .ledger)" = table ] || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger] table, so the run exports nothing"; return; }
-  [ "$(fact .outcomes)" = table ] || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger.outcomes] table, so every outcome is unexported"; return; }
-  wrong=$(fact '.not_strings | join(", ")')
-  [ -z "$wrong" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] $wrong is not a string"; return; }
-  [ "$(fact .endpoint)" = false ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] has an endpoint key in some form, so the run would not use FACTORY_LEDGER_URL"; return; }
-  [ "$(fact .token)" = false ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] has a token key in some form, so the run would not use FACTORY_LEDGER_TOKEN"; return; }
-  actor=$(fact '.actor // empty')
-  queue=$(fact '.queue // empty')
-  trigger=$(fact '.trigger // empty')
-  [ "$actor" = "$FACTORY" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] actor is ${actor:-absent}, not $FACTORY"; return; }
-  [ "$(fact '.trigger == null or .trigger == "manual"')" = true ] \
-    || { record FIDDLE_LEDGER_CONFIG missing "[ledger] trigger is present and is not manual, and the declaration keeps manual"; return; }
-  if [ -n "${QUEUE_WANTED:-}" ] && [ "$queue" != "$QUEUE_WANTED" ]; then
-    record FIDDLE_LEDGER_CONFIG missing "[ledger] queue is ${queue:-absent}, and ${FIDDLE_LEDGER_LIVE_INVOCATION} runs on the queue $QUEUE_WANTED"
-    return
-  fi
-  [ -n "$queue" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] names no queue"; return; }
   CONFIG="$config"
-  CONFIG_FACTS="$facts"
-  CONFIG_QUEUE="$queue"
-  record FIDDLE_LEDGER_CONFIG present "$config: legacy route, [ledger] actor $actor, queue $queue, trigger ${trigger:-manual by default}"
+  CONFIG_VERDICT="$verdict"
+  CONFIG_QUEUE="${QUEUE_WANTED:-}"
+  record FIDDLE_LEDGER_CONFIG present "$config: $(jq -r .detail <<<"$verdict")"
 }
 
 check_spool() {
-  local written=""
-  [ -n "${CONFIG_FACTS:-}" ] && written=$(jq -r '.spool // empty' <<<"$CONFIG_FACTS")
-  if [ -n "$written" ]; then
-    record spool present "[ledger] spool $written"
+  if [ -n "${CONFIG_VERDICT:-}" ] && jq -e '.spool != null' >/dev/null <<<"$CONFIG_VERDICT"; then
+    record spool present "[ledger] spool $(jq -r .spool <<<"$CONFIG_VERDICT")"
   elif [ -n "${FACTORY_LEDGER_SPOOL:-}" ]; then
     record spool present "FACTORY_LEDGER_SPOOL $FACTORY_LEDGER_SPOOL"
   else
@@ -240,7 +235,7 @@ check_spool() {
 
 check_declaration() {
   local clone=${FIDDLE_LEDGER_DECLARATION:-}
-  local top origin resolved branch tip name
+  local top origins origin resolved branch tip name
   if [ -z "$clone" ]; then
     record declaration missing "FIDDLE_LEDGER_DECLARATION is unset; name a local clone of $HOME_REPOSITORY"
     return
@@ -248,9 +243,14 @@ check_declaration() {
   command -v git >/dev/null 2>&1 || { record declaration missing "git is not on the PATH, so the clone cannot be read"; return; }
   [ -d "$clone" ] || { record declaration missing "FIDDLE_LEDGER_DECLARATION is not a directory"; return; }
   top=$(git -C "$clone" rev-parse --show-toplevel 2>/dev/null) || { record declaration missing "FIDDLE_LEDGER_DECLARATION is not a git clone"; return; }
-  origin=$(git -C "$clone" config --get remote.origin.url 2>/dev/null) || { record declaration missing "the clone has no origin remote"; return; }
-  resolved=$(git -C "$clone" remote get-url origin 2>/dev/null)
-  [ "$origin" = "$resolved" ] || { record declaration missing "a url insteadOf rule rewrites the origin of the clone, so the remote git asks is not the one the clone names"; return; }
+  origins=$(git -C "$clone" config -z --get-all remote.origin.url 2>/dev/null | tr -cd '\0' | wc -c | tr -d ' ')
+  [ "$origins" = 1 ] || { record declaration missing "the clone names $origins origin URLs, not 1"; return; }
+  IFS= read -r -d '' origin < <(git -C "$clone" config -z --get-all remote.origin.url 2>/dev/null)
+  case "$origin" in
+    *[[:cntrl:]]*) record declaration missing "the origin URL of the clone holds a control character, and it is not repeated here"; return ;;
+  esac
+  resolved=$(git -C "$clone" remote get-url origin 2>/dev/null; printf x)
+  [ "$resolved" = "$origin"$'\n'x ] || { record declaration missing "a url insteadOf rule rewrites the origin of the clone, so the remote git asks is not the one the clone names"; return; }
   case "$origin" in
     "https://github.com/$HOME_REPOSITORY"|"https://github.com/$HOME_REPOSITORY.git"|"git@github.com:$HOME_REPOSITORY"|"git@github.com:$HOME_REPOSITORY.git"|"ssh://git@github.com/$HOME_REPOSITORY"|"ssh://git@github.com/$HOME_REPOSITORY.git") ;;
     *) record declaration missing "the origin of the clone is not github.com/$HOME_REPOSITORY in the https, git@ or ssh:// form"; return ;;
@@ -369,21 +369,22 @@ ledger() {
   local rc=$?
   scrubbed "$out" "$out.curl" "$out.status" \
     || cannot "a file of the request $method /$route held the token; each file of that request that held it was deleted"
-  HTTP_STATUS=$(cat "$out.status" 2>/dev/null)
+  IFS= read -r -d '' HTTP_STATUS < "$out.status" 2>/dev/null
   return "$rc"
 }
 
 REMOTE_TIP=$(git -C "$DECLARATION_CLONE" ls-remote origin "refs/heads/${DECLARATION_BRANCH#origin/}" 2>/dev/null | cut -f1)
 [ -n "$REMOTE_TIP" ] || cannot "the origin of the declaration clone did not answer for ${DECLARATION_BRANCH#origin/}"
+[[ "$REMOTE_TIP" =~ ^[0-9a-f]{40}$ ]] || cannot "the origin of the declaration clone answered more than one commit for ${DECLARATION_BRANCH#origin/}"
 [ "$REMOTE_TIP" = "$DECLARATION_TIP" ] || cannot "the clone holds $DECLARATION_TIP and the remote holds $REMOTE_TIP; fetch the clone and check again"
 
 ledger GET v1/whoami "$EVIDENCE/whoami.json" || cannot "the ledger did not answer GET /v1/whoami ($(head -c 300 "$EVIDENCE/whoami.json.curl" 2>/dev/null))"
 [ "$HTTP_STATUS" = 200 ] || cannot "GET /v1/whoami answered HTTP $HTTP_STATUS"
-KIND=$(jq -r '.kind // empty' "$EVIDENCE/whoami.json" 2>/dev/null)
-SUBJECT=$(jq -r '.subject // empty' "$EVIDENCE/whoami.json" 2>/dev/null)
-[ "$KIND" = factory ] || cannot "GET /v1/whoami answered a token of kind ${KIND:-none}; the lane writes only with a factory token"
-[ "$SUBJECT" = "$FACTORY" ] || cannot "GET /v1/whoami answered the factory ${SUBJECT:-none}, not $FACTORY"
-note "whoami: kind $KIND, subject $SUBJECT"
+jq -e '.kind == "factory"' "$EVIDENCE/whoami.json" >/dev/null 2>&1 \
+  || cannot "GET /v1/whoami answered a token of kind $(jq -c '.kind' "$EVIDENCE/whoami.json" 2>/dev/null); the lane writes only with a factory token"
+jq -e --arg factory "$FACTORY" '.subject == $factory' "$EVIDENCE/whoami.json" >/dev/null 2>&1 \
+  || cannot "GET /v1/whoami answered the factory $(jq -c '.subject' "$EVIDENCE/whoami.json" 2>/dev/null), not $FACTORY"
+note "whoami: kind factory, subject $FACTORY"
 
 fiddle --config "$CONFIG" config check --json > "$EVIDENCE/config-check.json" 2> "$EVIDENCE/config-check.stderr"
 RC=$?
@@ -393,7 +394,7 @@ jq -e --arg factory "$FACTORY" --arg queue "$CONFIG_QUEUE" \
   "$EVIDENCE/config-check.json" >/dev/null \
   || cannot "fiddle config check does not report the legacy route, the factory $FACTORY, the actor $FACTORY and the queue $CONFIG_QUEUE"
 
-FIXTURE=$(jq -r '.fixture // empty' <<<"$CONFIG_FACTS")
+FIXTURE=$(jq -r '.fixture // empty' <<<"$CONFIG_VERDICT")
 FIXTURE_REVISION=unknown
 [ -n "$FIXTURE" ] && FIXTURE_REVISION=$(git -C "$FIXTURE" rev-parse HEAD 2>/dev/null || echo unknown)
 
@@ -409,11 +410,11 @@ scrubbed "$EVIDENCE/run.json" \
 
 jq -e --arg schema "$LEGACY_SCHEMA" '.schema == $schema and (.export | type) == "object"' "$EVIDENCE/run.json" >/dev/null 2>&1 \
   || fail "the run printed no $LEGACY_SCHEMA report with an export; read $EVIDENCE/run.stderr"
-EXPORT_STATUS=$(jq -r '.export.status' "$EVIDENCE/run.json")
-[ "$EXPORT_STATUS" = delivered ] \
-  || fail "the export is $EXPORT_STATUS, not delivered: $(jq -c '{refusal: .export.refusal, http_status: .export.http_status, reason: .export.reason, diagnostics: .export.diagnostics}' "$EVIDENCE/run.json")"
-RUN_ID=$(jq -r '.activation.run_id // empty' "$EVIDENCE/run.json")
-[ -n "$RUN_ID" ] || fail "the run report has no activation.run_id"
+jq -e '.export.status == "delivered"' "$EVIDENCE/run.json" >/dev/null \
+  || fail "the export is $(jq -c '.export.status' "$EVIDENCE/run.json"), not delivered: $(jq -c '{refusal: .export.refusal, http_status: .export.http_status, reason: .export.reason, diagnostics: .export.diagnostics}' "$EVIDENCE/run.json")"
+jq -e '.activation.run_id | type == "string" and test("\\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\z")' "$EVIDENCE/run.json" >/dev/null \
+  || fail "the run report has no activation.run_id in the UUID form"
+RUN_ID=$(jq -r '.activation.run_id' "$EVIDENCE/run.json")
 WRITTEN=$(jq -c '.export.records' "$EVIDENCE/run.json")
 SENT=$(jq '.export.records | length' "$EVIDENCE/run.json")
 [ "$SENT" -gt 0 ] || fail "the export delivered no record id"
@@ -432,10 +433,10 @@ jq --argjson want "$WRITTEN" '{records: [.records[] | select(.id | IN($want[])) 
   "$EVIDENCE/records.json" > "$EVIDENCE/replay.json"
 ledger POST v1/records "$EVIDENCE/replay-answer.json" "$EVIDENCE/replay.json" || fail "the ledger did not answer the replay"
 [ "$HTTP_STATUS" = 200 ] || fail "the replay answered HTTP $HTTP_STATUS: $(head -c 300 "$EVIDENCE/replay-answer.json")"
-ACCEPTED=$(jq -r '.accepted' "$EVIDENCE/replay-answer.json")
-DUPLICATES=$(jq -r '.duplicates' "$EVIDENCE/replay-answer.json")
-[ "$ACCEPTED" = 0 ] && [ "$DUPLICATES" = "$SENT" ] \
-  || fail "the replay of $SENT records answered $ACCEPTED accepted and $DUPLICATES duplicates, not 0 and $SENT"
+jq -e --argjson sent "$SENT" '.accepted == 0 and .duplicates == $sent' "$EVIDENCE/replay-answer.json" >/dev/null \
+  || fail "the replay of $SENT records answered $(jq -c '{accepted, duplicates}' "$EVIDENCE/replay-answer.json"), not 0 accepted and $SENT duplicates"
+ACCEPTED=0
+DUPLICATES=$SENT
 note "replay of the read-back form: 0 accepted, $DUPLICATES of $SENT duplicates"
 
 jq -n \

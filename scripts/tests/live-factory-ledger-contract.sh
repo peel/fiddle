@@ -126,7 +126,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def answer(self):
         with open(log, "a") as out:
             out.write(self.requestline + " " + ",".join(self.headers.keys()) + "\n")
-        if self.path.endswith("/v1/whoami"):
+        if self.path.endswith("/v1/whoami") and self.path.startswith("/newline/"):
+            body = b'{"kind":"factory\\n","subject":"identities"}'
+        elif self.path.endswith("/v1/whoami"):
             body = b'{"kind":"factory","subject":"identities"}'
         elif self.path.startswith("/correct/v1/records") and self.command == "GET":
             body = b'{"records":[{"id":"00000000-0000-4000-8000-000000000001","type":"run.started","run_id":"00000000-0000-4000-8000-000000000002","occurred_at":"2026-11-26T00:00:00Z","actor":"identities","harness":"fiddle","seq":1,"recorded_at":"2026-11-26T00:00:01Z","written_by":"identities"}],"next":1}'
@@ -206,6 +208,8 @@ applied=$(declaration applied peel)
 placeholder=$(declaration placeholder APPROVER-TO-BE-NAMED)
 owner_lookalike=$(origin_variant owner-lookalike "https://github.com/evil-snowplow-incubator/snowplow-identities.git")
 host_lookalike=$(origin_variant host-lookalike "https://github.com.evil.example/snowplow-incubator/snowplow-identities.git")
+origin_newline=$(origin_variant origin-newline "https://github.com/snowplow-incubator/snowplow-identities.git")
+fixture_git -C "$origin_newline" config remote.origin.url "https://github.com/snowplow-incubator/snowplow-identities.git"$'\n'
 rewritten=$(origin_variant rewritten "https://github.com/snowplow-incubator/snowplow-identities.git" "https://evil.example/")
 accepted_forms=(
   "https://github.com/snowplow-incubator/snowplow-identities"
@@ -244,6 +248,8 @@ document "$scratch/doc/observed.toml" toil $'[factory]\nrecord_prefix = "fiddle"
 sed 's/^trigger = "manual"$/trigger = "manual"\n"token" = { env = "OTHER_TOKEN" }/' "$scratch/doc/toil.toml" > "$scratch/doc/quoted-token.toml"
 printf '[ledger\nactor = "identities"\n' > "$scratch/doc/invalid.toml"
 sed 's/^trigger = "manual"$/trigger = ""/' "$scratch/doc/toil.toml" > "$scratch/doc/empty-trigger.toml"
+sed 's/^actor = "identities"$/actor = "identities\\n"/' "$scratch/doc/toil.toml" > "$scratch/doc/actor-newline.toml"
+sed 's/^queue = "toil"$/queue = "toil\\n"/' "$scratch/doc/toil.toml" > "$scratch/doc/queue-newline.toml"
 
 base=(
   "FACTORY_LEDGER_TOKEN=$sentinel"
@@ -350,6 +356,9 @@ refusal config-token-table full "FIDDLE_LEDGER_CONFIG=$scratch/doc/token-table.t
 refusal config-endpoint-table full "FIDDLE_LEDGER_CONFIG=$scratch/doc/endpoint-table.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has an endpoint key in some form" FIDDLE_LEDGER_CONFIG
 refusal config-quoted-token full "FIDDLE_LEDGER_CONFIG=$scratch/doc/quoted-token.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has a token key in some form" FIDDLE_LEDGER_CONFIG
 refusal config-empty-trigger full "FIDDLE_LEDGER_CONFIG=$scratch/doc/empty-trigger.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] trigger is present and is not manual" FIDDLE_LEDGER_CONFIG
+refusal config-actor-newline full "FIDDLE_LEDGER_CONFIG=$scratch/doc/actor-newline.toml" 'prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] actor is "identities\n", not "identities"' FIDDLE_LEDGER_CONFIG
+refusal config-queue-newline full "FIDDLE_LEDGER_CONFIG=$scratch/doc/queue-newline.toml" 'prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] queue is "toil\n", and jira:ISP-263 runs on the queue toil' FIDDLE_LEDGER_CONFIG
+refusal origin-newline full "FIDDLE_LEDGER_DECLARATION=$origin_newline" "prerequisite declaration: missing: the origin URL of the clone holds a control character" declaration
 refusal config-invalid full "FIDDLE_LEDGER_CONFIG=$scratch/doc/invalid.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document is not valid TOML" FIDDLE_LEDGER_CONFIG
 refusal origin-owner-lookalike full "FIDDLE_LEDGER_DECLARATION=$owner_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration
 refusal origin-host-lookalike full "FIDDLE_LEDGER_DECLARATION=$host_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration
@@ -362,7 +371,7 @@ for index in "${!accepted_clones[@]}"; do
   said "origin-form-$index" "prerequisite declaration: present:" || { ok=no; why="$why; the declaration is not present"; }
   verdict "the origin form ${accepted_forms[$index]} is present" "$ok" "${why#; }"
 done
-refusal queue-mismatch full "FIDDLE_LEDGER_LIVE_INVOCATION=cve" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] queue is toil, and cve runs on the queue cve" FIDDLE_LEDGER_CONFIG
+refusal queue-mismatch full "FIDDLE_LEDGER_LIVE_INVOCATION=cve" 'prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] queue is "toil", and cve runs on the queue cve' FIDDLE_LEDGER_CONFIG
 refusal spool-unset full "FACTORY_LEDGER_SPOOL" "prerequisite spool: missing:" spool
 refusal declaration-unset full "FIDDLE_LEDGER_DECLARATION" "prerequisite declaration: missing: FIDDLE_LEDGER_DECLARATION is unset" declaration
 refusal declaration-placeholder full "FIDDLE_LEDGER_DECLARATION=$placeholder" "prerequisite declaration: missing: origin/main:.factory still holds APPROVER-TO-BE-NAMED" declaration
@@ -516,6 +525,15 @@ lines=$(cat "$scratch/case/live-find-broken/stdout" "$scratch/case/live-find-bro
 [ "$lines" -eq 1 ] || { ok=no; why="$why; the find refusal is printed $lines times, not once"; }
 said live-find-broken "PASS" && { ok=no; why="$why; it printed PASS"; }
 verdict "control live-find-broken" "$ok" "${why#; }"
+
+case_env < <(with "FACTORY_LEDGER_URL=$listener/newline")
+run_case live-whoami-newline full live "${vars[@]}" "CURL_CA_BUNDLE=$scratch/listener/cert.pem"
+controls=$((controls + 1))
+ok=yes; why=""
+exited live-whoami-newline 2 || { ok=no; why="exit $(cat "$scratch/case/live-whoami-newline/exit"), not 2"; }
+said live-whoami-newline 'CANNOT RUN: GET /v1/whoami answered a token of kind "factory\n"' || { ok=no; why="$why; the refusal does not quote the kind with its newline"; }
+grep -q ' run \| config ' "$scratch/case/live-whoami-newline/fiddle-calls" && { ok=no; why="$why; it ran fiddle"; }
+verdict "control live-whoami-newline" "$ok" "${why#; }"
 
 old_bash_note=""
 if [ "$old_bash_runs" = yes ]; then

@@ -43,13 +43,13 @@ items. It does not use the network.
 | `grep` | on the PATH. The token scan uses it |
 | `find` | on the PATH. The token scan uses it |
 | `python3` | on the PATH, and `python3 -I -c 'import tomllib'` succeeds, so Python is 3.11 or later. The script reads the deployment document with `tomllib` |
-| `fiddle` | on the PATH, and the revision that `fiddle --version` prints is in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
+| `fiddle` | on the PATH, and `fiddle --version` answers with exactly one line of the form `fiddle <version> (<revision>)`, where the revision is 40 lower-case hexadecimal digits. That revision is a commit in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
 | `FACTORY_LEDGER_TOKEN` | set and not blank. The script prints only "set" or "unset" |
 | `FACTORY_LEDGER_URL` | set, starts with `https://`, and has no `@`, no blank, no control character, no `{` and no `}`. The host part is the text after `https://` and before the first `/`, `?` or `#`. When it starts with `[`, it is `[`, hexadecimal digits, `:` and `.` with at least one `:`, then `]`, then an optional `:` and digits. Otherwise, when it ends with `:` and zero or more digits, the script removes them, and the rest is not empty. Outside a bracketed host, the URL has no `[` and no `]`. curl also gets `--globoff`, so it reads no URL pattern. The check tests the text only. A blank is a character of the class `[:space:]` and a control character is one of `[:cntrl:]`, in the C locale, which the script sets. In the live lane, `GET /v1/whoami` is what shows that the host answers. The script does not repeat a URL that fails the check |
 | `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:`, an upper-case letter, zero or more upper-case letters or digits, `-`, and a number that does not start with 0; or `cve`; or `pr:<owner>/<repo>#<number>`, where the owner is letters, digits and `-` and does not start with `-`, the repository is letters, digits, `.`, `_` and `-`, and the number does not start with 0. These are the routes of the queues `toil`, `cve` and `steer` |
-| `FIDDLE_LEDGER_CONFIG` | a file that `tomllib` reads as TOML. The script does not repeat its text. The document has no top-level key `factory` in any form. `ledger` is a table, and `ledger.outcomes` is a table, in any TOML form. `ledger` has no `endpoint` key and no `token` key in any form, so the run uses `FACTORY_LEDGER_URL` and `FACTORY_LEDGER_TOKEN`. `actor`, `queue`, `trigger` and `spool` are strings when present. `actor` is `identities`. `trigger` is `manual` or absent. `queue` is present, and when the invocation is valid, it is the queue of the invocation |
+| `FIDDLE_LEDGER_CONFIG` | a file that `tomllib` reads as TOML. The script does not repeat its text. The document has no top-level key `factory` in any form. `ledger` is a table, and `ledger.outcomes` is a table, in any TOML form. `ledger` has no `endpoint` key and no `token` key in any form, so the run uses `FACTORY_LEDGER_URL` and `FACTORY_LEDGER_TOKEN`. `actor`, `queue`, `trigger` and `spool` are strings when present. `python3` compares each decoded string exactly, so a string with a trailing newline does not pass. `actor` is `identities`. `trigger` is `manual` or absent. `queue` is present and not empty, and when the invocation is valid, it is the queue of the invocation |
 | `spool` | a `ledger.spool` that is not empty, in a document that passes its check, or else a `FACTORY_LEDGER_SPOOL` that is not empty |
-| `declaration` | `FIDDLE_LEDGER_DECLARATION` names a directory in a git work tree. `remote.origin.url` is exactly `https://github.com/snowplow-incubator/snowplow-identities`, `git@github.com:snowplow-incubator/snowplow-identities` or `ssh://git@github.com/snowplow-incubator/snowplow-identities`, each with or without `.git`. `git remote get-url origin` gives the same text, so no `insteadOf` rule rewrites it. `origin/HEAD` names a branch that resolves to a commit. At that branch, the first line of `.factory/factory.yaml` that starts with `name:` gives `identities`, `.factory/agents/identities.yaml` exists, and `git grep` finds no `APPROVER-TO-BE-NAMED` under `.factory`. When `git grep` cannot read the tree, the check fails |
+| `declaration` | `FIDDLE_LEDGER_DECLARATION` names a directory in a git work tree. The clone has exactly one `remote.origin.url`, read with `git config -z` so that no byte is lost. It holds no control character, and it is exactly `https://github.com/snowplow-incubator/snowplow-identities`, `git@github.com:snowplow-incubator/snowplow-identities` or `ssh://git@github.com/snowplow-incubator/snowplow-identities`, each with or without `.git`. `git remote get-url origin` gives the same text, so no `insteadOf` rule rewrites it. `origin/HEAD` names a branch that resolves to a commit. At that branch, the first line of `.factory/factory.yaml` that starts with `name:` gives `identities`, `.factory/agents/identities.yaml` exists, and `git grep` finds no `APPROVER-TO-BE-NAMED` under `.factory`. When `git grep` cannot read the tree, the check fails |
 
 The declaration check reads the clone as of its last fetch. Before the run,
 the live lane asks the remote with `git ls-remote` and refuses when the clone
@@ -83,7 +83,7 @@ script adds `FIDDLE_LEDGER_LIVE_INVOCATION`, `FIDDLE_LEDGER_CONFIG` and
    report holds it, the script deletes the report and fails, and prints no
    field of it.
 7. Fails unless the report is `fiddle.run.v0` with an `export` object,
-   `export.status` is `delivered`, the report has an `activation.run_id`, and
+   `export.status` is `delivered`, `activation.run_id` is a lower-case UUID, and
    `export.records` names at least one id.
 8. Reads `GET /v1/records?run_id=<run id>&limit=1000`. It fails unless the
    ledger answers HTTP 200 with fewer than 1000 records, every id in
@@ -116,6 +116,13 @@ not scan again at exit. It deletes its scan list when it exits. A signal that
 stops the script during the exit scan can leave the list. The list holds file
 names, not the token. The script writes no secret, starts no workflow and changes no
 declaration.
+
+The script compares each value it reads from the document, from git, from the
+ledger or from the run report exactly: in `python3`, in `jq`, after it checks
+that the value is 40 hexadecimal digits, or on one line of text, which holds no
+newline. Git refuses a branch name with a control character. A value with a
+trailing newline does not pass. The HTTP status is the `%{http_code}` text that curl writes, with no
+newline.
 
 Exit codes: 0 is a written baseline. 2 is a refusal before `fiddle run`
 starts. After `fiddle run` starts, every failure is 1.
