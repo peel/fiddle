@@ -44,7 +44,7 @@ printf '%s\n' "\$*" >> "$scratch/fiddle-calls"
 if [ "\${1:-}" = "--version" ]; then echo "fiddle 0.1.0 ($shown)"; exit 0; fi
 [ "$delivers" = yes ] || exit 97
 case "\${3:-}" in
-  config) echo '{"schema":"fiddle.config.v0","ledger":{"identity":{"kind":"factory","factory":"identities"},"actor":"identities","queue":"toil"}}' ;;
+  config) printf 'a leaking build prints %s\n' "\$FACTORY_LEDGER_TOKEN" >&2; echo '{"schema":"fiddle.config.v0","ledger":{"identity":{"kind":"factory","factory":"identities"},"actor":"identities","queue":"toil"}}' ;;
   run) echo '{"schema":"fiddle.run.v0","export":{"status":"delivered","records":["00000000-0000-4000-8000-000000000001"]},"activation":{"run_id":"00000000-0000-4000-8000-000000000002"}}' ;;
   *) exit 97 ;;
 esac
@@ -330,6 +330,7 @@ ok=yes; why=""
 exited live-after-run 1 || { ok=no; why="exit $(cat "$scratch/case/live-after-run/exit"), not 1"; }
 grep -q ' run ' "$scratch/case/live-after-run/fiddle-calls" || { ok=no; why="$why; fiddle run did not start, so the case does not test a failure after the run"; }
 said live-after-run "FAIL: a file of the request GET /v1/records" || { ok=no; why="$why; no FAIL line for the echoed token"; }
+said live-after-run "files the script wrote held the token and were deleted" || { ok=no; why="$why; the exit sweep did not delete the config check stderr that held the token"; }
 said live-after-run "CANNOT RUN" && { ok=no; why="$why; it printed CANNOT RUN after the run started"; }
 said live-after-run "PASS" && { ok=no; why="$why; it printed PASS"; }
 grep -q '^GET /v1/records' "$scratch/listener/requests" || { ok=no; why="$why; the records request did not reach the listener"; }
