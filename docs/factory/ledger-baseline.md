@@ -43,7 +43,7 @@ items. It does not use the network.
 | `find` | on the PATH. The token scan uses it |
 | `fiddle` | on the PATH, and the revision that `fiddle --version` prints is in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
 | `FACTORY_LEDGER_TOKEN` | set and not blank. The script prints only "set" or "unset" |
-| `FACTORY_LEDGER_URL` | set, `https`, with no `@` anywhere, and with a host that is not empty when the `:port` is removed. The script does not repeat a URL that fails the check |
+| `FACTORY_LEDGER_URL` | set, `https`, with no `@` and no blank anywhere, and with a host that holds a letter or a digit. A host in `[` and `]` holds only hexadecimal digits, `:` and `.`. A port, when the URL names one, holds only digits. The check reads the text of the URL and does not resolve the host. The script does not repeat a URL that fails the check |
 | `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:<KEY>`, `cve` or `pr:<owner>/<repo>#<number>`. These are the routes of the queues `toil`, `cve` and `steer` |
 | `FIDDLE_LEDGER_CONFIG` | a file with no `[factory]` table, a `[ledger]` table and a `[ledger.outcomes]` table. `[ledger]` has `actor = "identities"`, the queue of the invocation, a `manual` trigger or none, and no `endpoint` and no `token` |
 | `spool` | `[ledger] spool`, or `FACTORY_LEDGER_SPOOL` |
@@ -77,6 +77,9 @@ script adds `FIDDLE_LEDGER_LIVE_INVOCATION`, `FIDDLE_LEDGER_CONFIG` and
    `[factory]` table, the factory `identities`, the actor `identities` and the
    queue of the invocation.
 6. Runs `fiddle run <invocation> --json` once, and measures the wall time.
+   Before it reads the report, it reads the report for the token. When the
+   report holds it, the script deletes the report and fails, and prints no
+   field of it.
 7. Fails unless the report is `fiddle.run.v0` with an `export` object,
    `export.status` is `delivered`, the report has an `activation.run_id`, and
    `export.records` names at least one id.
@@ -103,9 +106,11 @@ standard input, never as an argument. curl gets `-q` first, so it reads no
 the curl diagnostics for the token. When one holds it, the script deletes each
 file of that request that holds it, and stops. Before PASS and again when the
 script exits, it reads each file it wrote for the token, deletes each file
-that holds it, and reports how many. When `grep` or `find` cannot read a file
-or a directory, the script stops, because it cannot tell whether the file
-holds the token. The script writes no secret, starts no workflow and changes no
+that holds it, and reports how many. The script does not print the stderr of
+`fiddle run` or of `fiddle config check`. These two scans find a token in
+them. When `grep` or `find` cannot read a file or a directory, the script
+stops once, because it cannot tell whether the file holds the token. It does
+not scan again at exit. It deletes its scan list on every path. The script writes no secret, starts no workflow and changes no
 declaration.
 
 Exit codes: 0 is a written baseline. 2 is a refusal before `fiddle run`

@@ -55,6 +55,10 @@ case "\${3:-}" in
     [ "$delivers" = config-leak ] && printf 'a leaking build prints %s\n' "\$FACTORY_LEDGER_TOKEN" >&2
     echo '{"schema":"fiddle.config.v0","ledger":{"identity":{"kind":"factory","factory":"identities"},"actor":"identities","queue":"toil"}}' ;;
   run)
+    if [ "$delivers" = reason-leak ]; then
+      printf '{"schema":"fiddle.run.v0","export":{"status":"refused","refusal":"unusable","reason":"a leaking build says %s"},"activation":{"run_id":"00000000-0000-4000-8000-000000000002"}}\n' "\$FACTORY_LEDGER_TOKEN"
+      exit 0
+    fi
     [ "$delivers" = run-leak ] && printf 'a leaking build prints %s\n' "\$FACTORY_LEDGER_TOKEN" >&2
     echo '{"schema":"fiddle.run.v0","export":{"status":"delivered","records":["00000000-0000-4000-8000-000000000001"]},"activation":{"run_id":"00000000-0000-4000-8000-000000000002"}}' ;;
   *) exit 97 ;;
@@ -73,6 +77,8 @@ toolbox "$scratch/bin/delivers"
 stub_fiddle "$scratch/bin/delivers" "$revision" config-leak
 toolbox "$scratch/bin/run-leak"
 stub_fiddle "$scratch/bin/run-leak" "$revision" run-leak
+toolbox "$scratch/bin/reason-leak"
+stub_fiddle "$scratch/bin/reason-leak" "$revision" reason-leak
 toolbox "$scratch/bin/no-grep" grep
 stub_fiddle "$scratch/bin/no-grep" "$revision"
 toolbox "$scratch/bin/no-find" find
@@ -290,6 +296,16 @@ refusal curl-absent no-curl "" "prerequisite curl: missing: not on the PATH" cur
 refusal grep-absent no-grep "" "prerequisite grep: missing: not on the PATH" grep
 refusal find-absent no-find "" "prerequisite find: missing: not on the PATH" find
 refusal url-no-host full "FACTORY_LEDGER_URL=https://:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
+refusal url-empty-brackets full "FACTORY_LEDGER_URL=https://[]:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
+refusal url-dots full "FACTORY_LEDGER_URL=https://...:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
+refusal url-blank full "FACTORY_LEDGER_URL=https:// " "prerequisite FACTORY_LEDGER_URL: missing: holds a blank" FACTORY_LEDGER_URL
+refusal url-port-word full "FACTORY_LEDGER_URL=https://h:x" "prerequisite FACTORY_LEDGER_URL: missing: has a port that is not all digits" FACTORY_LEDGER_URL
+case_env < <(with "FACTORY_LEDGER_URL=https://[::1]:8443/ledger")
+run_case url-bracketed-host full check "${vars[@]}"
+ok=yes; why=""
+exited url-bracketed-host 0 || { ok=no; why="exit $(cat "$scratch/case/url-bracketed-host/exit"), not 0"; }
+said url-bracketed-host "prerequisite FACTORY_LEDGER_URL: present: https://[::1]:8443/ledger" || { ok=no; why="$why; a bracketed host with a port is not present"; }
+verdict "a bracketed host with a digit port is present" "$ok" "${why#; }"
 
 case_env < <(with "FACTORY_LEDGER_TOKEN")
 run_case live-token-unset full live "${vars[@]}"
@@ -383,7 +399,20 @@ ok=yes; why=""
 exited live-grep-broken 2 || { ok=no; why="exit $(cat "$scratch/case/live-grep-broken/exit"), not 2"; }
 said live-grep-broken "CANNOT RUN: grep could not read" || { ok=no; why="$why; the refusal does not name grep"; }
 said live-grep-broken "PASS" && { ok=no; why="$why; it printed PASS"; }
+lines=$(cat "$scratch/case/live-grep-broken/stdout" "$scratch/case/live-grep-broken/stderr" | grep -c 'grep could not read')
+[ "$lines" -eq 1 ] || { ok=no; why="$why; the grep refusal is printed $lines times, not once"; }
 verdict "control live-grep-broken" "$ok" "${why#; }"
+
+case_env < <(with "FACTORY_LEDGER_URL=$listener/correct")
+run_case live-run-report-leak reason-leak live "${vars[@]}" "CURL_CA_BUNDLE=$scratch/listener/cert.pem"
+controls=$((controls + 1))
+ok=yes; why=""
+exited live-run-report-leak 1 || { ok=no; why="exit $(cat "$scratch/case/live-run-report-leak/exit"), not 1"; }
+grep -q ' run ' "$scratch/case/live-run-report-leak/fiddle-calls" || { ok=no; why="$why; fiddle run did not start"; }
+said live-run-report-leak "FAIL: the run report held the token" || { ok=no; why="$why; no FAIL line for the run report"; }
+grep -qF -- "$sentinel" "$scratch/case/live-run-report-leak/stdout" "$scratch/case/live-run-report-leak/stderr" && { ok=no; why="$why; the token is in the output"; }
+[ -z "$(find "$scratch/case/live-run-report-leak/tmp" -name run.json)" ] || { ok=no; why="$why; run.json was kept"; }
+verdict "control live-run-report-leak" "$ok" "${why#; }"
 
 shell=$old_bash
 case_env < <(with "FACTORY_LEDGER_URL=$closed")
@@ -417,6 +446,10 @@ verdict "the token scan finds a planted token" "$ok" "the scan found ${#leaked[@
 
 cases=$(find "$scratch/case" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
 written=$(find "$scratch"/case/*/tmp -type f | wc -l | tr -d ' ')
+lists=$(find "$scratch"/case/*/tmp -name 'live-factory-ledger-list-*' | wc -l | tr -d ' ')
+[ "$lists" -eq 0 ] && ok=yes || ok=no
+verdict "no scan list is left in any case" "$ok" "$lists scan lists were left"
+
 scan "$scratch/case" "$scratch/listener"
 [ "${#leaked[@]}" -eq 0 ] && ok=yes || ok=no
 verdict "the token is in no file under the case directories, their HOME directories and the listener ($scanned files over $cases cases, $written written by the script)" "$ok" "the token is in ${leaked[*]:-}"

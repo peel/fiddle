@@ -12,12 +12,16 @@ LEGACY_SCHEMA="fiddle.run.v0"
 TOTAL=12
 
 RUN_STARTED=0
+SCAN_LIST=""
+SCAN_REFUSED=0
+discard() { [ -z "$SCAN_LIST" ] || rm -f "$SCAN_LIST"; }
 cannot() {
+  discard
   [ "$RUN_STARTED" -eq 1 ] && { echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
   echo "live-factory-ledger: CANNOT RUN: $*" >&2
   exit 2
 }
-fail() { echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
+fail() { discard; echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
 note() { echo "live-factory-ledger: $*"; }
 
 case "$#:${1:-}" in
@@ -138,9 +142,19 @@ check_url() {
     https://?*) ;;
     *) record FACTORY_LEDGER_URL missing "not https; the token travels over https only"; return ;;
   esac
-  host=$authority
-  [[ "$host" =~ ^(.*):[0-9]*$ ]] && host=${BASH_REMATCH[1]}
-  [ -n "$host" ] || { record FACTORY_LEDGER_URL missing "names no host"; return; }
+  case "$url" in
+    *[[:space:]]*) record FACTORY_LEDGER_URL missing "holds a blank, and the URL is not repeated here"; return ;;
+  esac
+  local bracketed='^\[([0-9A-Fa-f:.]*)\](:(.*))?$' plain='^([^:]*)(:(.*))?$' port_part="" port=""
+  if [[ "$authority" =~ $bracketed ]] || [[ "$authority" =~ $plain ]]; then
+    host=${BASH_REMATCH[1]}
+    port_part=${BASH_REMATCH[2]}
+    port=${BASH_REMATCH[3]}
+  else
+    host=""
+  fi
+  [[ "$host" =~ [0-9A-Za-z] ]] || { record FACTORY_LEDGER_URL missing "names no host"; return; }
+  [ -z "$port_part" ] || [[ "$port" =~ ^[0-9]+$ ]] || { record FACTORY_LEDGER_URL missing "has a port that is not all digits"; return; }
   BASE_URL=${url%/}
   record FACTORY_LEDGER_URL present "$BASE_URL"
 }
@@ -282,35 +296,37 @@ umask 077
 EVIDENCE=$(mktemp -d "${TMPDIR:-/tmp}/live-factory-ledger-XXXXXX") || cannot "no evidence directory can be made"
 note "evidence $EVIDENCE"
 
+SCAN_LIST=$(mktemp "${TMPDIR:-/tmp}/live-factory-ledger-list-XXXXXX") || cannot "no file list for the token scan can be made"
+
 holds_token() {
   grep -qF -f <(printf '%s\n' "$FACTORY_LEDGER_TOKEN") "$1"
   case $? in
     0) return 0 ;;
     1) return 1 ;;
   esac
+  SCAN_REFUSED=1
   cannot "grep could not read $1 for the token, so whether it holds the token is unknown"
 }
 
 leaks() {
-  local file list
+  local file
   SCANNED=0
   LEAKED=0
-  list=$(mktemp "${TMPDIR:-/tmp}/live-factory-ledger-list-XXXXXX") || cannot "no file list for the token scan can be made"
-  find "$EVIDENCE" -type f -print0 > "$list" \
-    || { rm -f "$list"; cannot "find could not list the files the script wrote, so whether one holds the token is unknown"; }
+  find "$EVIDENCE" -type f -print0 > "$SCAN_LIST" \
+    || { SCAN_REFUSED=1; cannot "find could not list the files the script wrote, so whether one holds the token is unknown"; }
   while IFS= read -r -d '' file; do
     SCANNED=$((SCANNED + 1))
     if holds_token "$file"; then
       rm -f "$file"
       LEAKED=$((LEAKED + 1))
     fi
-  done < "$list"
-  rm -f "$list"
+  done < "$SCAN_LIST"
+  discard
 }
 
 sweep() {
   local status=$?
-  [ -n "${EVIDENCE:-}" ] && [ -d "$EVIDENCE" ] || exit "$status"
+  [ -n "${EVIDENCE:-}" ] && [ -d "$EVIDENCE" ] && [ "$SCAN_REFUSED" -eq 0 ] || { discard; exit "$status"; }
   leaks
   [ "$LEAKED" -eq 0 ] && exit "$status"
   echo "live-factory-ledger: FAIL: $LEAKED of $SCANNED files the script wrote held the token and were deleted" >&2
@@ -374,6 +390,8 @@ fiddle --config "$CONFIG" run "$FIDDLE_LEDGER_LIVE_INVOCATION" --json > "$EVIDEN
 RUN_EXIT=$?
 FINISHED=$(date -u +%s)
 note "fiddle run $FIDDLE_LEDGER_LIVE_INVOCATION exited $RUN_EXIT after $((FINISHED - STARTED)) s"
+scrubbed "$EVIDENCE/run.json" \
+  || fail "the run report held the token; it was deleted, and no field of it is printed"
 
 jq -e --arg schema "$LEGACY_SCHEMA" '.schema == $schema and (.export | type) == "object"' "$EVIDENCE/run.json" >/dev/null 2>&1 \
   || fail "the run printed no $LEGACY_SCHEMA report with an export; read $EVIDENCE/run.stderr"
