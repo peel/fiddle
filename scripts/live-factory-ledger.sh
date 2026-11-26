@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+case "$-" in
+  *x*) echo "live-factory-ledger: CANNOT RUN: xtrace is on, and a trace would print the token; run the script without bash -x and without xtrace in SHELLOPTS" >&2; exit 2 ;;
+esac
+unset BASH_XTRACEFD
 set -uo pipefail
 
 FACTORY="identities"
@@ -7,7 +11,12 @@ EXPORT_SOURCE="crates/fiddle-runtime/src/ledger/client.rs"
 LEGACY_SCHEMA="fiddle.run.v0"
 TOTAL=10
 
-cannot() { echo "live-factory-ledger: CANNOT RUN: $*" >&2; exit 2; }
+RUN_STARTED=0
+cannot() {
+  [ "$RUN_STARTED" -eq 1 ] && { echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
+  echo "live-factory-ledger: CANNOT RUN: $*" >&2
+  exit 2
+}
 fail() { echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
 note() { echo "live-factory-ledger: $*"; }
 
@@ -122,8 +131,8 @@ check_url() {
   fi
   rest=${url#*://}
   authority=${rest%%[/?#]*}
-  case "$authority" in
-    *@*) record FACTORY_LEDGER_URL missing "names a user name or a password; a credential travels only as the bearer token, and the URL is not repeated here"; return ;;
+  case "$url" in
+    *@*) record FACTORY_LEDGER_URL missing "holds an @, so it can name a user name or a password; a credential travels only as the bearer token, and the URL is not repeated here"; return ;;
   esac
   case "$url" in
     https://?*) ;;
@@ -271,20 +280,40 @@ note "evidence $EVIDENCE"
 
 holds_token() { grep -qF -f <(printf '%s\n' "$FACTORY_LEDGER_TOKEN") "$1"; }
 
+sweep() {
+  local status=$? file leaked=0 scanned=0
+  [ -n "${EVIDENCE:-}" ] && [ -d "$EVIDENCE" ] || exit "$status"
+  while IFS= read -r -d '' file; do
+    scanned=$((scanned + 1))
+    holds_token "$file" && { rm -f "$file"; leaked=$((leaked + 1)); }
+  done < <(find "$EVIDENCE" -type f -print0)
+  [ "$leaked" -eq 0 ] && exit "$status"
+  echo "live-factory-ledger: FAIL: $leaked of $scanned files the script wrote held the token and were deleted" >&2
+  [ "$RUN_STARTED" -eq 1 ] && exit 1
+  exit 2
+}
+trap sweep EXIT
+
+scrubbed() {
+  local file leaked=0
+  for file in "$@"; do
+    [ -f "$file" ] && holds_token "$file" && { rm -f "$file"; leaked=$((leaked + 1)); }
+  done
+  return "$leaked"
+}
+
 ledger() {
   local method=$1 route=$2 out=$3 body=${4:-}
   local -a data=()
   [ -n "$body" ] && data=(--header 'Content-Type: application/json' --data-binary "@$body")
   HTTP_STATUS=""
   printf 'header = "Authorization: Bearer %s"\n' "$FACTORY_LEDGER_TOKEN" \
-    | curl --config - --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
+    | curl -q --config - --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
         --request "$method" --header 'Accept: application/json' "${data[@]}" \
         --output "$out" --write-out '%{http_code}' "$BASE_URL/$route" > "$out.status" 2> "$out.curl"
   local rc=$?
-  if [ -f "$out" ] && holds_token "$out"; then
-    rm -f "$out"
-    cannot "the ledger echoed the token in its answer to $method /$route; the answer was deleted"
-  fi
+  scrubbed "$out" "$out.curl" "$out.status" \
+    || cannot "a file of the request $method /$route held the token; the files of that request were deleted"
   HTTP_STATUS=$(cat "$out.status" 2>/dev/null)
   return "$rc"
 }
@@ -315,6 +344,7 @@ FIXTURE_REVISION=unknown
 
 STARTED=$(date -u +%s)
 STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+RUN_STARTED=1
 fiddle --config "$CONFIG" run "$FIDDLE_LEDGER_LIVE_INVOCATION" --json > "$EVIDENCE/run.json" 2> "$EVIDENCE/run.stderr"
 RUN_EXIT=$?
 FINISHED=$(date -u +%s)
@@ -349,7 +379,7 @@ ACCEPTED=$(jq -r '.accepted' "$EVIDENCE/replay-answer.json")
 DUPLICATES=$(jq -r '.duplicates' "$EVIDENCE/replay-answer.json")
 [ "$ACCEPTED" = 0 ] && [ "$DUPLICATES" = "$SENT" ] \
   || fail "the replay of $SENT records answered $ACCEPTED accepted and $DUPLICATES duplicates, not 0 and $SENT"
-note "replay: 0 accepted, $DUPLICATES of $SENT duplicates"
+note "replay of the read-back form: 0 accepted, $DUPLICATES of $SENT duplicates"
 
 jq -n \
   --slurpfile run "$EVIDENCE/run.json" \
@@ -397,9 +427,14 @@ jq -n \
       },
       ledger: {
         status: $r.export.status, records: $read, read_back: $read,
-        replay: {accepted: $accepted, duplicates: $duplicates}
+        replay: {
+          form: "read-back",
+          accepted: $accepted, duplicates: $duplicates,
+          proves: "the ledger holds each record that GET /v1/records returned for the run under its id, and takes that content again as a duplicate",
+          does_not_prove: "that the batch fiddle sent, byte for byte, replays as a duplicate; the replay sends the content the ledger returned"
+        }
       }
     }' > "$EVIDENCE/baseline.json" || fail "the baseline report could not be written"
 holds_token "$EVIDENCE/baseline.json" && { rm -f "$EVIDENCE/baseline.json"; fail "the baseline report held the token and was deleted"; }
 
-note "PASS: baseline written to $EVIDENCE/baseline.json (run $RUN_ID, $SENT of $SENT records read back, replay 0 accepted and $DUPLICATES of $SENT duplicates)"
+note "PASS: baseline written to $EVIDENCE/baseline.json (run $RUN_ID, $SENT of $SENT records read back, read-back replay 0 accepted and $DUPLICATES of $SENT duplicates)"

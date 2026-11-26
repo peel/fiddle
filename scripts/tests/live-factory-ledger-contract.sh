@@ -4,7 +4,7 @@ set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 script="$root/scripts/live-factory-ledger.sh"
 
-for tool in bash env git jq curl awk sed grep tr mktemp cmp find cat date dirname basename rm mkdir ln chmod wc head tail sort cut; do
+for tool in bash env git jq curl awk sed grep tr mktemp cmp find cat date dirname basename rm mkdir ln chmod wc head tail sort cut openssl python3 perl kill; do
   command -v "$tool" >/dev/null 2>&1 || { echo "CANNOT RUN: $tool is not on the PATH" >&2; exit 2; }
 done
 [ -f "$script" ] || { echo "LEDGER CONTRACT: FAIL: $script is absent, so no prerequisite diagnostic exists" >&2; exit 1; }
@@ -14,7 +14,8 @@ git -C "$root" cat-file -e "$revision:crates/fiddle-runtime/src/ledger/client.rs
   || { echo "CANNOT RUN: HEAD $revision holds no ledger client, so no stub build can claim the export" >&2; exit 2; }
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/live-factory-ledger-contract-XXXXXX") || { echo "CANNOT RUN: no scratch directory" >&2; exit 2; }
-trap 'rm -rf "$scratch"' EXIT
+listener_pid=""
+trap '[ -n "$listener_pid" ] && kill "$listener_pid" 2>/dev/null; rm -rf "$scratch"' EXIT
 
 closed="https://127.0.0.1:9"
 curl --silent --max-time 5 --output /dev/null "$closed" 2>/dev/null
@@ -23,7 +24,7 @@ probe=$?
 
 sentinel="LEDGER-SENTINEL-$$-7f3a9c2e1b6d"
 
-tools=(bash env awk sed grep tr mktemp date cat dirname basename rm mkdir wc head tail sort cut git jq curl)
+tools=(bash env awk sed grep tr mktemp date cat dirname basename rm mkdir wc head tail sort cut find git jq curl)
 
 toolbox() {
   local dir=$1; shift
@@ -36,12 +37,17 @@ toolbox() {
 }
 
 stub_fiddle() {
-  local dir=$1 shown=$2
+  local dir=$1 shown=$2 delivers=${3:-no}
   cat > "$dir/fiddle" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$scratch/fiddle-calls"
 if [ "\${1:-}" = "--version" ]; then echo "fiddle 0.1.0 ($shown)"; exit 0; fi
-exit 97
+[ "$delivers" = yes ] || exit 97
+case "\${3:-}" in
+  config) echo '{"schema":"fiddle.config.v0","ledger":{"identity":{"kind":"factory","factory":"identities"},"actor":"identities","queue":"toil"}}' ;;
+  run) echo '{"schema":"fiddle.run.v0","export":{"status":"delivered","records":["00000000-0000-4000-8000-000000000001"]},"activation":{"run_id":"00000000-0000-4000-8000-000000000002"}}' ;;
+  *) exit 97 ;;
+esac
 STUB
   chmod +x "$dir/fiddle"
 }
@@ -52,6 +58,56 @@ toolbox "$scratch/bin/no-curl" curl
 stub_fiddle "$scratch/bin/no-curl" "$revision"
 toolbox "$scratch/bin/old-fiddle"
 stub_fiddle "$scratch/bin/old-fiddle" "0000000000000000000000000000000000000000"
+toolbox "$scratch/bin/delivers"
+stub_fiddle "$scratch/bin/delivers" "$revision" yes
+
+mkdir -p "$scratch/listener"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
+  -keyout "$scratch/listener/key.pem" -out "$scratch/listener/cert.pem" >/dev/null 2>&1 \
+  || { echo "CANNOT RUN: openssl made no certificate for the local listener" >&2; exit 2; }
+cat > "$scratch/listener/listener.py" <<'PY'
+import http.server, os, ssl, sys
+cert, key, log, portfile = sys.argv[1:5]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def answer(self):
+        with open(log, "a") as out:
+            out.write(self.requestline + " " + ",".join(self.headers.keys()) + "\n")
+        if self.path.startswith("/v1/whoami"):
+            body = b'{"kind":"factory","subject":"identities"}'
+        else:
+            body = ('{"records":[],"echo":"%s"}' % self.headers.get("Authorization", "")).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    do_GET = answer
+    do_POST = answer
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(cert, key)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+with open(portfile + ".part", "w") as out:
+    out.write(str(server.server_address[1]))
+os.replace(portfile + ".part", portfile)
+server.serve_forever()
+PY
+: > "$scratch/listener/requests"
+python3 -I "$scratch/listener/listener.py" "$scratch/listener/cert.pem" "$scratch/listener/key.pem" \
+  "$scratch/listener/requests" "$scratch/listener/port" 2>/dev/null &
+listener_pid=$!
+for _ in $(seq 100); do [ -s "$scratch/listener/port" ] && break; perl -e 'select(undef, undef, undef, 0.1)'; done
+[ -s "$scratch/listener/port" ] || { echo "CANNOT RUN: the local listener did not start" >&2; exit 2; }
+listener="https://127.0.0.1:$(cat "$scratch/listener/port")"
+answer=$(CURL_CA_BUNDLE="$scratch/listener/cert.pem" curl -q --silent --max-time 5 --header 'X-Contract: probe' "$listener/v1/whoami")
+[ "$answer" = '{"kind":"factory","subject":"identities"}' ] && grep -q '^GET /v1/whoami .*X-Contract' "$scratch/listener/requests" \
+  || { echo "CANNOT RUN: the local listener did not answer and log a trusted request, so a request it never logs proves nothing" >&2; exit 2; }
+curl -q --silent --max-time 5 --output /dev/null "$listener/v1/whoami"
+untrusted=$?
+[ "$untrusted" -eq 60 ] || { echo "CANNOT RUN: curl without the test CA exited $untrusted against the listener, not 60" >&2; exit 2; }
+: > "$scratch/listener/requests"
 
 fixture_git() {
   GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -c user.name=contract -c user.email=contract@example.invalid \
@@ -126,15 +182,18 @@ verdict() {
   fi
 }
 
+shell_flags=()
+curlrc=no
 run_case() {
   local name=$1 bin=$2 mode=$3; shift 3
   local dir="$scratch/case/$name"
   mkdir -p "$dir/tmp" "$dir/home"
   : > "$scratch/fiddle-calls"
+  [ "$curlrc" = yes ] && printf 'verbose\ninsecure\ntrace-ascii = "%s"\n' "$dir/home/curl-trace.txt" > "$dir/home/.curlrc"
   local -a args=()
   [ "$mode" = check ] && args=(--check-prerequisites)
   env -i "HOME=$dir/home" "PATH=$scratch/bin/$bin" "TMPDIR=$dir/tmp" "$@" \
-    bash "$script" "${args[@]}" > "$dir/stdout" 2> "$dir/stderr"
+    bash "${shell_flags[@]}" "$script" "${args[@]}" > "$dir/stdout" 2> "$dir/stderr"
   echo $? > "$dir/exit"
   cp "$scratch/fiddle-calls" "$dir/fiddle-calls"
 }
@@ -188,9 +247,12 @@ said invocation-unset "prerequisite FACTORY_LEDGER_TOKEN: present: set" && ok=ye
 verdict "the invocation control holds a set token" "$ok" "the token line does not say set, so the case is not token set and invocation unset"
 refusal invocation-malformed full "FIDDLE_LEDGER_LIVE_INVOCATION=beans:fiddle-5waa" "prerequisite FIDDLE_LEDGER_LIVE_INVOCATION: missing: not jira:<KEY>, cve or pr:" FIDDLE_LEDGER_LIVE_INVOCATION
 refusal url-http full "FACTORY_LEDGER_URL=http://ledger.example" "prerequisite FACTORY_LEDGER_URL: missing: not https" FACTORY_LEDGER_URL
-refusal url-userinfo full "FACTORY_LEDGER_URL=https://user-$sentinel:pass-word-sentinel@ledger.example" "prerequisite FACTORY_LEDGER_URL: missing: names a user name or a password" FACTORY_LEDGER_URL
+refusal url-userinfo full "FACTORY_LEDGER_URL=https://user-$sentinel:pass-word-sentinel@ledger.example" "prerequisite FACTORY_LEDGER_URL: missing: holds an @" FACTORY_LEDGER_URL
 said url-userinfo "pass-word-sentinel" && ok=no || ok=yes
 verdict "the userinfo control echoes no password" "$ok" "the password in the URL is in the output"
+refusal url-at-after-slash full "FACTORY_LEDGER_URL=https://u:pass-path-sentinel/w@ledger.example" "prerequisite FACTORY_LEDGER_URL: missing: holds an @" FACTORY_LEDGER_URL
+said url-at-after-slash "pass-path-sentinel" && ok=no || ok=yes
+verdict "the @-after-slash control echoes no part of the URL" "$ok" "the URL is in the output"
 refusal url-unset full "FACTORY_LEDGER_URL" "prerequisite FACTORY_LEDGER_URL: missing: unset" FACTORY_LEDGER_URL
 refusal config-observed full "FIDDLE_LEDGER_CONFIG=$scratch/doc/observed.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document has a [factory] table" FIDDLE_LEDGER_CONFIG
 refusal queue-mismatch full "FIDDLE_LEDGER_LIVE_INVOCATION=cve" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] queue is toil, and cve runs on the queue cve" FIDDLE_LEDGER_CONFIG
@@ -223,6 +285,56 @@ said live-ledger-closed "baseline written" && { ok=no; why="$why; it printed a b
 grep -q ' run ' "$scratch/case/live-ledger-closed/fiddle-calls" && { ok=no; why="$why; it ran fiddle"; }
 verdict "control live-ledger-closed" "$ok" "${why#; }"
 
+xtrace() {
+  local name=$1 mode=$2; shift 2
+  case_env < <(with "")
+  run_case "$name" full "$mode" "${vars[@]}" "$@"
+  controls=$((controls + 1))
+  local ok=yes why=""
+  exited "$name" 2 || { ok=no; why="exit $(cat "$scratch/case/$name/exit"), not 2"; }
+  said "$name" "CANNOT RUN: xtrace is on" || { ok=no; why="$why; the refusal does not name xtrace"; }
+  said "$name" "10 of 10 prerequisites present" && { ok=no; why="$why; it ran the checks under a trace"; }
+  grep -qF -- "$sentinel" "$scratch/case/$name/stdout" "$scratch/case/$name/stderr" && { ok=no; why="$why; the token is in the output"; }
+  verdict "control $name" "$ok" "${why#; }"
+}
+
+shell_flags=(-x)
+xtrace xtrace-check check
+xtrace xtrace-live live
+shell_flags=()
+xtrace xtrace-shellopts check "SHELLOPTS=xtrace"
+
+curlrc_case() {
+  local name=$1 url=$2
+  curlrc=yes
+  case_env < <(with "FACTORY_LEDGER_URL=$url")
+  run_case "$name" full live "${vars[@]}"
+  curlrc=no
+  controls=$((controls + 1))
+  local ok=yes why=""
+  exited "$name" 2 || { ok=no; why="exit $(cat "$scratch/case/$name/exit"), not 2"; }
+  said "$name" "CANNOT RUN: the ledger did not answer GET /v1/whoami" || { ok=no; why="$why; the refusal does not name whoami"; }
+  [ -e "$scratch/case/$name/home/curl-trace.txt" ] && { ok=no; why="$why; curl read the .curlrc and wrote its trace"; }
+  [ -s "$scratch/listener/requests" ] && { ok=no; why="$why; a request reached the listener: $(head -1 "$scratch/listener/requests")"; }
+  grep -q ' run ' "$scratch/case/$name/fiddle-calls" && { ok=no; why="$why; it ran fiddle"; }
+  verdict "control $name" "$ok" "${why#; }"
+}
+
+curlrc_case live-curlrc-closed "$closed"
+curlrc_case live-curlrc-listener "$listener"
+
+case_env < <(with "FACTORY_LEDGER_URL=$listener")
+run_case live-after-run delivers live "${vars[@]}" "CURL_CA_BUNDLE=$scratch/listener/cert.pem"
+controls=$((controls + 1))
+ok=yes; why=""
+exited live-after-run 1 || { ok=no; why="exit $(cat "$scratch/case/live-after-run/exit"), not 1"; }
+grep -q ' run ' "$scratch/case/live-after-run/fiddle-calls" || { ok=no; why="$why; fiddle run did not start, so the case does not test a failure after the run"; }
+said live-after-run "FAIL: a file of the request GET /v1/records" || { ok=no; why="$why; no FAIL line for the echoed token"; }
+said live-after-run "CANNOT RUN" && { ok=no; why="$why; it printed CANNOT RUN after the run started"; }
+said live-after-run "PASS" && { ok=no; why="$why; it printed PASS"; }
+grep -q '^GET /v1/records' "$scratch/listener/requests" || { ok=no; why="$why; the records request did not reach the listener"; }
+verdict "control live-after-run" "$ok" "${why#; }"
+
 scanned=0
 leaked=()
 scan() {
@@ -243,9 +355,9 @@ verdict "the token scan finds a planted token" "$ok" "the scan found ${#leaked[@
 
 cases=$(find "$scratch/case" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
 written=$(find "$scratch"/case/*/tmp -type f | wc -l | tr -d ' ')
-scan "$scratch"/case/*/stdout "$scratch"/case/*/stderr "$scratch"/case/*/fiddle-calls "$scratch"/case/*/tmp
+scan "$scratch/case" "$scratch/listener"
 [ "${#leaked[@]}" -eq 0 ] && ok=yes || ok=no
-verdict "the token is in no output and no written file ($scanned files over $cases cases, $written written by the script)" "$ok" "the token is in ${leaked[*]:-}"
+verdict "the token is in no file under the case directories, their HOME directories and the listener ($scanned files over $cases cases, $written written by the script)" "$ok" "the token is in ${leaked[*]:-}"
 
 echo "controls: $controls"
 echo "$held of $checks checks hold"

@@ -41,7 +41,7 @@ items. It does not use the network.
 | `git` | on the PATH |
 | `fiddle` | on the PATH, and the revision that `fiddle --version` prints is in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
 | `FACTORY_LEDGER_TOKEN` | set and not blank. The script prints only "set" or "unset" |
-| `FACTORY_LEDGER_URL` | set, `https`, with a host, and with no user name or password |
+| `FACTORY_LEDGER_URL` | set, `https`, with a host, and with no `@` anywhere. The script does not repeat a URL that fails the check |
 | `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:<KEY>`, `cve` or `pr:<owner>/<repo>#<number>`. These are the routes of the queues `toil`, `cve` and `steer` |
 | `FIDDLE_LEDGER_CONFIG` | a file with no `[factory]` table, a `[ledger]` table and a `[ledger.outcomes]` table. `[ledger]` has `actor = "identities"`, the queue of the invocation, a `manual` trigger or none, and no `endpoint` and no `token` |
 | `spool` | `[ledger] spool`, or `FACTORY_LEDGER_SPOOL` |
@@ -82,14 +82,23 @@ script adds `FIDDLE_LEDGER_LIVE_INVOCATION`, `FIDDLE_LEDGER_CONFIG` and
    `{accepted: 0, duplicates: N}` for N records. The replay sends the content
    that the ledger returned, not the bytes that fiddle sent. When the two
    differ, the ledger answers 409, refuses the whole batch, and the lane fails.
+   `baseline.json` records this as `replay.form` `read-back`. The replay
+   proves that the ledger holds each record it returned for the run, and takes
+   that content again as a duplicate. It does not prove that the batch fiddle
+   sent, byte for byte, replays as a duplicate.
 10. Writes `baseline.json` to its evidence directory and prints the path.
 
-The token goes to curl on standard input, never as an argument. The script
-deletes an answer that holds the token and stops. It writes no secret, starts
-no workflow and changes no declaration.
+The script refuses to start when xtrace is on, from `bash -x` or from
+`SHELLOPTS`, because a trace prints the token. The token goes to curl on
+standard input, never as an argument. curl gets `-q` first, so it reads no
+`.curlrc`. After each request, the script reads the answer, the status and
+the curl diagnostics for the token. When one holds it, the script deletes the
+files of that request and stops. When the script exits, it reads each file it
+wrote for the token, and deletes and reports each file that holds it. The
+script writes no secret, starts no workflow and changes no declaration.
 
-Exit codes: 0 is a written baseline. 1 is a run that happened with no
-baseline. 2 is a refusal before any run.
+Exit codes: 0 is a written baseline. 2 is a refusal before `fiddle run`
+starts. After `fiddle run` starts, every failure is 1.
 
 ## How to run
 
@@ -161,4 +170,5 @@ writes "unknown" for the milestone.
 | export status | not measured |
 | records written | not measured |
 | records read back | not measured |
+| replay form | not measured |
 | replay | not measured |
