@@ -25,11 +25,13 @@ probe=$?
 sentinel="LEDGER-SENTINEL-$$-7f3a9c2e1b6d"
 
 old_bash=${FIDDLE_CONTRACT_OLD_BASH:-/bin/bash}
-old_version=$("$old_bash" -c 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"' 2>/dev/null) \
-  || { echo "CANNOT RUN: $old_bash does not run; set FIDDLE_CONTRACT_OLD_BASH to a bash older than 4.4" >&2; exit 2; }
-read -r old_major old_minor <<<"$old_version"
-[ "$old_major" -lt 4 ] || { [ "$old_major" -eq 4 ] && [ "$old_minor" -lt 4 ]; } \
-  || { echo "CANNOT RUN: $old_bash is bash $old_major.$old_minor, not older than 4.4, so the empty-array control tests nothing; set FIDDLE_CONTRACT_OLD_BASH" >&2; exit 2; }
+old_major=""
+old_minor=""
+old_version=$("$old_bash" -c 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"' 2>/dev/null) && read -r old_major old_minor <<<"$old_version"
+old_bash_runs=no
+if [ -n "$old_major" ] && { [ "$old_major" -lt 4 ] || { [ "$old_major" -eq 4 ] && [ "$old_minor" -lt 4 ]; }; }; then
+  old_bash_runs=yes
+fi
 
 tools=(bash env awk sed grep tr mktemp date cat dirname basename rm mkdir wc head tail sort cut find git jq curl)
 
@@ -79,6 +81,10 @@ toolbox "$scratch/bin/run-leak"
 stub_fiddle "$scratch/bin/run-leak" "$revision" run-leak
 toolbox "$scratch/bin/reason-leak"
 stub_fiddle "$scratch/bin/reason-leak" "$revision" reason-leak
+toolbox "$scratch/bin/exit-grep" grep
+stub_fiddle "$scratch/bin/exit-grep" "$revision"
+printf '#!/bin/sh\nfor last; do :; done\ncase "$last" in *config-check*) echo "grep: refuses config-check files for the contract" >&2; exit 2 ;; esac\nexec "%s" "$@"\n' "$(command -v grep)" > "$scratch/bin/exit-grep/grep"
+chmod +x "$scratch/bin/exit-grep/grep"
 toolbox "$scratch/bin/no-grep" grep
 stub_fiddle "$scratch/bin/no-grep" "$revision"
 toolbox "$scratch/bin/no-find" find
@@ -414,17 +420,33 @@ grep -qF -- "$sentinel" "$scratch/case/live-run-report-leak/stdout" "$scratch/ca
 [ -z "$(find "$scratch/case/live-run-report-leak/tmp" -name run.json)" ] || { ok=no; why="$why; run.json was kept"; }
 verdict "control live-run-report-leak" "$ok" "${why#; }"
 
-shell=$old_bash
-case_env < <(with "FACTORY_LEDGER_URL=$closed")
-run_case live-old-bash full live "${vars[@]}"
-shell=bash
+case_env < <(with "FACTORY_LEDGER_URL=$listener/correct")
+run_case live-scan-refused-at-exit exit-grep live "${vars[@]}" "CURL_CA_BUNDLE=$scratch/listener/cert.pem"
 controls=$((controls + 1))
 ok=yes; why=""
-exited live-old-bash 2 || { ok=no; why="exit $(cat "$scratch/case/live-old-bash/exit"), not 2"; }
-said live-old-bash "12 of 12 prerequisites present" || { ok=no; why="$why; the checks did not all hold under bash $old_major.$old_minor"; }
-said live-old-bash "the ledger did not answer GET /v1/whoami (curl: (7)" || { ok=no; why="$why; curl did not try the request under bash $old_major.$old_minor"; }
-said live-old-bash "unbound variable" && { ok=no; why="$why; bash $old_major.$old_minor stopped on an unbound variable"; }
-verdict "control live-old-bash (bash $old_major.$old_minor)" "$ok" "${why#; }"
+exited live-scan-refused-at-exit 2 || { ok=no; why="exit $(cat "$scratch/case/live-scan-refused-at-exit/exit"), not 2"; }
+said live-scan-refused-at-exit "CANNOT RUN: fiddle config check exited 97" || { ok=no; why="$why; the lane did not stop at config check, so the refusal is not inside the exit scan"; }
+said live-scan-refused-at-exit "grep could not read" || { ok=no; why="$why; the exit scan did not refuse"; }
+left=$(find "$scratch/case/live-scan-refused-at-exit/tmp" -name 'live-factory-ledger-list-*' | wc -l | tr -d ' ')
+[ "$left" -eq 0 ] || { ok=no; why="$why; the refusal inside the exit scan left $left scan lists"; }
+verdict "control live-scan-refused-at-exit" "$ok" "${why#; }"
+
+old_bash_note=""
+if [ "$old_bash_runs" = yes ]; then
+  shell=$old_bash
+  case_env < <(with "FACTORY_LEDGER_URL=$closed")
+  run_case live-old-bash full live "${vars[@]}"
+  shell=bash
+  controls=$((controls + 1))
+  ok=yes; why=""
+  exited live-old-bash 2 || { ok=no; why="exit $(cat "$scratch/case/live-old-bash/exit"), not 2"; }
+  said live-old-bash "12 of 12 prerequisites present" || { ok=no; why="$why; the checks did not all hold under bash $old_major.$old_minor"; }
+  said live-old-bash "the ledger did not answer GET /v1/whoami (curl: (7)" || { ok=no; why="$why; curl did not try the request under bash $old_major.$old_minor"; }
+  said live-old-bash "unbound variable" && { ok=no; why="$why; bash $old_major.$old_minor stopped on an unbound variable"; }
+  verdict "control live-old-bash (bash $old_major.$old_minor)" "$ok" "${why#; }"
+else
+  old_bash_note="live-old-bash cannot run: no bash older than 4.4 (set FIDDLE_CONTRACT_OLD_BASH)"
+fi
 
 scanned=0
 leaked=()
@@ -455,10 +477,18 @@ scan "$scratch/case" "$scratch/listener"
 verdict "the token is in no file under the case directories, their HOME directories and the listener ($scanned files over $cases cases, $written written by the script)" "$ok" "the token is in ${leaked[*]:-}"
 
 echo "controls: $controls"
-echo "$held of $checks checks hold"
+if [ -n "$old_bash_note" ]; then
+  echo "$held of $checks checks hold; $old_bash_note"
+else
+  echo "$held of $checks checks hold"
+fi
 if [ "$held" -ne "$checks" ]; then
   printf 'failed: %s\n' "${failures[@]}"
   echo "LEDGER CONTRACT: FAIL"
   exit 1
+fi
+if [ -n "$old_bash_note" ]; then
+  echo "LEDGER CONTRACT: CANNOT RUN: $old_bash_note"
+  exit 2
 fi
 echo "LEDGER CONTRACT: PASS"

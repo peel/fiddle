@@ -21,7 +21,7 @@ cannot() {
   echo "live-factory-ledger: CANNOT RUN: $*" >&2
   exit 2
 }
-fail() { discard; echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
+fail() { echo "live-factory-ledger: FAIL: $*" >&2; exit 1; }
 note() { echo "live-factory-ledger: $*"; }
 
 case "$#:${1:-}" in
