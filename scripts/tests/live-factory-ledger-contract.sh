@@ -33,7 +33,7 @@ if [ -n "$old_major" ] && { [ "$old_major" -lt 4 ] || { [ "$old_major" -eq 4 ] &
   old_bash_runs=yes
 fi
 
-tools=(bash env awk sed grep tr mktemp date cat dirname basename rm mkdir wc head tail sort cut find git jq curl)
+tools=(bash env awk sed grep tr mktemp date cat dirname basename rm mkdir wc head tail sort cut find git jq curl python3)
 
 toolbox() {
   local dir=$1; shift
@@ -43,6 +43,16 @@ toolbox() {
     for skip in "$@"; do [ "$tool" = "$skip" ] && continue 2; done
     ln -s "$(command -v "$tool")" "$dir/$tool"
   done
+  [ -L "$dir/git" ] || return 0
+  rm "$dir/git"
+  cat > "$dir/git" <<WRAP
+#!/bin/sh
+if [ "\$1" = -C ] && [ "\$3" = ls-remote ] && [ "\$4" = origin ]; then
+  exec "$(command -v git)" ls-remote "\$("$(command -v git)" -C "\$2" config --get contract.bare)" "\$5"
+fi
+exec "$(command -v git)" "\$@"
+WRAP
+  chmod +x "$dir/git"
 }
 
 stub_fiddle() {
@@ -71,6 +81,13 @@ STUB
 
 toolbox "$scratch/bin/full"
 stub_fiddle "$scratch/bin/full" "$revision"
+toolbox "$scratch/bin/git-grep-broken"
+stub_fiddle "$scratch/bin/git-grep-broken" "$revision"
+mv "$scratch/bin/git-grep-broken/git" "$scratch/bin/git-grep-broken/git-wrapped"
+printf '#!/bin/sh\nif [ "$1" = -C ] && [ "$3" = grep ]; then echo "git grep: broken for the contract" >&2; exit 2; fi\nexec "%s" "$@"\n' "$scratch/bin/git-grep-broken/git-wrapped" > "$scratch/bin/git-grep-broken/git"
+chmod +x "$scratch/bin/git-grep-broken/git"
+toolbox "$scratch/bin/no-python3" python3
+stub_fiddle "$scratch/bin/no-python3" "$revision"
 toolbox "$scratch/bin/no-curl" curl
 stub_fiddle "$scratch/bin/no-curl" "$revision"
 toolbox "$scratch/bin/old-fiddle"
@@ -171,11 +188,36 @@ declaration() {
   fixture_git -C "$clone" push --quiet origin main
   fixture_git -C "$clone" fetch --quiet origin
   fixture_git -C "$clone" remote set-head origin main
+  fixture_git -C "$clone" remote set-url origin "https://github.com/snowplow-incubator/snowplow-identities.git"
+  fixture_git -C "$clone" config contract.bare "$bare"
+  printf '%s\n' "$clone"
+}
+
+origin_variant() {
+  local name=$1 url=$2 rewrite=${3:-}
+  local clone="$scratch/declaration/$name"
+  cp -R "$applied" "$clone"
+  fixture_git -C "$clone" remote set-url origin "$url"
+  [ -z "$rewrite" ] || fixture_git -C "$clone" config "url.$rewrite.insteadOf" "https://github.com/"
   printf '%s\n' "$clone"
 }
 
 applied=$(declaration applied peel)
 placeholder=$(declaration placeholder APPROVER-TO-BE-NAMED)
+owner_lookalike=$(origin_variant owner-lookalike "https://github.com/evil-snowplow-incubator/snowplow-identities.git")
+host_lookalike=$(origin_variant host-lookalike "https://github.com.evil.example/snowplow-incubator/snowplow-identities.git")
+rewritten=$(origin_variant rewritten "https://github.com/snowplow-incubator/snowplow-identities.git" "https://evil.example/")
+accepted_forms=(
+  "https://github.com/snowplow-incubator/snowplow-identities"
+  "git@github.com:snowplow-incubator/snowplow-identities"
+  "git@github.com:snowplow-incubator/snowplow-identities.git"
+  "ssh://git@github.com/snowplow-incubator/snowplow-identities"
+  "ssh://git@github.com/snowplow-incubator/snowplow-identities.git"
+)
+accepted_clones=()
+for form in "${accepted_forms[@]}"; do
+  accepted_clones+=("$(origin_variant "form-${#accepted_clones[@]}" "$form")")
+done
 
 mkdir -p "$scratch/doc" "$scratch/spool"
 document() {
@@ -196,6 +238,11 @@ TOML
 }
 document "$scratch/doc/toil.toml" toil
 document "$scratch/doc/observed.toml" toil $'[factory]\nrecord_prefix = "fiddle"\n'
+{ cat "$scratch/doc/toil.toml"; printf '\n["factory"]\nrecord_prefix = "fiddle"\n'; } > "$scratch/doc/quoted-factory.toml"
+{ cat "$scratch/doc/toil.toml"; printf '\n[ledger.token]\nenv = "OTHER_TOKEN"\n'; } > "$scratch/doc/token-table.toml"
+{ cat "$scratch/doc/toil.toml"; printf '\n[ledger.endpoint]\nenv = "OTHER_URL"\n'; } > "$scratch/doc/endpoint-table.toml"
+sed 's/^trigger = "manual"$/trigger = "manual"\n"token" = { env = "OTHER_TOKEN" }/' "$scratch/doc/toil.toml" > "$scratch/doc/quoted-token.toml"
+printf '[ledger\nactor = "identities"\n' > "$scratch/doc/invalid.toml"
 
 base=(
   "FACTORY_LEDGER_TOKEN=$sentinel"
@@ -269,7 +316,7 @@ refusal() {
   exited "$name" 2 || { ok=no; why="exit $(cat "$scratch/case/$name/exit"), not 2"; }
   said "$name" "$line" || { ok=no; why="$why; no line \"$line\""; }
   said "$name" "missing: $missing" || { ok=no; why="$why; the summary does not name $missing"; }
-  said "$name" "12 of 12 prerequisites present" && { ok=no; why="$why; it also claims every prerequisite"; }
+  said "$name" "13 of 13 prerequisites present" && { ok=no; why="$why; it also claims every prerequisite"; }
   verdict "control $name" "$ok" "${why#; }"
 }
 
@@ -277,7 +324,7 @@ case_env < <(with "")
 run_case all-present full check "${vars[@]}"
 ok=yes; why=""
 exited all-present 0 || { ok=no; why="exit $(cat "$scratch/case/all-present/exit"), not 0"; }
-said all-present "12 of 12 prerequisites present" || { ok=no; why="$why; no \"12 of 12 prerequisites present\""; }
+said all-present "13 of 13 prerequisites present" || { ok=no; why="$why; no \"13 of 13 prerequisites present\""; }
 said all-present "prerequisite FACTORY_LEDGER_TOKEN: present: set" || { ok=no; why="$why; the token line does not say set"; }
 said all-present "route: legacy" || { ok=no; why="$why; the route the lane uses is not named"; }
 verdict "all prerequisites present" "$ok" "${why#; }"
@@ -296,13 +343,34 @@ refusal url-at-after-slash full "FACTORY_LEDGER_URL=https://u:pass-path-sentinel
 said url-at-after-slash "pass-path-sentinel" && ok=no || ok=yes
 verdict "the @-after-slash control echoes no part of the URL" "$ok" "the URL is in the output"
 refusal url-unset full "FACTORY_LEDGER_URL" "prerequisite FACTORY_LEDGER_URL: missing: unset" FACTORY_LEDGER_URL
-refusal config-observed full "FIDDLE_LEDGER_CONFIG=$scratch/doc/observed.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document has a [factory] table" FIDDLE_LEDGER_CONFIG
+refusal config-observed full "FIDDLE_LEDGER_CONFIG=$scratch/doc/observed.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document has a factory table or key" FIDDLE_LEDGER_CONFIG
+refusal config-quoted-factory full "FIDDLE_LEDGER_CONFIG=$scratch/doc/quoted-factory.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document has a factory table or key" FIDDLE_LEDGER_CONFIG
+refusal config-token-table full "FIDDLE_LEDGER_CONFIG=$scratch/doc/token-table.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has a token key in some form" FIDDLE_LEDGER_CONFIG
+refusal config-endpoint-table full "FIDDLE_LEDGER_CONFIG=$scratch/doc/endpoint-table.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has an endpoint key in some form" FIDDLE_LEDGER_CONFIG
+refusal config-quoted-token full "FIDDLE_LEDGER_CONFIG=$scratch/doc/quoted-token.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has a token key in some form" FIDDLE_LEDGER_CONFIG
+refusal config-invalid full "FIDDLE_LEDGER_CONFIG=$scratch/doc/invalid.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document is not valid TOML" FIDDLE_LEDGER_CONFIG
+refusal origin-owner-lookalike full "FIDDLE_LEDGER_DECLARATION=$owner_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration
+refusal origin-host-lookalike full "FIDDLE_LEDGER_DECLARATION=$host_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration
+refusal origin-rewritten full "FIDDLE_LEDGER_DECLARATION=$rewritten" "prerequisite declaration: missing: a url insteadOf rule rewrites the origin" declaration
+for index in "${!accepted_clones[@]}"; do
+  case_env < <(with "FIDDLE_LEDGER_DECLARATION=${accepted_clones[$index]}")
+  run_case "origin-form-$index" full check "${vars[@]}"
+  ok=yes; why=""
+  exited "origin-form-$index" 0 || { ok=no; why="exit $(cat "$scratch/case/origin-form-$index/exit"), not 0"; }
+  said "origin-form-$index" "prerequisite declaration: present:" || { ok=no; why="$why; the declaration is not present"; }
+  verdict "the origin form ${accepted_forms[$index]} is present" "$ok" "${why#; }"
+done
 refusal queue-mismatch full "FIDDLE_LEDGER_LIVE_INVOCATION=cve" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] queue is toil, and cve runs on the queue cve" FIDDLE_LEDGER_CONFIG
 refusal spool-unset full "FACTORY_LEDGER_SPOOL" "prerequisite spool: missing:" spool
 refusal declaration-unset full "FIDDLE_LEDGER_DECLARATION" "prerequisite declaration: missing: FIDDLE_LEDGER_DECLARATION is unset" declaration
 refusal declaration-placeholder full "FIDDLE_LEDGER_DECLARATION=$placeholder" "prerequisite declaration: missing: origin/main:.factory still holds APPROVER-TO-BE-NAMED" declaration
 refusal fiddle-without-export old-fiddle "" "prerequisite fiddle: missing: revision 0000000000000000000000000000000000000000 is not in this repository" fiddle
 refusal curl-absent no-curl "" "prerequisite curl: missing: not on the PATH" curl
+refusal declaration-git-grep-broken git-grep-broken "" "prerequisite declaration: missing: git grep could not read origin/main:.factory" declaration
+refusal python3-absent no-python3 "" "prerequisite python3: missing: not on the PATH" python3
+refusal url-braces full "FACTORY_LEDGER_URL=https://{a,b}.example" "prerequisite FACTORY_LEDGER_URL: missing: holds a { or a }" FACTORY_LEDGER_URL
+refusal url-bracket-in-path full "FACTORY_LEDGER_URL=https://ledger.example/x[1-2]" "prerequisite FACTORY_LEDGER_URL: missing: holds a [ or a ] outside a bracketed host" FACTORY_LEDGER_URL
+refusal url-bracket-after-host full "FACTORY_LEDGER_URL=https://[::1]:8443/x[1-2]" "prerequisite FACTORY_LEDGER_URL: missing: holds a [ or a ] outside a bracketed host" FACTORY_LEDGER_URL
 refusal grep-absent no-grep "" "prerequisite grep: missing: not on the PATH" grep
 refusal find-absent no-find "" "prerequisite find: missing: not on the PATH" find
 refusal url-no-host full "FACTORY_LEDGER_URL=https://:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
@@ -333,7 +401,7 @@ run_case live-ledger-closed full live "${vars[@]}"
 controls=$((controls + 1))
 ok=yes; why=""
 exited live-ledger-closed 2 || { ok=no; why="exit $(cat "$scratch/case/live-ledger-closed/exit"), not 2"; }
-said live-ledger-closed "12 of 12 prerequisites present" || { ok=no; why="$why; the prerequisites did not all hold, so the case does not reach the ledger"; }
+said live-ledger-closed "13 of 13 prerequisites present" || { ok=no; why="$why; the prerequisites did not all hold, so the case does not reach the ledger"; }
 said live-ledger-closed "CANNOT RUN: the ledger did not answer GET /v1/whoami" || { ok=no; why="$why; the refusal does not name whoami"; }
 said live-ledger-closed "PASS" && { ok=no; why="$why; it printed PASS"; }
 said live-ledger-closed "baseline written" && { ok=no; why="$why; it printed a baseline success line"; }
@@ -348,7 +416,7 @@ xtrace() {
   local ok=yes why=""
   exited "$name" 2 || { ok=no; why="exit $(cat "$scratch/case/$name/exit"), not 2"; }
   said "$name" "CANNOT RUN: xtrace is on" || { ok=no; why="$why; the refusal does not name xtrace"; }
-  said "$name" "12 of 12 prerequisites present" && { ok=no; why="$why; it ran the checks under a trace"; }
+  said "$name" "13 of 13 prerequisites present" && { ok=no; why="$why; it ran the checks under a trace"; }
   grep -qF -- "$sentinel" "$scratch/case/$name/stdout" "$scratch/case/$name/stderr" && { ok=no; why="$why; the token is in the output"; }
   verdict "control $name" "$ok" "${why#; }"
 }
@@ -456,7 +524,7 @@ if [ "$old_bash_runs" = yes ]; then
   controls=$((controls + 1))
   ok=yes; why=""
   exited live-old-bash 2 || { ok=no; why="exit $(cat "$scratch/case/live-old-bash/exit"), not 2"; }
-  said live-old-bash "12 of 12 prerequisites present" || { ok=no; why="$why; the checks did not all hold under bash $old_major.$old_minor"; }
+  said live-old-bash "13 of 13 prerequisites present" || { ok=no; why="$why; the checks did not all hold under bash $old_major.$old_minor"; }
   said live-old-bash "the ledger did not answer GET /v1/whoami (curl: (7)" || { ok=no; why="$why; curl did not try the request under bash $old_major.$old_minor"; }
   said live-old-bash "unbound variable" && { ok=no; why="$why; bash $old_major.$old_minor stopped on an unbound variable"; }
   verdict "control live-old-bash (bash $old_major.$old_minor)" "$ok" "${why#; }"

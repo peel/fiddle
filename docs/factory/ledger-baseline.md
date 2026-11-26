@@ -31,8 +31,8 @@ not `fiddle.run.v0` with an `export` object.
 
 `scripts/live-factory-ledger.sh --check-prerequisites` checks each item. It
 prints one line for each item, then a `route:` line and a `scope:` line, then
-"N of 12 prerequisites present". It exits
-0 only when all 12 are present. Otherwise it exits 2 and names the missing
+"N of 13 prerequisites present". It exits
+0 only when all 13 are present. Otherwise it exits 2 and names the missing
 items. It does not use the network.
 
 | name | what the script checks |
@@ -42,13 +42,14 @@ items. It does not use the network.
 | `git` | on the PATH |
 | `grep` | on the PATH. The token scan uses it |
 | `find` | on the PATH. The token scan uses it |
+| `python3` | on the PATH, and `python3 -I -c 'import tomllib'` succeeds, so Python is 3.11 or later. The script reads the deployment document with `tomllib` |
 | `fiddle` | on the PATH, and the revision that `fiddle --version` prints is in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
 | `FACTORY_LEDGER_TOKEN` | set and not blank. The script prints only "set" or "unset" |
-| `FACTORY_LEDGER_URL` | set, starts with `https://`, and has no `@`, no blank and no control character. The host part is the text after `https://` and before the first `/`, `?` or `#`. When it starts with `[`, it is `[`, hexadecimal digits, `:` and `.` with at least one `:`, then `]`, then an optional `:` and digits. Otherwise, when it ends with `:` and zero or more digits, the script removes them, and the rest is not empty. The check tests the text only. A blank is a character of the class `[:space:]` and a control character is one of `[:cntrl:]`, in the C locale, which the script sets. In the live lane, `GET /v1/whoami` is what shows that the host answers. The script does not repeat a URL that fails the check |
-| `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:<KEY>`, `cve` or `pr:<owner>/<repo>#<number>`. These are the routes of the queues `toil`, `cve` and `steer` |
-| `FIDDLE_LEDGER_CONFIG` | a file with no `[factory]` table, a `[ledger]` table and a `[ledger.outcomes]` table. `[ledger]` has `actor = "identities"`, the queue of the invocation, a `manual` trigger or none, and no `endpoint` and no `token` |
-| `spool` | `[ledger] spool`, or `FACTORY_LEDGER_SPOOL` |
-| `declaration` | `FIDDLE_LEDGER_DECLARATION` names a clone of `snowplow-incubator/snowplow-identities`. At `origin/HEAD`, `.factory/factory.yaml` names `identities`, `.factory/agents/identities.yaml` exists, and `.factory` holds no `APPROVER-TO-BE-NAMED` |
+| `FACTORY_LEDGER_URL` | set, starts with `https://`, and has no `@`, no blank, no control character, no `{` and no `}`. The host part is the text after `https://` and before the first `/`, `?` or `#`. When it starts with `[`, it is `[`, hexadecimal digits, `:` and `.` with at least one `:`, then `]`, then an optional `:` and digits. Otherwise, when it ends with `:` and zero or more digits, the script removes them, and the rest is not empty. Outside a bracketed host, the URL has no `[` and no `]`. curl also gets `--globoff`, so it reads no URL pattern. The check tests the text only. A blank is a character of the class `[:space:]` and a control character is one of `[:cntrl:]`, in the C locale, which the script sets. In the live lane, `GET /v1/whoami` is what shows that the host answers. The script does not repeat a URL that fails the check |
+| `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:`, an upper-case letter, zero or more upper-case letters or digits, `-`, and a number that does not start with 0; or `cve`; or `pr:<owner>/<repo>#<number>`, where the owner is letters, digits and `-` and does not start with `-`, the repository is letters, digits, `.`, `_` and `-`, and the number does not start with 0. These are the routes of the queues `toil`, `cve` and `steer` |
+| `FIDDLE_LEDGER_CONFIG` | a file that `tomllib` reads as TOML. The script does not repeat its text. The document has no top-level key `factory` in any form. `ledger` is a table, and `ledger.outcomes` is a table, in any TOML form. `ledger` has no `endpoint` key and no `token` key in any form, so the run uses `FACTORY_LEDGER_URL` and `FACTORY_LEDGER_TOKEN`. `actor`, `queue`, `trigger` and `spool` are strings when present. `actor` is `identities`. `trigger` is `manual` or absent. `queue` is present, and when the invocation is valid, it is the queue of the invocation |
+| `spool` | `ledger.spool` of a document that passes its check, or a value in `FACTORY_LEDGER_SPOOL` |
+| `declaration` | `FIDDLE_LEDGER_DECLARATION` names a directory in a git work tree. `remote.origin.url` is exactly `https://github.com/snowplow-incubator/snowplow-identities`, `git@github.com:snowplow-incubator/snowplow-identities` or `ssh://git@github.com/snowplow-incubator/snowplow-identities`, each with or without `.git`. `git remote get-url origin` gives the same text, so no `insteadOf` rule rewrites it. `origin/HEAD` names a branch that resolves to a commit. At that branch, the first line of `.factory/factory.yaml` that starts with `name:` gives `identities`, `.factory/agents/identities.yaml` exists, and `git grep` finds no `APPROVER-TO-BE-NAMED` under `.factory`. When `git grep` cannot read the tree, the check fails |
 
 The declaration check reads the clone as of its last fetch. Before the run,
 the live lane asks the remote with `git ls-remote` and refuses when the clone
@@ -67,7 +68,7 @@ script adds `FIDDLE_LEDGER_LIVE_INVOCATION`, `FIDDLE_LEDGER_CONFIG` and
 
 `scripts/live-factory-ledger.sh` with no argument:
 
-1. Checks the 12 prerequisites, and exits 2 when one is missing.
+1. Checks the 13 prerequisites, and exits 2 when one is missing.
 2. Refuses a token that cannot be sent as a bearer header.
 3. Refuses when the remote of the declaration clone does not answer, or holds
    a different commit than the clone.

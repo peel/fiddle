@@ -10,7 +10,7 @@ FACTORY="identities"
 HOME_REPOSITORY="snowplow-incubator/snowplow-identities"
 EXPORT_SOURCE="crates/fiddle-runtime/src/ledger/client.rs"
 LEGACY_SCHEMA="fiddle.run.v0"
-TOTAL=12
+TOTAL=13
 
 RUN_STARTED=0
 SCAN_LIST=""
@@ -57,45 +57,34 @@ on_path() {
   fi
 }
 
-ledger_value() {
-  awk -v want="$2" '
-    /^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[[[:space:]]*ledger[[:space:]]*\][[:space:]]*(#.*)?$/); next }
-    inside {
-      line = $0
-      sub(/^[[:space:]]+/, "", line)
-      key = line
-      sub(/[[:space:]]*=.*$/, "", key)
-      if (key != want) next
-      sub(/^[^=]*=[[:space:]]*/, "", line)
-      if (line ~ /^"[^"]*"[[:space:]]*(#.*)?$/) { sub(/^"/, "", line); sub(/".*$/, "", line); print line; exit }
-      print "<not a plain string>"; exit
-    }
-  ' "$1"
+TOML_FACTS='
+import json, sys, tomllib
+try:
+    with open(sys.argv[1], "rb") as source:
+        document = tomllib.load(source)
+except Exception:
+    print(json.dumps({"error": "unreadable"}))
+    sys.exit(0)
+def kind(value):
+    return "absent" if value is None else ("table" if isinstance(value, dict) else "other")
+ledger = document.get("ledger")
+ledger = ledger if isinstance(ledger, dict) else {}
+workspace = document.get("workspace")
+workspace = workspace if isinstance(workspace, dict) else {}
+facts = {
+    "factory": "factory" in document,
+    "ledger": kind(document.get("ledger")),
+    "outcomes": kind(ledger.get("outcomes")),
+    "endpoint": "endpoint" in ledger,
+    "token": "token" in ledger,
+    "not_strings": [key for key in ("actor", "queue", "trigger", "spool") if key in ledger and not isinstance(ledger[key], str)],
 }
-
-has_table() {
-  awk -v want="$2" '
-    BEGIN { top = 1 }
-    /^[[:space:]]*\[/ {
-      header = $0
-      sub(/#.*$/, "", header)
-      gsub(/[[:space:]]/, "", header)
-      gsub(/[][]/, "", header)
-      if (header == want || index(header, want ".") == 1) { found = 1 }
-      top = 0
-      next
-    }
-    top && $0 ~ "^[[:space:]]*" want "[[:space:]]*[=.]" { found = 1 }
-    END { exit found ? 0 : 1 }
-  ' "$1"
-}
-
-workspace_fixture() {
-  awk '
-    /^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\]/); next }
-    inside && /^[[:space:]]*fixture[[:space:]]*=[[:space:]]*"[^"]*"/ { line = $0; sub(/^[^"]*"/, "", line); sub(/".*$/, "", line); print line; exit }
-  ' "$1"
-}
+for key in ("actor", "queue", "trigger", "spool"):
+    facts[key] = ledger[key] if isinstance(ledger.get(key), str) else None
+fixture = workspace.get("fixture")
+facts["fixture"] = fixture if isinstance(fixture, str) else None
+print(json.dumps(facts))
+'
 
 check_fiddle() {
   if ! command -v fiddle >/dev/null 2>&1; then
@@ -116,6 +105,16 @@ check_fiddle() {
   else
     BUILD="$version"
     record fiddle present "$(command -v fiddle), revision $revision holds $EXPORT_SOURCE"
+  fi
+}
+
+check_python() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    record python3 missing "not on the PATH; the script reads the deployment document with tomllib"
+  elif ! python3 -I -c 'import tomllib' >/dev/null 2>&1; then
+    record python3 missing "$(command -v python3) has no tomllib; the script needs python 3.11 or later to read the deployment document"
+  else
+    record python3 present "$(command -v python3), with tomllib"
   fi
 }
 
@@ -146,15 +145,22 @@ check_url() {
   case "$url" in
     *[[:space:][:cntrl:]]*) record FACTORY_LEDGER_URL missing "holds a blank or a control character, and the URL is not repeated here"; return ;;
   esac
-  local bracketed='^\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\](:[0-9]+)?$'
+  case "$url" in
+    *[{}]*) record FACTORY_LEDGER_URL missing "holds a { or a }, which curl can read as a URL pattern, and the URL is not repeated here"; return ;;
+  esac
+  local bracketed='^\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\](:[0-9]+)?$' outside=$url
   case "$authority" in
     "["*)
       [[ "$authority" =~ $bracketed ]] \
-        || { record FACTORY_LEDGER_URL missing "names no host: a host in [ and ] holds only hexadecimal digits, : and ., with at least one :"; return; } ;;
+        || { record FACTORY_LEDGER_URL missing "names no host: a host in [ and ] holds only hexadecimal digits, : and ., with at least one :"; return; }
+      outside="https://${rest#"$authority"}" ;;
     *)
       host=$authority
       [[ "$host" =~ ^(.*):[0-9]*$ ]] && host=${BASH_REMATCH[1]}
       [ -n "$host" ] || { record FACTORY_LEDGER_URL missing "names no host"; return; } ;;
+  esac
+  case "$outside" in
+    *[][]*) record FACTORY_LEDGER_URL missing "holds a [ or a ] outside a bracketed host, which curl can read as a URL pattern, and the URL is not repeated here"; return ;;
   esac
   BASE_URL=${url%/}
   record FACTORY_LEDGER_URL present "$BASE_URL"
@@ -181,46 +187,50 @@ check_invocation() {
 
 check_config() {
   local config=${FIDDLE_LEDGER_CONFIG:-}
-  local actor queue trigger endpoint token
+  local facts actor queue trigger wrong
   if [ -z "$config" ]; then
     record FIDDLE_LEDGER_CONFIG missing "unset; name the deployment document the live run loads"
     return
   fi
   [ -f "$config" ] || { record FIDDLE_LEDGER_CONFIG missing "$config is not a file"; return; }
-  if has_table "$config" factory; then
-    record FIDDLE_LEDGER_CONFIG missing "the document has a [factory] table, so fiddle runs the observed route, and an observed run exports nothing to the ledger"
+  command -v jq >/dev/null 2>&1 && python3 -I -c 'import tomllib' >/dev/null 2>&1 \
+    || { record FIDDLE_LEDGER_CONFIG missing "jq or python3 with tomllib is absent, so the document cannot be read"; return; }
+  facts=$(python3 -I -c "$TOML_FACTS" "$config" 2>/dev/null) && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$facts" \
+    || { record FIDDLE_LEDGER_CONFIG missing "python3 could not read the document"; return; }
+  fact() { jq -r "$1" <<<"$facts"; }
+  [ "$(fact '.error // empty')" = "" ] || { record FIDDLE_LEDGER_CONFIG missing "the document is not valid TOML, and its text is not repeated here"; return; }
+  if [ "$(fact .factory)" = true ]; then
+    record FIDDLE_LEDGER_CONFIG missing "the document has a factory table or key, so fiddle runs the observed route, and an observed run exports nothing to the ledger"
     return
   fi
-  has_table "$config" ledger || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger] table, so the run exports nothing"; return; }
-  has_table "$config" ledger.outcomes || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger.outcomes] table, so every outcome is unexported"; return; }
-  actor=$(ledger_value "$config" actor)
-  queue=$(ledger_value "$config" queue)
-  trigger=$(ledger_value "$config" trigger)
-  endpoint=$(ledger_value "$config" endpoint)
-  token=$(ledger_value "$config" token)
+  [ "$(fact .ledger)" = table ] || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger] table, so the run exports nothing"; return; }
+  [ "$(fact .outcomes)" = table ] || { record FIDDLE_LEDGER_CONFIG missing "the document has no [ledger.outcomes] table, so every outcome is unexported"; return; }
+  wrong=$(fact '.not_strings | join(", ")')
+  [ -z "$wrong" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] $wrong is not a string"; return; }
+  [ "$(fact .endpoint)" = false ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] has an endpoint key in some form, so the run would not use FACTORY_LEDGER_URL"; return; }
+  [ "$(fact .token)" = false ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] has a token key in some form, so the run would not use FACTORY_LEDGER_TOKEN"; return; }
+  actor=$(fact '.actor // empty')
+  queue=$(fact '.queue // empty')
+  trigger=$(fact '.trigger // empty')
   [ "$actor" = "$FACTORY" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] actor is ${actor:-absent}, not $FACTORY"; return; }
   case "$trigger" in
     ""|manual) ;;
     *) record FIDDLE_LEDGER_CONFIG missing "[ledger] trigger is $trigger, and the declaration keeps manual"; return ;;
   esac
-  [ -z "$endpoint" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] writes endpoint, so the run would not use FACTORY_LEDGER_URL"; return; }
-  if [ -n "$token" ] || grep -qE '^[[:space:]]*token[[:space:]]*=' <(awk '/^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[[[:space:]]*ledger[[:space:]]*\]/); next } inside' "$config"); then
-    record FIDDLE_LEDGER_CONFIG missing "[ledger] writes token, so the run would not use FACTORY_LEDGER_TOKEN"
-    return
-  fi
   if [ -n "${QUEUE_WANTED:-}" ] && [ "$queue" != "$QUEUE_WANTED" ]; then
     record FIDDLE_LEDGER_CONFIG missing "[ledger] queue is ${queue:-absent}, and ${FIDDLE_LEDGER_LIVE_INVOCATION} runs on the queue $QUEUE_WANTED"
     return
   fi
   [ -n "$queue" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] names no queue"; return; }
   CONFIG="$config"
+  CONFIG_FACTS="$facts"
   CONFIG_QUEUE="$queue"
   record FIDDLE_LEDGER_CONFIG present "$config: legacy route, [ledger] actor $actor, queue $queue, trigger ${trigger:-manual by default}"
 }
 
 check_spool() {
   local written=""
-  [ -n "${CONFIG:-}" ] && written=$(ledger_value "$CONFIG" spool)
+  [ -n "${CONFIG_FACTS:-}" ] && written=$(jq -r '.spool // empty' <<<"$CONFIG_FACTS")
   if [ -n "$written" ]; then
     record spool present "[ledger] spool $written"
   elif [ -n "${FACTORY_LEDGER_SPOOL:-}" ]; then
@@ -232,7 +242,7 @@ check_spool() {
 
 check_declaration() {
   local clone=${FIDDLE_LEDGER_DECLARATION:-}
-  local top origin branch tip name
+  local top origin resolved branch tip name
   if [ -z "$clone" ]; then
     record declaration missing "FIDDLE_LEDGER_DECLARATION is unset; name a local clone of $HOME_REPOSITORY"
     return
@@ -240,10 +250,12 @@ check_declaration() {
   command -v git >/dev/null 2>&1 || { record declaration missing "git is not on the PATH, so the clone cannot be read"; return; }
   [ -d "$clone" ] || { record declaration missing "FIDDLE_LEDGER_DECLARATION is not a directory"; return; }
   top=$(git -C "$clone" rev-parse --show-toplevel 2>/dev/null) || { record declaration missing "FIDDLE_LEDGER_DECLARATION is not a git clone"; return; }
-  origin=$(git -C "$clone" remote get-url origin 2>/dev/null) || { record declaration missing "the clone has no origin remote"; return; }
+  origin=$(git -C "$clone" config --get remote.origin.url 2>/dev/null) || { record declaration missing "the clone has no origin remote"; return; }
+  resolved=$(git -C "$clone" remote get-url origin 2>/dev/null)
+  [ "$origin" = "$resolved" ] || { record declaration missing "a url insteadOf rule rewrites the origin of the clone, so the remote git asks is not the one the clone names"; return; }
   case "$origin" in
-    *"$HOME_REPOSITORY"|*"$HOME_REPOSITORY".git|*"$HOME_REPOSITORY"/|*"$HOME_REPOSITORY".git/) ;;
-    *) record declaration missing "the origin of the clone is not $HOME_REPOSITORY"; return ;;
+    "https://github.com/$HOME_REPOSITORY"|"https://github.com/$HOME_REPOSITORY.git"|"git@github.com:$HOME_REPOSITORY"|"git@github.com:$HOME_REPOSITORY.git"|"ssh://git@github.com/$HOME_REPOSITORY"|"ssh://git@github.com/$HOME_REPOSITORY.git") ;;
+    *) record declaration missing "the origin of the clone is not github.com/$HOME_REPOSITORY in the https, git@ or ssh:// form"; return ;;
   esac
   branch=$(git -C "$clone" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) \
     || { record declaration missing "origin/HEAD is not set in the clone, so its default branch is unknown; run git remote set-head origin --auto"; return; }
@@ -253,10 +265,12 @@ check_declaration() {
   [ "$name" = "$FACTORY" ] || { record declaration missing "$branch:.factory/factory.yaml names the factory $name, not $FACTORY"; return; }
   git -C "$clone" cat-file -e "$branch:.factory/agents/$FACTORY.yaml" 2>/dev/null \
     || { record declaration missing "$branch:.factory/agents/$FACTORY.yaml is absent, so the agent fiddle writes as is not declared"; return; }
-  if git -C "$clone" grep -q -F APPROVER-TO-BE-NAMED "$branch" -- .factory 2>/dev/null; then
-    record declaration missing "$branch:.factory still holds APPROVER-TO-BE-NAMED, so the operator has not named the approver"
-    return
-  fi
+  git -C "$clone" grep -q -F APPROVER-TO-BE-NAMED "$branch" -- .factory 2>/dev/null
+  case $? in
+    0) record declaration missing "$branch:.factory still holds APPROVER-TO-BE-NAMED, so the operator has not named the approver"; return ;;
+    1) ;;
+    *) record declaration missing "git grep could not read $branch:.factory, so whether it still holds APPROVER-TO-BE-NAMED is unknown"; return ;;
+  esac
   DECLARATION_CLONE="$top"
   DECLARATION_BRANCH="$branch"
   DECLARATION_TIP="$tip"
@@ -269,6 +283,7 @@ on_path git
 on_path grep
 on_path find
 check_fiddle
+check_python
 check_token
 check_url
 check_invocation
@@ -350,7 +365,7 @@ ledger() {
   [ -n "$body" ] && data=(--header 'Content-Type: application/json' --data-binary "@$body")
   HTTP_STATUS=""
   printf 'header = "Authorization: Bearer %s"\n' "$FACTORY_LEDGER_TOKEN" \
-    | curl -q --config - --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
+    | curl -q --config - --globoff --silent --show-error --proto '=https' --max-redirs 0 --max-time 30 \
         --request "$method" --header 'Accept: application/json' ${data[@]+"${data[@]}"} \
         --output "$out" --write-out '%{http_code}' "$BASE_URL/$route" > "$out.status" 2> "$out.curl"
   local rc=$?
@@ -380,7 +395,7 @@ jq -e --arg factory "$FACTORY" --arg queue "$CONFIG_QUEUE" \
   "$EVIDENCE/config-check.json" >/dev/null \
   || cannot "fiddle config check does not report the legacy route, the factory $FACTORY, the actor $FACTORY and the queue $CONFIG_QUEUE"
 
-FIXTURE=$(workspace_fixture "$CONFIG")
+FIXTURE=$(jq -r '.fixture // empty' <<<"$CONFIG_FACTS")
 FIXTURE_REVISION=unknown
 [ -n "$FIXTURE" ] && FIXTURE_REVISION=$(git -C "$FIXTURE" rev-parse HEAD 2>/dev/null || echo unknown)
 
