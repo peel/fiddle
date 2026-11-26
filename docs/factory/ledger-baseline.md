@@ -30,7 +30,8 @@ not `fiddle.run.v0` with an `export` object.
 ## Prerequisites
 
 `scripts/live-factory-ledger.sh --check-prerequisites` checks each item. It
-prints one line for each item, then "N of 12 prerequisites present". It exits
+prints one line for each item, then a `route:` line and a `scope:` line, then
+"N of 12 prerequisites present". It exits
 0 only when all 12 are present. Otherwise it exits 2 and names the missing
 items. It does not use the network.
 
@@ -43,7 +44,7 @@ items. It does not use the network.
 | `find` | on the PATH. The token scan uses it |
 | `fiddle` | on the PATH, and the revision that `fiddle --version` prints is in this repository and holds `crates/fiddle-runtime/src/ledger/client.rs` |
 | `FACTORY_LEDGER_TOKEN` | set and not blank. The script prints only "set" or "unset" |
-| `FACTORY_LEDGER_URL` | set, starts with `https://`, and has no `@`, no blank and no control character. The host part is the text after `https://` and before the first `/`, `?` or `#`. When it starts with `[`, it is `[`, hexadecimal digits, `:` and `.` with at least one `:`, then `]`, then an optional `:` and digits. Otherwise, when it ends with `:` and zero or more digits, the script removes them, and the rest is not empty. The check tests the text only. In the live lane, `GET /v1/whoami` is what shows that the host answers. The script does not repeat a URL that fails the check |
+| `FACTORY_LEDGER_URL` | set, starts with `https://`, and has no `@`, no blank and no control character. The host part is the text after `https://` and before the first `/`, `?` or `#`. When it starts with `[`, it is `[`, hexadecimal digits, `:` and `.` with at least one `:`, then `]`, then an optional `:` and digits. Otherwise, when it ends with `:` and zero or more digits, the script removes them, and the rest is not empty. The check tests the text only. A blank is a character of the class `[:space:]` and a control character is one of `[:cntrl:]`, in the C locale, which the script sets. In the live lane, `GET /v1/whoami` is what shows that the host answers. The script does not repeat a URL that fails the check |
 | `FIDDLE_LEDGER_LIVE_INVOCATION` | `jira:<KEY>`, `cve` or `pr:<owner>/<repo>#<number>`. These are the routes of the queues `toil`, `cve` and `steer` |
 | `FIDDLE_LEDGER_CONFIG` | a file with no `[factory]` table, a `[ledger]` table and a `[ledger.outcomes]` table. `[ledger]` has `actor = "identities"`, the queue of the invocation, a `manual` trigger or none, and no `endpoint` and no `token` |
 | `spool` | `[ledger] spool`, or `FACTORY_LEDGER_SPOOL` |

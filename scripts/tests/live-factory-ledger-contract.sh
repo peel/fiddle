@@ -309,7 +309,7 @@ refusal url-no-host full "FACTORY_LEDGER_URL=https://:443" "prerequisite FACTORY
 refusal url-empty-brackets full "FACTORY_LEDGER_URL=https://[]:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
 refusal url-blank full "FACTORY_LEDGER_URL=https:// " "prerequisite FACTORY_LEDGER_URL: missing: holds a blank or a control character" FACTORY_LEDGER_URL
 refusal url-bracket-nonhex full "FACTORY_LEDGER_URL=https://[zz]:443" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
-refusal url-bracket-nocolon full "FACTORY_LEDGER_URL=https://[ledger]" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
+refusal url-bracket-nocolon full "FACTORY_LEDGER_URL=https://[abc]" "prerequisite FACTORY_LEDGER_URL: missing: names no host" FACTORY_LEDGER_URL
 case_env < <(with "FACTORY_LEDGER_URL=https://[::1]:8443/ledger")
 run_case url-bracketed-host full check "${vars[@]}"
 ok=yes; why=""

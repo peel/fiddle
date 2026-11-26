@@ -4,6 +4,7 @@ case "$-" in
 esac
 unset BASH_XTRACEFD
 set -uo pipefail
+LC_ALL=C
 
 FACTORY="identities"
 HOME_REPOSITORY="snowplow-incubator/snowplow-identities"
