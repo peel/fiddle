@@ -213,10 +213,8 @@ check_config() {
   queue=$(fact '.queue // empty')
   trigger=$(fact '.trigger // empty')
   [ "$actor" = "$FACTORY" ] || { record FIDDLE_LEDGER_CONFIG missing "[ledger] actor is ${actor:-absent}, not $FACTORY"; return; }
-  case "$trigger" in
-    ""|manual) ;;
-    *) record FIDDLE_LEDGER_CONFIG missing "[ledger] trigger is $trigger, and the declaration keeps manual"; return ;;
-  esac
+  [ "$(fact '.trigger == null or .trigger == "manual"')" = true ] \
+    || { record FIDDLE_LEDGER_CONFIG missing "[ledger] trigger is present and is not manual, and the declaration keeps manual"; return; }
   if [ -n "${QUEUE_WANTED:-}" ] && [ "$queue" != "$QUEUE_WANTED" ]; then
     record FIDDLE_LEDGER_CONFIG missing "[ledger] queue is ${queue:-absent}, and ${FIDDLE_LEDGER_LIVE_INVOCATION} runs on the queue $QUEUE_WANTED"
     return

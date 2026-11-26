@@ -243,6 +243,7 @@ document "$scratch/doc/observed.toml" toil $'[factory]\nrecord_prefix = "fiddle"
 { cat "$scratch/doc/toil.toml"; printf '\n[ledger.endpoint]\nenv = "OTHER_URL"\n'; } > "$scratch/doc/endpoint-table.toml"
 sed 's/^trigger = "manual"$/trigger = "manual"\n"token" = { env = "OTHER_TOKEN" }/' "$scratch/doc/toil.toml" > "$scratch/doc/quoted-token.toml"
 printf '[ledger\nactor = "identities"\n' > "$scratch/doc/invalid.toml"
+sed 's/^trigger = "manual"$/trigger = ""/' "$scratch/doc/toil.toml" > "$scratch/doc/empty-trigger.toml"
 
 base=(
   "FACTORY_LEDGER_TOKEN=$sentinel"
@@ -348,6 +349,7 @@ refusal config-quoted-factory full "FIDDLE_LEDGER_CONFIG=$scratch/doc/quoted-fac
 refusal config-token-table full "FIDDLE_LEDGER_CONFIG=$scratch/doc/token-table.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has a token key in some form" FIDDLE_LEDGER_CONFIG
 refusal config-endpoint-table full "FIDDLE_LEDGER_CONFIG=$scratch/doc/endpoint-table.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has an endpoint key in some form" FIDDLE_LEDGER_CONFIG
 refusal config-quoted-token full "FIDDLE_LEDGER_CONFIG=$scratch/doc/quoted-token.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] has a token key in some form" FIDDLE_LEDGER_CONFIG
+refusal config-empty-trigger full "FIDDLE_LEDGER_CONFIG=$scratch/doc/empty-trigger.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] trigger is present and is not manual" FIDDLE_LEDGER_CONFIG
 refusal config-invalid full "FIDDLE_LEDGER_CONFIG=$scratch/doc/invalid.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document is not valid TOML" FIDDLE_LEDGER_CONFIG
 refusal origin-owner-lookalike full "FIDDLE_LEDGER_DECLARATION=$owner_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration
 refusal origin-host-lookalike full "FIDDLE_LEDGER_DECLARATION=$host_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration
