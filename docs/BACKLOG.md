@@ -3402,3 +3402,25 @@ credential is stopped, with the test that pins its text.
 Origin: evaluation (bean `fiddle-cezi`, 9.g iteration 13)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #credentials
+
+### 2026-11-27 — The ledger lane's offline check passes four cases the live mode refuses
+Evaluation 9 of `scripts/live-factory-ledger.sh` at 5a6596c found no false live success and no token
+exposure. It found these faults in `--check-prerequisites` and in `docs/factory/ledger-baseline.md`:
+
+- Row 52 says origin/HEAD names a remote-tracking branch. The script does not check this. An
+  origin/HEAD that points at `refs/heads/local-only`, `refs/heads/main` or `refs/tags/x` gives
+  "13 of 13 prerequisites present" and exit 0. The live mode refuses it at step 3 with exit 2, before
+  `fiddle run` starts.
+- bash drops a NUL byte in the `fiddle --version` answer, so that answer passes the one-line rule.
+- `queue = "toil\n"` reads as present when the invocation is invalid. The check still exits 2.
+- A spool that holds U+0085 passes the "no control character" rule.
+- When the document's spool fails its check, the spool line names FACTORY_LEDGER_SPOOL as the
+  source. When the document fails for another reason, the line says that neither names one.
+
+Action: make row 52 true (compare origin/HEAD with `refs/remotes/origin/<name>`, or say that only
+the live `git ls-remote` proves it), refuse a NUL byte and every Unicode control character, and add a
+control for each.
+
+Origin: evaluation (bean `fiddle-5waa`, 1.g dry part, iteration 9)
+Owner: 1.g (bean `fiddle-5waa`), before its live run
+Tags: #debt #factory #ledger
