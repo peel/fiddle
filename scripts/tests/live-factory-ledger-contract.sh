@@ -86,6 +86,11 @@ stub_fiddle "$scratch/bin/git-grep-broken" "$revision"
 mv "$scratch/bin/git-grep-broken/git" "$scratch/bin/git-grep-broken/git-wrapped"
 printf '#!/bin/sh\nif [ "$1" = -C ] && [ "$3" = grep ]; then echo "git grep: broken for the contract" >&2; exit 2; fi\nexec "%s" "$@"\n' "$scratch/bin/git-grep-broken/git-wrapped" > "$scratch/bin/git-grep-broken/git"
 chmod +x "$scratch/bin/git-grep-broken/git"
+toolbox "$scratch/bin/banner-fiddle"
+stub_fiddle "$scratch/bin/banner-fiddle" "$revision"
+sed -i.orig 's/^if \[ "\${1:-}" = "--version" \]; then echo/if [ "${1:-}" = "--version" ]; then echo "a banner line"; echo/' "$scratch/bin/banner-fiddle/fiddle"
+rm -f "$scratch/bin/banner-fiddle/fiddle.orig"
+grep -q 'a banner line' "$scratch/bin/banner-fiddle/fiddle" || { echo "CANNOT RUN: the banner stub has no banner line" >&2; exit 2; }
 toolbox "$scratch/bin/no-python3" python3
 stub_fiddle "$scratch/bin/no-python3" "$revision"
 toolbox "$scratch/bin/no-curl" curl
@@ -210,6 +215,10 @@ owner_lookalike=$(origin_variant owner-lookalike "https://github.com/evil-snowpl
 host_lookalike=$(origin_variant host-lookalike "https://github.com.evil.example/snowplow-incubator/snowplow-identities.git")
 origin_newline=$(origin_variant origin-newline "https://github.com/snowplow-incubator/snowplow-identities.git")
 fixture_git -C "$origin_newline" config remote.origin.url "https://github.com/snowplow-incubator/snowplow-identities.git"$'\n'
+origin_empty=$(origin_variant origin-empty "https://github.com/snowplow-incubator/snowplow-identities.git")
+fixture_git -C "$origin_empty" config remote.origin.url ""
+head_missing=$(origin_variant head-missing "https://github.com/snowplow-incubator/snowplow-identities.git")
+fixture_git -C "$head_missing" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/gone
 rewritten=$(origin_variant rewritten "https://github.com/snowplow-incubator/snowplow-identities.git" "https://evil.example/")
 accepted_forms=(
   "https://github.com/snowplow-incubator/snowplow-identities"
@@ -250,6 +259,8 @@ printf '[ledger\nactor = "identities"\n' > "$scratch/doc/invalid.toml"
 sed 's/^trigger = "manual"$/trigger = ""/' "$scratch/doc/toil.toml" > "$scratch/doc/empty-trigger.toml"
 sed 's/^actor = "identities"$/actor = "identities\\n"/' "$scratch/doc/toil.toml" > "$scratch/doc/actor-newline.toml"
 sed 's/^queue = "toil"$/queue = "toil\\n"/' "$scratch/doc/toil.toml" > "$scratch/doc/queue-newline.toml"
+sed 's/^trigger = "manual"$/trigger = "manual"\nspool = "\/s\\n"/' "$scratch/doc/toil.toml" > "$scratch/doc/spool-newline.toml"
+sed 's/^trigger = "manual"$/trigger = "manual"\nspool = ""/' "$scratch/doc/toil.toml" > "$scratch/doc/spool-empty.toml"
 
 base=(
   "FACTORY_LEDGER_TOKEN=$sentinel"
@@ -359,6 +370,11 @@ refusal config-empty-trigger full "FIDDLE_LEDGER_CONFIG=$scratch/doc/empty-trigg
 refusal config-actor-newline full "FIDDLE_LEDGER_CONFIG=$scratch/doc/actor-newline.toml" 'prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] actor is "identities\n", not "identities"' FIDDLE_LEDGER_CONFIG
 refusal config-queue-newline full "FIDDLE_LEDGER_CONFIG=$scratch/doc/queue-newline.toml" 'prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] queue is "toil\n", and jira:ISP-263 runs on the queue toil' FIDDLE_LEDGER_CONFIG
 refusal origin-newline full "FIDDLE_LEDGER_DECLARATION=$origin_newline" "prerequisite declaration: missing: the origin URL of the clone holds a control character" declaration
+refusal config-spool-newline full "FIDDLE_LEDGER_CONFIG=$scratch/doc/spool-newline.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] spool" FIDDLE_LEDGER_CONFIG
+refusal config-spool-empty full "FIDDLE_LEDGER_CONFIG=$scratch/doc/spool-empty.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: [ledger] spool" FIDDLE_LEDGER_CONFIG
+refusal origin-empty full "FIDDLE_LEDGER_DECLARATION=$origin_empty" "prerequisite declaration: missing: the origin URL of the clone is empty" declaration
+refusal origin-head-missing full "FIDDLE_LEDGER_DECLARATION=$head_missing" "prerequisite declaration: missing: origin/gone does not resolve in the clone" declaration
+refusal fiddle-banner banner-fiddle "" "prerequisite fiddle: missing: the answer of fiddle --version is not exactly one line" fiddle
 refusal config-invalid full "FIDDLE_LEDGER_CONFIG=$scratch/doc/invalid.toml" "prerequisite FIDDLE_LEDGER_CONFIG: missing: the document is not valid TOML" FIDDLE_LEDGER_CONFIG
 refusal origin-owner-lookalike full "FIDDLE_LEDGER_DECLARATION=$owner_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration
 refusal origin-host-lookalike full "FIDDLE_LEDGER_DECLARATION=$host_lookalike" "prerequisite declaration: missing: the origin of the clone is not github.com/snowplow-incubator/snowplow-identities" declaration

@@ -84,6 +84,8 @@ if "endpoint" in ledger:
     answer("missing", "[ledger] has an endpoint key in some form, so the run would not use FACTORY_LEDGER_URL")
 if "token" in ledger:
     answer("missing", "[ledger] has a token key in some form, so the run would not use FACTORY_LEDGER_TOKEN")
+if "spool" in ledger and not clean(ledger["spool"]):
+    answer("missing", "[ledger] spool is empty or holds a control character, and it is not repeated here")
 actor, queue, trigger = ledger.get("actor"), ledger.get("queue"), ledger.get("trigger")
 if actor != factory:
     answer("missing", "[ledger] actor is " + json.dumps(actor) + ", not " + json.dumps(factory))
@@ -97,7 +99,7 @@ spool = ledger.get("spool")
 workspace = document.get("workspace")
 fixture = workspace.get("fixture") if isinstance(workspace, dict) else None
 answer("present", "legacy route, [ledger] actor " + json.dumps(actor) + ", queue " + json.dumps(queue) + ", trigger " + (json.dumps(trigger) if trigger is not None else "manual by default"),
-       json.dumps(spool) if isinstance(spool, str) and spool != "" else None,
+       json.dumps(spool) if "spool" in ledger else None,
        fixture if clean(fixture) else None)
 '
 
@@ -108,9 +110,11 @@ check_fiddle() {
   fi
   local version revision
   version=$(fiddle --version 2>/dev/null) || { record fiddle missing "fiddle --version did not answer"; return; }
-  revision=$(printf '%s\n' "$version" | sed -n 's/^fiddle [^ ]* (\([0-9a-f]\{40\}\))$/\1/p')
-  if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
-    record fiddle missing "fiddle --version names no single 40-digit source revision, so whether it holds the ledger export is unknown"
+  local form='^fiddle [^[:space:]]+ \(([0-9a-f]{40})\)$'
+  revision=""
+  [[ "$version" =~ $form ]] && revision=${BASH_REMATCH[1]}
+  if [ -z "$revision" ]; then
+    record fiddle missing "the answer of fiddle --version is not exactly one line of the form fiddle <version> (<40-digit revision>), so whether it holds the ledger export is unknown"
   elif ! command -v git >/dev/null 2>&1; then
     record fiddle missing "git is not on the PATH, so revision $revision cannot be read"
   elif ! git -C "$ROOT" cat-file -e "$revision^{commit}" 2>/dev/null; then
@@ -246,6 +250,7 @@ check_declaration() {
   origins=$(git -C "$clone" config -z --get-all remote.origin.url 2>/dev/null | tr -cd '\0' | wc -c | tr -d ' ')
   [ "$origins" = 1 ] || { record declaration missing "the clone names $origins origin URLs, not 1"; return; }
   IFS= read -r -d '' origin < <(git -C "$clone" config -z --get-all remote.origin.url 2>/dev/null)
+  [ -n "$origin" ] || { record declaration missing "the origin URL of the clone is empty"; return; }
   case "$origin" in
     *[[:cntrl:]]*) record declaration missing "the origin URL of the clone holds a control character, and it is not repeated here"; return ;;
   esac
