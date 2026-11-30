@@ -1056,6 +1056,13 @@ fn printed(launched: &[&Launched]) -> bool {
     })
 }
 
+fn repeated_calls(world: &World, paid: usize) -> usize {
+    let served = world.gateway.served();
+    served.checked_sub(paid).unwrap_or_else(|| {
+        panic!("the gateway served {served} calls, fewer than the {paid} counted before the retry")
+    })
+}
+
 fn marker() -> String {
     expected_ticket_marker(PROJECT, REFERENCE, FILING_PROJECT, SELECTED)
 }
@@ -1549,8 +1556,8 @@ fn exercise(input: Value) -> Value {
         measured.insert(
             "lost_count_repeated".to_string(),
             json!(match once {
-                true => world.gateway.served().saturating_sub(paid),
-                false => usize::MAX,
+                true => json!(repeated_calls(&world, paid)),
+                false => json!("not_settled"),
             }),
         );
         measured.insert(
@@ -1648,8 +1655,8 @@ fn exercise(input: Value) -> Value {
                 && described.len() == 1
                 && counted_once(&world);
             unknown.push(match once {
-                true => world.gateway.served().saturating_sub(paid),
-                false => usize::MAX,
+                true => json!(repeated_calls(&world, paid)),
+                false => json!("not_settled"),
             });
             measured.insert(
                 format!("unknown_count_{settled}"),
@@ -1722,7 +1729,7 @@ fn exercise(input: Value) -> Value {
             ),
         };
         let after = resumed.payload();
-        let repeated = world.gateway.served().saturating_sub(paid);
+        let repeated = repeated_calls(&world, paid);
         let resumed_cleanly = resumed.code == Some(0)
             && after["executed"] == json!([])
             && after["reused"] == json!(["repair"])
@@ -1735,8 +1742,8 @@ fn exercise(input: Value) -> Value {
         measured.insert(
             "tail_repeated_model_calls".to_string(),
             json!(match tail_failed && forge_tail_failed && resumed_cleanly {
-                true => repeated,
-                false => usize::MAX,
+                true => json!(repeated),
+                false => json!("not_settled"),
             }),
         );
         measured.insert(
@@ -1785,8 +1792,8 @@ fn exercise(input: Value) -> Value {
         measured.insert(
             "shared_tail_repeated_model_calls".to_string(),
             json!(match healed_cleanly {
-                true => world.gateway.served().saturating_sub(paid),
-                false => usize::MAX,
+                true => json!(repeated_calls(&world, paid)),
+                false => json!("not_settled"),
             }),
         );
         measured.insert(
