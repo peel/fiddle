@@ -2,7 +2,7 @@ pub mod publish;
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 pub use publish::{GitCli, GitError, PublishedBranch};
 
@@ -29,4 +29,11 @@ pub(crate) fn isolation(repository: &Path) -> Vec<(&'static str, OsString)> {
         environment.push(("GIT_CEILING_DIRECTORIES", parent.as_os_str().to_os_string()));
     }
     environment
+}
+
+pub(crate) fn exit_status(output: &Output) -> String {
+    match output.status.code() {
+        Some(code) => format!("exit {code}"),
+        None => "git was killed before it answered".to_string(),
+    }
 }

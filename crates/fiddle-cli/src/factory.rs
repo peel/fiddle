@@ -3937,11 +3937,9 @@ mod tests {
         };
         let failed = |operation: &'static str| StoreError::Unavailable {
             operation,
-            repository: PathBuf::from("/srv/checkout"),
             reason: "down".to_string(),
         };
         let missing = StoreError::RepositoryUnavailable {
-            repository: PathBuf::from("/srv/checkout"),
             reason: "No such file or directory".to_string(),
         };
         let noted = |remote: &str, error: &StoreError| {

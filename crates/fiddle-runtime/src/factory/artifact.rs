@@ -8,7 +8,7 @@ use super::docker_worker::HarvestBounds;
 use super::git_record::IDENTITY;
 use super::record::OutputBinding;
 use crate::git::publish::is_object_name;
-use crate::git::repository_command;
+use crate::git::{exit_status, repository_command};
 use crate::workspace::{Workspace, WorkspacePath};
 
 pub const ARTIFACT_DOMAIN: &str = "artifact";
@@ -154,12 +154,8 @@ pub enum ArtifactError {
     #[error("an output names no Git object, so nothing durable holds it")]
     NoArtifacts,
 
-    #[error("the artifact {object} cannot be read from {repository}: {reason}")]
-    Unreadable {
-        object: ObjectId,
-        repository: PathBuf,
-        reason: String,
-    },
+    #[error("the artifact {object} cannot be read: {reason}")]
+    Unreadable { object: ObjectId, reason: String },
 }
 
 impl ArtifactError {
@@ -177,9 +173,8 @@ impl ArtifactError {
 }
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
-#[error("the repository {repository} cannot be named for artifact reads: {reason}")]
+#[error("the repository cannot be named for artifact reads: {reason}")]
 pub struct RepositoryUnavailable {
-    pub repository: PathBuf,
     pub reason: String,
 }
 
@@ -193,7 +188,6 @@ impl ObjectReader {
         let canonical = repository
             .canonicalize()
             .map_err(|error| RepositoryUnavailable {
-                repository: repository.to_path_buf(),
                 reason: error.to_string(),
             })?;
         Ok(ObjectReader {
@@ -279,7 +273,7 @@ impl ObjectReader {
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) if output.stderr.is_empty() => Ok(false),
-            _ => Err(self.unreadable(object, &String::from_utf8_lossy(&output.stderr))),
+            _ => Err(self.unreadable(object, &exit_status(&output))),
         }
     }
 
@@ -296,7 +290,7 @@ impl ObjectReader {
         let output = self.git(object, args)?;
         match output.status.success() {
             true => Ok(output.stdout),
-            false => Err(self.unreadable(object, &String::from_utf8_lossy(&output.stderr))),
+            false => Err(self.unreadable(object, &exit_status(&output))),
         }
     }
 
@@ -311,7 +305,6 @@ impl ObjectReader {
     fn unreadable(&self, object: &ObjectId, reason: &str) -> ArtifactError {
         ArtifactError::Unreadable {
             object: object.clone(),
-            repository: self.repository.clone(),
             reason: reason.trim().to_string(),
         }
     }
@@ -335,10 +328,9 @@ pub enum WriteError {
     #[error("a candidate tree holds only blob artifacts, and `{name}` names a {kind} artifact")]
     NotAFile { name: String, kind: &'static str },
 
-    #[error("git {operation} could not write to {repository}: {reason}")]
+    #[error("git {operation} could not write: {reason}")]
     Unwritable {
         operation: &'static str,
-        repository: PathBuf,
         reason: String,
     },
 }
@@ -393,7 +385,6 @@ impl ObjectWriter {
         let canonical = repository
             .canonicalize()
             .map_err(|error| RepositoryUnavailable {
-                repository: repository.to_path_buf(),
                 reason: error.to_string(),
             })?;
         Ok(ObjectWriter {
@@ -577,14 +568,13 @@ impl ObjectWriter {
             .map_err(|error| self.unwritable(operation, &error.to_string()))?;
         match output.status.success() {
             true => Ok(output.stdout),
-            false => Err(self.unwritable(operation, &String::from_utf8_lossy(&output.stderr))),
+            false => Err(self.unwritable(operation, &exit_status(&output))),
         }
     }
 
     fn unwritable(&self, operation: &'static str, reason: &str) -> WriteError {
         WriteError::Unwritable {
             operation,
-            repository: self.repository.clone(),
             reason: reason.trim().to_string(),
         }
     }

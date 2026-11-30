@@ -98,6 +98,9 @@ A second `run` of a finished generation, whose every node is retained and valid,
 
 Each refusal prints its code. The table gives the exit that `exit` in `FactoryError` assigns.
 
+A refusal from the record store names the git operation and its exit status. It does not print the
+record repository path or the text that git wrote to stderr, because either can hold a local path.
+
 | code | exit | cause |
 | --- | --- | --- |
 | `fiddle::factory::unselected` | 2 | an extension binary got a document without `[factory]` |

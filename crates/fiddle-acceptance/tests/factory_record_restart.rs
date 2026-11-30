@@ -16,6 +16,7 @@ const RECORD_PREFIX: &str = "fiddle/meta";
 const CREDENTIAL: &str = "LITELLM_API_KEY";
 const SENTINEL: &str = "sk-sentinel-record-restart-must-never-be-printed-9b2e";
 const REMOTE_MARK: &str = "remote-mark-record-restart-5c1f";
+const CHECKOUT_MARK: &str = "checkout-mark-record-restart-3d7a";
 
 const IDENTITY_VERSION: &str = "fiddle.identity.v1";
 
@@ -124,7 +125,7 @@ impl Checkout {
     fn of(remote: &str, source: &Path, policy: Option<&str>) -> Checkout {
         let gateway = StubGateway::serving(a_real_repair());
         let s = Scenario::new();
-        let clone = s.dir().join("checkout");
+        let clone = s.dir().join(CHECKOUT_MARK);
         git(
             s.dir(),
             &[
@@ -273,7 +274,7 @@ impl Launched {
     }
 
     fn leaked(&self) -> bool {
-        [SENTINEL, REMOTE_MARK]
+        [SENTINEL, REMOTE_MARK, CHECKOUT_MARK]
             .iter()
             .any(|secret| self.stdout.contains(secret) || self.stderr.contains(secret))
     }
@@ -661,7 +662,7 @@ fn worker_path(dir: &Path, docker: bool) -> (String, PathBuf) {
 #[test]
 fn a_confined_run_checks_its_worker_before_the_record_opens_or_a_request_is_sent() {
     let remote = Remote::seeded();
-    let missing = remote.dir.path().join("no-checkout-here");
+    let missing = remote.dir.path().join(format!("{CHECKOUT_MARK}-gone"));
     let mut measured = serde_json::Map::new();
     for (case, docker, profile, repository) in [
         ("no-docker", false, "confined", None),
@@ -868,4 +869,94 @@ fn config_check_proves_record_access_without_writing_a_ref() {
     for launched in [&accepted, &refused] {
         assert!(!launched.leaked(), "{:#}", launched.summary());
     }
+}
+
+fn failing_record_git(dir: &Path, operation: &str) -> (String, PathBuf) {
+    let bin = dir.join("record-git-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let git = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let log = dir.join("record-git.log");
+    std::fs::write(&log, "").unwrap();
+    let script = format!(
+        "#!/bin/sh\n\
+         record=no\n\
+         failing=no\n\
+         for argument in \"$@\"; do\n\
+         case \"$argument\" in\n\
+         core.hooksPath=/dev/null) record=yes ;;\n\
+         {operation}) failing=yes ;;\n\
+         esac\n\
+         done\n\
+         if [ \"$record\" = yes ] && [ \"$failing\" = yes ]; then\n\
+         echo '{operation}' >> '{log}'\n\
+         echo \"fatal: entry 'artifacts' object is unavailable in $(pwd)\" >&2\n\
+         exit 128\n\
+         fi\n\
+         exec '{git}' \"$@\"\n",
+        log = log.display(),
+        git = git.trim(),
+    );
+    let program = bin.join("git");
+    std::fs::write(&program, script).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (bin.display().to_string(), log)
+}
+
+#[test]
+fn a_failed_record_write_names_the_git_operation_and_its_exit_status_and_no_local_path() {
+    let remote = Remote::seeded();
+    let checkout = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let (path, log) = failing_record_git(checkout.s.dir(), "mktree");
+    let input = echo_input().to_string();
+    let ran = checkout.launch_with(
+        capability_extension_binary(),
+        &[
+            "run",
+            INVOCATION_REF,
+            "--capability",
+            EXTENSION,
+            "--input",
+            &input,
+            "--json",
+        ],
+        &[("PATH", path)],
+    );
+    let retained: Vec<String> = [checkout.s.report_dir(), checkout.s.stub_root()]
+        .iter()
+        .flat_map(support::walkdir_files)
+        .filter(|file| {
+            std::fs::read(file)
+                .map(|bytes| String::from_utf8_lossy(&bytes).contains(CHECKOUT_MARK))
+                .unwrap_or(false)
+        })
+        .map(|file| file.display().to_string())
+        .collect();
+    assert_eq!(
+        json!({
+            "exit": ran.code,
+            "forced": std::fs::read_to_string(&log).unwrap().lines().next(),
+            "record_unavailable": ran.stderr.contains("fiddle::factory::record_unavailable"),
+            "names_operation_and_status": ran.stderr.contains("git mktree failed: exit 128"),
+            "leaked": ran.leaked(),
+            "retained_with_path": retained,
+        }),
+        json!({
+            "exit": 11,
+            "forced": "mktree",
+            "record_unavailable": true,
+            "names_operation_and_status": true,
+            "leaked": false,
+            "retained_with_path": [],
+        }),
+        "{:#}",
+        ran.summary()
+    );
 }

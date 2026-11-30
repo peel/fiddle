@@ -10,7 +10,7 @@ use super::artifact::{
 };
 use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, SlotEntry, WorkRecord};
 use crate::git::publish::{rejected_reason, validate_branch};
-use crate::git::GitCli;
+use crate::git::{exit_status, GitCli};
 
 const RECORD_FILE: &str = "record.json";
 const ARTIFACT_DIRECTORY: &str = "artifacts";
@@ -108,17 +108,14 @@ impl std::fmt::Display for RemoteRule {
 
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum StoreError {
-    #[error("the record repository {repository} cannot be opened: {reason}")]
-    RepositoryUnavailable { repository: PathBuf, reason: String },
+    #[error("the record repository cannot be opened: {reason}")]
+    RepositoryUnavailable { reason: String },
 
     #[error(
-        "the record repository {repository} takes its {through} from another repository, \
+        "the record repository takes its {through} from another repository, \
          so the store cannot prove that it holds what it records"
     )]
-    Redirected {
-        repository: PathBuf,
-        through: Redirect,
-    },
+    Redirected { through: Redirect },
 
     #[error("the record namespace `{namespace}` was refused: {reason}")]
     InvalidNamespace { namespace: String, reason: String },
@@ -153,10 +150,9 @@ pub enum StoreError {
     )]
     Rejected { record_ref: String, reason: String },
 
-    #[error("git {operation} failed in {repository}: {reason}")]
+    #[error("git {operation} failed: {reason}")]
     Unavailable {
         operation: &'static str,
-        repository: PathBuf,
         reason: String,
     },
 }
@@ -219,10 +215,7 @@ impl RecordStore {
             remote: redacted_remote(remote),
             rule,
         })?;
-        let unavailable = |reason: String| StoreError::RepositoryUnavailable {
-            repository: repository.to_path_buf(),
-            reason,
-        };
+        let unavailable = |reason: String| StoreError::RepositoryUnavailable { reason };
         let canonical = repository
             .canonicalize()
             .map_err(|error| unavailable(error.to_string()))?;
@@ -363,10 +356,7 @@ impl RecordStore {
     }
 
     fn scratch(&self, directory: &Path) -> Result<RecordStore, StoreError> {
-        let unavailable = |reason: String| StoreError::RepositoryUnavailable {
-            repository: directory.to_path_buf(),
-            reason,
-        };
+        let unavailable = |reason: String| StoreError::RepositoryUnavailable { reason };
         let canonical = directory
             .canonicalize()
             .map_err(|error| unavailable(error.to_string()))?;
@@ -786,14 +776,8 @@ impl RecordStore {
 
     async fn refuse_redirects(&self, cancel: &CancellationToken) -> Result<(), StoreError> {
         let repository = &self.repository;
-        let unavailable = |reason: String| StoreError::RepositoryUnavailable {
-            repository: repository.clone(),
-            reason,
-        };
-        let redirected = |through| StoreError::Redirected {
-            repository: repository.clone(),
-            through,
-        };
+        let unavailable = |reason: String| StoreError::RepositoryUnavailable { reason };
+        let redirected = |through| StoreError::Redirected { through };
         let rev_parse = [
             "rev-parse",
             "--path-format=absolute",
@@ -806,9 +790,10 @@ impl RecordStore {
         {
             Ok(output) if output.status.success() => output,
             Ok(output) => {
-                return Err(unavailable(
-                    String::from_utf8_lossy(&output.stderr).trim().to_string(),
-                ))
+                return Err(unavailable(format!(
+                    "git rev-parse failed: {}",
+                    exit_status(&output)
+                )))
             }
             Err(error) => return Err(unavailable(error.to_string())),
         };
@@ -927,20 +912,12 @@ impl RecordStore {
     }
 
     fn unavailable(&self, operation: &'static str, output: &Output) -> StoreError {
-        let reason = match output.status.code() {
-            Some(code) => format!(
-                "exit {code}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-            None => "git was killed before it answered".to_string(),
-        };
-        self.failed(operation, reason)
+        self.failed(operation, exit_status(output))
     }
 
     fn failed(&self, operation: &'static str, reason: String) -> StoreError {
         StoreError::Unavailable {
             operation,
-            repository: self.repository.clone(),
             reason: self.redact(&reason),
         }
     }
