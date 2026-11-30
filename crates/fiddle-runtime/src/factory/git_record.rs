@@ -10,7 +10,7 @@ use super::artifact::{
 };
 use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, SlotEntry, WorkRecord};
 use crate::git::publish::{rejected_reason, validate_branch};
-use crate::git::{exit_status, GitCli};
+use crate::git::{failure, GitCli, LocalPaths};
 
 const RECORD_FILE: &str = "record.json";
 const ARTIFACT_DIRECTORY: &str = "artifacts";
@@ -173,6 +173,7 @@ pub struct Peeked {
 #[derive(Clone)]
 pub(crate) struct RecordStore {
     repository: PathBuf,
+    local: LocalPaths,
     remote: String,
     namespace: String,
     work: WorkKey,
@@ -222,6 +223,7 @@ impl RecordStore {
         let reader =
             ObjectReader::new(&canonical).map_err(|error| unavailable(error.reason.clone()))?;
         let store = RecordStore {
+            local: LocalPaths::of(&[repository, &canonical]),
             repository: canonical,
             remote: remote.to_string(),
             namespace: namespace.to_string(),
@@ -363,6 +365,7 @@ impl RecordStore {
         let reader =
             ObjectReader::new(&canonical).map_err(|error| unavailable(error.reason.clone()))?;
         Ok(RecordStore {
+            local: LocalPaths::of(&[directory, &canonical]),
             repository: canonical,
             remote: self.remote.clone(),
             namespace: self.namespace.clone(),
@@ -516,16 +519,20 @@ impl RecordStore {
         worktree: &Path,
         cancel: &CancellationToken,
     ) -> Result<(), StoreError> {
-        let spelled = worktree.to_str().ok_or_else(|| {
-            self.failed(
-                "worktree",
-                format!("{} is not a UTF-8 path", worktree.display()),
-            )
-        })?;
+        let spelled = worktree
+            .to_str()
+            .ok_or_else(|| self.failed("worktree", "the worktree path is not UTF-8".to_string()))?;
         let remove = ["worktree", "remove", "--", spelled];
-        self.succeed("worktree", &remove, None, Network::Local, cancel)
-            .await
-            .map(drop)
+        let output = self
+            .git("worktree", &remove, None, Network::Local, cancel)
+            .await?;
+        match output.status.success() {
+            true => Ok(()),
+            false => Err(self.failed(
+                "worktree",
+                LocalPaths::of(&[worktree]).redact(&failure(&output)),
+            )),
+        }
     }
 
     pub(crate) async fn prune_worktrees(
@@ -792,7 +799,7 @@ impl RecordStore {
             Ok(output) => {
                 return Err(unavailable(format!(
                     "git rev-parse failed: {}",
-                    exit_status(&output)
+                    self.local.redact(&failure(&output))
                 )))
             }
             Err(error) => return Err(unavailable(error.to_string())),
@@ -912,13 +919,13 @@ impl RecordStore {
     }
 
     fn unavailable(&self, operation: &'static str, output: &Output) -> StoreError {
-        self.failed(operation, exit_status(output))
+        self.failed(operation, failure(output))
     }
 
     fn failed(&self, operation: &'static str, reason: String) -> StoreError {
         StoreError::Unavailable {
             operation,
-            reason: self.redact(&reason),
+            reason: self.local.redact(&self.redact(&reason)),
         }
     }
 

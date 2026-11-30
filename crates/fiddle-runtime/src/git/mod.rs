@@ -31,9 +31,37 @@ pub(crate) fn isolation(repository: &Path) -> Vec<(&'static str, OsString)> {
     environment
 }
 
-pub(crate) fn exit_status(output: &Output) -> String {
+pub(crate) const LOCAL_PATH: &str = "<local path>";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LocalPaths(Vec<String>);
+
+impl LocalPaths {
+    pub(crate) fn of(paths: &[&Path]) -> LocalPaths {
+        let mut spelled: Vec<String> = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .filter(|spelled| !spelled.is_empty() && spelled != "/")
+            .collect();
+        spelled.sort();
+        spelled.dedup();
+        spelled.sort_by_key(|spelled| std::cmp::Reverse(spelled.len()));
+        LocalPaths(spelled)
+    }
+
+    pub(crate) fn redact(&self, text: &str) -> String {
+        self.0.iter().fold(text.to_string(), |text, path| {
+            text.replace(path, LOCAL_PATH)
+        })
+    }
+}
+
+pub(crate) fn failure(output: &Output) -> String {
     match output.status.code() {
-        Some(code) => format!("exit {code}"),
+        Some(code) => format!(
+            "exit {code}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
         None => "git was killed before it answered".to_string(),
     }
 }

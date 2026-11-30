@@ -8,7 +8,7 @@ use super::docker_worker::HarvestBounds;
 use super::git_record::IDENTITY;
 use super::record::OutputBinding;
 use crate::git::publish::is_object_name;
-use crate::git::{exit_status, repository_command};
+use crate::git::{failure, repository_command, LocalPaths};
 use crate::workspace::{Workspace, WorkspacePath};
 
 pub const ARTIFACT_DOMAIN: &str = "artifact";
@@ -181,6 +181,7 @@ pub struct RepositoryUnavailable {
 #[derive(Clone, Debug)]
 pub struct ObjectReader {
     repository: PathBuf,
+    local: LocalPaths,
 }
 
 impl ObjectReader {
@@ -191,6 +192,7 @@ impl ObjectReader {
                 reason: error.to_string(),
             })?;
         Ok(ObjectReader {
+            local: LocalPaths::of(&[repository, &canonical]),
             repository: canonical,
         })
     }
@@ -273,7 +275,7 @@ impl ObjectReader {
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) if output.stderr.is_empty() => Ok(false),
-            _ => Err(self.unreadable(object, &exit_status(&output))),
+            _ => Err(self.unreadable(object, &failure(&output))),
         }
     }
 
@@ -290,7 +292,7 @@ impl ObjectReader {
         let output = self.git(object, args)?;
         match output.status.success() {
             true => Ok(output.stdout),
-            false => Err(self.unreadable(object, &exit_status(&output))),
+            false => Err(self.unreadable(object, &failure(&output))),
         }
     }
 
@@ -305,7 +307,7 @@ impl ObjectReader {
     fn unreadable(&self, object: &ObjectId, reason: &str) -> ArtifactError {
         ArtifactError::Unreadable {
             object: object.clone(),
-            reason: reason.trim().to_string(),
+            reason: self.local.redact(reason.trim()),
         }
     }
 }
@@ -378,6 +380,7 @@ impl From<WriteError> for HarvestError {
 #[derive(Clone, Debug)]
 pub struct ObjectWriter {
     repository: PathBuf,
+    local: LocalPaths,
 }
 
 impl ObjectWriter {
@@ -388,6 +391,7 @@ impl ObjectWriter {
                 reason: error.to_string(),
             })?;
         Ok(ObjectWriter {
+            local: LocalPaths::of(&[repository, &canonical]),
             repository: canonical,
         })
     }
@@ -568,14 +572,14 @@ impl ObjectWriter {
             .map_err(|error| self.unwritable(operation, &error.to_string()))?;
         match output.status.success() {
             true => Ok(output.stdout),
-            false => Err(self.unwritable(operation, &exit_status(&output))),
+            false => Err(self.unwritable(operation, &failure(&output))),
         }
     }
 
     fn unwritable(&self, operation: &'static str, reason: &str) -> WriteError {
         WriteError::Unwritable {
             operation,
-            reason: reason.trim().to_string(),
+            reason: self.local.redact(reason.trim()),
         }
     }
 }

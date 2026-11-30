@@ -202,7 +202,8 @@ fn debug_of_artifact_checks_names_no_repository_path() {
         .to_string();
     let first = &world.outputs[0].artifacts[0];
     let raw = format!("{:?}", reader.resolve(first));
-    assert!(raw.contains(&canonical), "{raw}");
+    assert!(raw.contains("Unreadable"), "{raw}");
+    assert!(!raw.contains(&canonical), "{raw}");
     assert!(!printed.contains(&plain), "{printed}");
     assert!(!printed.contains(&canonical), "{printed}");
     assert!(!printed.contains("plain"), "{printed}");
