@@ -1095,3 +1095,61 @@ fn an_inspection_that_cannot_make_its_scratch_directory_names_no_path() {
         inspected.summary()
     );
 }
+
+#[test]
+fn a_linked_worktree_whose_git_directory_is_gone_names_no_path() {
+    let remote = Remote::seeded();
+    let checkout = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let linked = checkout.s.dir().join("linked-record");
+    git(
+        &checkout.clone,
+        &["worktree", "add", "-q", "--detach", path(&linked), "main"],
+    );
+    let text = checkout
+        .s
+        .config_text()
+        .replace(&toml_string(&checkout.clone), &toml_string(&linked));
+    std::fs::write(checkout.s.config_path(), text).unwrap();
+    std::fs::remove_dir_all(checkout.clone.join(".git/worktrees/linked-record")).unwrap();
+    let ran = checkout.observed("run");
+    assert_eq!(
+        json!({
+            "exit": ran.code,
+            "record_unavailable": ran.stderr.contains("fiddle::factory::record_unavailable"),
+            "names_the_operation": ran.stderr.contains("git rev-parse failed: exit 128"),
+            "leaked": ran.leaked(),
+        }),
+        json!({
+            "exit": 11,
+            "record_unavailable": true,
+            "names_the_operation": true,
+            "leaked": false,
+        }),
+        "{:#}",
+        ran.summary()
+    );
+}
+
+#[test]
+fn a_file_remote_that_does_not_answer_names_no_path() {
+    let remote = Remote::seeded();
+    let gone = remote.dir.path().join(format!("{REMOTE_MARK}-gone.git"));
+    let checkout = Checkout::of(&format!("file://{}", gone.display()), &remote.path(), None);
+    let checked = checkout.launch(fiddle_binary(), &["config", "check"]);
+    assert_eq!(
+        json!({
+            "exit": checked.code,
+            "record_unavailable": checked.stderr.contains("record store is unavailable"),
+            "names_the_remote": checked.stderr.contains("factory.record.remote"),
+            "leaked": checked.leaked(),
+        }),
+        json!({
+            "exit": 11,
+            "record_unavailable": true,
+            "names_the_remote": true,
+            "leaked": false,
+        }),
+        "{:#}",
+        checked.summary()
+    );
+}

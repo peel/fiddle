@@ -281,17 +281,22 @@ impl TryFrom<RecordDocument> for RecordSettings {
 
 impl RecordSettings {
     fn redacted(&self, text: &str) -> String {
-        let canonical = Path::new(&self.remote)
+        let local = self.remote.strip_prefix("file://").unwrap_or(&self.remote);
+        let canonical = Path::new(local)
             .canonicalize()
             .ok()
             .map(|path| path.display().to_string());
-        [Some(self.remote.clone()), canonical]
-            .into_iter()
-            .flatten()
-            .filter(|spelled| !spelled.is_empty())
-            .fold(text.to_string(), |text, spelled| {
-                text.replace(&spelled, RECORD_REMOTE)
-            })
+        [
+            Some(self.remote.clone()),
+            Some(local.to_string()),
+            canonical,
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|spelled| !spelled.is_empty())
+        .fold(text.to_string(), |text, spelled| {
+            text.replace(&spelled, RECORD_REMOTE)
+        })
     }
 
     async fn authority(

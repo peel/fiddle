@@ -808,10 +808,14 @@ impl RecordStore {
         {
             Ok(output) if output.status.success() => output,
             Ok(output) => {
+                let status = match output.status.code() {
+                    Some(code) => format!("exit {code}"),
+                    None => "git was killed before it answered".to_string(),
+                };
                 return Err(unavailable(format!(
-                    "git rev-parse failed: {}",
-                    self.scrubbed(&failure(&output), &self.local)
-                )))
+                    "git rev-parse failed: {status}: the repository is not a git repository \
+                     or its git directory is missing"
+                )));
             }
             Err(error) => return Err(unavailable(error.to_string())),
         };
