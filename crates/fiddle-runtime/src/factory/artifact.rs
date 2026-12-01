@@ -8,7 +8,7 @@ use super::docker_worker::HarvestBounds;
 use super::git_record::IDENTITY;
 use super::record::OutputBinding;
 use crate::git::publish::is_object_name;
-use crate::git::{failure, repository_command, LocalPaths};
+use crate::git::{failure, git_directories, repository_command, LocalPaths};
 use crate::workspace::{Workspace, WorkspacePath};
 
 pub const ARTIFACT_DOMAIN: &str = "artifact";
@@ -304,10 +304,19 @@ impl ObjectReader {
             .map_err(|error| self.unreadable(object, &error.to_string()))
     }
 
+    fn paths(&self) -> LocalPaths {
+        let directories = git_directories(&self.repository);
+        let named: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
+        self.local.with(&named)
+    }
+
     fn unreadable(&self, object: &ObjectId, reason: &str) -> ArtifactError {
         ArtifactError::Unreadable {
             object: object.clone(),
-            reason: self.local.redact(reason.trim()),
+            reason: format!(
+                "git cat-file failed: {}",
+                self.paths().redact(reason.trim())
+            ),
         }
     }
 }
@@ -576,10 +585,16 @@ impl ObjectWriter {
         }
     }
 
+    fn paths(&self) -> LocalPaths {
+        let directories = git_directories(&self.repository);
+        let named: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
+        self.local.with(&named)
+    }
+
     fn unwritable(&self, operation: &'static str, reason: &str) -> WriteError {
         WriteError::Unwritable {
             operation,
-            reason: self.local.redact(reason.trim()),
+            reason: self.paths().redact(reason.trim()),
         }
     }
 }

@@ -1669,3 +1669,59 @@ fn git_bytes(dir: &Path, args: &[&str], input: Option<&[u8]>) -> Vec<u8> {
     );
     output.stdout
 }
+
+const RACED_ROUNDS: usize = 200;
+
+#[test]
+fn two_record_writes_at_once_in_one_repository_never_lose_an_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let checkout = dir.path().join("checkout");
+    git(dir.path(), &["init", "-q", "-b", "main", path(&checkout)]);
+    let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unavailable = Vec::new();
+    for round in 0..RACED_ROUNDS {
+        let work = work_key(&format!("jira:ISP-{}", 1000 + round));
+        let (entry, _) = entry_for(&checkout, &work, &format!("raced-{round}"));
+        let record = merge_disjoint(&empty_record(&work), &entry).unwrap();
+        let store = open(&checkout, path(&remote), NAMESPACE, work).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let results: Vec<String> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        match put(&store, None, &record) {
+                            Ok(stored) => outcome(Ok(stored)),
+                            Err(error) => format!("error: {error}"),
+                        }
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .collect()
+        });
+        for result in results {
+            if result.contains("is unavailable") {
+                unavailable.push(format!("round {round}: {result}"));
+            }
+            *outcomes.entry(result).or_default() += 1;
+        }
+    }
+    println!(
+        "{RACED_ROUNDS} rounds, {} writes: {outcomes:?}",
+        RACED_ROUNDS * 2
+    );
+    assert_eq!(
+        outcomes.values().sum::<usize>(),
+        RACED_ROUNDS * 2,
+        "{outcomes:?}"
+    );
+    assert!(unavailable.is_empty(), "{unavailable:#?}");
+}

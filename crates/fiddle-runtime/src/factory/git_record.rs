@@ -10,7 +10,7 @@ use super::artifact::{
 };
 use super::record::{CompareResult, OutputBinding, RecordError, RecordHead, SlotEntry, WorkRecord};
 use crate::git::publish::{rejected_reason, validate_branch};
-use crate::git::{failure, GitCli, LocalPaths};
+use crate::git::{failure, spellings, GitCli, LocalPaths};
 
 const RECORD_FILE: &str = "record.json";
 const ARTIFACT_DIRECTORY: &str = "artifacts";
@@ -222,7 +222,7 @@ impl RecordStore {
             .map_err(|error| unavailable(error.to_string()))?;
         let reader =
             ObjectReader::new(&canonical).map_err(|error| unavailable(error.reason.clone()))?;
-        let store = RecordStore {
+        let mut store = RecordStore {
             local: LocalPaths::of(&[repository, &canonical]),
             repository: canonical,
             remote: remote.to_string(),
@@ -231,7 +231,9 @@ impl RecordStore {
             reader,
             git,
         };
-        store.refuse_redirects(cancel).await?;
+        let directories = store.refuse_redirects(cancel).await?;
+        let named: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
+        store.local = store.local.with(&named);
         store.refuse_rewrites(cancel).await?;
         Ok(store)
     }
@@ -288,7 +290,12 @@ impl RecordStore {
         let scratch = tempfile::Builder::new()
             .prefix("fiddle-record-peek-")
             .tempdir()
-            .map_err(|error| self.failed("init", error.to_string()))?;
+            .map_err(|error| {
+                self.failed(
+                    "init",
+                    format!("cannot create a scratch directory: {}", error.kind()),
+                )
+            })?;
         let peek = self.scratch(scratch.path())?;
         peek.succeed(
             "init",
@@ -782,7 +789,10 @@ impl RecordStore {
         }
     }
 
-    async fn refuse_redirects(&self, cancel: &CancellationToken) -> Result<(), StoreError> {
+    async fn refuse_redirects(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<PathBuf>, StoreError> {
         let repository = &self.repository;
         let unavailable = |reason: String| StoreError::RepositoryUnavailable { reason };
         let redirected = |through| StoreError::Redirected { through };
@@ -826,10 +836,11 @@ impl RecordStore {
                 return Err(redirected(Redirect::CommonDir));
             }
         }
+        let printed: Vec<PathBuf> = listing.lines().map(PathBuf::from).collect();
         match std::fs::read_to_string(common_dir.join("objects/info/alternates")) {
             Ok(text) if !text.trim().is_empty() => Err(redirected(Redirect::Alternates)),
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Ok(spellings(&printed)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(spellings(&printed)),
             Err(error) => Err(unavailable(error.to_string())),
         }
     }

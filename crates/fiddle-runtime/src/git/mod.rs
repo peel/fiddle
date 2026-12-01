@@ -1,7 +1,7 @@
 pub mod publish;
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 pub use publish::{GitCli, GitError, PublishedBranch};
@@ -58,6 +58,43 @@ impl LocalPaths {
         self.0.iter().fold(text.to_string(), |text, path| {
             text.replace(path, LOCAL_PATH)
         })
+    }
+}
+
+pub(crate) fn spellings(printed: &[PathBuf]) -> Vec<PathBuf> {
+    let mut spelled = Vec::new();
+    for path in printed {
+        spelled.push(path.clone());
+        if let Ok(canonical) = path.canonicalize() {
+            spelled.push(canonical);
+        }
+    }
+    let checkouts: Vec<PathBuf> = spelled
+        .iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == ".git"))
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    spelled.extend(checkouts);
+    spelled
+}
+
+pub(crate) fn git_directories(repository: &Path) -> Vec<PathBuf> {
+    let output = repository_command(repository)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => spellings(
+            &String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(PathBuf::from)
+                .collect::<Vec<_>>(),
+        ),
+        _ => Vec::new(),
     }
 }
 

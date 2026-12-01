@@ -1008,3 +1008,90 @@ fn a_repository_check_that_answers_too_many_lines_names_the_count_and_no_local_p
         ran.summary()
     );
 }
+
+fn writable(dir: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in support::walkdir_dirs(dir)
+        .into_iter()
+        .chain([dir.to_path_buf()])
+    {
+        let mode = if writable { 0o755 } else { 0o555 };
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[test]
+fn a_record_write_in_a_linked_worktree_names_no_path_of_the_main_checkout() {
+    let remote = Remote::seeded();
+    let checkout = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let linked = checkout.s.dir().join("linked-record");
+    git(
+        &checkout.clone,
+        &["worktree", "add", "-q", "--detach", path(&linked), "main"],
+    );
+    let text = checkout
+        .s
+        .config_text()
+        .replace(&toml_string(&checkout.clone), &toml_string(&linked));
+    std::fs::write(checkout.s.config_path(), text).unwrap();
+    let objects = checkout.clone.join(".git/objects");
+    writable(&objects, false);
+    let ran = checkout.observed("run");
+    writable(&objects, true);
+    assert_eq!(
+        json!({
+            "refused": ran.code != Some(0),
+            "keeps_git_message": ran.stderr.contains("insufficient permission"),
+            "names_the_objects_directory": ran.stderr.contains("<local path>/objects"),
+            "leaked": ran.leaked(),
+        }),
+        json!({
+            "refused": true,
+            "keeps_git_message": true,
+            "names_the_objects_directory": true,
+            "leaked": false,
+        }),
+        "{:#}",
+        ran.summary()
+    );
+}
+
+#[test]
+fn an_inspection_that_cannot_make_its_scratch_directory_names_no_path() {
+    let remote = Remote::seeded();
+    let checkout = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let ran = checkout.observed("run");
+    assert_eq!(ran.code, Some(0), "{:#}", ran.summary());
+    let gone = checkout.s.dir().join(format!("gone-{CHECKOUT_MARK}"));
+    let input = echo_input().to_string();
+    let inspected = checkout.launch_with(
+        capability_extension_binary(),
+        &[
+            "inspect",
+            INVOCATION_REF,
+            "--capability",
+            EXTENSION,
+            "--input",
+            &input,
+            "--json",
+        ],
+        &[("TMPDIR", gone.display().to_string())],
+    );
+    let record = &inspected.payload()["record"];
+    assert_eq!(
+        json!({
+            "state": record["state"],
+            "names_the_scratch": record["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("cannot create a scratch directory")),
+            "leaked": inspected.leaked(),
+        }),
+        json!({
+            "state": "unavailable",
+            "names_the_scratch": true,
+            "leaked": false,
+        }),
+        "{:#}",
+        inspected.summary()
+    );
+}
