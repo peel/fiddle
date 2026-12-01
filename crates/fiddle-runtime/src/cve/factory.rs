@@ -48,7 +48,7 @@ use crate::gateway::Gateway;
 use crate::git::GitCli;
 use crate::github::pulls::{read_pull_request_body, EnsurePullRequestBody};
 use crate::github::{
-    answer, answering, encode, find_labelled_pull_request, observe_genuine_failure,
+    answer, answering, encode, find_labelled_pull_request, observe_genuine_failure, without_fiddle,
     AnswerPullRequest, Answered, AnsweredComment, BlamedCheck, GenuineFailure, GhCli,
 };
 use crate::jira::file_verdict::{FileVerdict, FiledIssue};
@@ -299,9 +299,9 @@ pub struct SharedWork {
     pub asked: Vec<Asked>,
     pub said: Vec<Said>,
     pub blamed: Vec<Blamed>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answering: Option<Answering>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }
 
@@ -961,7 +961,12 @@ impl FactSource for SharedSource {
         )
         .await
         .map_err(|_| unread("conversation"))?;
-        let directions: Vec<Directed> = reviews
+        let (heard_reviews, heard_conversation) = without_fiddle(
+            reviews.clone(),
+            conversation.clone(),
+            self.account.as_deref(),
+        );
+        let directions: Vec<Directed> = heard_reviews
             .iter()
             .filter(|review| !review.body.trim().is_empty() && !review.author_kind.is_a_bot())
             .map(|review| {
@@ -973,7 +978,7 @@ impl FactSource for SharedSource {
                 )
             })
             .chain(
-                conversation
+                heard_conversation
                     .iter()
                     .filter(|comment| !comment.author_kind.is_a_bot())
                     .map(|comment| {
@@ -1025,12 +1030,8 @@ impl FactSource for SharedSource {
             )
             .max()
             .unwrap_or_default();
-        let to_answer = answering(
-            reviews.clone(),
-            conversation.clone(),
-            self.account.as_deref(),
-        );
-        let read = Direction::read_from(reviews, conversation, &head.head_sha);
+        let to_answer = answering(reviews, conversation, self.account.as_deref());
+        let read = Direction::read_from(heard_reviews, heard_conversation, &head.head_sha);
         let settlement =
             match observe_genuine_failure(&self.gh, &self.repo, &head.head_sha, cancel).await {
                 Observation::Available { value, .. } => value,
@@ -2054,6 +2055,49 @@ pub async fn fetched_head(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn shared_work_written_before_answering_and_account_keeps_its_digest() {
+        let head = SharedHead {
+            number: 41,
+            branch: "security/cve-remediation-2026-10-01".to_string(),
+            head_sha: "a1b2".to_string(),
+            base: "main".to_string(),
+            title: "icecube: dependency advisories".to_string(),
+            body: "Attempts: 3".to_string(),
+            draft: false,
+            attempts: Some(3),
+            duplicates: vec![],
+        };
+        let refused = SharedWork {
+            pull_request: Some(head.clone()),
+            ..SharedWork::default()
+        };
+        let before = |pull_request: Value| json!({"pull_request": pull_request, "asked": [], "said": [], "blamed": []});
+        let held = |written: &Value| {
+            FactBinding::observe(SHARED, "a1b2", &serde_json::to_vec(written).unwrap()).unwrap()
+        };
+        for (work, written) in [
+            (SharedWork::default(), before(Value::Null)),
+            (refused, before(serde_json::to_value(&head).unwrap())),
+        ] {
+            let now = bound("a1b2", &work, vec![]).unwrap().binding;
+            assert!(
+                held(&written).retains(&now).unwrap(),
+                "a record written before the two fields existed keeps its digest: {written}"
+            );
+            assert_eq!(SharedWork::read(&written), Ok(work));
+        }
+        let accounted = SharedWork {
+            account: Some("fiddle-deploy".to_string()),
+            ..SharedWork::default()
+        };
+        let now = bound("a1b2", &accounted, vec![]).unwrap().binding;
+        assert!(
+            !held(&before(Value::Null)).retains(&now).unwrap(),
+            "a configured account is new content, so it binds a new digest"
+        );
+    }
 
     fn scan(state: &str) -> Value {
         json!({

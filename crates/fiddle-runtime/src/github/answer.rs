@@ -109,16 +109,31 @@ pub fn unanswered(
             before.extend(answered);
         }
     }
+    let (reviews, conversation) = without_fiddle(reviews, conversation, account);
+    let reviews = reviews
+        .into_iter()
+        .filter(|it| !before.reviews.contains(&it.id))
+        .collect();
+    let conversation = conversation
+        .into_iter()
+        .filter(|it| !before.comments.contains(&it.comment))
+        .collect();
+    (reviews, conversation)
+}
+
+pub fn without_fiddle(
+    reviews: Vec<Reviewed>,
+    conversation: Vec<HumanResponse>,
+    account: Option<&str>,
+) -> (Vec<Reviewed>, Vec<HumanResponse>) {
     let reviews = reviews
         .into_iter()
         .filter(|it| !is_account(&it.author.login, account))
-        .filter(|it| !before.reviews.contains(&it.id))
         .collect();
     let conversation = conversation
         .into_iter()
         .filter(|it| !written_by(it, account))
         .filter(|it| Answered::read_from(&it.body).is_none())
-        .filter(|it| !before.comments.contains(&it.comment))
         .collect();
     (reviews, conversation)
 }
@@ -624,6 +639,40 @@ mod tests {
         assert!(
             unanswered_without.iter().any(|it| it.comment == 4),
             "without the account, a NONE author's marker is not trusted, as today"
+        );
+    }
+
+    #[test]
+    fn without_fiddle_drops_its_own_and_marked_comments_and_keeps_what_they_answered() {
+        let marker = Answered::of(&[], &[said(4, "MEMBER", "bump the indirect one")]).marker();
+        let conversation = vec![
+            said(4, "MEMBER", "bump the indirect one"),
+            said_by(5, "fiddle-deploy", "MEMBER", "which one do you mean?"),
+            said_by(6, "another-app", "MEMBER", &format!("asked\n\n{marker}")),
+            said(7, "MEMBER", "the indirect one"),
+        ];
+        let kept = |account| {
+            without_fiddle(vec![], conversation.clone(), account)
+                .1
+                .iter()
+                .map(|it| it.comment)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(Some("Fiddle-Deploy")),
+            vec![4, 7],
+            "the account's comment and a marked comment are dropped, and people's comments stay"
+        );
+        assert_eq!(
+            kept(None),
+            vec![4, 5, 7],
+            "without an account, only the marker names a comment as fiddle's"
+        );
+        let (_, unanswered) = unanswered(vec![], conversation.clone(), Some("fiddle-deploy"));
+        assert_eq!(
+            unanswered.iter().map(|it| it.comment).collect::<Vec<_>>(),
+            vec![7],
+            "unanswered also drops what a marker answered, and without_fiddle keeps it"
         );
     }
 

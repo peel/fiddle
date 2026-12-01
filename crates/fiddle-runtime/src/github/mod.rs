@@ -11,7 +11,8 @@ pub mod refs;
 
 pub use crate::effect::RetryAdvice;
 pub use answer::{
-    already_answered, answering, unanswered, AnswerPullRequest, Answered, AnsweredComment, Earlier,
+    already_answered, answering, unanswered, without_fiddle, AnswerPullRequest, Answered,
+    AnsweredComment, Earlier,
 };
 pub use checks::{
     behind_base, check_request_target, classify, failing_checks, failing_section, observe_checks,

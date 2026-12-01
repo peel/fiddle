@@ -668,6 +668,25 @@ impl World {
         std::fs::write(at.join("page-1.json"), Value::Array(page).to_string()).unwrap();
     }
 
+    fn deployed_as(&self, account: &str) {
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        let held = format!("[github]\nrepo = \"{REPOSITORY}\"\n");
+        assert!(text.contains(&held), "the document names the repository");
+        std::fs::write(
+            &self.config,
+            text.replace(&held, &format!("{held}account = \"{account}\"\n")),
+        )
+        .unwrap();
+    }
+
+    fn posting_as(&self, login: &str, association: &str, kind: &str) {
+        std::fs::write(
+            self.stub.join("posting_as.json"),
+            json!({"login": login, "association": association, "type": kind}).to_string(),
+        )
+        .unwrap();
+    }
+
     fn remote(&self) -> PathBuf {
         self.dir.path().join(format!("{REMOTE_MARK}.git"))
     }
@@ -2753,5 +2772,152 @@ fn an_unentitled_commenter_s_quote_is_not_followed_on_the_observed_route() {
         !world.stored_objects().contains("drive-by wrote:"),
         "a quote of a commenter who is not entitled records no followed direction: {:#}",
         run.summary()
+    );
+}
+
+const DEPLOYMENT_ACCOUNT: &str = "fiddle-deploy";
+const OWN_SAYS: &str = "fiddle wrote this on an earlier run, and it is not direction";
+const MARKED_SAYS: &str = "this reply carries the marker fiddle writes under its answers";
+
+fn marked(text: &str) -> String {
+    format!("{text}\n\n<!-- fiddle:answered v1 reviews= comments= -->")
+}
+
+#[test]
+fn fiddle_s_own_comments_reach_neither_the_request_key_nor_the_prompt_on_the_observed_route() {
+    let world = World::new(asking(), Shared::Under, Checks::Failing);
+    world.deployed_as(DEPLOYMENT_ACCOUNT);
+    let people = [
+        (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS.to_string()),
+        (5002, "a-passer-by", "NONE", UNENTITLED_SAYS.to_string()),
+    ];
+    let with_fiddle = [
+        (5003, DEPLOYMENT_ACCOUNT, "MEMBER", OWN_SAYS.to_string()),
+        (5004, "another-app", "MEMBER", marked(MARKED_SAYS)),
+    ];
+    let a_person = [(
+        5005,
+        "a-reviewer",
+        "MEMBER",
+        LATER_ENTITLED_SAYS.to_string(),
+    )];
+    let held = |comments: &[&[(u64, &str, &str, String)]]| {
+        let listed: Vec<(u64, &str, &str, &str)> = comments
+            .iter()
+            .flat_map(|it| it.iter())
+            .map(|(id, login, association, body)| (*id, *login, *association, body.as_str()))
+            .collect();
+        world.converse(&listed);
+        world.generation(&selected())
+    };
+
+    let people_only = held(&[&people]);
+    let fiddle_beside = held(&[&people, &with_fiddle]);
+    let a_person_beside = held(&[&people, &with_fiddle, &a_person]);
+
+    assert!(!people_only.is_null(), "inspect names a generation");
+    assert_eq!(
+        fiddle_beside, people_only,
+        "fiddle's own comment and a marked comment do not move the request key"
+    );
+    assert_ne!(
+        a_person_beside, fiddle_beside,
+        "a person's comment beside fiddle's own still moves the request key"
+    );
+
+    let run = world.observed("run", CAPABILITY, &selected());
+    assert_eq!(run.code, Some(10), "{:#}", run.summary());
+    let prompts = world.prompts();
+    let repair: Vec<&String> = prompts
+        .iter()
+        .filter(|body| !body.contains(VERDICT_NEEDLE))
+        .collect();
+    assert!(!repair.is_empty(), "the run asked the model");
+    for body in &repair {
+        assert!(
+            body.contains(ENTITLED_SAYS) && body.contains(LATER_ENTITLED_SAYS),
+            "the people's comments beside fiddle's own reach the prompt: {body}"
+        );
+        assert!(
+            !body.contains(OWN_SAYS) && !body.contains(MARKED_SAYS),
+            "fiddle's own comment and a marked comment are not direction: {body}"
+        );
+    }
+}
+
+fn asking_twice() -> Vec<Answering> {
+    asking().into_iter().chain(asking()).collect()
+}
+
+fn asked_twice(world: &World) -> (Launched, Launched) {
+    let first = world.observed("run", CAPABILITY, &selected());
+    let second = world.observed("run", CAPABILITY, &selected());
+    assert_eq!(first.code, Some(10), "{:#}", first.summary());
+    let posted = world.forge_bodies("POST", &format!("/issues/{SHARED_PR}/comments"));
+    assert_eq!(
+        posted.len(),
+        1,
+        "two runs on one pull request post one question: {posted:?} {:#}",
+        second.summary()
+    );
+    assert_eq!(
+        generation(&second),
+        generation(&first),
+        "the second run continues the first run's generation: {:#}",
+        second.summary()
+    );
+    (first, second)
+}
+
+#[test]
+fn two_observed_runs_under_the_deployment_account_post_one_question() {
+    let world = World::new(asking_twice(), Shared::Under, Checks::Failing);
+    world.deployed_as(DEPLOYMENT_ACCOUNT);
+    world.posting_as(DEPLOYMENT_ACCOUNT, "MEMBER", "User");
+    let (_, second) = asked_twice(&world);
+    assert!(!printed(&[&second]), "no secret is printed");
+}
+
+#[test]
+fn two_observed_runs_under_an_unentitled_bot_post_one_question() {
+    let world = World::new(asking_twice(), Shared::Under, Checks::Failing);
+    world.posting_as("fiddle[bot]", "NONE", "Bot");
+    let (_, second) = asked_twice(&world);
+    assert!(!printed(&[&second]), "no secret is printed");
+}
+
+const ANSWER_SAYS: &str = "cover the indirect requirement too, in the same commit";
+
+#[test]
+fn a_person_s_answer_to_fiddle_s_question_is_read_with_the_direction_it_answers() {
+    let world = World::new(asking_twice(), Shared::Under, Checks::Failing);
+    world.deployed_as(DEPLOYMENT_ACCOUNT);
+    world.posting_as(DEPLOYMENT_ACCOUNT, "MEMBER", "User");
+    let first = world.observed("run", CAPABILITY, &selected());
+    assert_eq!(first.code, Some(10), "{:#}", first.summary());
+    world.converse(&[
+        (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+        (5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
+        (5006, "a-maintainer", "MEMBER", ANSWER_SAYS),
+    ]);
+    let second = world.observed("run", CAPABILITY, &selected());
+
+    assert_ne!(
+        generation(&second),
+        generation(&first),
+        "a person's answer moves the request key: {:#}",
+        second.summary()
+    );
+    let prompts = world.prompts();
+    assert_eq!(prompts.len(), 2, "each run asks the model once");
+    assert!(
+        prompts[1].contains(ANSWER_SAYS) && prompts[1].contains(ENTITLED_SAYS),
+        "the answer reaches the model with the direction it answers: {}",
+        prompts[1]
+    );
+    assert!(
+        !prompts[1].contains(QUESTION),
+        "fiddle's own question is not read back as direction: {}",
+        prompts[1]
     );
 }
