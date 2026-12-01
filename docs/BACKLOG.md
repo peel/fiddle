@@ -3473,3 +3473,28 @@ later ask post twice; then the points above, each with a test.
 Origin: evaluation (bean `fiddle-eni7`, iteration 1)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #cve #cost
+
+### 2026-12-01 — Leftovers from quoting fiddle's question on the observed CVE route
+Evaluation 1 of `fiddle-qdc9` at 385290d found no false success and no credential. qdc9 fixed the
+second point of the entry above: the question now reaches the model under the earlier frame. It left
+these:
+
+- A MEMBER comment that carries fiddle's answered marker counts as `by_fiddle`, so the prompt quotes
+  it as "fiddle answered:". That names the wrong author.
+- `EARLIER_FRAME` says "Before the direction above". On the observed route the frame comes after the
+  direction, and the direction can be older than fiddle's question, so "before" can be false in time.
+  The legacy route puts the frame first.
+- SYSTEM.md does not say that the new `earlier` field moves the `cve.shared` digest once after the
+  upgrade, for a pull request with direction and an earlier fiddle answer. That costs one repair.
+- SYSTEM.md does not say that an unmarked comment by the account, listed by a hand-written marker,
+  is also kept in `earlier`.
+- No test fails when the `by_fiddle` filter (`cve/factory.rs:1039`) or the direction guard
+  (`cve/factory.rs:1093`) is removed. The own-comments test does not count the marked comment over the
+  whole prompt, as the answer test does for the question.
+
+Action: quote a marked MEMBER comment under its author, fix the frame wording for the observed order,
+add the two SYSTEM.md sentences and the two tests.
+
+Origin: evaluation (bean `fiddle-qdc9`, iteration 1)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #cve
