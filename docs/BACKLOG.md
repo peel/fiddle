@@ -3456,7 +3456,9 @@ Evaluation 1 of `fiddle-eni7` at 4d9c5ff found no false success and no credentia
   `cve.shared` digest moves, and `uncounted` does not keep the old output. It stops at the bound with
   exit 2. Present since 14efab5.
 - A person's answer to fiddle's question reaches the model without the question: `Direction.earlier`
-  stays empty. Feed fiddle's answered comments into `Direction.earlier` under the earlier frame.
+  stays empty, so an answer such as "yes" loses its meaning. eni7 caused this: before 4d9c5ff the
+  model read fiddle's question back as direction. Feed fiddle's answered comments into
+  `Direction.earlier` under the earlier frame. Do this first.
 - Direction that a person gave and fiddle already answered is sent to the prompt as current direction
   on every run. Present before eni7.
 - The digest test covers only the empty and refused-at-bound shapes. An admitted pull request that
