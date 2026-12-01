@@ -100,9 +100,11 @@ Each refusal prints its code. The table gives the exit that `exit` in `FactoryEr
 
 A record store refusal shows each path that the store knows as `<local path>`: the record
 repository, its git directory, its common git directory, the checkout that holds that directory,
-and a worktree that the store removes. Where git prints the remote as it is configured, or prints
-the path of a local or `file://` remote, the refusal shows `factory.record.remote`. Where git prints
-user information in a remote, the refusal shows `[redacted]` in its place.
+and a worktree that the store removes. Where git prints user information in a remote, the refusal
+shows `[redacted]` in its place. Where git prints a remote that has no user information as it is
+configured, or prints the path of a local or `file://` remote as it is written, the refusal shows
+`factory.record.remote`. git decodes a percent-encoded `file://` path before it prints it, and the
+refusal does not replace the decoded path.
 
 - When the store cannot open the record repository, the refusal says so and gives the reason. When
   `git rev-parse` fails there, the reason is its exit status and a fixed sentence, not the text
@@ -116,7 +118,9 @@ user information in a remote, the refusal shows `[redacted]` in its place.
 - When git answers and the store cannot parse the answer, the refusal names the git operation and
   what the store expected.
 - When an artifact cannot be read, the refusal names the artifact and the failed `git cat-file`,
-  with its exit status and stderr, or with the reason that git could not start.
+  with its exit status and stderr, or with the reason that git could not start. When `git cat-file`
+  exits 0 but gives a size that is not a number, or content of another size, the refusal says
+  `git cat-file failed` and gives that answer, with no exit status.
 
 | code | exit | cause |
 | --- | --- | --- |

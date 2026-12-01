@@ -3424,3 +3424,26 @@ control for each.
 Origin: evaluation (bean `fiddle-5waa`, 1.g dry part, iteration 9)
 Owner: 1.g (bean `fiddle-5waa`), before its live run
 Tags: #debt #factory #ledger
+
+### 2026-12-01 — Record store refusals: four message faults left after fpdn
+Evaluation 4 of `fiddle-fpdn` at 00cb7ab found no false success and no credential in any record
+refusal, and no checkout, worktree or temp path. It found these faults:
+
+- A `file://` record remote with a percent-encoded path prints its decoded local path.
+  `RecordSettings::redacted` (`crates/fiddle-cli/src/factory.rs`) replaces only the written forms.
+- `artifact.rs` says `git cat-file failed` when `cat-file` exited 0 and gave a size that is not a
+  number, or content of another size.
+- At `git_record.rs:823-827`, when a path that `rev-parse` printed does not exist, the refusal gives
+  only an io error and does not name the git operation.
+- The fixed `rev-parse` sentence ("not a git repository or its git directory is missing") names a
+  cause that exit 128 does not prove. Dubious ownership also exits 128.
+
+`docs/factory/observed-operations.md` now states the first two as they are.
+
+Action: add the percent-decoded path as a needle (as `redact_userinfo` does), or refuse `%` in a
+`file://` path; give the two `cat-file` cases their own reason; name the operation at :823-827;
+say "cannot be read as a git repository". Add a test for each.
+
+Origin: evaluation (bean `fiddle-fpdn`, iteration 4)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #record
