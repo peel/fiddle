@@ -3447,3 +3447,27 @@ say "cannot be read as a git repository". Add a test for each.
 Origin: evaluation (bean `fiddle-fpdn`, iteration 4)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #record
+
+### 2026-12-01 — The observed CVE route still spends a repair per rerun, and an answer reaches the model without its question
+Evaluation 1 of `fiddle-eni7` at 4d9c5ff found no false success and no credential. It left these:
+
+- Under a `[github] account`, each rerun before anyone answers runs a paid repair and spends one
+  attempt of the per-PR bound. After fiddle asks, `answering()` goes from `Some` to `None`, the
+  `cve.shared` digest moves, and `uncounted` does not keep the old output. It stops at the bound with
+  exit 2. Present since 14efab5.
+- A person's answer to fiddle's question reaches the model without the question: `Direction.earlier`
+  stays empty. Feed fiddle's answered comments into `Direction.earlier` under the earlier frame.
+- Direction that a person gave and fiddle already answered is sent to the prompt as current direction
+  on every run. Present before eni7.
+- The digest test covers only the empty and refused-at-bound shapes. An admitted pull request that
+  fiddle has not answered binds `Some(empty)` and changes its digest once after the upgrade; add that
+  case as an assert that names it.
+- Without `[github] account`, a bot with no entitled association cannot see its own question, so the
+  second run's `needs_input` tail ends with exit 10, `unresolved_effect`. It posts nothing twice.
+
+Action: hold an answer set in `cve.shared` that does not change when fiddle posts, without letting a
+later ask post twice; then the points above, each with a test.
+
+Origin: evaluation (bean `fiddle-eni7`, iteration 1)
+Owner: F8 (feature `fiddle-yaa6`)
+Tags: #debt #factory #cve #cost
