@@ -48,8 +48,9 @@ use crate::gateway::Gateway;
 use crate::git::GitCli;
 use crate::github::pulls::{read_pull_request_body, EnsurePullRequestBody};
 use crate::github::{
-    answer, answering, encode, find_labelled_pull_request, observe_genuine_failure, without_fiddle,
-    AnswerPullRequest, Answered, AnsweredComment, BlamedCheck, GenuineFailure, GhCli,
+    already_answered, answer, answering, encode, find_labelled_pull_request,
+    observe_genuine_failure, without_fiddle, AnswerPullRequest, Answered, AnsweredComment,
+    BlamedCheck, Earlier, GenuineFailure, GhCli,
 };
 use crate::jira::file_verdict::{FileVerdict, FiledIssue};
 use crate::scanner::ScanReport;
@@ -303,6 +304,8 @@ pub struct SharedWork {
     pub answering: Option<Answering>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Earlier>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1030,6 +1033,11 @@ impl FactSource for SharedSource {
             )
             .max()
             .unwrap_or_default();
+        let asked_before: Vec<Earlier> =
+            already_answered(&reviews, &conversation, self.account.as_deref())
+                .into_iter()
+                .filter(|it| it.by_fiddle)
+                .collect();
         let to_answer = answering(reviews, conversation, self.account.as_deref());
         let read = Direction::read_from(heard_reviews, heard_conversation, &head.head_sha);
         let settlement =
@@ -1082,6 +1090,10 @@ impl FactSource for SharedSource {
             pull_request: Some(head),
             answering: to_answer.map(Answering::of),
             account: self.account.clone(),
+            earlier: match read.is_empty() {
+                true => Vec::new(),
+                false => asked_before,
+            },
         };
         let work = self.uncounted(&retained, work)?;
         let sha = work
@@ -1282,7 +1294,8 @@ impl CveEditor {
                 transcripts: None,
                 cancel,
             },
-        );
+        )
+        .answered_before(self.shared.earlier.clone());
         let said = self.shared.said();
         let attempt = migration
             .migrate(

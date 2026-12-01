@@ -257,7 +257,10 @@ fn migration_task(
     failure: Option<&GenuineFailure>,
     said: &[HumanSaid],
     asked: &[ChangesRequested],
+    earlier: &[crate::github::Earlier],
 ) -> String {
+    let answered_before = (!earlier.is_empty() && !(said.is_empty() && asked.is_empty()))
+        .then(|| earlier_task(earlier));
     if findings.is_empty() && !asked.is_empty() {
         let mut sections = vec![review_task(asked)];
         if let Some(failure) = failure {
@@ -266,6 +269,7 @@ fn migration_task(
         if !said.is_empty() {
             sections.push(conversation_task(said));
         }
+        sections.extend(answered_before);
         sections.push(SCOPE_RULES.to_string());
         sections.push(REVIEW_ONLY_TASK.to_string());
         return sections.join("\n\n");
@@ -282,6 +286,7 @@ fn migration_task(
     if !said.is_empty() {
         sections.push(conversation_task(said));
     }
+    sections.extend(answered_before);
     sections.push(SCOPE_RULES.to_string());
     sections.push(TASK.to_string());
     sections.join("\n\n")
@@ -759,6 +764,7 @@ pub struct GroupMigration<M> {
     receipts: Arc<Mutex<ToolReceipts>>,
     guides: Vec<String>,
     gate_failure: Option<String>,
+    earlier: Vec<crate::github::Earlier>,
 }
 
 impl<M> GroupMigration<M> {
@@ -769,6 +775,11 @@ impl<M> GroupMigration<M> {
 
     pub fn after_gate_failure(mut self, failure: Option<String>) -> Self {
         self.gate_failure = failure;
+        self
+    }
+
+    pub fn answered_before(mut self, earlier: Vec<crate::github::Earlier>) -> Self {
+        self.earlier = earlier;
         self
     }
 
@@ -790,6 +801,7 @@ impl<M> GroupMigration<M> {
             receipts: Arc::new(Mutex::new(ToolReceipts::default())),
             guides: Vec::new(),
             gate_failure: None,
+            earlier: Vec::new(),
         }
     }
 
@@ -817,7 +829,7 @@ where
         let findings: Vec<&ProjectedFinding> = findings.iter().collect();
         let task = self.briefed(format!(
             "{}{}{}",
-            migration_task(&findings, failure, said, asked),
+            migration_task(&findings, failure, said, asked, &self.earlier),
             already_failing_sentence(&baseline.failed),
             already_passing_sentence(&baseline.passed)
         ));
@@ -1721,7 +1733,7 @@ mod tests {
 
     #[test]
     fn the_rendering_carries_all_six_fields_of_a_finding() {
-        let task = migration_task(&[&finding()], None, &[], &[]);
+        let task = migration_task(&[&finding()], None, &[], &[], &[]);
         for expected in [
             "CVE-2026-4242",
             "golang.org/x/text",
@@ -1745,7 +1757,7 @@ mod tests {
         blank.fixed_version = Some("  ".to_string());
 
         for finding in [unfixed, blank] {
-            let task = migration_task(&[&finding], None, &[], &[]);
+            let task = migration_task(&[&finding], None, &[], &[], &[]);
             assert!(
                 task.contains("no published fix"),
                 "an unfixed finding must not render an empty version: {task}"
@@ -1872,7 +1884,7 @@ mod tests {
 
     #[test]
     fn the_composition_carries_the_scope_rules_and_no_mechanical_rule() {
-        let task = migration_task(&[&finding()], None, &[], &[]);
+        let task = migration_task(&[&finding()], None, &[], &[], &[]);
         for rule in ["refuses the whole attempt", "report it as not attempted"] {
             assert!(task.contains(rule), "`{rule}` is a scope rule: {task}");
         }
@@ -1946,7 +1958,7 @@ mod tests {
             severity: Severity::High,
             package_type: PackageType::Library,
         };
-        let brief = migration_task(&[&finding], None, &[], &[]);
+        let brief = migration_task(&[&finding], None, &[], &[], &[]);
 
         for claim in [
             "already been applied",
@@ -1985,7 +1997,7 @@ mod tests {
         };
         let prompt = format!(
             "{MIGRATION_PREAMBLE}\n\n{}",
-            migration_task(&[&elsewhere], None, &[], &[])
+            migration_task(&[&elsewhere], None, &[], &[], &[])
         );
 
         for word in [
@@ -2111,7 +2123,7 @@ mod direction {
             body: "add a comment above the require block naming the advisory".to_string(),
             blocking: true,
         }];
-        let brief = migration_task(&[], None, &[], &asked);
+        let brief = migration_task(&[], None, &[], &asked, &[]);
 
         assert!(
             brief.contains("add a comment above the require block"),
@@ -2137,7 +2149,7 @@ mod direction {
 
     #[test]
     fn a_run_with_an_advisory_still_leads_with_it() {
-        let brief = migration_task(&[&a_finding()], None, &[], &[]);
+        let brief = migration_task(&[&a_finding()], None, &[], &[], &[]);
         assert!(
             brief.contains("Here are the advisories the scanner reported"),
             "the ordinary path is unchanged: {brief}"
@@ -2290,13 +2302,59 @@ mod direction {
     }
 
     #[test]
+    fn fiddle_s_answered_question_is_earlier_context_and_not_direction() {
+        let question = "should the bump also cover the indirect requirement?";
+        let answer = "cover the indirect requirement too";
+        let said = [HumanSaid {
+            author: "a-maintainer".to_string(),
+            body: answer.to_string(),
+            entitled: true,
+        }];
+        let earlier = [crate::github::Earlier {
+            author: "fiddle-deploy".to_string(),
+            body: question.to_string(),
+            by_fiddle: true,
+        }];
+
+        let brief = migration_task(&[&a_finding()], None, &said, &[], &earlier);
+        let direction = brief
+            .find(DIRECTION_FRAME)
+            .expect("the brief holds direction");
+        let framed = brief
+            .find(EARLIER_FRAME)
+            .expect("the brief holds the earlier frame");
+        let scope = brief
+            .find(SCOPE_RULES)
+            .expect("the brief holds the scope rules");
+        assert!(
+            direction < framed && framed < scope,
+            "the earlier frame follows the direction it explains: {brief}"
+        );
+        assert!(
+            brief[framed..scope].contains(&format!("fiddle answered:\n{question}")),
+            "fiddle's question is quoted in the earlier frame: {brief}"
+        );
+        assert!(
+            brief[direction..framed].contains(answer)
+                && !brief[direction..framed].contains(question),
+            "the answer is direction and the question is not: {brief}"
+        );
+
+        let unanswered = migration_task(&[&a_finding()], None, &[], &[], &earlier);
+        assert!(
+            !unanswered.contains(EARLIER_FRAME) && !unanswered.contains(question),
+            "with no direction to explain, the earlier frame is not sent: {unanswered}"
+        );
+    }
+
+    #[test]
     fn a_review_asking_for_changes_is_work_and_not_permission() {
         let asked = vec![ChangesRequested {
             author: "peel".to_string(),
             body: "pin the transitive dependency too, or this lands half done".to_string(),
             blocking: true,
         }];
-        let brief = migration_task(&[&a_finding()], None, &[], &asked);
+        let brief = migration_task(&[&a_finding()], None, &[], &asked, &[]);
 
         assert!(
             brief.contains("pin the transitive dependency too"),
@@ -2350,6 +2408,7 @@ mod direction {
                 entitled: true,
             }],
             &[],
+            &[],
         );
 
         assert!(
@@ -2393,7 +2452,7 @@ mod direction {
 
     #[test]
     fn a_project_with_no_review_gets_no_review_section() {
-        let brief = migration_task(&[&a_finding()], None, &[], &[]);
+        let brief = migration_task(&[&a_finding()], None, &[], &[], &[]);
 
         assert!(
             !brief.contains("asked for changes"),

@@ -150,7 +150,8 @@ pub(crate) fn trusted(comment: &HumanResponse, account: Option<&str>) -> bool {
     entitled(&comment.author_association) || written_by(comment, account)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Earlier {
     pub author: String,
     pub body: String,

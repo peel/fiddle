@@ -2834,13 +2834,19 @@ fn fiddle_s_own_comments_reach_neither_the_request_key_nor_the_prompt_on_the_obs
         .collect();
     assert!(!repair.is_empty(), "the run asked the model");
     for body in &repair {
+        let (direction, earlier) = framed(body);
         assert!(
-            body.contains(ENTITLED_SAYS) && body.contains(LATER_ENTITLED_SAYS),
-            "the people's comments beside fiddle's own reach the prompt: {body}"
+            direction.contains(ENTITLED_SAYS) && direction.contains(LATER_ENTITLED_SAYS),
+            "the people's comments beside fiddle's own reach the prompt as direction: {body}"
         );
         assert!(
-            !body.contains(OWN_SAYS) && !body.contains(MARKED_SAYS),
+            !direction.contains(OWN_SAYS) && !direction.contains(MARKED_SAYS),
             "fiddle's own comment and a marked comment are not direction: {body}"
+        );
+        assert!(
+            earlier.contains(MARKED_SAYS) && !body.contains(OWN_SAYS),
+            "a marked comment is earlier context, and an unmarked one of the account is not \
+             sent: {body}"
         );
     }
 }
@@ -2908,16 +2914,53 @@ fn a_person_s_answer_to_fiddle_s_question_is_read_with_the_direction_it_answers(
         "a person's answer moves the request key: {:#}",
         second.summary()
     );
+    let unasked = World::new(asking(), Shared::Under, Checks::Failing);
+    unasked.deployed_as(DEPLOYMENT_ACCOUNT);
+    unasked.converse(&[
+        (5001, "a-maintainer", "MEMBER", ENTITLED_SAYS),
+        (5002, "a-passer-by", "NONE", UNENTITLED_SAYS),
+        (5006, "a-maintainer", "MEMBER", ANSWER_SAYS),
+    ]);
+    assert_eq!(
+        generation(&second),
+        unasked.generation(&selected()),
+        "fiddle's question beside the answer does not move the request key: {:#}",
+        second.summary()
+    );
     let prompts = world.prompts();
     assert_eq!(prompts.len(), 2, "each run asks the model once");
+    let (direction, earlier) = framed(&prompts[1]);
     assert!(
-        prompts[1].contains(ANSWER_SAYS) && prompts[1].contains(ENTITLED_SAYS),
-        "the answer reaches the model with the direction it answers: {}",
+        direction.contains(ANSWER_SAYS) && direction.contains(ENTITLED_SAYS),
+        "the answer reaches the model as direction, with the direction it answers: {}",
         prompts[1]
     );
     assert!(
-        !prompts[1].contains(QUESTION),
-        "fiddle's own question is not read back as direction: {}",
+        earlier.contains(QUESTION),
+        "fiddle's question reaches the model in the earlier frame: {}",
         prompts[1]
     );
+    assert!(
+        !direction.contains(QUESTION) && prompts[1].matches(QUESTION).count() == 1,
+        "fiddle's question is not read back as current direction: {}",
+        prompts[1]
+    );
+}
+
+const DIRECTION_OPENS: &str = "People have written on the pull request this run is adding to.";
+const EARLIER_OPENS: &str = "Before the direction above, this was written on the pull request";
+const SCOPE_OPENS: &str = "Name every file you change";
+
+fn framed(prompt: &str) -> (&str, &str) {
+    let at = |needle: &str| {
+        prompt
+            .find(needle)
+            .unwrap_or_else(|| panic!("the prompt holds `{needle}`: {prompt}"))
+    };
+    let (direction, earlier, scope) = (at(DIRECTION_OPENS), at(EARLIER_OPENS), at(SCOPE_OPENS));
+    assert!(
+        direction < earlier && earlier < scope,
+        "the earlier frame follows the direction and precedes the scope rules: {prompt}"
+    );
+    (&prompt[direction..earlier], &prompt[earlier..scope])
 }
