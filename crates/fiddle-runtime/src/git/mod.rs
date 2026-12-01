@@ -38,10 +38,15 @@ pub(crate) struct LocalPaths(Vec<String>);
 
 impl LocalPaths {
     pub(crate) fn of(paths: &[&Path]) -> LocalPaths {
+        LocalPaths::default().with(paths)
+    }
+
+    pub(crate) fn with(&self, paths: &[&Path]) -> LocalPaths {
         let mut spelled: Vec<String> = paths
             .iter()
+            .filter(|path| path.is_absolute() && path.parent().is_some())
             .map(|path| path.display().to_string())
-            .filter(|spelled| !spelled.is_empty() && spelled != "/")
+            .chain(self.0.iter().cloned())
             .collect();
         spelled.sort();
         spelled.dedup();
@@ -63,5 +68,32 @@ pub(crate) fn failure(output: &Output) -> String {
             String::from_utf8_lossy(&output.stderr).trim()
         ),
         None => "git was killed before it answered".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_absolute_spelling_of_a_local_path_is_replaced() {
+        let local = LocalPaths::of(&[
+            Path::new("."),
+            Path::new("record"),
+            Path::new("/srv/record"),
+        ]);
+        assert_eq!(
+            local.redact("fatal: record. in /srv/record/.git"),
+            "fatal: record. in <local path>/.git"
+        );
+    }
+
+    #[test]
+    fn a_wider_set_replaces_the_longer_spelling_first() {
+        let local = LocalPaths::of(&[Path::new("/srv")]).with(&[Path::new("/srv/worktree")]);
+        assert_eq!(
+            local.redact("fatal: '/srv/worktree' is dirty; /srv holds it"),
+            "fatal: '<local path>' is dirty; <local path> holds it"
+        );
     }
 }

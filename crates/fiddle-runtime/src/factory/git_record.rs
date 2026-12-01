@@ -523,15 +523,16 @@ impl RecordStore {
             .to_str()
             .ok_or_else(|| self.failed("worktree", "the worktree path is not UTF-8".to_string()))?;
         let remove = ["worktree", "remove", "--", spelled];
+        let canonical = worktree
+            .canonicalize()
+            .unwrap_or_else(|_| worktree.to_path_buf());
+        let local = self.local.with(&[worktree, &canonical]);
         let output = self
             .git("worktree", &remove, None, Network::Local, cancel)
             .await?;
         match output.status.success() {
             true => Ok(()),
-            false => Err(self.failed(
-                "worktree",
-                LocalPaths::of(&[worktree]).redact(&failure(&output)),
-            )),
+            false => Err(self.refused("worktree", &failure(&output), &local)),
         }
     }
 
@@ -799,7 +800,7 @@ impl RecordStore {
             Ok(output) => {
                 return Err(unavailable(format!(
                     "git rev-parse failed: {}",
-                    self.local.redact(&failure(&output))
+                    self.scrubbed(&failure(&output), &self.local)
                 )))
             }
             Err(error) => return Err(unavailable(error.to_string())),
@@ -811,7 +812,10 @@ impl RecordStore {
             .collect::<Result<_, _>>()
             .map_err(|error| unavailable(error.to_string()))?;
         let [git_dir, common_dir] = directories.as_slice() else {
-            return Err(unavailable(format!("git rev-parse answered `{listing}`")));
+            return Err(unavailable(format!(
+                "git rev-parse answered {} lines, not 2",
+                listing.lines().count()
+            )));
         };
         let own = repository.join(".git");
         if !linked_worktree(&own, git_dir, common_dir) {
@@ -923,10 +927,18 @@ impl RecordStore {
     }
 
     fn failed(&self, operation: &'static str, reason: String) -> StoreError {
+        self.refused(operation, &reason, &self.local)
+    }
+
+    fn refused(&self, operation: &'static str, reason: &str, local: &LocalPaths) -> StoreError {
         StoreError::Unavailable {
             operation,
-            reason: self.local.redact(&self.redact(&reason)),
+            reason: self.scrubbed(reason, local),
         }
+    }
+
+    fn scrubbed(&self, text: &str, local: &LocalPaths) -> String {
+        local.redact(&self.redact(text))
     }
 
     fn redact(&self, text: &str) -> String {

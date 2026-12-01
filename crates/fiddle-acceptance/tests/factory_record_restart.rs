@@ -871,7 +871,7 @@ fn config_check_proves_record_access_without_writing_a_ref() {
     }
 }
 
-fn failing_record_git(dir: &Path, operation: &str) -> (String, PathBuf) {
+fn answering_record_git(dir: &Path, operation: &str, answer: &str) -> (String, PathBuf) {
     let bin = dir.join("record-git-bin");
     std::fs::create_dir_all(&bin).unwrap();
     let git = String::from_utf8(
@@ -896,8 +896,7 @@ fn failing_record_git(dir: &Path, operation: &str) -> (String, PathBuf) {
          done\n\
          if [ \"$record\" = yes ] && [ \"$failing\" = yes ]; then\n\
          echo '{operation}' >> '{log}'\n\
-         echo \"fatal: entry 'artifacts' object is unavailable in $(pwd)\" >&2\n\
-         exit 128\n\
+         {answer}\n\
          fi\n\
          exec '{git}' \"$@\"\n",
         log = log.display(),
@@ -914,7 +913,11 @@ fn failing_record_git(dir: &Path, operation: &str) -> (String, PathBuf) {
 fn a_failed_record_write_names_the_git_operation_and_its_exit_status_and_no_local_path() {
     let remote = Remote::seeded();
     let checkout = Checkout::of(&remote.spelled(), &remote.path(), None);
-    let (path, log) = failing_record_git(checkout.s.dir(), "mktree");
+    let (path, log) = answering_record_git(
+        checkout.s.dir(),
+        "mktree",
+        "echo \"fatal: entry 'artifacts' object is unavailable in $(pwd)\" >&2; exit 128",
+    );
     let input = echo_input().to_string();
     let ran = checkout.launch_with(
         capability_extension_binary(),
@@ -957,6 +960,49 @@ fn a_failed_record_write_names_the_git_operation_and_its_exit_status_and_no_loca
             "keeps_git_message": true,
             "leaked": false,
             "retained_with_path": [],
+        }),
+        "{:#}",
+        ran.summary()
+    );
+}
+
+#[test]
+fn a_repository_check_that_answers_too_many_lines_names_the_count_and_no_local_path() {
+    let remote = Remote::seeded();
+    let checkout = Checkout::of(&remote.spelled(), &remote.path(), None);
+    let (path, log) = answering_record_git(
+        checkout.s.dir(),
+        "--git-common-dir",
+        "echo \"$(pwd)/.git\"; echo \"$(pwd)/.git\"; echo \"$(pwd)/.git\"; exit 0",
+    );
+    let input = echo_input().to_string();
+    let ran = checkout.launch_with(
+        capability_extension_binary(),
+        &[
+            "run",
+            INVOCATION_REF,
+            "--capability",
+            EXTENSION,
+            "--input",
+            &input,
+            "--json",
+        ],
+        &[("PATH", path)],
+    );
+    assert_eq!(
+        json!({
+            "exit": ran.code,
+            "forced": std::fs::read_to_string(&log).unwrap().lines().next(),
+            "record_unavailable": ran.stderr.contains("fiddle::factory::record_unavailable"),
+            "names_the_count": ran.stderr.contains("git rev-parse answered 3 lines, not 2"),
+            "leaked": ran.leaked(),
+        }),
+        json!({
+            "exit": 11,
+            "forced": "--git-common-dir",
+            "record_unavailable": true,
+            "names_the_count": true,
+            "leaked": false,
         }),
         "{:#}",
         ran.summary()

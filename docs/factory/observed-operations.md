@@ -98,9 +98,12 @@ A second `run` of a finished generation, whose every node is retained and valid,
 
 Each refusal prints its code. The table gives the exit that `exit` in `FactoryError` assigns.
 
-A refusal from the record store names the git operation, its exit status and the text that git
-wrote to stderr. It does not print a local path. The record repository path and a removed worktree
-path show as `<local path>`. A remote shows in its redacted form.
+A record store refusal does not print a local path. When git exits with an error, the refusal
+names the git operation, its exit status and the text that git wrote to stderr. In that text, the
+record repository path and the path of a worktree that the store removes show as `<local path>`,
+and the remote shows in its redacted form. A refusal to open the repository, a redirected
+repository, a git command that timed out or was cancelled, and an answer that the store cannot
+parse each name the reason only.
 
 | code | exit | cause |
 | --- | --- | --- |
