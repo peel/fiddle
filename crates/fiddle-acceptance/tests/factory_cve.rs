@@ -2784,7 +2784,7 @@ fn marked(text: &str) -> String {
 }
 
 #[test]
-fn fiddle_s_own_comments_reach_neither_the_request_key_nor_the_prompt_on_the_observed_route() {
+fn fiddle_s_own_comments_reach_neither_the_request_key_nor_the_direction_on_the_observed_route() {
     let world = World::new(asking(), Shared::Under, Checks::Failing);
     world.deployed_as(DEPLOYMENT_ACCOUNT);
     let people = [
