@@ -1725,3 +1725,62 @@ fn two_record_writes_at_once_in_one_repository_never_lose_an_object() {
     );
     assert!(unavailable.is_empty(), "{unavailable:#?}");
 }
+
+fn objects_writable(objects: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if writable { 0o755 } else { 0o555 };
+    let mut directories = vec![objects.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                directories.push(entry.path());
+            }
+        }
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_write_in_a_linked_worktree_names_no_path_of_the_main_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let main = dir.path().join("main-checkout-mark-7c2e");
+    let linked = dir.path().join("linked");
+    git(dir.path(), &["init", "-q", "-b", "main", path(&main)]);
+    let empty_tree = git_with_input(&main, &["mktree"], b"");
+    let base = git(&main, &["commit-tree", &empty_tree, "-m", "base"]);
+    git(&main, &["update-ref", "refs/heads/main", &base]);
+    git(
+        &main,
+        &["worktree", "add", "-q", "--detach", path(&linked), "main"],
+    );
+    let work = work_key("jira:ISP-linked-write");
+    let store = open(&linked, path(&remote), NAMESPACE, work.clone()).unwrap();
+    let objects = main.join(".git/objects");
+    objects_writable(&objects, false);
+    let refused = put(&store, None, &empty_record(&work));
+    objects_writable(&objects, true);
+    let spelled = match &refused {
+        Ok(stored) => format!("stored: {stored:?}"),
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(
+        json!({
+            "unavailable": matches!(refused, Err(StoreError::Unavailable { .. })),
+            "keeps_git_message": spelled.contains("insufficient permission"),
+            "names_the_objects_directory": spelled.contains("<local path>/objects"),
+            "names_the_main_checkout": spelled.contains("main-checkout-mark-7c2e"),
+        }),
+        json!({
+            "unavailable": true,
+            "keeps_git_message": true,
+            "names_the_objects_directory": true,
+            "names_the_main_checkout": false,
+        }),
+        "{spelled}"
+    );
+}
