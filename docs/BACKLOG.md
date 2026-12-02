@@ -2212,6 +2212,7 @@ the token never prints.
 
 Origin: implementation (bean `fiddle-9mgi`, read off the source 2026-10-18)
 Tags: #debt #runtime #factory #credentials
+Status: Closed 2026-12-02 by ADR 098 (fiddle-4izo) for https on github.com. `record_git` offers the `[github]` token to an https remote on github.com that names the `[github]` repository, and `config_check_reaches_a_github_record_remote_with_the_github_token_and_prints_none_of_it` holds that the token never prints. ssh still gets no `SSH_AUTH_SOCK`.
 
 ### 2026-10-18 — correction: what the record store's missing credential path stops
 
@@ -3498,3 +3499,9 @@ add the two SYSTEM.md sentences and the two tests.
 Origin: evaluation (bean `fiddle-qdc9`, iteration 1)
 Owner: F8 (feature `fiddle-yaa6`)
 Tags: #debt #factory #cve
+
+### 2026-12-02 — Record retention
+fiddle keeps every `refs/fiddle/records/*` ref on the record remote, and no command deletes one, so the refs grow without limit. Decide a retention rule before the first production deployment (fiddle-4izo, ADR 098).
+
+Origin: implementation (bean `fiddle-aljh`, fiddle-4izo Task 1.6)
+Tags: #debt #factory #records

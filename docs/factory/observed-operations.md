@@ -14,7 +14,7 @@ The table needs every key below. A key the schema does not define is refused. A 
 | key | value |
 | --- | --- |
 | `mode` | `"observed"`, the only value |
-| `record_prefix` | the branch namespace of the records, such as `"fiddle/meta"`: segments of lowercase letters, digits, `_` and `-` |
+| `record_prefix` | the namespace of the records under `refs/fiddle/records/`, such as `"fiddle/meta"`: segments of lowercase letters, digits, `_` and `-` |
 | `lease` | the admission term, such as `"5m"` |
 | `isolation_profile` | `"trusted-host"` or `"confined"` |
 | `agent_profile` | a profile id the gate approves, such as `"current"` |
@@ -101,7 +101,7 @@ Each refusal prints its code. The table gives the exit that `exit` in `FactoryEr
 A record store refusal shows each path that the store knows as `<local path>`: the record
 repository, its git directory, its common git directory, the checkout that holds that directory,
 and a worktree that the store removes. Where git prints user information in a remote, the refusal
-shows `[redacted]` in its place. Where git prints a remote that has no user information as it is
+shows [redacted] in its place. Where git prints a remote that has no user information as it is
 configured, or prints the path of a local or `file://` remote as it is written, the refusal shows
 `factory.record.remote`. git decodes a percent-encoded `file://` path before it prints it, and the
 refusal does not replace the decoded path.
@@ -148,8 +148,8 @@ refusal does not replace the decoded path.
 | `fiddle::factory::budget_unserved` | 2 | `budget raise` on a document without `[factory]` |
 | `fiddle::factory::ineligible` | 2 | the route does not take this work |
 | `fiddle::factory::unobservable` | 2 | the capability cannot observe this reference |
-| `fiddle::factory::record_refused` | 2 | the namespace, the remote or the repository is refused |
-| `fiddle::factory::record_unavailable` | 11 | the record repository or the remote does not answer, or a record write cannot be settled now |
+| `fiddle::factory::record_refused` | 2 | the namespace, the remote or the repository is refused: a shallow repository, or a github.com remote of another repository than `[github]` or with no `[github]` table |
+| `fiddle::factory::record_unavailable` | 11 | the record repository or the remote does not answer, the remote could not lock the record ref, or a record write cannot be settled now |
 | `fiddle::factory::record_moved` | 11 | another writer moved the record during this run |
 | `fiddle::factory::facts_unavailable` | 11 | a fact source cannot be read now |
 | `fiddle::factory::tail_incomplete` | 11 | a destination did not answer, or proved that nothing was sent |
@@ -234,9 +234,23 @@ The amendment must raise at least one limit and lower none (`ReservationError::N
 
 ## The record namespace
 
-Each record is the branch `<record_prefix>/<work key>` on the `[factory.record]` remote. Retained candidates are parents of the record commits, so they stay reachable while the branch exists. fiddle never deletes a record branch. fiddle also does not protect it: an identity that can push to the remote can move or delete it. A moved branch makes the next update `record_moved`, exit 11.
+Each record is the ref `refs/fiddle/records/<record_prefix>/<work key>` on the `[factory.record]` remote. It is not a branch, so a plain clone of the remote does not fetch it. Retained candidates are parents of the record commits, so they stay reachable while the ref exists. fiddle never deletes a record ref. fiddle also does not protect it: an identity that can push to the remote can move or delete it. A moved ref makes the next update `record_moved`, exit 11.
 
-The store gives Git no token and no SSH agent. An ssh key file under ~/.ssh, or a ~/.netrc entry for an https host other than github.com, can still answer, so the store does not keep every credential away from a remote. Use a local path, a file URL or a remote that needs no credential.
+The store offers a token only to an https remote on github.com that names the `[github]` repository, such as `https://github.com/<owner>/<name>.git`. It offers the `[github]` token through the same header as the forge, and the token never enters an argument. The store refuses two other github.com cases with `record_refused`, exit 2, before git runs:
+
+- the remote names another repository than `[github]` repo;
+- the document has no `[github]` table.
+
+A local path, a file URL and a remote on another host get no token, and ssh gets no SSH agent. An ssh key file under ~/.ssh, or a ~/.netrc entry for an https host other than github.com, can still answer, so the store does not keep every credential away from such a remote. A failed network call of a remote that got no token adds the note that the remote cannot authenticate.
+
+The store refuses a shallow record repository with `record_refused`, exit 2, and the message names `fetch-depth: 0`. A push that the remote refuses because it could not lock the record ref, while the ref did not move, is `record_unavailable`, exit 11: run again. A lock that stays on the remote gives exit 11 on every run; see "A record write exits 11 on every run" in docs/technical/RUNBOOKS.md.
+
+Two prerequisites apply to a runner that checks out the record repository with `actions/checkout`:
+
+- `persist-credentials: false`, so that the checkout's own header does not reach the store's git (ADR 046);
+- `fetch-depth: 0`, so that the repository is not shallow.
+
+ADR 098 records these rules.
 
 ## Spool retention
 
@@ -249,4 +263,4 @@ On the legacy route, the spool is the `[ledger] spool` file, else the file `FACT
 1. Remove the `[factory]` table from the document.
 2. Run `fiddle run <reference>` as before. The scheme selects the capability again.
 
-The legacy route reads no record. It observes the tracker and the forge as before. The record branches stay on the remote, and a later observed run reads them again. `routes_without_a_factory_table_keep_their_legacy_contract` holds that `fiddle inspect` without `[factory]` answers `fiddle.inspect.v0` and refuses `--input` with exit 2.
+The legacy route reads no record. It observes the tracker and the forge as before. The record refs stay on the remote, and a later observed run reads them again. `routes_without_a_factory_table_keep_their_legacy_contract` holds that `fiddle inspect` without `[factory]` answers `fiddle.inspect.v0` and refuses `--input` with exit 2.

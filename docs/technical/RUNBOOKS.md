@@ -1227,6 +1227,23 @@ gh api repos/peel/fiddle-effects-acceptance/branches --jq '.[].name' | grep '^fi
   | xargs -r -I{} gh api "repos/peel/fiddle-effects-acceptance/git/refs/heads/{}" --method DELETE
 ```
 
+**A record write exits 11 on every run, and the reason says the remote could not lock
+the record ref.** The reason reads `the remote could not lock refs/fiddle/records/<record_prefix>/<work key>
+and did not move it`, followed by git's own text, which git 2.51.2 spells `[remote rejected]
+(reference already exists)`. One such exit is a race with another writer, and the next run
+passes. When every run gives it, a `.lock` file stayed on the record remote after a git process
+on that remote stopped. On a remote that you host as a bare repository, find it and remove it
+only when no git process on that host still writes to the repository:
+
+```sh
+find /srv/git/record.git/refs/fiddle/records -name '*.lock' -print
+ps -ef | grep '[g]it-receive-pack'
+rm /srv/git/record.git/refs/fiddle/records/fiddle/meta/<work key>.lock
+```
+
+Then run again. On github.com you cannot remove a lock; that answer of GitHub is not measured
+(ADR 098).
+
 **`config check` exits 2 naming `go` as an unknown field under
 `[orchestration.cve]`.** M4c deleted that key and the table is strict, so a
 document that loaded yesterday fails today. Delete the key. The table admits

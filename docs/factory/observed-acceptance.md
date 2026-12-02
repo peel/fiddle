@@ -70,7 +70,7 @@ Two proofs are outside this verdict, and the evidence names them under `attribut
 
 `crates/fiddle-acceptance/tests/factory_integrated.rs` drives the `capability-extension` and `fiddle` binaries against one bare remote.
 Each process gets a new `--no-local` clone, and the clone is deleted when the process ends.
-Each returned field comes from process status, stub requests, Git objects or the record branch.
+Each returned field comes from process status, stub requests, Git objects or the record ref.
 
 | field | how it is measured |
 | --- | --- |
