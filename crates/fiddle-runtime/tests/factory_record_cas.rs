@@ -208,9 +208,10 @@ fn a_leftover_ref_lock_is_never_read_as_a_conflict() {
     assert_eq!(
         exercise_locks(),
         json!({
-            "remote_lock_on_existing_ref": ["rejected", "stored"],
-            "remote_lock_on_absent_ref": ["rejected", "stored"],
+            "remote_lock_on_existing_ref": ["unavailable", "stored"],
+            "remote_lock_on_absent_ref": ["unavailable", "stored"],
             "local_lock_on_observed_ref": ["unavailable", "read"],
+            "declined_by_a_hook": ["rejected", "stored"],
         })
     );
 }
@@ -995,10 +996,22 @@ fn exercise_locks() -> Value {
     std::fs::remove_file(&held).unwrap();
     let local = json!([locked, read_outcome(observe(&store))]);
 
+    let hooked_work = work_key("jira:ISP-declined");
+    let hooked = open(&clone, path(&remote), NAMESPACE, hooked_work.clone()).unwrap();
+    let (entry, _) = entry_for(&clone, &hooked_work, "declined");
+    let record = merge_disjoint(&empty_record(&hooked_work), &entry).unwrap();
+    let hook = remote.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    make_executable(&hook);
+    let declined = outcome(put(&hooked, None, &record));
+    std::fs::remove_file(&hook).unwrap();
+    let declined = json!([declined, outcome(put(&hooked, None, &record))]);
+
     json!({
         "remote_lock_on_existing_ref": existing,
         "remote_lock_on_absent_ref": absent_outcome,
         "local_lock_on_observed_ref": local,
+        "declined_by_a_hook": declined,
     })
 }
 

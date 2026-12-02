@@ -755,6 +755,10 @@ impl RecordStore {
             return Ok(CompareResult::Conflict { current });
         }
         match rejected {
+            Some(reason) if lost_a_lock(&reason) => Err(self.failed(
+                "push",
+                format!("the remote could not lock {record_ref} and did not move it: {reason}"),
+            )),
             Some(reason) => Err(StoreError::Rejected {
                 record_ref,
                 reason: self.redact(&reason),
@@ -968,6 +972,20 @@ fn linked_worktree(own: &Path, git_dir: &Path, common_dir: &Path) -> bool {
         .and_then(|text| git_dir.join(text.trim()).canonicalize().ok());
     git_dir.parent() == Some(common_dir.join("worktrees").as_path())
         && back_link.as_deref() == Some(own)
+}
+
+fn lost_a_lock(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    [
+        "failed to lock",
+        "cannot lock ref",
+        "unable to lock",
+        "failed to update ref",
+        "incorrect old value",
+        "reference already exists",
+    ]
+    .iter()
+    .any(|spelling| reason.contains(spelling))
 }
 
 fn userinfo(remote: &str) -> Option<&str> {
