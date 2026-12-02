@@ -105,6 +105,48 @@ fn a_record_lives_outside_the_branches_and_a_plain_clone_does_not_fetch_it() {
 }
 
 #[test]
+fn a_shallow_record_repository_is_refused_and_its_full_twin_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let seed = dir.path().join("seed");
+    git(dir.path(), &["clone", "-q", path(&remote), path(&seed)]);
+    for message in ["one", "two"] {
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+    git(&seed, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let url = format!("file://{}", remote.display());
+    let shallow = dir.path().join("shallow");
+    git(
+        dir.path(),
+        &["clone", "-q", "--depth", "1", &url, path(&shallow)],
+    );
+    let full = dir.path().join("full");
+    git(dir.path(), &["clone", "-q", &url, path(&full)]);
+    let work = work_key("jira:ISP-shallow");
+
+    let refused = open(&shallow, &url, NAMESPACE, work.clone());
+    let text = rendered(&refused);
+    assert_eq!(open_outcome(refused), "shallow", "{text}");
+    assert!(
+        text.contains("fetch-depth: 0"),
+        "the refusal names the remedy: {text}"
+    );
+
+    let store = open(&full, &url, NAMESPACE, work.clone()).unwrap();
+    let (first, _) = entry_for(&full, &work, "first");
+    let stored = put(
+        &store,
+        None,
+        &merge_disjoint(&empty_record(&work), &first).unwrap(),
+    );
+    assert_eq!(outcome(stored), "stored");
+}
+
+#[test]
 fn a_redirected_repository_is_refused_and_its_corrected_twin_is_retained() {
     let measured = exercise_redirects();
     assert_eq!(
@@ -1428,6 +1470,7 @@ fn error_name(error: &StoreError) -> String {
         StoreError::EntryConflict { .. } => "entry_conflict".to_string(),
         StoreError::Rejected { .. } => "rejected".to_string(),
         StoreError::Unavailable { .. } => "unavailable".to_string(),
+        StoreError::Shallow => "shallow".to_string(),
     }
 }
 

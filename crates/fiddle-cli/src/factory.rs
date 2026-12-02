@@ -583,7 +583,8 @@ fn fault(error: &StoreError) -> Fault {
         }
         StoreError::Redirected { .. }
         | StoreError::InvalidNamespace { .. }
-        | StoreError::InvalidRemote { .. } => Fault::Refused,
+        | StoreError::InvalidRemote { .. }
+        | StoreError::Shallow => Fault::Refused,
         StoreError::Rejected { .. } => Fault::Rejected,
         StoreError::ForeignRecord { .. }
         | StoreError::Predecessor { .. }
@@ -3974,6 +3975,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_shallow_record_repository_is_refused_with_exit_2_and_names_its_remedy() {
+        let settings = RecordSettings {
+            repository: PathBuf::from("/srv/checkout"),
+            remote: "https://example.invalid/org/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let refusal = settings.store_refusal(StoreError::Shallow);
+        let reason = refusal.to_string();
+        assert!(
+            matches!(refusal, FactoryError::RecordRefused { .. }),
+            "{refusal:?}"
+        );
+        assert_eq!(crate::exit::code(refusal.exit()), 2, "{reason}");
+        assert!(reason.contains("fetch-depth: 0"), "{reason}");
+        assert!(!reason.contains(NO_CREDENTIAL_PATH), "{reason}");
     }
 
     #[test]

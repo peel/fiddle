@@ -156,6 +156,12 @@ pub enum StoreError {
         operation: &'static str,
         reason: String,
     },
+
+    #[error(
+        "the record repository is a shallow clone, so the store cannot keep a record whose \
+         parents are older than its history; check it out with fetch-depth: 0"
+    )]
+    Shallow,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -236,6 +242,7 @@ impl RecordStore {
         let named: Vec<&Path> = directories.iter().map(PathBuf::as_path).collect();
         store.local = store.local.with(&named);
         store.refuse_rewrites(cancel).await?;
+        store.refuse_shallow(cancel).await?;
         Ok(store)
     }
 
@@ -888,6 +895,26 @@ impl RecordStore {
             }
         }
         Ok(())
+    }
+
+    async fn refuse_shallow(&self, cancel: &CancellationToken) -> Result<(), StoreError> {
+        let answer = self
+            .succeed(
+                "rev-parse",
+                &["rev-parse", "--is-shallow-repository"],
+                None,
+                Network::Local,
+                cancel,
+            )
+            .await?;
+        match String::from_utf8_lossy(&answer).trim() {
+            "false" => Ok(()),
+            "true" => Err(StoreError::Shallow),
+            other => Err(self.failed(
+                "rev-parse",
+                format!("git answered `{other}`, not true or false"),
+            )),
+        }
     }
 
     async fn object(
