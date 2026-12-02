@@ -86,11 +86,11 @@ fn a_record_lives_outside_the_branches_and_a_plain_clone_does_not_fetch_it() {
 
     let plain = dir.path().join("plain");
     git(dir.path(), &["clone", "-q", path(&remote), path(&plain)]);
-    let fetched = git(
-        &plain,
-        &["for-each-ref", "--format=%(refname)", "refs/fiddle/"],
+    let fetched = git(&plain, &["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        !fetched.lines().any(|name| name.ends_with(work.as_str())),
+        "a plain clone fetched the record: {fetched}"
     );
-    assert_eq!(fetched, "", "a plain clone fetched {fetched}");
 
     let git_cli = GitCli::new(PathBuf::from("git"), String::new(), "", PATIENT);
     let reached = block(RecordAuthority::reach(
