@@ -695,7 +695,11 @@ impl World {
 fn writes_on(remote: &Path) -> usize {
     let refs = git(
         remote,
-        &["for-each-ref", "--format=%(refname)", "refs/fiddle/records/"],
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/fiddle/records/",
+        ],
     );
     refs.lines()
         .map(|name| {

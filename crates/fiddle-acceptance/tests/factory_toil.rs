@@ -836,7 +836,11 @@ impl World {
     fn record_refs(&self) -> Vec<String> {
         support::git_says(
             &self.record_remote,
-            &["for-each-ref", "--format=%(refname)", "refs/fiddle/records/fiddle/"],
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/fiddle/records/fiddle/",
+            ],
         )
         .lines()
         .map(str::to_string)
