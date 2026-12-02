@@ -793,7 +793,7 @@ fn config_check_proves_record_access_without_writing_a_ref() {
     assert_eq!(refused.code, Some(11), "{:#}", refused.summary());
     assert!(
         refused.stderr.contains("record store is unavailable")
-            && !refused.stderr.contains("offers this remote no credential"),
+            && !refused.stderr.contains("so this remote cannot authenticate"),
         "{:#}",
         refused.summary()
     );
