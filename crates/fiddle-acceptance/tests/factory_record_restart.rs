@@ -854,7 +854,7 @@ fn config_check_proves_record_access_without_writing_a_ref() {
         if checked.code != Some(11)
             || !checked
                 .stderr
-                .contains("the record store offers this remote no credential")
+                .contains("so this remote cannot authenticate")
         {
             misses.push(format!("{name}: {:#}", checked.summary()));
         }

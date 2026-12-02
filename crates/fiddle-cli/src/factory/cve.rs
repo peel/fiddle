@@ -108,7 +108,7 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
                     repository: record.repository.clone(),
                     remote: record.remote.clone(),
                     namespace: factory.record_prefix.clone(),
-                    git: super::record_git(&record.remote, &clients)?,
+                    git: super::record_git(&record.remote, clients)?,
                 })
             })
             .transpose()?,
