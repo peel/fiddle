@@ -671,7 +671,7 @@ impl World {
     }
 
     fn head(&self, namespace: &str, work: &WorkKey) -> Option<String> {
-        let record_ref = format!("refs/heads/{namespace}/{}", work.as_str());
+        let record_ref = format!("refs/fiddle/records/{namespace}/{}", work.as_str());
         let output = test_git(&self.remote)
             .args(["rev-parse", "--verify", "--quiet", &record_ref])
             .output()
@@ -695,7 +695,7 @@ impl World {
 fn writes_on(remote: &Path) -> usize {
     let refs = git(
         remote,
-        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        &["for-each-ref", "--format=%(refname)", "refs/fiddle/records/"],
     );
     refs.lines()
         .map(|name| {

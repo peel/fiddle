@@ -595,13 +595,13 @@ impl World {
     }
 
     fn record_ref(&self) -> String {
-        format!("refs/heads/{NAMESPACE}/{}", work_key().as_str())
+        format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str())
     }
 
     fn record_refs(&self) -> usize {
         git(&self.remote, &["for-each-ref", "--format=%(refname)"])
             .lines()
-            .filter(|line| line.starts_with(&format!("refs/heads/{NAMESPACE}/")))
+            .filter(|line| line.starts_with(&format!("refs/fiddle/records/{NAMESPACE}/")))
             .count()
     }
 

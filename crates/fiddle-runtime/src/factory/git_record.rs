@@ -14,6 +14,7 @@ use crate::git::{failure, spellings, GitCli, LocalPaths};
 
 const RECORD_FILE: &str = "record.json";
 const ARTIFACT_DIRECTORY: &str = "artifacts";
+const RECORD_PREFIX: &str = "refs/fiddle/records";
 const OBSERVED_PREFIX: &str = "refs/fiddle/observed";
 const REDACTED: &str = "[redacted]";
 const REACH_PROBE: &str = "record.reach";
@@ -247,7 +248,7 @@ impl RecordStore {
     }
 
     pub fn record_ref(&self) -> String {
-        format!("refs/heads/{}/{}", self.namespace, self.work.as_str())
+        format!("{RECORD_PREFIX}/{}/{}", self.namespace, self.work.as_str())
     }
 
     fn observed_ref(&self) -> String {
@@ -395,7 +396,7 @@ impl RecordStore {
             reason: error.to_string(),
         })?;
         let store = RecordStore::open(repository, remote, namespace, work, git, cancel).await?;
-        let pattern = format!("refs/heads/{namespace}/*");
+        let pattern = format!("{RECORD_PREFIX}/{namespace}/*");
         let ls_remote = ["ls-remote", &store.remote, &pattern];
         let listing = store
             .succeed("ls-remote", &ls_remote, None, Network::Remote, cancel)

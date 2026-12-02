@@ -261,7 +261,7 @@ mod tests {
         let work = fiddle_core::WorkKey::derive("acme", &invocation)
             .expect("the fixture work key derives");
         UpdateRecord::bound(
-            format!("refs/heads/fiddle/meta/{}", work.as_str()),
+            format!("refs/fiddle/records/fiddle/meta/{}", work.as_str()),
             &work,
             None,
             "0".repeat(64),

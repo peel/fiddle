@@ -110,7 +110,7 @@ impl Remote {
     fn record_refs(&self) -> Vec<String> {
         self.refs()
             .into_iter()
-            .filter(|line| line.contains(&format!("refs/heads/{RECORD_PREFIX}/")))
+            .filter(|line| line.contains(&format!("refs/fiddle/records/{RECORD_PREFIX}/")))
             .collect()
     }
 }
@@ -375,7 +375,7 @@ fn planted_corrupt_record(remote: &Remote, work: &str) {
             "corrupt",
         ],
     );
-    let refspec = format!("HEAD:refs/heads/{RECORD_PREFIX}/{work}");
+    let refspec = format!("HEAD:refs/fiddle/records/{RECORD_PREFIX}/{work}");
     git(&scratch, &["push", "-q", path(&remote.path()), &refspec]);
 }
 

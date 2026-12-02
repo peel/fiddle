@@ -890,7 +890,7 @@ impl World {
     }
 
     fn record(&self) -> Value {
-        let reference = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+        let reference = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
         let shown = Command::new("git")
             .current_dir(&self.remote)
             .args(["show", &format!("{reference}:record.json")])

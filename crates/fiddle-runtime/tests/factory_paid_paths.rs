@@ -1653,7 +1653,7 @@ impl World {
     }
 
     fn record_writes(&self, work: &WorkKey) -> u64 {
-        let record_ref = format!("refs/heads/{NAMESPACE}/{}", work.as_str());
+        let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work.as_str());
         let counted = test_git(&self.remote)
             .args(["rev-list", "--count", &record_ref])
             .output()

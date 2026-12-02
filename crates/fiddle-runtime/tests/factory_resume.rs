@@ -1958,7 +1958,7 @@ impl World {
     }
 
     fn record_history(&self) -> Vec<Value> {
-        let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+        let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
         git(&self.remote, &["rev-list", "--first-parent", &record_ref])
             .lines()
             .map(|revision| {
@@ -1975,7 +1975,7 @@ impl World {
     fn record_refs(&self) -> usize {
         git(&self.remote, &["for-each-ref", "--format=%(refname)"])
             .lines()
-            .filter(|line| line.starts_with(&format!("refs/heads/{NAMESPACE}/")))
+            .filter(|line| line.starts_with(&format!("refs/fiddle/records/{NAMESPACE}/")))
             .count()
     }
 }
@@ -4460,7 +4460,7 @@ fn a_developer_that_spends_its_room_still_gets_its_review() {
 }
 
 fn lease_expiries(remote: &Path) -> Vec<u64> {
-    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
     let shown = Command::new("git")
         .current_dir(remote)
         .args(["show", &format!("{record_ref}:record.json")])
@@ -5239,12 +5239,12 @@ fn an_account_of_a_lapsed_epoch_is_cancelled_when_the_new_epoch_renews() {
 }
 
 fn record_revision(remote: &Path) -> String {
-    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
     git(remote, &["rev-parse", &record_ref])
 }
 
 fn claim_phases(remote: &Path) -> Vec<Value> {
-    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
     let shown = Command::new("git")
         .current_dir(remote)
         .args(["show", &format!("{record_ref}:record.json")])
@@ -5509,7 +5509,7 @@ fn a_lease_that_lapses_outside_a_renewal_phase_is_recorded_when_the_run_admits_a
 }
 
 fn settled_claims(remote: &Path) -> Vec<Value> {
-    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
     let shown = Command::new("git")
         .current_dir(remote)
         .args(["show", &format!("{record_ref}:record.json")])

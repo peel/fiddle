@@ -134,7 +134,7 @@ fn prove_confinement_with_real_container_and_cli_probes() {
         for measured in cases.values_mut() {
             if let Some(reference) = measured["report"]["record_ref"].as_str() {
                 let named = reference
-                    .strip_prefix("refs/heads/fiddle/meta/")
+                    .strip_prefix("refs/fiddle/records/fiddle/meta/")
                     .is_some_and(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()));
                 measured["report"]["record_ref"] = json!(named);
             }

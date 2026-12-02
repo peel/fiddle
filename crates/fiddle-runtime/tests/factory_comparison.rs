@@ -1491,7 +1491,7 @@ impl Publication {
     }
 
     fn record_ref(&self) -> String {
-        format!("refs/heads/{NAMESPACE}/{}", self.work.as_str())
+        format!("refs/fiddle/records/{NAMESPACE}/{}", self.work.as_str())
     }
 
     fn remote_head(&self) -> Option<String> {

@@ -1906,7 +1906,7 @@ mod tests {
             .map(|view| view.binding.key.generation.0.to_string())
             .collect();
         let text = record_human(&RecordView::Present {
-            record_ref: "refs/heads/fiddle/meta/work".to_string(),
+            record_ref: "refs/fiddle/records/fiddle/meta/work".to_string(),
             revision: "0".repeat(40),
             outputs,
             slots: vec![],

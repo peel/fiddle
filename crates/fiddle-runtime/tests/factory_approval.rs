@@ -1457,7 +1457,7 @@ impl World {
     fn remote_record(&self) -> Option<WorkRecord> {
         let verify = tempfile::tempdir().unwrap();
         git(verify.path(), &["init", "-q", "-b", "main"]);
-        let record_ref = format!("refs/heads/{NAMESPACE}/{}", self.work.as_str());
+        let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", self.work.as_str());
         let fetched = test_git(verify.path())
             .args(["fetch", "-q", "--no-tags", path(&self.remote), &record_ref])
             .output()

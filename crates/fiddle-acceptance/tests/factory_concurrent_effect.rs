@@ -315,7 +315,7 @@ impl World {
             &[
                 "for-each-ref",
                 "--format=%(refname)",
-                &format!("refs/heads/{RECORD_PREFIX}/"),
+                &format!("refs/fiddle/records/{RECORD_PREFIX}/"),
             ],
         );
         let named = refs.lines().next()?.to_string();
@@ -908,7 +908,7 @@ fn inspection_names_the_claim(measured: &Value) -> bool {
     refs.len() == 2
         && refs[0]
             .as_str()
-            .is_some_and(|named| named.starts_with(&format!("refs/heads/{RECORD_PREFIX}/")))
+            .is_some_and(|named| named.starts_with(&format!("refs/fiddle/records/{RECORD_PREFIX}/")))
         && refs[1]
             .as_str()
             .is_some_and(|named| named.starts_with("claim:"))

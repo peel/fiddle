@@ -54,6 +54,57 @@ fn conditionally_publish_one_git_metadata_ref() {
 }
 
 #[test]
+fn a_record_lives_outside_the_branches_and_a_plain_clone_does_not_fetch_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let clone = dir.path().join("clone");
+    git(dir.path(), &["clone", "-q", path(&remote), path(&clone)]);
+    let work = work_key("jira:ISP-namespace");
+    let store = open(&clone, path(&remote), NAMESPACE, work.clone()).unwrap();
+    let (first, _) = entry_for(&clone, &work, "first");
+    let stored = put(
+        &store,
+        None,
+        &merge_disjoint(&empty_record(&work), &first).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(stored, CompareResult::Stored(_)), "{stored:?}");
+
+    let expected = format!("refs/fiddle/records/{NAMESPACE}/{}", work.as_str());
+    assert_eq!(store.record_ref(), expected);
+    let listed = git(&remote, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        vec![expected.as_str()],
+        "the remote holds exactly the record ref and no branch: {listed}"
+    );
+    assert!(remote_head(&remote, &work).is_some(), "{listed}");
+
+    let plain = dir.path().join("plain");
+    git(dir.path(), &["clone", "-q", path(&remote), path(&plain)]);
+    let fetched = git(
+        &plain,
+        &["for-each-ref", "--format=%(refname)", "refs/fiddle/"],
+    );
+    assert_eq!(fetched, "", "a plain clone fetched {fetched}");
+
+    let git_cli = GitCli::new(PathBuf::from("git"), String::new(), "", PATIENT);
+    let reached = block(RecordAuthority::reach(
+        &clone,
+        path(&remote),
+        NAMESPACE,
+        git_cli,
+        &CancellationToken::new(),
+    ))
+    .unwrap();
+    assert_eq!(reached, 1, "reach counts the records under the namespace");
+}
+
+#[test]
 fn a_redirected_repository_is_refused_and_its_corrected_twin_is_retained() {
     let measured = exercise_redirects();
     assert_eq!(
@@ -347,7 +398,7 @@ fn race(dir: &Path, remote: &Path, clones: &[PathBuf], label: &str) -> Round {
     let verify = dir.join(format!("verify-{label}"));
     git(dir, &["init", "-q", "-b", "main", path(&verify)]);
     let record_ref = format!(
-        "refs/heads/{NAMESPACE}/{}",
+        "refs/fiddle/records/{NAMESPACE}/{}",
         work_key("jira:ISP-42").as_str()
     );
     git(
@@ -1109,7 +1160,7 @@ fn exercise_refusals() -> Value {
             "-q",
             path(&remote),
             &format!(
-                "{stored_foreign}:refs/heads/{NAMESPACE}/{}",
+                "{stored_foreign}:refs/fiddle/records/{NAMESPACE}/{}",
                 hijacked.as_str()
             ),
         ],
@@ -1589,7 +1640,7 @@ fn record_at(repository: &Path, revision: &str) -> WorkRecord {
 }
 
 fn remote_head(remote: &Path, work: &WorkKey) -> Option<String> {
-    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work.as_str());
+    let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work.as_str());
     let output = test_git(remote)
         .args(["rev-parse", "--verify", "--quiet", &record_ref])
         .output()

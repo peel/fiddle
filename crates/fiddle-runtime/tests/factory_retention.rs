@@ -588,7 +588,7 @@ fn publish_selection(retained: &Retained, remote: &Path, selection: &Path) {
 }
 
 fn remote_retains(remote: &Path, outputs: &[OutputBinding]) -> Option<bool> {
-    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
     let head = test_git(remote)
         .args(["rev-parse", "--verify", "--quiet", &record_ref])
         .output()
@@ -1025,7 +1025,7 @@ fn work_key() -> WorkKey {
 }
 
 fn remote_head(remote: &Path) -> Option<String> {
-    let record_ref = format!("refs/heads/{NAMESPACE}/{}", work_key().as_str());
+    let record_ref = format!("refs/fiddle/records/{NAMESPACE}/{}", work_key().as_str());
     let output = test_git(remote)
         .args(["rev-parse", "--verify", "--quiet", &record_ref])
         .output()

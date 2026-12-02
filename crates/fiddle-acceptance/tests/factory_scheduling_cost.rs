@@ -365,7 +365,7 @@ impl World {
             &[
                 "for-each-ref",
                 "--format=%(refname)",
-                &format!("refs/heads/{RECORD_PREFIX}/"),
+                &format!("refs/fiddle/records/{RECORD_PREFIX}/"),
             ],
         )
         .lines()
