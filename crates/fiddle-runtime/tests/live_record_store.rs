@@ -42,30 +42,34 @@ fn a_record_round_trips_races_and_conflicts_on_github() {
     );
     let work = work_key(&format!("jira:LIVE-{run}"));
     let store = open_with(&repository, &remote, work.clone(), git);
+    let mut summary = json!({"record_ref": store.record_ref()});
     let created = put(&store, None, &empty_record(&work));
-    let head = stored_head(&created, &secret);
-    let updated = put(
-        &store,
-        Some(head.revision()),
-        &next_record(&repository, &work, head.record(), "update"),
-    );
-    let after = stored_head(&updated, &secret);
-    let conflict = put(
-        &store,
-        Some(head.revision()),
-        &next_record(&repository, &work, head.record(), "stale"),
-    );
-    let (race, race_reasons) = race_two(&store, &repository, &work, &after, &secret);
-    let pushes = push_races(&repository, &remote, &format!("{run}-push"), &secret);
-    let summary = json!({
-        "record_ref": store.record_ref(),
-        "created": outcome(&created, &secret).0,
-        "updated": outcome(&updated, &secret).0,
-        "stale_conflict": outcome(&conflict, &secret).0,
-        "race": race,
-        "race_reasons": race_reasons,
-        "push_races": pushes,
-    });
+    note(&mut summary, "created", &outcome(&created, &secret));
+    if let Ok(CompareResult::Stored(head)) = &created {
+        let updated = put(
+            &store,
+            Some(head.revision()),
+            &next_record(&repository, &work, head.record(), "update"),
+        );
+        note(&mut summary, "updated", &outcome(&updated, &secret));
+        let conflict = put(
+            &store,
+            Some(head.revision()),
+            &next_record(&repository, &work, head.record(), "stale"),
+        );
+        note(&mut summary, "stale_conflict", &outcome(&conflict, &secret));
+        if let Ok(CompareResult::Stored(after)) = &updated {
+            let (race, race_reasons) = race_two(&store, &repository, &work, after, &secret);
+            summary["race"] = json!(race);
+            summary["race_reasons"] = json!(race_reasons);
+        }
+    }
+    summary["push_races"] = json!(push_races(
+        &repository,
+        &remote,
+        &format!("{run}-push"),
+        &secret
+    ));
     let text = summary.to_string();
     assert!(!secret.leaks(&text), "the summary holds the token");
     println!("LIVE RECORD STORE: {text}");
@@ -307,10 +311,10 @@ fn raw_git(repository: &Path, args: &[&str], secret: &Secret) -> (String, String
     }
 }
 
-fn stored_head(result: &Result<CompareResult, StoreError>, secret: &Secret) -> RecordHead {
-    match result {
-        Ok(CompareResult::Stored(head)) => head.clone(),
-        other => panic!("the record was not stored: {:?}", outcome(other, secret)),
+fn note(summary: &mut Value, step: &str, (name, reason): &(String, Option<String>)) {
+    summary[step] = json!(name);
+    if let Some(reason) = reason {
+        summary[format!("{step}_reason")] = json!(reason);
     }
 }
 

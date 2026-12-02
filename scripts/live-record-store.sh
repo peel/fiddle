@@ -27,13 +27,9 @@ esac
 [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
   || refuse "FIDDLE_EFFECTS_REPO must be a bare owner/name, and this is not one: $REPO"
 case "$URL" in
-  https://github.com/*)
-    named=${URL#https://github.com/}
-    named=${named%.git}
-    [ "$named" = "$REPO" ] \
-      || refuse "FIDDLE_LIVE_RECORD_URL names $named and FIDDLE_EFFECTS_REPO names $REPO; the run counts must come from the repository the records go to"
-    ;;
-  *) note "the record URL is not on github.com; run counts and the target checks read $REPO" ;;
+  "https://github.com/$REPO" | "https://github.com/$REPO.git") ;;
+  /* | file://*) note "the record URL is a local path or file URL, for an offline run; run counts and the target checks read $REPO" ;;
+  *) refuse "FIDDLE_LIVE_RECORD_URL must be https://github.com/$REPO or https://github.com/$REPO.git, spelled exactly, or a local path or file:// URL for an offline run" ;;
 esac
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -94,12 +90,15 @@ fi
 ghapi "repos/$REPO/contents/.github/workflows/$TARGET_WORKFLOW" -H "Accept: application/vnd.github.raw" >/dev/null \
   || refuse "$REPO has no .github/workflows/$TARGET_WORKFLOW, so it is not the effects repository: $(why)"
 
+BOM=$(printf '\357\273\277')
+
 triggers_on_push_or_create() {
-  sed 's/#.*$//' | awk '
-    /^("on"|on|"true"|true)[[:space:]]*:/ { inon = 1; sub(/^[^:]*:/, ""); print; next }
+  sed -e "1s/^$BOM//" -e 's/#.*$//' | awk '
+    { key = tolower($0) }
+    key ~ /^["\047]?(on|true)["\047]?[[:space:]]*:/ { inon = 1; sub(/^[^:]*:/, ""); print; next }
     inon && /^[^[:space:]]/ { inon = 0 }
     inon { print }
-  ' | grep -Eq '(^|[^A-Za-z0-9_-])(push|create)([^A-Za-z0-9_-]|$)'
+  ' | grep -Eiq '(^|[^A-Za-z0-9_-])(push|create)([^A-Za-z0-9_-]|$)'
 }
 
 paths=$(ghapi "repos/$REPO/actions/workflows?per_page=100" --jq '.workflows | if type == "array" then .[].path else error("no workflows list") end') \
@@ -125,13 +124,28 @@ fi
 START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 FILTER="created=%3E%3D$START"
 
+MAX_PAGES=10
+
 runs_since_start() {
-  local select="$1" answer
-  answer=$(ghapi "repos/$REPO/actions/runs?per_page=100&$FILTER") \
-    || refuse "the workflow runs of $REPO since $START cannot be read: $(why)"
-  printf '%s' "$answer" | jq -e '(.workflow_runs | type == "array") and (.total_count | type == "number")' >/dev/null 2>&1 \
-    || refuse "the workflow runs of $REPO since $START are not a list of runs"
-  printf '%s' "$answer" | jq "[.workflow_runs[] | select($select)] | length"
+  local select="$1" answer page=1 total=0
+  printf '[]' >"$TMP/runs.json"
+  while :; do
+    answer=$(ghapi "repos/$REPO/actions/runs?per_page=100&page=$page&$FILTER") \
+      || refuse "the workflow runs of $REPO since $START cannot be read: $(why)"
+    printf '%s' "$answer" | jq -e '(.workflow_runs | type == "array") and (.total_count | type == "number")' >/dev/null 2>&1 \
+      || refuse "the workflow runs of $REPO since $START are not a list of runs"
+    total=$(printf '%s' "$answer" | jq .total_count)
+    printf '%s' "$answer" | jq --slurpfile seen "$TMP/runs.json" '$seen[0] + .workflow_runs' >"$TMP/runs.next"
+    mv "$TMP/runs.next" "$TMP/runs.json"
+    counted=$(jq length "$TMP/runs.json")
+    [ "$counted" -lt "$total" ] || break
+    [ "$(printf '%s' "$answer" | jq '.workflow_runs | length')" -gt 0 ] \
+      || refuse "the workflow runs of $REPO since $START list $counted runs and total_count says $total"
+    page=$((page + 1))
+    [ "$page" -le "$MAX_PAGES" ] \
+      || refuse "$REPO has $total workflow runs since $START, more than $MAX_PAGES pages of 100"
+  done
+  jq "[.[] | select($select)] | length" "$TMP/runs.json"
 }
 
 if [ "$MEASURE_RUNS" = 1 ]; then
@@ -139,7 +153,7 @@ if [ "$MEASURE_RUNS" = 1 ]; then
   number "$ALL_BEFORE" || refuse "the run count of $REPO since $START is not a number"
 fi
 
-note "cloning $URL with full history into a temporary directory"
+note "cloning $URL with full history into a temporary directory" | redact
 authed_git clone -q "$URL" "$TMP/records" 2>&1 | redact >&2 \
   || refuse "the clone of $URL failed"
 [ -d "$TMP/records/.git" ] || refuse "the clone of $URL made no repository"
@@ -184,13 +198,13 @@ failed() { MEASURED=$((MEASURED + 1)); FAILED+=("$1"); }
 if printf '%s' "$SUMMARY" | jq -e '.created == "stored" and .updated == "stored" and .stale_conflict == "conflict"' >/dev/null; then
   held
 else
-  failed "create, update and stale conflict"
+  failed "create, update and stale conflict: $(printf '%s' "$SUMMARY" | jq -r '[["created", "updated", "stale_conflict"][] as $step | "\($step) \(.[$step] // "not run")\(if .[$step + "_reason"] then " (" + .[$step + "_reason"] + ")" else "" end)"] | join("; ")' | redact)"
 fi
 
 if printf '%s' "$SUMMARY" | jq -e '.race == ["conflict","stored"] or .race == ["unavailable","unavailable"]' >/dev/null; then
   held
 else
-  failed "race outcome"
+  failed "race outcome: $(printf '%s' "$SUMMARY" | jq -c '.race // "not run"')"
 fi
 
 if [ "$MEASURE_RUNS" = 1 ]; then
@@ -243,10 +257,14 @@ fi
 
 REACHED=$(printf '%s' "$SUMMARY" | jq '[.push_races[] | select(.pushes) | select(all(.pushes[]; (.lines | length) > 0 and all(.lines[]; test("^[ +*]\t") or test("\\[remote rejected\\]")))) ] | length')
 echo "LIVE RECORD REASONS:"
-echo "  push race: $REACHED of $ROUNDS rounds reached GitHub (each push was a server-side update or a [remote rejected])"
+RAN=$(printf '%s' "$SUMMARY" | jq '[.push_races[] | select(.pushes)] | length')
+echo "  push race: $REACHED of $RAN rounds reached GitHub ($RAN of $ROUNDS rounds ran; a round reached GitHub when each push was a server-side update or a [remote rejected])"
 [ "$REACHED" != 0 ] || echo "  push race: GitHub lock spelling not observed"
+BOTH=$(printf '%s' "$SUMMARY" | jq '[.push_races[] | select(.pushes) | select(all(.pushes[]; (.lines | length) > 0 and all(.lines[]; test("\\[remote rejected\\]")))) ] | length')
+echo "  push race: both pushes rejected: $BOTH of $REACHED rounds that reached GitHub"
 printf '%s' "$SUMMARY" | jq -r '
-  (.race_reasons[] | "  store race: \(.)"),
+  (to_entries[] | select(.key | endswith("_reason")) | "  \(.key): \(.value)"),
+  ((.race_reasons // [])[] | "  store race: \(.)"),
   (.push_races[] | select(.round == "base") | (.lines[] | "  base push: \(.)"), (.stderr[] | "  base push stderr: \(.)")),
   (.push_races[] | select(.pushes) | .round as $round | .pushes[]
     | (.lines[] | "  push race \($round): \(.)"),
