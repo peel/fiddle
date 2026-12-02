@@ -148,7 +148,7 @@ refusal does not replace the decoded path.
 | `fiddle::factory::budget_unserved` | 2 | `budget raise` on a document without `[factory]` |
 | `fiddle::factory::ineligible` | 2 | the route does not take this work |
 | `fiddle::factory::unobservable` | 2 | the capability cannot observe this reference |
-| `fiddle::factory::record_refused` | 2 | the namespace, the remote or the repository is refused: a shallow repository, or a github.com remote of another repository than `[github]` or with no `[github]` table |
+| `fiddle::factory::record_refused` | 2 | the store refuses the record namespace, the remote or the repository: an invalid `record_prefix`; a remote form, URL rewrite or configured remote of the same name that the store does not accept; a repository that takes its git directory or objects from another repository; a shallow repository; a github.com remote of another repository than `[github]`, or with no `[github]` table |
 | `fiddle::factory::record_unavailable` | 11 | the record repository or the remote does not answer, the remote could not lock the record ref, or a record write cannot be settled now |
 | `fiddle::factory::record_moved` | 11 | another writer moved the record during this run |
 | `fiddle::factory::facts_unavailable` | 11 | a fact source cannot be read now |
@@ -243,7 +243,7 @@ The store offers a token only to an https remote on github.com that names the `[
 
 A local path, a file URL and a remote on another host get no token, and ssh gets no SSH agent. An ssh key file under ~/.ssh, or a ~/.netrc entry for an https host other than github.com, can still answer, so the store does not keep every credential away from such a remote. A failed network call of a remote that got no token adds the note that the remote cannot authenticate.
 
-The store refuses a shallow record repository with `record_refused`, exit 2, and the message names `fetch-depth: 0`. A push that the remote refuses because it could not lock the record ref, while the ref did not move, is `record_unavailable`, exit 11: run again. A lock that stays on the remote gives exit 11 on every run; see "A record write exits 11 on every run" in docs/technical/RUNBOOKS.md.
+The store refuses a shallow record repository with `record_refused`, exit 2, and the message names `fetch-depth: 0`. A push that the remote refuses because it could not lock the record ref, while the ref did not move, is `record_unavailable`, exit 11: run again. When another writer holds the lock and has not moved the ref yet, the push reads as exit 11 once, and the next run reads the conflict. A lock that stays on the remote gives exit 11 on every run; see "A record write exits 11 on every run" in docs/technical/RUNBOOKS.md.
 
 Two prerequisites apply to a runner that checks out the record repository with `actions/checkout`:
 

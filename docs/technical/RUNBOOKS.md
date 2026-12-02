@@ -1231,18 +1231,20 @@ gh api repos/peel/fiddle-effects-acceptance/branches --jq '.[].name' | grep '^fi
 the record ref.** The reason reads `the remote could not lock refs/fiddle/records/<record_prefix>/<work key>
 and did not move it`, followed by git's own text, which git 2.51.2 spells `[remote rejected]
 (reference already exists)`. One such exit is a race with another writer, and the next run
-passes. When every run gives it, a `.lock` file stayed on the record remote after a git process
-on that remote stopped. On a remote that you host as a bare repository, find it and remove it
-only when no git process on that host still writes to the repository:
+reads the record again. When every run gives it, a `.lock` file stayed on the record remote after
+a git process on that remote stopped. On an ssh or https remote that you host, the reason also ends with
+the note that the remote cannot authenticate. Here that note does not mean a credential fault: the
+store reached the remote, and the remote refused the push. On a remote that you host as a bare
+repository, find the lock file, and remove it only when no git process on that host is running:
 
 ```sh
 find /srv/git/record.git/refs/fiddle/records -name '*.lock' -print
-ps -ef | grep '[g]it-receive-pack'
-rm /srv/git/record.git/refs/fiddle/records/fiddle/meta/<work key>.lock
+ps -ef | grep '[g]it'
+rm '/srv/git/record.git/refs/fiddle/records/<record_prefix>/<work key>.lock'
 ```
 
-Then run again. On github.com you cannot remove a lock; that answer of GitHub is not measured
-(ADR 098).
+Then run again. On github.com you cannot remove a lock. How GitHub answers a held lock, and
+whether such a lock ever stays, is not measured (ADR 098).
 
 **`config check` exits 2 naming `go` as an unknown field under
 `[orchestration.cve]`.** M4c deleted that key and the table is strict, so a
