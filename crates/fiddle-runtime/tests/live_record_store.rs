@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fiddle_runtime::core::{
     CapabilityId, DefinitionContract, DefinitionDigest, DeploymentRule, Digest, EffectName,
@@ -173,7 +173,7 @@ fn push_races(repository: &Path, remote: &str, label: &str, secret: &Secret) -> 
         secret,
     );
     let mut rounds = vec![
-        json!({"round": "base", "status": created.2, "lines": porcelain(&created.0, &reference)}),
+        json!({"round": "base", "status": created.2, "lines": porcelain(&created.0, &reference), "stderr": lines_of(&created.1)}),
     ];
     let mut expected = base;
     for round in 0..PUSH_ROUNDS {
@@ -227,7 +227,7 @@ fn push_races(repository: &Path, remote: &str, label: &str, secret: &Secret) -> 
                 .map(|(stdout, stderr, status)| json!({
                     "status": status,
                     "lines": porcelain(stdout, &reference),
-                    "stderr": stderr.lines().filter(|line| !line.trim().is_empty()).collect::<Vec<_>>(),
+                    "stderr": lines_of(stderr),
                 }))
                 .collect::<Vec<_>>(),
         }));
@@ -253,8 +253,14 @@ fn porcelain(stdout: &str, reference: &str) -> Vec<String> {
         .collect()
 }
 
+fn lines_of(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
 fn raw_git(repository: &Path, args: &[&str], secret: &Secret) -> (String, String, Option<i32>) {
-    let output = Command::new("git")
+    let mut child = Command::new("git")
         .current_dir(repository)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -270,13 +276,35 @@ fn raw_git(repository: &Path, args: &[&str], secret: &Secret) -> (String, String
         .env("GIT_COMMITTER_EMAIL", "live@example.invalid")
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    (
-        secret.redact(String::from_utf8_lossy(&output.stdout).trim()),
-        secret.redact(String::from_utf8_lossy(&output.stderr).trim()),
-        output.status.code(),
-    )
+    let deadline = Instant::now() + PATIENT;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            let output = child.wait_with_output().unwrap();
+            return (
+                secret.redact(String::from_utf8_lossy(&output.stdout).trim()),
+                secret.redact(String::from_utf8_lossy(&output.stderr).trim()),
+                output.status.code(),
+            );
+        }
+        if Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            return (
+                String::new(),
+                format!(
+                    "git {} timed out after {}s and was killed",
+                    args[0],
+                    PATIENT.as_secs()
+                ),
+                None,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn stored_head(result: &Result<CompareResult, StoreError>, secret: &Secret) -> RecordHead {

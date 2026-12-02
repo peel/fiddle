@@ -64,24 +64,28 @@ contents.
    variable, no deploy key, no token of any kind. There is nothing for a
    workflow here to be given, because the workflow does nothing.
 2. **`main` is its only permanent branch.** Everything under `fiddle/` is
-   fiddle's, is disposable, and is removed by the lane that made it.
+   fiddle's, is disposable, and is removed by the lane that made it. The one
+   exception is not a branch: `scripts/live-record-store.sh` leaves the record
+   refs it writes under `refs/fiddle/records/fiddle/live/`, two per run,
+   because fiddle never deletes a record (ADR 098).
 3. **Everything titled `fiddle-…` in the Actions history is disposable** and is
    removed by the lane that dispatched it.
-4. **It is written to by exactly two scripts, enumerated here, and by nothing
-   else.** They are `scripts/live-github.sh` — the M2 live lane — and
-   `scripts/verify-graphql-ready.sh`, ADR 018's probe. Each carries its own
-   `FIDDLE_EFFECTS_REPO` default naming this repository
-   (`live-github.sh:85`, `verify-graphql-ready.sh:68`), and those two defaults
-   are the only places the name appears **as a target**.
-   `.github/workflows/github-effects.yml` is a *caller* of the first script
-   (line 262) rather than a third writer: it sets no target of its own.
+4. **It is written to by exactly three scripts, enumerated here, and by nothing
+   else.** They are `scripts/live-github.sh` — the M2 live lane —,
+   `scripts/verify-graphql-ready.sh`, ADR 018's probe, and
+   `scripts/live-record-store.sh`, the record store's live lane (ADR 098). Each
+   carries its own `FIDDLE_EFFECTS_REPO` default naming this repository
+   (`live-github.sh:5`, `verify-graphql-ready.sh:7`, `live-record-store.sh:4`; the first two read `:85` and `:68` when this rule was written),
+   and those three defaults are the only places the name appears **as a target**.
+   `.github/workflows/github-effects.yml` is a *caller* of the first and the
+   third script rather than a fourth writer: it sets no target of its own.
 
    **A writer reaches this repository either through a `FIDDLE_EFFECTS_REPO`
    default or by naming it outright, so the name itself is what gets policed** —
    `grep -rn peel/fiddle-effects-acceptance` over the two trees a writer can live
    in, with every line it returns having to fall into an allowed class:
 
-   - **In `scripts/`**, each occurrence must be one of the two
+   - **In `scripts/`**, each occurrence must be one of the three
      `FIDDLE_EFFECTS_REPO:-` defaults or a comment. A script naming this
      repository anywhere else is a third writer **whether or not it carries a
      default** — a hardcoded target is the likelier mistake, and it is the case a
