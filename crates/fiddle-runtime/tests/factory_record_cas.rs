@@ -847,6 +847,119 @@ fn rendered<T: std::fmt::Debug>(result: &Result<T, StoreError>) -> String {
     }
 }
 
+const TOKEN: &str = "ghs_tk9xq7RecordStoreSentinel";
+
+fn header_of(token: &str) -> String {
+    use base64::Engine;
+    format!(
+        "Authorization: Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
+    )
+}
+
+#[test]
+fn every_network_call_of_the_store_offers_the_header_and_no_argv_or_error_holds_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = dir.path().join("remote.git");
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", path(&remote)],
+    );
+    let clone = dir.path().join("clone");
+    git(dir.path(), &["clone", "-q", path(&remote), path(&clone)]);
+    let calls = dir.path().join("calls");
+    let recorder = dir.path().join("recording-git");
+    std::fs::write(
+        &recorder,
+        format!(
+            "#!/bin/sh\nop=local\nfor a in \"$@\"; do case \"$a\" in ls-remote|fetch|push) op=$a;; esac; done\n\
+             if [ \"$GIT_CONFIG_VALUE_1\" = '{header}' ]; then h=match; else h=other; fi\n\
+             printf '%s %s %s\\n' \"$op\" \"$h\" \"$*\" >> {calls}\n\
+             if [ \"$op\" = push ] && [ -e {fail} ]; then echo \"fatal: $GIT_CONFIG_VALUE_1 {token}\" >&2; exit 128; fi\n\
+             exec git \"$@\"\n",
+            header = header_of(TOKEN),
+            calls = calls.display(),
+            fail = dir.path().join("fail-push").display(),
+            token = TOKEN,
+        ),
+    )
+    .unwrap();
+    make_executable(&recorder);
+    let git_cli = GitCli::new(
+        recorder.clone(),
+        TOKEN.to_string(),
+        "FIDDLE_GITHUB_TOKEN",
+        PATIENT,
+    );
+    let work = work_key("jira:ISP-header");
+    let store = block(RecordAuthority::open(
+        &clone,
+        path(&remote),
+        NAMESPACE,
+        work.clone(),
+        git_cli,
+        &CancellationToken::new(),
+    ))
+    .unwrap();
+    let (first, _) = entry_for(&clone, &work, "first");
+    let head = match put(
+        &store,
+        None,
+        &merge_disjoint(&empty_record(&work), &first).unwrap(),
+    )
+    .unwrap()
+    {
+        CompareResult::Stored(head) => head,
+        other => panic!("the first record was not stored: {other:?}"),
+    };
+    assert!(observe(&store).unwrap().is_some());
+    std::fs::write(dir.path().join("fail-push"), b"").unwrap();
+    let (second, _) = entry_for(&clone, &work, "second");
+    let failed = put(
+        &store,
+        Some(head.revision()),
+        &merge_disjoint(head.record(), &second).unwrap(),
+    );
+    let error = rendered(&failed);
+
+    let log = std::fs::read_to_string(&calls).unwrap();
+    let networked: Vec<&str> = log
+        .lines()
+        .filter(|line| !line.starts_with("local "))
+        .collect();
+    let ops: BTreeSet<&str> = networked
+        .iter()
+        .filter_map(|line| line.split(' ').next())
+        .collect();
+    assert_eq!(
+        ops,
+        BTreeSet::from(["fetch", "ls-remote", "push"]),
+        "{} networked calls of {} logged: {log}",
+        networked.len(),
+        log.lines().count()
+    );
+    for line in &networked {
+        assert!(
+            line.split(' ').nth(1) == Some("match"),
+            "a networked call had no header: {line}"
+        );
+    }
+    assert!(!log.contains(TOKEN), "a git argv held the token: {log}");
+    assert!(
+        !log.contains(&header_of(TOKEN)),
+        "a git argv held the header: {log}"
+    );
+    assert!(failed.is_err(), "{error}");
+    assert!(
+        !error.contains(TOKEN) && !error.contains(&header_of(TOKEN)),
+        "{error}"
+    );
+    assert!(
+        error.contains("[redacted]"),
+        "the failure keeps its shape with the token redacted: {error}"
+    );
+}
+
 fn exercise_userinfo() -> Value {
     let dir = tempfile::tempdir().unwrap();
     let repository = dir.path().join("repository");
