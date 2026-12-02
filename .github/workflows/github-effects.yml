@@ -100,3 +100,7 @@ jobs:
         env:
           FIDDLE_GITHUB_TOKEN: ${{ secrets.FIDDLE_EFFECTS_TOKEN }}
         run: FIDDLE_BIN="$PWD/target/release/fiddle" scripts/live-github.sh
+      - name: Record store on refs/fiddle/records (live, credentialed, never part of the gate)
+        env:
+          FIDDLE_GITHUB_TOKEN: ${{ secrets.FIDDLE_EFFECTS_TOKEN }}
+        run: scripts/live-record-store.sh
