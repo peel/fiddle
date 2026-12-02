@@ -849,6 +849,21 @@ fn rendered<T: std::fmt::Debug>(result: &Result<T, StoreError>) -> String {
 }
 
 const TOKEN: &str = "ghs_tk9xq7RecordStoreSentinel";
+const HEADER_KEY: &str = "http.https://github.com/.extraHeader";
+const RECORDING_GIT: &str = r#"#!/bin/sh
+op=local
+for a in "$@"; do case "$a" in ls-remote|fetch|push) op=$a;; esac; done
+got=
+n=0
+while [ "$n" -lt "${GIT_CONFIG_COUNT:-0}" ]; do
+  eval "got=\"\$got\${GIT_CONFIG_KEY_$n-}=\${GIT_CONFIG_VALUE_$n-}|\""
+  n=$((n + 1))
+done
+if [ "$got" = '@WANT@' ]; then h=match; else h=other; fi
+printf '%s %s %s\n' "$op" "$h" "$*" >> '@CALLS@'
+if [ "$op" = push ] && [ -e '@FAIL@' ]; then echo "fatal: $GIT_CONFIG_VALUE_1 @TOKEN@" >&2; exit 128; fi
+exec git "$@"
+"#;
 
 fn header_of(token: &str) -> String {
     use base64::Engine;
@@ -856,6 +871,21 @@ fn header_of(token: &str) -> String {
         "Authorization: Basic {}",
         base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
     )
+}
+
+fn call_site(line: &str) -> String {
+    let mut fields = line.split(' ');
+    let op = fields.next().unwrap_or_default();
+    let args: Vec<&str> = fields.skip(1).collect();
+    let last = args.last().copied().unwrap_or_default();
+    match op {
+        "push" => "push".to_string(),
+        "ls-remote" if args.contains(&"--exit-code") => "ls-remote --exit-code".to_string(),
+        "ls-remote" if last.ends_with("/*") => "ls-remote <pattern>".to_string(),
+        "fetch" if last.contains(":refs/fiddle/observed/") => "fetch observed".to_string(),
+        "fetch" if last.ends_with(":refs/fiddle/peeked") => "fetch peeked".to_string(),
+        _ => format!("unknown: {line}"),
+    }
 }
 
 #[test]
@@ -870,19 +900,17 @@ fn every_network_call_of_the_store_offers_the_header_and_no_argv_or_error_holds_
     git(dir.path(), &["clone", "-q", path(&remote), path(&clone)]);
     let calls = dir.path().join("calls");
     let recorder = dir.path().join("recording-git");
+    let want = format!(
+        "{HEADER_KEY}=|{HEADER_KEY}={}|credential.helper=|",
+        header_of(TOKEN)
+    );
     std::fs::write(
         &recorder,
-        format!(
-            "#!/bin/sh\nop=local\nfor a in \"$@\"; do case \"$a\" in ls-remote|fetch|push) op=$a;; esac; done\n\
-             if [ \"$GIT_CONFIG_VALUE_1\" = '{header}' ]; then h=match; else h=other; fi\n\
-             printf '%s %s %s\\n' \"$op\" \"$h\" \"$*\" >> {calls}\n\
-             if [ \"$op\" = push ] && [ -e {fail} ]; then echo \"fatal: $GIT_CONFIG_VALUE_1 {token}\" >&2; exit 128; fi\n\
-             exec git \"$@\"\n",
-            header = header_of(TOKEN),
-            calls = calls.display(),
-            fail = dir.path().join("fail-push").display(),
-            token = TOKEN,
-        ),
+        RECORDING_GIT
+            .replace("@WANT@", &want)
+            .replace("@CALLS@", path(&calls))
+            .replace("@FAIL@", path(&dir.path().join("fail-push")))
+            .replace("@TOKEN@", TOKEN),
     )
     .unwrap();
     make_executable(&recorder);
@@ -898,7 +926,7 @@ fn every_network_call_of_the_store_offers_the_header_and_no_argv_or_error_holds_
         path(&remote),
         NAMESPACE,
         work.clone(),
-        git_cli,
+        git_cli.clone(),
         &CancellationToken::new(),
     ))
     .unwrap();
@@ -914,6 +942,16 @@ fn every_network_call_of_the_store_offers_the_header_and_no_argv_or_error_holds_
         other => panic!("the first record was not stored: {other:?}"),
     };
     assert!(observe(&store).unwrap().is_some());
+    let peeked = block(store.peek(&CancellationToken::new()));
+    assert!(matches!(peeked, Ok(Some(_))), "{}", rendered(&peeked));
+    let reached = block(RecordAuthority::reach(
+        &clone,
+        path(&remote),
+        NAMESPACE,
+        git_cli,
+        &CancellationToken::new(),
+    ));
+    assert_eq!(reached, Ok(1));
     std::fs::write(dir.path().join("fail-push"), b"").unwrap();
     let (second, _) = entry_for(&clone, &work, "second");
     let failed = put(
@@ -924,25 +962,36 @@ fn every_network_call_of_the_store_offers_the_header_and_no_argv_or_error_holds_
     let error = rendered(&failed);
 
     let log = std::fs::read_to_string(&calls).unwrap();
-    let networked: Vec<&str> = log
-        .lines()
-        .filter(|line| !line.starts_with("local "))
-        .collect();
-    let ops: BTreeSet<&str> = networked
-        .iter()
-        .filter_map(|line| line.split(' ').next())
-        .collect();
+    let (local, networked): (Vec<&str>, Vec<&str>) =
+        log.lines().partition(|line| line.starts_with("local "));
+    let mut sites: BTreeMap<String, usize> = BTreeMap::new();
+    for line in &networked {
+        *sites.entry(call_site(line)).or_default() += 1;
+    }
     assert_eq!(
-        ops,
-        BTreeSet::from(["fetch", "ls-remote", "push"]),
-        "{} networked calls of {} logged: {log}",
+        sites,
+        BTreeMap::from([
+            ("fetch observed".to_string(), 1),
+            ("fetch peeked".to_string(), 1),
+            ("ls-remote --exit-code".to_string(), 2),
+            ("ls-remote <pattern>".to_string(), 1),
+            ("push".to_string(), 2),
+        ]),
+        "{} networked and {} local calls logged: {log}",
         networked.len(),
-        log.lines().count()
+        local.len()
     );
     for line in &networked {
         assert!(
             line.split(' ').nth(1) == Some("match"),
             "a networked call had no header: {line}"
+        );
+    }
+    assert!(!local.is_empty(), "{log}");
+    for line in &local {
+        assert!(
+            line.split(' ').nth(1) == Some("other"),
+            "a local call carried the header: {line}"
         );
     }
     assert!(!log.contains(TOKEN), "a git argv held the token: {log}");
