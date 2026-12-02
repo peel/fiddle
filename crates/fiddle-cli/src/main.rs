@@ -1875,7 +1875,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                 }
                 if let Some(factory) = &config.factory {
                     if let Some(store) = &factory.record {
-                        store.reach(&factory.record_prefix).await?;
+                        store.reach(&factory.record_prefix, &config).await?;
                     }
                 }
                 let identity = match &config.ledger {

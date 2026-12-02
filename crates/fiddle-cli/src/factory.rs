@@ -123,9 +123,10 @@ const EDIT_BOUNDS: HarvestBounds = HarvestBounds {
 
 const UNROOTED: &str = "its acceptance root is not a relative path inside a workspace";
 
-pub const NO_CREDENTIAL_PATH: &str = "the record store offers this remote no credential: it \
-     passes no token and no SSH agent yet, so a remote that needs one cannot answer (docs/BACKLOG.md, \
-     2026-10-18)";
+pub const NO_CREDENTIAL_PATH: &str =
+    "the record store offers a credential only to an https remote \
+     on github.com that names the [github] repository, and it passes no SSH agent, so this remote \
+     cannot authenticate";
 
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "FactoryDocument")]
@@ -303,34 +304,26 @@ impl RecordSettings {
         &self,
         namespace: &str,
         work: WorkKey,
+        git: GitCli,
         cancel: &CancellationToken,
     ) -> Result<RecordAuthority, StoreError> {
-        RecordAuthority::open(
-            &self.repository,
-            &self.remote,
-            namespace,
-            work,
-            record_git(),
-            cancel,
-        )
-        .await
+        RecordAuthority::open(&self.repository, &self.remote, namespace, work, git, cancel).await
     }
 
-    pub async fn reach(&self, namespace: &str) -> Result<usize, FactoryError> {
+    pub async fn reach(&self, namespace: &str, config: &Config) -> Result<usize, FactoryError> {
+        let git = record_git(&self.remote, &Clients::configured(config))?;
         let cancel = CancellationToken::new();
-        RecordAuthority::reach(
-            &self.repository,
-            &self.remote,
-            namespace,
-            record_git(),
-            &cancel,
-        )
-        .await
-        .map_err(|error| self.store_refusal(error))
+        RecordAuthority::reach(&self.repository, &self.remote, namespace, git, &cancel)
+            .await
+            .map_err(|error| self.store_refusal(error))
     }
 
     fn local(&self) -> bool {
         self.remote.starts_with('/') || self.remote.starts_with("file://")
+    }
+
+    fn credentialed(&self) -> bool {
+        self.remote.starts_with(GITHUB_REMOTE)
     }
 
     fn unreachable(&self, error: &StoreError) -> String {
@@ -342,7 +335,7 @@ impl RecordSettings {
                 ..
             }
         );
-        match networked && !self.local() {
+        match networked && !self.local() && !self.credentialed() {
             true => format!("{reason}; {NO_CREDENTIAL_PATH}"),
             false => reason,
         }
@@ -564,8 +557,52 @@ impl RecordSettings {
     }
 }
 
-fn record_git() -> GitCli {
-    GitCli::new(PathBuf::from("git"), String::new(), "", RECORD_TIMEOUT)
+fn record_git(remote: &str, clients: &Clients) -> Result<GitCli, FactoryError> {
+    let github = match remote.starts_with(GITHUB_REMOTE) {
+        false => None,
+        true => match clients.repository() {
+            Ok(repository) => Some(repository),
+            Err(ClientRefusal::Unconfigured { .. }) => None,
+            Err(refusal) => return Err(FactoryError::ClientUnresolved(refusal)),
+        },
+    };
+    match credential_for(remote, github).map_err(|reason| FactoryError::RecordRefused { reason })? {
+        Credential::None => Ok(GitCli::new(
+            PathBuf::from("git"),
+            String::new(),
+            "",
+            RECORD_TIMEOUT,
+        )),
+        Credential::GitHub => clients.git().map_err(FactoryError::ClientUnresolved),
+    }
+}
+
+const GITHUB_REMOTE: &str = "https://github.com/";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Credential {
+    None,
+    GitHub,
+}
+
+fn credential_for(remote: &str, github: Option<&str>) -> Result<Credential, String> {
+    let Some(path) = remote.strip_prefix(GITHUB_REMOTE) else {
+        return Ok(Credential::None);
+    };
+    let Some(repository) = github else {
+        return Err(format!(
+            "{RECORD_REMOTE} is on github.com, and the document has no [github] table whose \
+             token the store could offer"
+        ));
+    };
+    let named = path.strip_suffix(".git").unwrap_or(path);
+    match named.eq_ignore_ascii_case(repository) {
+        true => Ok(Credential::GitHub),
+        false => Err(format!(
+            "{RECORD_REMOTE} names another repository than [github] repo, and the store offers \
+             the [github] token only to that repository"
+        )),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2268,6 +2305,7 @@ pub async fn inspect(
         Some(store) => {
             recorded(
                 store,
+                &clients,
                 &factory.record_prefix,
                 composed.work.clone(),
                 generation,
@@ -2330,6 +2368,7 @@ pub async fn inspect(
 
 async fn recorded(
     store: &RecordSettings,
+    clients: &Clients,
     namespace: &str,
     work: WorkKey,
     generation: GenerationId,
@@ -2346,7 +2385,15 @@ async fn recorded(
             reason: store.redacted(&error.to_string()),
         },
     };
-    let authority = match store.authority(namespace, work, &cancel).await {
+    let git = match record_git(&store.remote, clients) {
+        Ok(git) => git,
+        Err(refusal) => {
+            return RecordView::Refused {
+                reason: refusal.to_string(),
+            }
+        }
+    };
+    let authority = match store.authority(namespace, work, git, &cancel).await {
         Ok(authority) => authority,
         Err(error) => return failed(error),
     };
@@ -2480,8 +2527,9 @@ pub async fn run(
         ),
         None => None,
     };
+    let git = record_git(&store.remote, &clients)?;
     let authority = store
-        .authority(&factory.record_prefix, work.clone(), &cancel)
+        .authority(&factory.record_prefix, work.clone(), git, &cancel)
         .await
         .map_err(|error| store.store_refusal(error))?;
     let mut gated = match (gate, base, context) {
@@ -2733,8 +2781,9 @@ pub async fn raise(
         reason: reason.to_string(),
     };
     let cancel = CancellationToken::new();
+    let git = record_git(&store.remote, &clients)?;
     let authority = store
-        .authority(&factory.record_prefix, composed.work.clone(), &cancel)
+        .authority(&factory.record_prefix, composed.work.clone(), git, &cancel)
         .await
         .map_err(|error| store.store_refusal(error))?;
     let head = authority
@@ -3935,7 +3984,49 @@ mod tests {
     }
 
     #[test]
-    fn only_a_remote_reached_over_a_network_is_told_it_has_no_credential() {
+    fn only_a_github_remote_of_the_github_repository_gets_the_token() {
+        let github = Some("acme/widgets");
+        assert_eq!(
+            credential_for("/srv/record.git", github),
+            Ok(Credential::None)
+        );
+        assert_eq!(
+            credential_for("file:///srv/record.git", github),
+            Ok(Credential::None)
+        );
+        assert_eq!(
+            credential_for("https://example.invalid/acme/widgets.git", github),
+            Ok(Credential::None)
+        );
+        for same in [
+            "https://github.com/acme/widgets.git",
+            "https://github.com/acme/widgets",
+            "https://github.com/ACME/Widgets.git",
+        ] {
+            assert_eq!(
+                credential_for(same, github),
+                Ok(Credential::GitHub),
+                "{same}"
+            );
+        }
+        for other in [
+            "https://github.com/acme/other.git",
+            "https://github.com/acme/widgets/extra.git",
+            "https://github.com/acme/widgets.git.git",
+        ] {
+            let refused = credential_for(other, github).unwrap_err();
+            assert!(refused.contains("[github] repo"), "{other}: {refused}");
+            assert!(
+                !refused.contains("acme/"),
+                "the refusal echoes no value: {refused}"
+            );
+        }
+        let missing = credential_for("https://github.com/acme/widgets.git", None).unwrap_err();
+        assert!(missing.contains("no [github] table"), "{missing}");
+    }
+
+    #[test]
+    fn only_a_networked_remote_without_a_token_is_told_it_has_no_credential() {
         let settings = |remote: &str| RecordSettings {
             repository: PathBuf::from("/srv/checkout"),
             remote: remote.to_string(),
@@ -3975,6 +4066,19 @@ mod tests {
                 );
             }
         }
+        let credentialed = "https://github.com/acme/widgets.git";
+        for operation in ["ls-remote", "fetch", "push"] {
+            assert!(
+                !noted(credentialed, &failed(operation)),
+                "{credentialed} {operation}"
+            );
+        }
+        let lost_lock = StoreError::Unavailable {
+            operation: "push",
+            reason: "the remote could not lock the record ref and did not move it".to_string(),
+        };
+        assert!(noted("https://example.invalid/org/record.git", &lost_lock));
+        assert!(!noted(credentialed, &lost_lock));
     }
 
     #[test]

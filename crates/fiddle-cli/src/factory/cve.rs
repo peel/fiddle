@@ -99,14 +99,19 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
             .to_string(),
         work: WorkKey::derive(&config.project.name, observation.reference)?,
         requirements: observation.input.to_string(),
-        record: config.factory.as_ref().and_then(|factory| {
-            factory.record.as_ref().map(|record| cve::SharedRecord {
-                repository: record.repository.clone(),
-                remote: record.remote.clone(),
-                namespace: factory.record_prefix.clone(),
-                git: super::record_git(),
+        record: config
+            .factory
+            .as_ref()
+            .and_then(|factory| factory.record.as_ref().map(|record| (factory, record)))
+            .map(|(factory, record)| {
+                Ok::<_, FactoryError>(cve::SharedRecord {
+                    repository: record.repository.clone(),
+                    remote: record.remote.clone(),
+                    namespace: factory.record_prefix.clone(),
+                    git: super::record_git(&record.remote, &clients)?,
+                })
             })
-        }),
+            .transpose()?,
     })])
 }
 

@@ -587,6 +587,7 @@ name = "fiddle-acceptance"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "base64",
  "blake3",
  "proc-macro2",
  "quote",
