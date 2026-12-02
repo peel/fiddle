@@ -254,6 +254,7 @@ fn a_leftover_ref_lock_is_never_read_as_a_conflict() {
             "remote_lock_on_absent_ref": ["unavailable", "stored"],
             "local_lock_on_observed_ref": ["unavailable", "read"],
             "declined_by_a_hook": ["rejected", "stored"],
+            "created_during_the_push": ["conflict", "read"],
         })
     );
 }
@@ -1162,11 +1163,37 @@ fn exercise_locks() -> Value {
     std::fs::remove_file(&hook).unwrap();
     let declined = json!([declined, outcome(put(&hooked, None, &record))]);
 
+    let raced_work = work_key("jira:ISP-created");
+    let raced = open(&clone, path(&remote), NAMESPACE, raced_work.clone()).unwrap();
+    let (rival, _) = entry_for(&clone, &raced_work, "rival");
+    let rival = merge_disjoint(&empty_record(&raced_work), &rival).unwrap();
+    let rival = match put(&raced, None, &rival).unwrap() {
+        CompareResult::Stored(head) => head.revision().to_string(),
+        other => panic!("the rival record was not stored: {other:?}"),
+    };
+    git(&remote, &["update-ref", "-d", &raced.record_ref()]);
+    let (entry, _) = entry_for(&clone, &raced_work, "created");
+    let record = merge_disjoint(&empty_record(&raced_work), &entry).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nenv -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY \
+             -u GIT_ALTERNATE_OBJECT_DIRECTORIES git update-ref {} {rival}\n",
+            raced.record_ref()
+        ),
+    )
+    .unwrap();
+    make_executable(&hook);
+    let created = outcome(put(&raced, None, &record));
+    std::fs::remove_file(&hook).unwrap();
+    let created = json!([created, read_outcome(observe(&raced))]);
+
     json!({
         "remote_lock_on_existing_ref": existing,
         "remote_lock_on_absent_ref": absent_outcome,
         "local_lock_on_observed_ref": local,
         "declined_by_a_hook": declined,
+        "created_during_the_push": created,
     })
 }
 
