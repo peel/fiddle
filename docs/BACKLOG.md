@@ -3530,3 +3530,9 @@ its own message, and make check 2 fail when neither racer reached GitHub.
 Origin: evaluation (fiddle-4izo U1, tasks 1.3 to 1.7)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory #records
+
+### 2026-12-03 — The pilot trial records no transcript
+factory/trial.rs:490 builds the pilot MigrationConfig with no transcript. No deployment runs pilot. Decide before a pilot runs in production.
+
+Origin: implementation (bean `fiddle-2sru`, fiddle-4izo Task 3.1)
+Tags: #debt #factory #transcript

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fiddle_runtime::agent::transcript::Transcripts;
 use fiddle_runtime::agent::AgentBudget;
 use fiddle_runtime::capture::{Capture, Capturing, Costs};
 use fiddle_runtime::cve::factory::Deployment;
@@ -90,6 +91,7 @@ pub struct Clients {
     github: Resolved<GitHubSettings>,
     cve: Resolved<Deployment>,
     result_bytes: Option<usize>,
+    transcripts: Option<Transcripts>,
 }
 
 impl std::fmt::Debug for Clients {
@@ -264,7 +266,17 @@ impl Clients {
                 .as_ref()
                 .and_then(|orchestration| orchestration.cve.as_ref())
                 .map(|sweep| deployment(config, sweep)),
+            transcripts: None,
         }
+    }
+
+    pub fn recording(mut self, transcripts: Option<Transcripts>) -> Clients {
+        self.transcripts = transcripts;
+        self
+    }
+
+    pub fn transcripts(&self) -> Option<&Transcripts> {
+        self.transcripts.as_ref()
     }
 
     pub fn cve(&self) -> Result<&Deployment, ClientRefusal> {

@@ -179,6 +179,7 @@ fn editor(
         reasons: vec![reason],
     })?;
     CveEditor::new(deployment.clone(), gateway, shared)
+        .map(|editor| editor.recording(clients.transcripts().cloned()))
         .map(|editor| Box::new(editor) as Box<dyn Editor + Send>)
         .map_err(|reason| FactoryError::Unobservable { reason })
 }

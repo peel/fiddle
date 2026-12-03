@@ -12,6 +12,7 @@ use fiddle_core::{
     RequestKey, RunOutcome, Spent, TokenRates, WorkKey,
 };
 use fiddle_runtime::agent::account::Metering;
+use fiddle_runtime::agent::transcript::{self, Transcripts};
 use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
     ExecutionStep, Recurrence, RegistryError,
@@ -1661,6 +1662,13 @@ pub enum FactoryError {
         help("add a [factory] table with mode = \"observed\" to select factory capabilities")
     )]
     BudgetUnserved { path: String },
+
+    #[error(transparent)]
+    #[diagnostic(
+        code(fiddle::factory::transcript_switch),
+        help("unset FIDDLE_TRANSCRIPT to record the transcript, or export FIDDLE_TRANSCRIPT=0 to record none")
+    )]
+    TranscriptSwitch(#[from] transcript::SwitchUnknown),
 }
 
 impl FactoryError {
@@ -1692,7 +1700,8 @@ impl FactoryError {
             | FactoryError::BudgetUnserved { .. }
             | FactoryError::Ineligible { .. }
             | FactoryError::Unobservable { .. }
-            | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
+            | FactoryError::RecordRefused { .. }
+            | FactoryError::TranscriptSwitch(_) => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
             | FactoryError::FactsUnavailable { .. }
@@ -1804,6 +1813,7 @@ pub struct RunReport {
     pub context: ContextView,
     pub scheduling: SchedulingView,
     pub completion: Option<Completion>,
+    pub transcripts: Option<Transcripts>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2438,7 +2448,8 @@ pub async fn run(
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let clients = Arc::new(Clients::configured(config));
+    let recording = transcripts(config, reference)?;
+    let clients = Arc::new(Clients::configured(config).recording(recording.clone()));
     let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
     let composed = composed(registry, config, reference, capability, input)?;
@@ -2719,6 +2730,7 @@ pub async fn run(
                 fan_outs: ran.fan_outs,
             },
             completion,
+            transcripts: recording,
         },
         None => RunReport {
             reference,
@@ -2751,8 +2763,25 @@ pub async fn run(
                 fan_outs: vec![],
             },
             completion: None,
+            transcripts: recording,
         },
     })
+}
+
+pub fn transcripts(
+    config: &Config,
+    reference: &InvocationRef,
+) -> Result<Option<Transcripts>, FactoryError> {
+    let asked = std::env::var(transcript::SWITCH).ok();
+    if !transcript::requested(asked.as_deref())? {
+        return Ok(None);
+    }
+    let name = format!(
+        "{}-{}",
+        reference.slug(),
+        fiddle_runtime::evidence::mint_attempt_id().0
+    );
+    Ok(Some(Transcripts::under(&config.report.dir, &name)))
 }
 
 pub async fn raise(

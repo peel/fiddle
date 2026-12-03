@@ -2009,6 +2009,13 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                     true => println!("{}", render::factory_run_json(&report)),
                     false => println!("{}", render::factory_run_human(&report)),
                 }
+                if let Some(note) = report
+                    .transcripts
+                    .as_ref()
+                    .and_then(render::transcript_note)
+                {
+                    eprintln!("{note}");
+                }
                 let outcome = report.outcome();
                 render::rejection(&outcome);
                 return Ok(outcome);

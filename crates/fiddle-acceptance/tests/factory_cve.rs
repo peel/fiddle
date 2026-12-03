@@ -844,11 +844,19 @@ impl World {
     }
 
     fn launch(&self, args: &[&str]) -> Launched {
+        self.launch_switched(args, None)
+    }
+
+    fn launch_switched(&self, args: &[&str], switch: Option<&str>) -> Launched {
         let mut command = std::process::Command::new(fiddle_binary());
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
         command.env_remove(IMAGE_VARIABLE);
+        match switch {
+            Some(value) => command.env(TRANSCRIPT_SWITCH, value),
+            None => command.env_remove(TRANSCRIPT_SWITCH),
+        };
         command
             .args(args)
             .args(["--config", self.config.to_str().unwrap()]);
@@ -2963,4 +2971,115 @@ fn framed(prompt: &str) -> (&str, &str) {
         "the earlier frame follows the direction and precedes the scope rules: {prompt}"
     );
     (&prompt[direction..earlier], &prompt[earlier..scope])
+}
+
+const TRANSCRIPT_SWITCH: &str = "FIDDLE_TRANSCRIPT";
+
+impl World {
+    fn observed_switched(&self, switch: Option<&str>) -> Launched {
+        self.launch_switched(
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                &selected(),
+                "--json",
+            ],
+            switch,
+        )
+    }
+
+    fn transcript_lines(&self) -> Vec<Value> {
+        let dir = self.dir.path().join("reports").join("transcript");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .flat_map(|entry| {
+                std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn an_observed_cve_run_records_its_transcript_unless_the_switch_is_off() {
+    let recorded = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let run = recorded.observed_switched(None);
+    let lines = recorded.transcript_lines();
+    let kinds: std::collections::BTreeSet<&str> = lines
+        .iter()
+        .filter_map(|line| line["record"].as_str())
+        .collect();
+    println!(
+        "{} transcript records over {} model requests",
+        lines.len(),
+        recorded.gateway.served()
+    );
+    assert!(recorded.gateway.served() > 0, "{:#}", run.summary());
+    assert!(
+        kinds.contains("brief") && kinds.contains("sent") && kinds.contains("tool"),
+        "{kinds:?}"
+    );
+    for secret in SECRETS {
+        assert!(
+            lines.iter().all(|line| !line.to_string().contains(secret)),
+            "no transcript record holds a secret"
+        );
+        assert!(
+            !run.stderr.contains(secret),
+            "no stderr line holds a secret"
+        );
+    }
+    assert!(
+        run.stderr.contains("fiddle wrote the model transcript"),
+        "{:#}",
+        run.summary()
+    );
+
+    let off = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let quiet = off.observed_switched(Some("0"));
+    assert!(off.gateway.served() > 0, "{:#}", quiet.summary());
+    assert!(
+        off.transcript_lines().is_empty(),
+        "0 turns the transcript off"
+    );
+    assert!(
+        !quiet.stderr.contains("fiddle wrote the model transcript"),
+        "{:#}",
+        quiet.summary()
+    );
+}
+
+#[test]
+fn an_unknown_transcript_switch_is_refused_before_any_model_request() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let run = world.observed_switched(Some("true"));
+    assert_eq!(run.code, Some(2), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains(TRANSCRIPT_SWITCH),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(world.gateway.served(), 0);
+    assert!(world.transcript_lines().is_empty());
 }
