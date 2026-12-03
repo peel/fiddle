@@ -1979,3 +1979,144 @@ async fn renewing() {
         "the renewed lease still lapses at its own expiry"
     );
 }
+
+async fn logging_account(reference: &str, label: &str) -> (World, RequestAccount) {
+    let world = World::new();
+    let work = work_key(reference);
+    let generation = generation_of(&work);
+    let authority = open(&world.clone_of("a"), path(&world.remote), work.clone()).await;
+    let clock = Arc::new(TestClock::at(ACQUIRED_AT));
+    let cancel = CancellationToken::new();
+    let (lease, head) =
+        leased_for(&authority, clock.as_ref(), None, generation, SHORT_TERM_MS).await;
+    let head = stored(
+        open_account(
+            &authority,
+            &scope(&cancel),
+            clock.as_ref(),
+            Some(&head),
+            generation,
+            BudgetLimits {
+                max_calls: 100,
+                max_processed_tokens: 100 * ROOMY_TOKENS,
+                max_cost_micros: None,
+                expires_at_unix_ms: DEADLINE,
+            },
+            Spent {
+                calls: 2,
+                processed_tokens: ROOMY_TOKENS,
+                cost_micros: 0,
+            },
+            None,
+        )
+        .await,
+    );
+    let session = Session {
+        world: &world,
+        work: &work,
+        authority: &authority,
+        clock: clock.clone(),
+        lease: &lease,
+        cancel: &cancel,
+        generation,
+    };
+    let (id, head) = session.envelope(&head, label, 4, ROOMY_TOKENS).await;
+    let account = session.account(&head, id);
+    (world, account)
+}
+
+fn logged_request(path: &str) -> CompletionRequest {
+    MockCompletionModel::new([])
+        .completion_request(format!("{PATH_MARK}{path}"))
+        .max_tokens(MAX_OUTPUT)
+        .build()
+}
+
+#[test]
+fn an_account_logs_one_model_call_for_each_answered_request() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (_world, account) = logging_account("jira:ISP-P30", "logged").await;
+        let calls = fiddle_runtime::ledger::Calls::new("toil", "a-model");
+        assert!(
+            account.recording_calls(&calls),
+            "a fresh account takes one call log"
+        );
+        let gateway = Gateway::new(&account);
+        gateway.script(
+            "logged",
+            [Step::answer(
+                MockTurn::text("one").with_usage(usage(100, 10)),
+            )],
+        );
+        account
+            .model(gateway.clone())
+            .completion(logged_request("logged"))
+            .await
+            .unwrap();
+        let logged = calls.taken();
+        println!(
+            "{} calls logged of {} requests answered",
+            logged.len(),
+            served(&gateway.log())
+        );
+        assert_eq!(logged.len() as u64, served(&gateway.log()));
+        assert_eq!(logged[0].agent, "toil");
+        assert_eq!(logged[0].model, "a-model");
+        assert_eq!(
+            logged[0]
+                .tokens
+                .as_ref()
+                .map(|tokens| (tokens.input, tokens.output)),
+            Some((100, 10))
+        );
+    });
+}
+
+#[test]
+fn an_account_logs_no_model_call_for_a_refused_or_failed_request() {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (_world, account) = logging_account("jira:ISP-P31", "unlogged").await;
+        let calls = fiddle_runtime::ledger::Calls::new("toil", "a-model");
+        assert!(account.recording_calls(&calls));
+        assert!(
+            !account.recording_calls(&fiddle_runtime::ledger::Calls::new("other", "b-model")),
+            "an account keeps the first call log it was given"
+        );
+        let gateway = Gateway::new(&account);
+        gateway.script(
+            "unlogged",
+            [
+                Step::Dropped,
+                Step::Unsent,
+                Step::answer(MockTurn::text("one").with_usage(usage(7, 3))),
+            ],
+        );
+        let model = account.model(gateway.clone());
+        let uncapped = MockCompletionModel::new([])
+            .completion_request(format!("{PATH_MARK}unlogged"))
+            .build();
+        assert!(model.completion(uncapped).await.is_err());
+        assert!(model.completion(logged_request("unlogged")).await.is_err());
+        assert!(model.completion(logged_request("unlogged")).await.is_err());
+        let before = calls.taken();
+        println!(
+            "{} calls logged after {} dispatches, {} served",
+            before.len(),
+            gateway.log().len(),
+            served(&gateway.log())
+        );
+        assert_eq!(gateway.log().len(), 2, "{:?}", gateway.log());
+        assert!(before.is_empty(), "{before:?}");
+        model.completion(logged_request("unlogged")).await.unwrap();
+        let after = calls.taken();
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0].agent, "toil");
+        assert_eq!(
+            after[0]
+                .tokens
+                .as_ref()
+                .map(|tokens| (tokens.input, tokens.output)),
+            Some((7, 3))
+        );
+    });
+}

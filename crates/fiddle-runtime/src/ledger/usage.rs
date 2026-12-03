@@ -47,3 +47,35 @@ impl ModelCall {
         }
     }
 }
+
+#[derive(Clone, Debug, Default)]
+pub struct Calls {
+    agent: String,
+    model: String,
+    held: std::sync::Arc<std::sync::Mutex<Vec<ModelCall>>>,
+}
+
+impl Calls {
+    pub fn new(agent: &str, model: &str) -> Calls {
+        Calls {
+            agent: agent.to_string(),
+            model: model.to_string(),
+            held: Default::default(),
+        }
+    }
+
+    pub fn record(&self, usage: &rig_core::completion::Usage) {
+        self.locked()
+            .push(ModelCall::observed(&self.agent, &self.model, usage, None));
+    }
+
+    pub fn taken(&self) -> Vec<ModelCall> {
+        self.locked().clone()
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, Vec<ModelCall>> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}

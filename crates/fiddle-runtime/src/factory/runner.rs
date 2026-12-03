@@ -196,6 +196,7 @@ pub struct Budget<'a> {
     pub allowance: Reservation,
     pub review: Reservation,
     pub metering: Metering,
+    pub calls: Option<crate::ledger::Calls>,
 }
 
 pub struct Acceptance<'a> {
@@ -1051,7 +1052,12 @@ impl Session<'_, '_> {
             budget.metering.clone(),
             budget.clock.clone(),
             self.scope.cancel,
-        );
+        )
+        .inspect(|account| {
+            if let Some(calls) = &budget.calls {
+                account.recording_calls(calls);
+            }
+        });
         self.head = Some(head);
         self.account = Some(opened?);
         Ok(())

@@ -196,6 +196,7 @@ struct Shared {
     clock: Arc<dyn Clock + Send + Sync>,
     cancel: CancellationToken,
     ledger: Mutex<Ledger>,
+    calls: std::sync::OnceLock<crate::ledger::Calls>,
 }
 
 #[derive(Default)]
@@ -278,6 +279,7 @@ impl RequestAccount {
             clock,
             cancel: cancel.child_token(),
             ledger: Mutex::new(Ledger::default()),
+            calls: std::sync::OnceLock::new(),
         });
         live.push((envelope, Arc::downgrade(&shared)));
         Ok(RequestAccount { shared })
@@ -285,6 +287,10 @@ impl RequestAccount {
 
     pub fn envelope(&self) -> Digest {
         self.shared.envelope
+    }
+
+    pub fn recording_calls(&self, calls: &crate::ledger::Calls) -> bool {
+        self.shared.calls.set(calls.clone()).is_ok()
     }
 
     pub fn model<M>(&self, model: M) -> Accounted<M> {
@@ -591,7 +597,12 @@ where
             }
             answered = self.model.completion(request) => {
                 match &answered {
-                    Ok(response) => allowance.settle(&response.usage),
+                    Ok(response) => {
+                        if let Some(calls) = account.shared.calls.get() {
+                            calls.record(&response.usage);
+                        }
+                        allowance.settle(&response.usage)
+                    }
                     Err(error) => allowance.retain_unless_proven_not_sent(error),
                 };
                 answered

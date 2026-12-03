@@ -798,6 +798,7 @@ impl Gated {
                 cost: cost(verification.cost_micros),
             },
             metering,
+            calls: None,
         })
     }
 

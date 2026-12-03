@@ -31,4 +31,4 @@ pub use record::{
 pub use spool::{
     Delivery, Flushed, Refusal, Spool, SpoolError, LOCK_PATIENCE, MAX_SPOOL_BYTES, SPOOL_ENV,
 };
-pub use usage::{CallTokens, ModelCall};
+pub use usage::{CallTokens, Calls, ModelCall};
