@@ -3,6 +3,7 @@ mod export;
 mod project;
 mod record;
 mod spool;
+mod usage;
 
 pub use client::{
     names_userinfo, Appended, FactoryIdentity, LedgerClient, LedgerClientError, Rejection,
@@ -30,3 +31,4 @@ pub use record::{
 pub use spool::{
     Delivery, Flushed, Refusal, Spool, SpoolError, LOCK_PATIENCE, MAX_SPOOL_BYTES, SPOOL_ENV,
 };
+pub use usage::{CallTokens, ModelCall};

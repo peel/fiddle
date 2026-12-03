@@ -4,13 +4,13 @@ use super::project::{
 };
 use super::record::{LedgerRecordError, Name, RecordId, Ref, Timestamp, Trigger, WriteBatch};
 use super::spool::{Delivery, Flushed, Spool, SpoolError};
+use super::usage::ModelCall;
 use crate::effect::{
     AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, Effect, EffectContext,
     EffectError, EffectOutcome, EffectPhase, EffectTrace, ErasedReceipt, ExecutionStep, Executor,
     FromStepParams, ObservedState, ReadRetry, StepParams,
 };
 use crate::evidence::EvidenceError;
-use crate::journal::ModelCall;
 use fiddle_core::{CapabilityId, DeploymentRule, EffectName, ReportBundle, RunOutcome};
 use serde::Serialize;
 use std::path::{Path, PathBuf};

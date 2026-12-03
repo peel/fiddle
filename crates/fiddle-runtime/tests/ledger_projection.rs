@@ -1,5 +1,6 @@
 use fiddle_core::AttemptId;
-use fiddle_runtime::journal::{model_calls, FileJournal, ModelCall};
+use fiddle_runtime::journal::{model_calls, FileJournal};
+use fiddle_runtime::ledger::ModelCall;
 use fiddle_runtime::ledger::{
     project, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Coverage,
     Declaration, DeclarationError, DeclaredCheck, DeclaredOutcome, ExportDiagnostic, Harness, Name,
@@ -923,4 +924,17 @@ fn a_repeated_check_fact_is_one_record_and_a_contradicting_one_refuses_export() 
     let report = serde_json::to_value(&projection).unwrap();
     assert_eq!(report["checks"].as_array().unwrap().len(), 2, "{report}");
     assert_eq!(report["export"]["status"], json!("refused"));
+}
+
+#[test]
+fn a_model_call_is_a_ledger_type() {
+    let usage = Usage {
+        input_tokens: 3,
+        output_tokens: 2,
+        total_tokens: 5,
+        cached_input_tokens: 1,
+        ..Usage::new()
+    };
+    let call = ModelCall::observed("agent", "a-model", &usage, None);
+    assert_eq!(call.tokens.as_ref().map(|tokens| tokens.input), Some(3));
 }
