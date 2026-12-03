@@ -191,13 +191,16 @@ writer would then be compliant by construction.
 
 A fine-grained personal access token, held in `FIDDLE_GITHUB_TOKEN` — the same
 environment variable name the `[github]` table names, so the lane and the product
-read the credential from one place. It expires 2026-11-07.
+read the credential from one place. The token on record here expired on
+2026-11-07. The current one, which ran the record store's live lane on 2026-12-03,
+is a fine-grained token scoped to this repository alone, with Contents, Actions
+and Pull requests at read and write, Metadata at read and no Secrets permission.
 
 Its permissions, and what each one is for:
 
 | Permission | | For |
 | --- | --- | --- |
-| Contents | read and write | pushing the branch |
+| Contents | read and write | pushing the branch, and the record refs of `scripts/live-record-store.sh` |
 | Pull requests | read and write | opening the pull request |
 | Actions | read and write | `POST .../actions/workflows/<file>/dispatches` — **the dispatch** |
 | Metadata | read | mandatory on every fine-grained token, and what answers the selection probe below |

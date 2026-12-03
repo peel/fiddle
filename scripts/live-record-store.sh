@@ -4,7 +4,6 @@ set -euo pipefail
 REPO="${FIDDLE_EFFECTS_REPO:-peel/fiddle-effects-acceptance}"
 URL="${FIDDLE_LIVE_RECORD_URL:-https://github.com/$REPO.git}"
 HEADER_KEY="http.https://github.com/.extraHeader"
-SETTLE="${FIDDLE_LIVE_RECORD_SETTLE:-60}"
 TEST="a_record_round_trips_races_and_conflicts_on_github"
 TARGET_WORKFLOW="fiddle-check.yml"
 BASE="main"
@@ -21,9 +20,6 @@ note() { echo "live-record-store: $*"; }
 for tool in gh git jq cargo base64; do
   command -v "$tool" >/dev/null 2>&1 || refuse "$tool must be on PATH"
 done
-case "$SETTLE" in
-  '' | *[!0-9]*) refuse "FIDDLE_LIVE_RECORD_SETTLE is \"$SETTLE\", not a number of seconds" ;;
-esac
 [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
   || refuse "FIDDLE_EFFECTS_REPO must be a bare owner/name, and this is not one: $REPO"
 case "$URL" in
@@ -69,13 +65,6 @@ why() {
   redact <"$TMP/gh.err" | tail -n 3 | tr '\n' ' '
 }
 
-number() {
-  case "$1" in
-    '' | *[!0-9]*) return 1 ;;
-    *) return 0 ;;
-  esac
-}
-
 note "target repository: $REPO"
 facts=$(ghapi "repos/$REPO" --jq '"\(.visibility) \(.default_branch)"') \
   || refuse "$REPO cannot be read: $(why)"
@@ -89,69 +78,6 @@ if ghapi "repos/$REPO/actions/secrets" >/dev/null; then
 fi
 ghapi "repos/$REPO/contents/.github/workflows/$TARGET_WORKFLOW" -H "Accept: application/vnd.github.raw" >/dev/null \
   || refuse "$REPO has no .github/workflows/$TARGET_WORKFLOW, so it is not the effects repository: $(why)"
-
-BOM=$(printf '\357\273\277')
-
-triggers_on_push_or_create() {
-  sed -e "1s/^$BOM//" -e 's/#.*$//' | awk '
-    { key = tolower($0) }
-    key ~ /^["\047]?(on|true)["\047]?[[:space:]]*:/ { inon = 1; sub(/^[^:]*:/, ""); print; next }
-    inon && /^[^[:space:]]/ { inon = 0 }
-    inon { print }
-  ' | grep -Eiq '(^|[^A-Za-z0-9_-])(push|create)([^A-Za-z0-9_-]|$)'
-}
-
-paths=$(ghapi "repos/$REPO/actions/workflows?per_page=100" --jq '.workflows | if type == "array" then .[].path else error("no workflows list") end') \
-  || refuse "the workflows of $REPO cannot be listed: $(why)"
-PUSH_WORKFLOWS=()
-while IFS= read -r workflow; do
-  [ -n "$workflow" ] || continue
-  ghapi "repos/$REPO/contents/$workflow" -H "Accept: application/vnd.github.raw" >"$TMP/workflow.yml" \
-    || refuse "the workflow $workflow of $REPO cannot be read: $(why)"
-  if triggers_on_push_or_create <"$TMP/workflow.yml"; then
-    PUSH_WORKFLOWS+=("$workflow")
-  fi
-done <<<"$paths"
-WORKFLOW_COUNT=$(printf '%s\n' "$paths" | grep -c . || true)
-if [ "${#PUSH_WORKFLOWS[@]}" -eq 0 ]; then
-  MEASURE_RUNS=0
-  note "none of the $WORKFLOW_COUNT workflows of $REPO triggers on push or create, so 'no workflow started' is not measurable there"
-else
-  MEASURE_RUNS=1
-  note "workflows of $REPO that trigger on push or create: ${PUSH_WORKFLOWS[*]}"
-fi
-
-START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-FILTER="created=%3E%3D$START"
-
-MAX_PAGES=10
-
-runs_since_start() {
-  local select="$1" answer page=1 total=0
-  printf '[]' >"$TMP/runs.json"
-  while :; do
-    answer=$(ghapi "repos/$REPO/actions/runs?per_page=100&page=$page&$FILTER") \
-      || refuse "the workflow runs of $REPO since $START cannot be read: $(why)"
-    printf '%s' "$answer" | jq -e '(.workflow_runs | type == "array") and (.total_count | type == "number")' >/dev/null 2>&1 \
-      || refuse "the workflow runs of $REPO since $START are not a list of runs"
-    total=$(printf '%s' "$answer" | jq .total_count)
-    printf '%s' "$answer" | jq --slurpfile seen "$TMP/runs.json" '$seen[0] + .workflow_runs' >"$TMP/runs.next"
-    mv "$TMP/runs.next" "$TMP/runs.json"
-    counted=$(jq length "$TMP/runs.json")
-    [ "$counted" -lt "$total" ] || break
-    [ "$(printf '%s' "$answer" | jq '.workflow_runs | length')" -gt 0 ] \
-      || refuse "the workflow runs of $REPO since $START list $counted runs and total_count says $total"
-    page=$((page + 1))
-    [ "$page" -le "$MAX_PAGES" ] \
-      || refuse "$REPO has $total workflow runs since $START, more than $MAX_PAGES pages of 100"
-  done
-  jq "[.[] | select($select)] | length" "$TMP/runs.json"
-}
-
-if [ "$MEASURE_RUNS" = 1 ]; then
-  ALL_BEFORE=$(runs_since_start true)
-  number "$ALL_BEFORE" || refuse "the run count of $REPO since $START is not a number"
-fi
 
 note "cloning $URL with full history into a temporary directory" | redact
 authed_git clone -q "$URL" "$TMP/records" 2>&1 | redact >&2 \
@@ -207,21 +133,7 @@ else
   failed "race outcome: $(printf '%s' "$SUMMARY" | jq -c '.race // "not run"')"
 fi
 
-if [ "$MEASURE_RUNS" = 1 ]; then
-  note "waiting $SETTLE seconds for a workflow that the pushes might start"
-  sleep "$SETTLE"
-  STARTED=$(runs_since_start '.event == "push" or .event == "create"')
-  ALL_AFTER=$(runs_since_start true)
-  number "$STARTED" && number "$ALL_AFTER" || refuse "a run count of $REPO since $START is not a number"
-  RUNS_TEXT="runs since $START ($FILTER) in $REPO: $ALL_BEFORE then $ALL_AFTER of any event, $STARTED push or create"
-  if [ "$STARTED" = 0 ]; then
-    held
-  else
-    failed "no workflow started ($RUNS_TEXT)"
-  fi
-else
-  RUNS_TEXT="no workflow started: not measurable, no push or create workflow among the $WORKFLOW_COUNT workflows of $REPO"
-fi
+NOT_MEASURABLE="no workflow started: not measurable, the record and race commits carry no .github/workflows, so a push of them cannot start a workflow"
 
 RECORD_REF=$(printf '%s' "$SUMMARY" | jq -r .record_ref)
 WORK=${RECORD_REF##*/}
@@ -237,17 +149,15 @@ else
   held
 fi
 
-NOT_MEASURED=$((1 - MEASURE_RUNS))
-UNMEASURED_TEXT=""
-[ "$NOT_MEASURED" = 0 ] || UNMEASURED_TEXT="; $NOT_MEASURED not measurable"
+UNMEASURED_TEXT="; 1 not measurable"
 if [ "${#FAILED[@]}" -eq 0 ] && [ "$TESTED" -eq 0 ]; then
-  echo "LIVE RECORD STORE: PASS, $HELD of $MEASURED measured checks$UNMEASURED_TEXT (run $RUN; $RUNS_TEXT)"
+  echo "LIVE RECORD STORE: PASS, $HELD of $MEASURED measured checks$UNMEASURED_TEXT (run $RUN; $NOT_MEASURABLE)"
   STATUS=0
 else
   if [ "$TESTED" -ne 0 ]; then
-    echo "LIVE RECORD STORE: FAIL, the live test exited $TESTED; $HELD of $MEASURED measured checks held$UNMEASURED_TEXT (run $RUN; $RUNS_TEXT)"
+    echo "LIVE RECORD STORE: FAIL, the live test exited $TESTED; $HELD of $MEASURED measured checks held$UNMEASURED_TEXT (run $RUN; $NOT_MEASURABLE)"
   else
-    echo "LIVE RECORD STORE: FAIL, $HELD of $MEASURED measured checks held$UNMEASURED_TEXT (run $RUN; $RUNS_TEXT)"
+    echo "LIVE RECORD STORE: FAIL, $HELD of $MEASURED measured checks held$UNMEASURED_TEXT (run $RUN; $NOT_MEASURABLE)"
   fi
   for check in ${FAILED[@]+"${FAILED[@]}"}; do
     echo "  failed: $check"

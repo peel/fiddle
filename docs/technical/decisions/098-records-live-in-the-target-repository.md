@@ -34,9 +34,17 @@ Measured offline, by the tests in Cites:
 
 Measured by hand, not held by a test: on 2026-12-02, git 2.51.2 refused a push to a ref whose `.lock` file existed with `[remote rejected] (reference already exists)`, for an existing ref and for an absent ref, with and without `--force-with-lease`. It gave the same text when a `pre-receive` hook created the ref during the push.
 
+Measured live, by `scripts/live-record-store.sh`, on 2026-12-03, run `local-1796312381`, against `peel/fiddle-effects-acceptance` with a fine-grained token scoped to that repository alone and with no Secrets permission. The lane printed `LIVE RECORD STORE: PASS, 3 of 3 measured checks; 1 not measurable` and exited 0.
+
+- GitHub accepted the create and the update of a record under `refs/fiddle/records/fiddle/live/`, and the stale update was a conflict. No ruleset blocked the pushes.
+- Two store writes with one expected revision stored one and conflicted one. The lane printed no store-race reason, so neither write ended in an error.
+- The remote listed the record ref, and a plain clone fetched no `refs/fiddle/` ref and no ref that names the work.
+- The raw push race reached GitHub in 5 of 5 rounds. In every round one push updated the ref, and GitHub refused the other with `[remote rejected] (cannot lock ref '<ref>': is at <sha> but expected <sha>)`. Both pushes were refused in 0 of 5 rounds.
+
+GitHub gives the `cannot lock ref` text when another writer moved the ref, and `lost_a_lock` matches `cannot lock ref`. So on GitHub it is the comparison of the remote head before `lost_a_lock` that keeps such a race a conflict, not the reason text.
+
 Not measured:
 
-- How GitHub answers a push to `refs/fiddle/records/*`: whether a workflow starts, whether a ruleset blocks it, and which reason it gives for a lost lock.
-- Whether GitHub can refuse both of two concurrent pushes to one ref. The lock rule rests on this argument.
-
-`scripts/live-record-store.sh` measures these points against GitHub and prints each race reason. It has not run yet.
+- Whether GitHub refuses both of two concurrent pushes to one ref. The live race did not show it in 5 rounds, and the lock rule still rests on that argument.
+- How GitHub answers a push while a lock is held and the ref has not moved.
+- Whether a push of a record starts a workflow. The lane reports it as not measurable: the record and race commits carry no `.github/workflows`, so a push of them cannot start a workflow, and the only workflow of the effects repository runs on `workflow_dispatch`.
