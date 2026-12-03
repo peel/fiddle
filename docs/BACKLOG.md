@@ -3505,3 +3505,28 @@ fiddle keeps every `refs/fiddle/records/*` ref on the record remote, and no comm
 
 Origin: implementation (bean `fiddle-aljh`, fiddle-4izo Task 1.6)
 Tags: #debt #factory #records
+
+### 2026-12-03 — Leftovers from moving records into the target repository
+U1 of fiddle-4izo (tasks 1.3 to 1.7, beans `fiddle-ck81`, `fiddle-8vzm`, `fiddle-mg5d`, `fiddle-yu78`)
+passed its gate on 93a9dd2. Each task left points that cause no false success and print no credential:
+
+- Shallow history: the store checks it only when it opens. The branches for a failed
+  `rev-parse --is-shallow-repository` and for unexpected output have no test. No lane covers a
+  partial clone.
+- Header: a `-c` argument or `GIT_CONFIG_PARAMETERS` could change the header, and no check sees it. The
+  local-call check must refuse any `GIT_CONFIG_*` setting. A `file://` remote proves only that git is
+  given the header, not that the header crosses the network. The redaction and credential-off probes
+  last ran at 80caa47.
+- Credential: no lane covers an unset token variable. A trailing slash or `.GIT` gets the general
+  refusal message, not the remote-mismatch message. `credentialed()` repeats the prefix rule of
+  `credential_for`. The note says "cannot authenticate" also for a lost lock.
+- Live lane: check 2 holds when both racers are unavailable for a network reason. In 5 live rounds
+  GitHub never refused both pushes, so the lock rule still rests on argument. A held lock on a ref
+  that has not moved is not measured.
+
+Action: add the missing tests and the `GIT_CONFIG_*` refusal, share one prefix rule, give each refusal
+its own message, and make check 2 fail when neither racer reached GitHub.
+
+Origin: evaluation (fiddle-4izo U1, tasks 1.3 to 1.7)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory #records
