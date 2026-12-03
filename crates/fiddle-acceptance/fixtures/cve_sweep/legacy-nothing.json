@@ -1,0 +1,17 @@
+{
+  "filings.json": {
+    "filing": "string"
+  },
+  "findings.json": {
+    "scanned": {
+      "checks_already_passing": [
+        "string"
+      ],
+      "findings": [],
+      "libraries": "string",
+      "os_packages": "string",
+      "projected": "number"
+    }
+  },
+  "verdicts.json": []
+}

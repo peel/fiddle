@@ -1961,6 +1961,64 @@ fn a_scan_of_an_empty_image_reaches_nothing_to_do() {
 }
 
 #[test]
+fn the_legacy_sweep_reports_keep_the_shapes_the_observed_sweep_must_write() {
+    assert_ne!(
+        support::shape(&serde_json::json!({"a": 1})),
+        support::shape(&serde_json::json!({"b": 1})),
+        "a shape names its keys, so two documents with other keys differ"
+    );
+    let nothing = Sweep::scanning(FIXED, SCAN_CLEAN, 2, a_script_no_attempt_consumes());
+    let ran = nothing.run();
+    let nothing_shapes = support::report_shapes(&nothing.scenario.report_dir());
+    println!("legacy-nothing.json = {nothing_shapes:#}");
+
+    let one = a_repair_the_check_judges(REFUSING_CHECK);
+    let published = one.run();
+    let one_shapes = support::report_shapes(&one.scenario.report_dir());
+    println!("legacy-one.json = {one_shapes:#}");
+
+    assert_eq!(
+        ran.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        published.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+    assert_eq!(
+        nothing.verdicts(),
+        serde_json::json!([]),
+        "nothing to do writes no verdict"
+    );
+    assert_eq!(
+        one.verdicts().as_array().map(Vec::len),
+        Some(1),
+        "one advisory, one verdict"
+    );
+    for (case, shapes) in [
+        ("legacy-nothing.json", &nothing_shapes),
+        ("legacy-one.json", &one_shapes),
+    ] {
+        assert_eq!(
+            &support::sweep_fixture(case),
+            shapes,
+            "{case} drifted from the legacy route"
+        );
+        let present = support::SWEEP_REPORTS
+            .iter()
+            .filter(|file| !shapes[**file].is_null())
+            .count();
+        println!(
+            "{case}: {present} of {} reports written",
+            support::SWEEP_REPORTS.len()
+        );
+    }
+}
+#[test]
 fn a_tree_that_settles_every_finding_reaches_already_fixed() {
     let sweep = Sweep::scanning_rescanning(
         FIXED,

@@ -2856,3 +2856,49 @@ pub fn tracked_files(tree: &Path) -> std::collections::BTreeMap<String, Vec<u8>>
     );
     files
 }
+
+pub fn shape(value: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Null => Value::String("null".to_string()),
+        Value::Bool(_) => Value::String("bool".to_string()),
+        Value::Number(_) => Value::String("number".to_string()),
+        Value::String(_) => Value::String("string".to_string()),
+        Value::Array(items) => Value::Array(items.first().map(shape).into_iter().collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, field)| (key.clone(), shape(field)))
+                .collect(),
+        ),
+    }
+}
+
+pub const SWEEP_REPORTS: [&str; 3] = ["verdicts.json", "findings.json", "filings.json"];
+
+pub fn report_shapes(dir: &std::path::Path) -> serde_json::Value {
+    serde_json::Value::Object(
+        SWEEP_REPORTS
+            .iter()
+            .map(|file| {
+                let read = std::fs::read(dir.join(file))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                (
+                    file.to_string(),
+                    read.as_ref().map_or(serde_json::Value::Null, shape),
+                )
+            })
+            .collect(),
+    )
+}
+
+pub fn sweep_fixture(name: &str) -> serde_json::Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("cve_sweep")
+        .join(name);
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|error| panic!("no sweep fixture at {} ({error})", path.display()));
+    serde_json::from_slice(&bytes).unwrap()
+}
