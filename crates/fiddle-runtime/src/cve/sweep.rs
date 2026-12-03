@@ -1,0 +1,339 @@
+use std::path::{Path, PathBuf};
+
+use fiddle_core::{ProjectedFinding, RunOutcome, Severities};
+
+use crate::cve::factory::{verdict_of, Finding, LEGACY_REFERENCE};
+use crate::cve::project::project;
+use crate::cve::verdict::{
+    ticket_proposals, CompleteFindings, FiledTickets, Row, TicketFiled, TicketFiling, Verdict,
+    FILINGS_FILE, FINDINGS_FILE, REPORT_FILE,
+};
+use crate::factory::agent_profile::TerminalKind;
+use crate::scanner::ScanReport;
+
+pub const SWEEP: &str = "fiddle.cve_sweep";
+
+pub struct Selected {
+    pub findings: CompleteFindings,
+    pub chosen: Vec<ProjectedFinding>,
+}
+
+pub fn selected(
+    report: &ScanReport,
+    acted_on: &Severities,
+    bound: usize,
+) -> Result<Selected, String> {
+    let projection = project(report, acted_on).map_err(|refused| refused.to_string())?;
+    let all: Vec<ProjectedFinding> = projection.all().cloned().collect();
+    Ok(Selected {
+        findings: CompleteFindings::Scanned {
+            projected: all.len(),
+            libraries: projection.library_arm(),
+            os_packages: projection.os_arm(),
+            findings: all.clone(),
+            checks_unsettled: None,
+            ignored_citation: None,
+            stopped_by_this_question: None,
+            changed_with_the_question: Vec::new(),
+            question_unposted: Vec::new(),
+            checks_already_failing: Vec::new(),
+            checks_already_passing: Vec::new(),
+        },
+        chosen: all.into_iter().take(bound).collect(),
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct Unit {
+    pub finding: ProjectedFinding,
+    pub outcome: RunOutcome,
+    pub terminal: Option<TerminalKind>,
+    pub bounded: bool,
+    pub note: String,
+    pub receipt: Option<String>,
+}
+
+impl Unit {
+    fn row(&self) -> Option<(Row, bool)> {
+        if self.bounded {
+            return Some((Row::AttemptBoundReached, true));
+        }
+        match self.terminal {
+            Some(TerminalKind::Finished) => Some((Row::PullRequest, true)),
+            Some(TerminalKind::NoChange) => Some((Row::UnsafeWithoutDirection, false)),
+            Some(TerminalKind::NeedsInput) => Some((Row::NeedsInput, false)),
+            Some(TerminalKind::Rejected) | None => None,
+        }
+    }
+
+    fn verdict(&self) -> Option<Result<Verdict, String>> {
+        let (row, attempted) = self.row()?;
+        Some(verdict_of(
+            &Finding::of(&self.finding),
+            &self.note,
+            attempted,
+            row,
+        ))
+    }
+}
+
+pub struct Sweep {
+    pub findings: CompleteFindings,
+    pub units: Vec<Unit>,
+    pub filing: Option<(TicketFiling, String)>,
+}
+
+fn rank(outcome: &RunOutcome) -> u8 {
+    match outcome {
+        RunOutcome::Completed => 0,
+        RunOutcome::Suspended { .. } => 1,
+        RunOutcome::Retryable { .. } => 2,
+        RunOutcome::Rejected { .. } => 3,
+        RunOutcome::Failed { .. } => 4,
+    }
+}
+
+fn written(
+    dir: &Path,
+    file: &str,
+    value: &impl serde::Serialize,
+) -> Result<PathBuf, std::io::Error> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(file);
+    let mut document = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    document.push(b'\n');
+    std::fs::write(&path, document)?;
+    Ok(path)
+}
+
+impl Sweep {
+    pub fn verdicts(&self) -> Result<Vec<Verdict>, String> {
+        self.units.iter().filter_map(Unit::verdict).collect()
+    }
+
+    pub fn filed(&self) -> Result<FiledTickets, String> {
+        let Some((filing, project)) = &self.filing else {
+            return Ok(FiledTickets::NotConfigured);
+        };
+        let mut tickets = Vec::new();
+        for unit in &self.units {
+            let (Some(verdict), Some(issue)) = (unit.verdict().transpose()?, &unit.receipt) else {
+                continue;
+            };
+            let Some(proposal) = ticket_proposals(
+                std::slice::from_ref(&verdict),
+                &filing.over(project, LEGACY_REFERENCE),
+            )
+            .into_iter()
+            .next() else {
+                continue;
+            };
+            tickets.push(TicketFiled::Filed {
+                cve: verdict.cve.clone(),
+                marker: proposal.marker().to_string(),
+                issue: issue.clone(),
+            });
+        }
+        Ok(FiledTickets::Attempted { tickets })
+    }
+
+    pub fn write(&self, dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+        let verdicts = self.verdicts().map_err(std::io::Error::other)?;
+        let filed = self.filed().map_err(std::io::Error::other)?;
+        Ok(vec![
+            written(dir, REPORT_FILE, &verdicts)?,
+            written(dir, FINDINGS_FILE, &self.findings)?,
+            written(dir, FILINGS_FILE, &filed)?,
+        ])
+    }
+
+    pub fn worst(&self) -> RunOutcome {
+        self.units
+            .iter()
+            .map(|unit| &unit.outcome)
+            .max_by_key(|outcome| rank(outcome))
+            .cloned()
+            .unwrap_or(RunOutcome::Completed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factory::agent_profile::TerminalKind;
+    use crate::scanner::ScanReport;
+    use fiddle_core::{Published, RunOutcome, Severities, Severity};
+
+    fn scanned(vulnerabilities: serde_json::Value) -> ScanReport {
+        ScanReport {
+            document: serde_json::json!({
+                "status": {"state": "SUCCESS"},
+                "result": {
+                    "libraries": [{
+                        "name": "example.com/lib",
+                        "version": "v1.0.0",
+                        "vulnerabilities": vulnerabilities,
+                    }],
+                    "osPackages": [],
+                },
+            }),
+            scanner_version: String::new(),
+            image_digest: String::new(),
+        }
+    }
+
+    fn high() -> Severities {
+        Severities::of(&[Severity::Critical, Severity::High]).unwrap()
+    }
+
+    fn advisory(name: &str) -> serde_json::Value {
+        serde_json::json!({"name": name, "severity": "HIGH", "fixedVersion": "v1.0.1", "hasExploit": false})
+    }
+
+    fn read(dir: &std::path::Path, file: &str) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_scan_with_no_selected_advisory_writes_the_three_reports_and_runs_no_unit() {
+        let chosen = selected(&scanned(serde_json::json!([])), &high(), 5).unwrap();
+        assert!(chosen.chosen.is_empty(), "a clean scan selects no advisory");
+        let sweep = Sweep {
+            findings: chosen.findings,
+            units: vec![],
+            filing: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let written = sweep.write(dir.path()).unwrap();
+        assert_eq!(written.len(), 3, "the sweep writes 3 of 3 reports");
+        assert_eq!(read(dir.path(), REPORT_FILE), serde_json::json!([]));
+        assert_eq!(
+            read(dir.path(), FINDINGS_FILE)["scanned"]["projected"],
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            read(dir.path(), FILINGS_FILE),
+            serde_json::json!({"filing": "not_configured"})
+        );
+        assert_eq!(sweep.worst(), RunOutcome::Completed);
+    }
+
+    #[test]
+    fn each_unit_keeps_its_own_verdict_and_the_sweep_ends_with_the_worst_outcome() {
+        let names = [
+            "CVE-2026-0001",
+            "CVE-2026-0002",
+            "CVE-2026-0003",
+            "CVE-2026-0004",
+        ];
+        let chosen = selected(
+            &scanned(serde_json::Value::Array(
+                names.iter().map(|name| advisory(name)).collect(),
+            )),
+            &high(),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            chosen.chosen.len(),
+            4,
+            "four high advisories, bound five, four units"
+        );
+        let ended = [
+            (RunOutcome::Completed, Some(TerminalKind::Finished)),
+            (RunOutcome::Completed, Some(TerminalKind::NoChange)),
+            (
+                RunOutcome::Suspended {
+                    reason: Published::of("needs_input"),
+                },
+                Some(TerminalKind::NeedsInput),
+            ),
+            (
+                RunOutcome::Failed {
+                    error: Published::of("the unit stopped"),
+                },
+                None,
+            ),
+        ];
+        let units = chosen
+            .chosen
+            .iter()
+            .zip(ended)
+            .map(|(finding, (outcome, terminal))| Unit {
+                finding: finding.clone(),
+                outcome,
+                terminal,
+                bounded: false,
+                note: "a note".to_string(),
+                receipt: None,
+            })
+            .collect();
+        let sweep = Sweep {
+            findings: chosen.findings,
+            units,
+            filing: None,
+        };
+        let verdicts = sweep.verdicts().unwrap();
+        let labels: Vec<Option<&str>> = verdicts
+            .iter()
+            .map(|verdict| verdict.legacy_label)
+            .collect();
+        assert_eq!(
+            labels,
+            vec![Some("needs-work"), Some("upstream-blocked"), None],
+            "3 of 4 units carry a verdict; the failed unit carries none and hides no other"
+        );
+        assert_eq!(
+            sweep.worst(),
+            RunOutcome::Failed {
+                error: Published::of("the unit stopped")
+            }
+        );
+    }
+
+    #[test]
+    fn the_worst_outcome_follows_the_exit_codes() {
+        let chosen = selected(
+            &scanned(serde_json::json!([advisory("CVE-2026-0001")])),
+            &high(),
+            1,
+        )
+        .unwrap();
+        let reason = || Published::of("a reason");
+        let ordered = [
+            RunOutcome::Completed,
+            RunOutcome::Suspended { reason: reason() },
+            RunOutcome::Retryable { reason: reason() },
+            RunOutcome::Rejected {
+                findings: vec![reason()],
+            },
+            RunOutcome::Failed { error: reason() },
+        ];
+        let ended = |outcome: &RunOutcome| Unit {
+            finding: chosen.chosen[0].clone(),
+            outcome: outcome.clone(),
+            terminal: None,
+            bounded: false,
+            note: String::new(),
+            receipt: None,
+        };
+        let mut compared = 0;
+        for (index, worse) in ordered.iter().enumerate() {
+            for better in &ordered[..index] {
+                for units in [
+                    vec![ended(worse), ended(better)],
+                    vec![ended(better), ended(worse)],
+                ] {
+                    let sweep = Sweep {
+                        findings: chosen.findings.clone(),
+                        units,
+                        filing: None,
+                    };
+                    assert_eq!(&sweep.worst(), worse, "{worse:?} is worse than {better:?}");
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 20, "10 pairs of 5 outcomes, each in both orders");
+    }
+}

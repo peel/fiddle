@@ -128,7 +128,7 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn of(finding: &ProjectedFinding) -> Finding {
+    pub fn of(finding: &ProjectedFinding) -> Finding {
         Finding {
             advisory: finding.cve.as_str().to_string(),
             package: finding.package.clone(),
@@ -1497,15 +1497,13 @@ fn severity(finding: &Finding) -> Result<Severity, String> {
         .map_err(|_| "the output names a grade this build cannot rank".to_string())
 }
 
-fn ticket(
+pub fn verdict_of(
     finding: &Finding,
     note: &str,
     attempted: bool,
     row: Row,
-    tracker: &Tracker,
-    project: &str,
-) -> Result<TicketProposal, String> {
-    let verdict = Verdict {
+) -> Result<Verdict, String> {
+    Ok(Verdict {
         cve: AdvisoryId::parse(&finding.advisory)
             .map_err(|_| "the output names no advisory".to_string())?,
         package: finding.package.clone(),
@@ -1526,7 +1524,18 @@ fn ticket(
             attempted,
             note: note.to_string(),
         }),
-    };
+    })
+}
+
+fn ticket(
+    finding: &Finding,
+    note: &str,
+    attempted: bool,
+    row: Row,
+    tracker: &Tracker,
+    project: &str,
+) -> Result<TicketProposal, String> {
+    let verdict = verdict_of(finding, note, attempted, row)?;
     let filing = TicketFiling {
         project_key: tracker.project_key.clone(),
         issue_type: tracker.issue_type.clone(),
