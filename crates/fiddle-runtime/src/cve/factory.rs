@@ -64,8 +64,6 @@ pub const ORACLE_ROOT: &str = "fiddle/acceptance";
 
 pub const ORACLE_CHECK: &str = "fiddle/acceptance/cve.sh";
 
-pub const FILING_SEGMENT: &str = "cve-filing";
-
 pub const DECLINED_FILING_SEGMENT: &str = "declined-filing";
 
 pub const REPAIR: &str = "repair";
@@ -1445,13 +1443,7 @@ fn removed(into: &Workspace, path: &WorkspacePath) -> Result<(), std::io::Error>
 }
 
 pub fn tail() -> Vec<TailStep<'static>> {
-    let mut steps = vec![TailStep {
-        segment: FILING_SEGMENT,
-        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-        delivery: DeliveryClass::Claimed,
-        effect: TailEffect::Claimed(&filed),
-    }];
-    steps.extend(publication::forge_tail::<Published>());
+    let mut steps = publication::forge_tail::<Published>();
     steps.push(TailStep {
         segment: BODY_SEGMENT,
         kind: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
@@ -1550,18 +1542,6 @@ fn ticket(
     .into_iter()
     .next()
     .ok_or_else(|| "the output proposes no ticket".to_string())
-}
-
-pub fn accepted_ticket(delivered: &Delivered<'_>) -> Result<TicketProposal, String> {
-    let mitigation = finished(delivered.output)?;
-    ticket(
-        &mitigation.finding,
-        &mitigation.note,
-        true,
-        Row::PullRequest,
-        &mitigation.tracker,
-        delivered.project,
-    )
 }
 
 pub fn declined_ticket(declined: &Declined, project: &str) -> Result<TicketProposal, String> {
@@ -1705,18 +1685,6 @@ fn declined_filing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestinati
         return Err(refused("the output is not a declined advisory".to_string()));
     };
     let proposal = declined_ticket(&declined, delivered.project).map_err(refused)?;
-    Ok(Box::new(Filing::new(
-        proposal,
-        delivered.context.clone(),
-        delivered.project,
-    )))
-}
-
-fn filed(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
-    let proposal = accepted_ticket(delivered).map_err(|reason| EffectError::Unbuildable {
-        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-        reason,
-    })?;
     Ok(Box::new(Filing::new(
         proposal,
         delivered.context.clone(),

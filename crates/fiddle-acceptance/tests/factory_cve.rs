@@ -1100,7 +1100,6 @@ fn labels_of(created: &Value) -> Vec<String> {
 
 fn committed_tail(payload: &Value) -> bool {
     let segments = [
-        "repair/cve-filing",
         "repair/branch",
         "repair/pull-request",
         "repair/pull-request-body",
@@ -1157,11 +1156,7 @@ fn exercise(input: Value) -> Value {
             && repair_prompts[0].contains(SELECTED);
         let reviewed = prompts.iter().any(|body| body.contains(VERDICT_NEEDLE))
             && payload["evaluation"]["reused"] == json!(false);
-        let filed = created.len() == 1
-            && labels_of(&created[0]) == vec![NEEDS_WORK.to_string(), marker()]
-            && created[0]["fields"]["summary"]
-                .as_str()
-                .is_some_and(|summary| summary.contains(SELECTED) && !summary.contains(UNENTITLED));
+        let filed_nothing = created.is_empty();
         let candidate = World::candidate(&payload);
         let branches = world.remediation_branches();
         let published = branches.len() == 1
@@ -1186,10 +1181,10 @@ fn exercise(input: Value) -> Value {
                 .contains(&format!("{PACKAGE} {FIXED}"))
             && selected_only
             && reviewed
-            && filed
+            && filed_nothing
             && published;
         qualification.push((
-            "selected_advisory_runs_reviews_files_and_publishes",
+            "selected_advisory_runs_reviews_and_publishes_and_files_nothing",
             selected_run,
         ));
         let bearer = format!("authorization: bearer {MODEL_KEY}").to_ascii_lowercase();
@@ -1199,12 +1194,15 @@ fn exercise(input: Value) -> Value {
         );
         let forge_token = json!(format!("GH_TOKEN={FORGE_TOKEN}"));
         let heads = world.gateway.request_heads();
-        let authorizations = world.tracker.authorizations();
+        let declined = World::new(declining(), Shared::None, Checks::Failing);
+        let filing = declined.observed("run", CAPABILITY, &selected());
+        let authorizations = declined.tracker.authorizations();
         let forge = world.forge_requests();
         let handed = heads.len() == 3
             && heads
                 .iter()
                 .all(|head| head.to_ascii_lowercase().contains(&bearer))
+            && filing.code == Some(0)
             && !authorizations.is_empty()
             && authorizations.iter().all(|held| held == &basic)
             && !forge.is_empty()
@@ -1217,6 +1215,7 @@ fn exercise(input: Value) -> Value {
             "deployment_clients_reach_the_developer_and_the_tail".to_string(),
             json!(handed),
         );
+        launched.push(filing);
         measured.insert(
             "selected".to_string(),
             json!({
@@ -1227,7 +1226,7 @@ fn exercise(input: Value) -> Value {
                 "prompts": prompts.len(),
                 "selected_only": selected_only,
                 "reviewed": reviewed,
-                "filed": filed,
+                "filed_nothing": filed_nothing,
                 "published": published,
                 "inspect_reads_only": inspect_reads_only,
             }),
@@ -1379,7 +1378,7 @@ fn exercise(input: Value) -> Value {
             && extended
             && committed_tail(&payload)
             && world.forge_writes("/pulls") == 0
-            && world.tracker.created().len() == 1
+            && world.tracker.created().is_empty()
             && world.stored_objects().contains("\"adopted\"")
             && world
                 .stored_objects()
@@ -1704,6 +1703,11 @@ fn exercise(input: Value) -> Value {
         );
         world.leased(SHORT_LEASE);
         world.tracker.down(true);
+        let pulls = world
+            .stub
+            .join("script")
+            .join(format!("POST_repos_{}_pulls", REPOSITORY.replace('/', "_")));
+        std::fs::write(&pulls, "429 1 normal").unwrap();
         let failed = world.observed("run", CAPABILITY, &selected());
         let paid = world.gateway.served();
         let refs = world.record_refs();
@@ -1713,28 +1717,7 @@ fn exercise(input: Value) -> Value {
             && paid == 3
             && refs.len() == 1
             && world.tracker.created().is_empty()
-            && world.remediation_branches().is_empty();
-        world.tracker.down(false);
-        let pulls = world
-            .stub
-            .join("script")
-            .join(format!("POST_repos_{}_pulls", REPOSITORY.replace('/', "_")));
-        std::fs::write(&pulls, "429 1 normal").unwrap();
-        let (forge_failed, forge_held) = match restart {
-            true => world.after_the_lease(&selected()),
-            false => (
-                Launched {
-                    code: None,
-                    stdout: String::new(),
-                    stderr: "no restart was asked for".to_string(),
-                },
-                0,
-            ),
-        };
-        let forge_tail_failed = forge_failed.code == Some(11)
-            && world.tracker.created().len() == 1
-            && world.remediation_branches().len() == 1
-            && world.gateway.served() == paid;
+            && world.remediation_branches().len() == 1;
         std::fs::remove_file(&pulls).unwrap();
         let (resumed, resumed_held) = match restart {
             true => world.after_the_lease(&selected()),
@@ -1754,13 +1737,13 @@ fn exercise(input: Value) -> Value {
             && after["reused"] == json!(["repair"])
             && after["evaluation"]["reused"] == json!(true)
             && committed_tail(&after)
-            && world.tracker.created().len() == 1
+            && world.tracker.created().is_empty()
             && world.forge_writes("/pulls") == 2
             && world.record_refs() == refs
             && generation(&resumed) == held;
         measured.insert(
             "tail_repeated_model_calls".to_string(),
-            json!(match tail_failed && forge_tail_failed && resumed_cleanly {
+            json!(match tail_failed && resumed_cleanly {
                 true => json!(repeated),
                 false => json!("not_settled"),
             }),
@@ -1769,19 +1752,62 @@ fn exercise(input: Value) -> Value {
             "tail".to_string(),
             json!({
                 "failed": failed.summary(),
-                "forge_failed": forge_failed.summary(),
                 "resumed": resumed.summary(),
-                "admission_held_retries": [forge_held, resumed_held],
+                "admission_held_retries": [resumed_held],
                 "paid_before": paid,
                 "paid_after": world.gateway.served(),
                 "tail_failed": tail_failed,
-                "forge_tail_failed": forge_tail_failed,
                 "resumed_cleanly": resumed_cleanly,
                 "tracker": world.tracker.lines(),
             }),
         );
         launched.push(failed);
-        launched.push(forge_failed);
+        launched.push(resumed);
+
+        let world = World::new(declining(), Shared::None, Checks::Failing);
+        world.leased(SHORT_LEASE);
+        world.tracker.down(true);
+        let failed = world.observed("run", CAPABILITY, &selected());
+        let paid = world.gateway.served();
+        let filing_failed = failed.code == Some(11)
+            && failed.stderr.contains("fiddle::factory::tail_incomplete")
+            && world.tracker.created().is_empty();
+        world.tracker.down(false);
+        let (resumed, resumed_held) = match restart {
+            true => world.after_the_lease(&selected()),
+            false => (
+                Launched {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: "no restart was asked for".to_string(),
+                },
+                0,
+            ),
+        };
+        let created = world.tracker.created();
+        let filed_once = resumed.code == Some(0)
+            && resumed.payload()["terminal"] == json!("no_change")
+            && created.len() == 1
+            && labels_of(&created[0]) == vec![UPSTREAM_BLOCKED.to_string(), marker()];
+        measured.insert(
+            "declined_tail_repeated_model_calls".to_string(),
+            json!(match filing_failed && filed_once {
+                true => json!(repeated_calls(&world, paid)),
+                false => json!("not_settled"),
+            }),
+        );
+        measured.insert(
+            "declined_tail".to_string(),
+            json!({
+                "failed": failed.summary(),
+                "resumed": resumed.summary(),
+                "admission_held_retries": [resumed_held],
+                "filing_failed": filing_failed,
+                "filed_once": filed_once,
+                "tracker": world.tracker.lines(),
+            }),
+        );
+        launched.push(failed);
         launched.push(resumed);
 
         let world = World::new(
@@ -1880,21 +1906,17 @@ fn exercise(input: Value) -> Value {
         launched.push(changed);
         launched.push(ruled);
 
-        let world = World::new(
-            repaired_and_judged("satisfied"),
-            Shared::None,
-            Checks::Failing,
-        );
+        let world = World::new(declining(), Shared::None, Checks::Failing);
         world
             .tracker
-            .holding(LEGACY_KEY, NEEDS_WORK, &rationale(FIXED_NOTE));
+            .holding(LEGACY_KEY, UPSTREAM_BLOCKED, &rationale(DECLINED_NOTE));
         let adopted = world.observed("run", CAPABILITY, &selected());
         let objects = world.stored_objects();
         let legacy_adopted = adopted.code == Some(0)
+            && adopted.payload()["terminal"] == json!("no_change")
             && world.tracker.created().is_empty()
             && objects.contains("\"adopted\"")
-            && objects.contains(LEGACY_KEY)
-            && committed_tail(&adopted.payload());
+            && objects.contains(LEGACY_KEY);
         qualification.push(("legacy_filing_adopted_after_exact_match", legacy_adopted));
         measured.insert(
             "adopted".to_string(),
@@ -1909,17 +1931,17 @@ fn exercise(input: Value) -> Value {
         );
         world
             .tracker
-            .holding(LEGACY_KEY, UPSTREAM_BLOCKED, &rationale(FIXED_NOTE));
+            .holding(LEGACY_KEY, NEEDS_WORK, &rationale(FIXED_NOTE));
         let mismatched = world.observed("run", CAPABILITY, &selected());
-        let suspension = &mismatched.payload()["suspension"];
-        let legacy_refused = mismatched.code == Some(10)
-            && suspension["node"] == json!("repair/cve-filing")
-            && suspension["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("payload"))
+        let legacy_refused = mismatched.code == Some(0)
+            && mismatched.payload()["terminal"] == json!("finished")
             && world.tracker.created().is_empty()
-            && world.remediation_branches().is_empty();
-        qualification.push(("legacy_filing_with_another_label_refused", legacy_refused));
+            && !world.stored_objects().contains(LEGACY_KEY)
+            && world.remediation_branches().len() == 1;
+        qualification.push((
+            "a_fixed_run_neither_files_nor_adopts_a_ticket",
+            legacy_refused,
+        ));
         measured.insert(
             "mismatched".to_string(),
             json!({"run": mismatched.summary(), "tracker": world.tracker.lines()}),
@@ -2022,6 +2044,11 @@ fn compose_cve_mitigation_without_absorbing_later_milestones() {
     );
     assert_eq!(
         measured["shared_tail_repeated_model_calls"],
+        json!(0),
+        "{measured:#}"
+    );
+    assert_eq!(
+        measured["declined_tail_repeated_model_calls"],
         json!(0),
         "{measured:#}"
     );
@@ -3042,4 +3069,42 @@ fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_its_verdict() {
     assert_eq!(verdicts[0]["cve"], json!(SELECTED), "{verdicts:#}");
     assert!(world.gateway.served() > 0, "the one unit asked the model");
     assert!(!printed(&[&run]), "no secret is printed");
+}
+
+#[test]
+fn a_fixed_advisory_files_no_ticket_and_a_declined_one_files_its_legacy_ticket() {
+    let fixed = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let published = fixed.observed("run", CAPABILITY, &selected());
+    let declined = World::new(declining(), Shared::None, Checks::Failing);
+    let blocked = declined.observed("run", CAPABILITY, &selected());
+    assert_eq!(published.code, Some(0), "{:#}", published.summary());
+    assert_eq!(
+        published.payload()["terminal"],
+        json!("finished"),
+        "{:#}",
+        published.summary()
+    );
+    assert_eq!(
+        fixed.remediation_branches().len(),
+        1,
+        "the fix was published, so this run is about a fix that landed"
+    );
+    assert_eq!(
+        fixed.tracker.created(),
+        Vec::<Value>::new(),
+        "a fix that landed files no ticket, as the legacy route files none"
+    );
+    assert_eq!(blocked.code, Some(0), "{:#}", blocked.summary());
+    let created = declined.tracker.created();
+    assert_eq!(created.len(), 1, "{:#}", blocked.summary());
+    assert_eq!(
+        labels_of(&created[0]),
+        vec![UPSTREAM_BLOCKED.to_string(), marker()],
+        "an advisory still open files its legacy ticket"
+    );
+    assert!(!printed(&[&published, &blocked]), "no secret is printed");
 }

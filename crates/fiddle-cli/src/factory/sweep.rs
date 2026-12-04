@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use fiddle_core::{InvocationRef, ProjectedFinding, Published, RunOutcome};
-use fiddle_runtime::cve::factory::{DECLINED_FILING_SEGMENT, FILING_SEGMENT, MITIGATE};
+use fiddle_runtime::cve::factory::{DECLINED_FILING_SEGMENT, MITIGATE};
 use fiddle_runtime::cve::sweep::{selected, Sweep, Unit, SWEEP};
 use fiddle_runtime::factory::agent_profile::TerminalKind;
 use fiddle_runtime::{ScanReport, Scanner, Wizcli};
@@ -53,10 +53,7 @@ fn receipt(report: &RunReport) -> Option<String> {
     report
         .effects
         .iter()
-        .find(|stage| {
-            let node = stage.node.as_str();
-            node.ends_with(FILING_SEGMENT) || node.ends_with(DECLINED_FILING_SEGMENT)
-        })
+        .find(|stage| stage.node.as_str().ends_with(DECLINED_FILING_SEGMENT))
         .and_then(|stage| stage.claim.as_ref())
         .and_then(|claim| claim.receipt.clone())
 }
