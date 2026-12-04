@@ -1053,10 +1053,11 @@ impl Session<'_, '_> {
             budget.clock.clone(),
             self.scope.cancel,
         )
-        .inspect(|account| {
-            if let Some(calls) = &budget.calls {
-                account.recording_calls(calls);
+        .and_then(|account| match &budget.calls {
+            Some(calls) if !account.recording_calls(calls) => {
+                Err(AccountError::CallsLogged { id: envelope })
             }
+            _ => Ok(account),
         });
         self.head = Some(head);
         self.account = Some(opened?);

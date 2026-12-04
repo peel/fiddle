@@ -48,7 +48,7 @@ impl ModelCall {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Calls {
     agent: String,
     model: String,
@@ -56,12 +56,12 @@ pub struct Calls {
 }
 
 impl Calls {
-    pub fn new(agent: &str, model: &str) -> Calls {
-        Calls {
+    pub fn new(agent: &str, model: &str) -> Option<Calls> {
+        (!agent.is_empty() && !model.is_empty()).then(|| Calls {
             agent: agent.to_string(),
             model: model.to_string(),
             held: Default::default(),
-        }
+        })
     }
 
     pub fn record(&self, usage: &rig_core::completion::Usage) {

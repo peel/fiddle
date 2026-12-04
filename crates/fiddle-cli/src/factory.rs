@@ -2453,7 +2453,10 @@ pub async fn run(
     }
     let cancel = CancellationToken::new();
     let descriptor = composed.entry.descriptor();
-    let calls = Calls::new(descriptor.id.0, clients.model_name().unwrap_or_default());
+    let calls = clients
+        .model_name()
+        .ok()
+        .and_then(|model| Calls::new(descriptor.id.0, model));
     let boundary = composed.input.clone();
     let observation = Observation {
         config,
@@ -2612,7 +2615,7 @@ pub async fn run(
             .as_ref()
             .and_then(|gated| gated.budget(factory, opened))
             .map(|budget| runner::Budget {
-                calls: Some(calls.clone()),
+                calls: calls.clone(),
                 ..budget
             }),
         context: Some(factory.context.settings()),
@@ -2731,7 +2734,7 @@ pub async fn run(
                 fan_outs: ran.fan_outs,
             },
             completion,
-            calls: calls.taken(),
+            calls: calls.as_ref().map(Calls::taken).unwrap_or_default(),
             started,
             finished,
         },
@@ -2766,7 +2769,7 @@ pub async fn run(
                 fan_outs: vec![],
             },
             completion: None,
-            calls: calls.taken(),
+            calls: calls.as_ref().map(Calls::taken).unwrap_or_default(),
             started,
             finished,
         },

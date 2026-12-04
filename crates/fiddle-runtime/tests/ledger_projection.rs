@@ -1,11 +1,11 @@
 use fiddle_core::AttemptId;
 use fiddle_runtime::journal::{model_calls, FileJournal};
-use fiddle_runtime::ledger::ModelCall;
 use fiddle_runtime::ledger::{
     project, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Coverage,
     Declaration, DeclarationError, DeclaredCheck, DeclaredOutcome, ExportDiagnostic, Harness, Name,
     OutcomeClass, Projection, Ref, Subject, Timestamp, Trigger, Verdict, WriteBatch,
 };
+use fiddle_runtime::ledger::{Calls, ModelCall};
 use fiddle_runtime::AttemptJournal;
 use rig_core::completion::Usage;
 use serde_json::{json, Value};
@@ -937,4 +937,11 @@ fn a_model_call_is_a_ledger_type() {
     };
     let call = ModelCall::observed("agent", "a-model", &usage, None);
     assert_eq!(call.tokens.as_ref().map(|tokens| tokens.input), Some(3));
+}
+
+#[test]
+fn a_call_log_names_its_agent_and_its_model() {
+    assert!(Calls::new("toil", "a-model").is_some());
+    assert!(Calls::new("", "a-model").is_none());
+    assert!(Calls::new("toil", "").is_none());
 }

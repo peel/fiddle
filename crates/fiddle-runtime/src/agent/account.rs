@@ -62,6 +62,12 @@ pub enum AccountError {
     )]
     Live { id: Digest },
 
+    #[error(
+        "the account of the envelope {id} already logs its model calls elsewhere, so the run's \
+         own log would miss them"
+    )]
+    CallsLogged { id: Digest },
+
     #[error(transparent)]
     Accounting(#[from] AccountingError),
 }

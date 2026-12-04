@@ -2036,7 +2036,7 @@ fn logged_request(path: &str) -> CompletionRequest {
 fn an_account_logs_one_model_call_for_each_answered_request() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let (_world, account) = logging_account("jira:ISP-P30", "logged").await;
-        let calls = fiddle_runtime::ledger::Calls::new("toil", "a-model");
+        let calls = fiddle_runtime::ledger::Calls::new("toil", "a-model").unwrap();
         assert!(
             account.recording_calls(&calls),
             "a fresh account takes one call log"
@@ -2076,10 +2076,11 @@ fn an_account_logs_one_model_call_for_each_answered_request() {
 fn an_account_logs_no_model_call_for_a_refused_or_failed_request() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let (_world, account) = logging_account("jira:ISP-P31", "unlogged").await;
-        let calls = fiddle_runtime::ledger::Calls::new("toil", "a-model");
+        let calls = fiddle_runtime::ledger::Calls::new("toil", "a-model").unwrap();
         assert!(account.recording_calls(&calls));
         assert!(
-            !account.recording_calls(&fiddle_runtime::ledger::Calls::new("other", "b-model")),
+            !account
+                .recording_calls(&fiddle_runtime::ledger::Calls::new("other", "b-model").unwrap()),
             "an account keeps the first call log it was given"
         );
         let gateway = Gateway::new(&account);
