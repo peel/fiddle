@@ -1858,7 +1858,7 @@ fn exercise(input: Value) -> Value {
 
         let script: Vec<Answering> = repaired_and_judged("satisfied")
             .into_iter()
-            .chain(repaired_and_judged("satisfied"))
+            .chain(repaired_and_judged("unsatisfied"))
             .chain([Answering::Always(said("satisfied"))])
             .collect();
         let world = World::new(script, Shared::None, Checks::Failing);
@@ -1880,7 +1880,7 @@ fn exercise(input: Value) -> Value {
         let changed = world.observed("run", CAPABILITY, &asked(SELECTED, "CRITICAL"));
         let paid_changed = world.gateway.served();
         let advisory_invalidates = first.code == Some(11)
-            && changed.code == Some(11)
+            && changed.code == Some(12)
             && world.generation(&asked(SELECTED, "CRITICAL")) != held
             && paid == 3
             && paid_changed == paid + 3;
