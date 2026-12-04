@@ -768,11 +768,45 @@ impl World {
         document.push_str(&format!(
             "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\n\
              actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
-             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n",
+             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n\
+             waiting = {{ outcome = \"waiting\" }}\nhanded_off = {{ outcome = \"rejected\" }}\n",
             ledger.url,
             toml_string(&spool),
         ));
         std::fs::write(&self.observed_config, document).unwrap();
+    }
+
+    fn raise_ledgered(&self, calls: u64) -> Launched {
+        let calls = calls.to_string();
+        self.launch_with(
+            &self.observed_config,
+            &[
+                "budget",
+                "raise",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                "{}",
+                "--operator",
+                "an-operator",
+                "--reason",
+                "the run needs more calls",
+                "--max-calls",
+                &calls,
+            ],
+            &[(LEDGER_TOKEN_VARIABLE, LEDGER_TOKEN)],
+        )
+    }
+
+    fn budgeted(&self, calls: u64) {
+        let document = std::fs::read_to_string(&self.observed_config).unwrap();
+        assert!(document.contains("max_calls = 12\n"));
+        std::fs::write(
+            &self.observed_config,
+            document.replace("max_calls = 12\n", &format!("max_calls = {calls}\n")),
+        )
+        .unwrap();
     }
 
     fn run_ledgered(&self, token: &str) -> Launched {
@@ -1725,20 +1759,94 @@ fn an_observed_toil_run_exports_one_run_with_one_usage_line_for_its_model() {
     assert!(!String::from_utf8_lossy(&posted[0]).contains(token));
 }
 
+fn batches(ledger: &support::Ledger) -> Vec<Value> {
+    ledger
+        .posted()
+        .iter()
+        .map(|batch| serde_json::from_slice(batch).unwrap())
+        .collect()
+}
+
+fn finished_usage(batch: &Value) -> Value {
+    batch["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["type"] == "run.finished")
+        .map(|record| record["usage"].clone())
+        .unwrap_or(Value::Null)
+}
+
 #[test]
-fn a_rerun_over_charged_requests_refuses_its_export_rather_than_report_part_of_them() {
+fn a_suspended_run_and_its_resume_export_every_charged_call_once() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("eligible");
+    world.budgeted(3);
+    world.ledgered(&ledger);
+    let first = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(first.code, Some(10), "{:#}", first.summary());
+    let suspended = world.gateway.served() as u64;
+    assert!(suspended > 0, "the run spends before it suspends");
+    std::thread::sleep(LEASE_LAPSE);
+    let raised = world.raise_ledgered(12);
+    assert_eq!(raised.code, Some(0), "{:#}", raised.summary());
+    let resumed = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(resumed.code, Some(0), "{:#}", resumed.summary());
+    let served = world.gateway.served() as u64;
+    assert!(served > suspended, "the resume sends its own requests");
+    let usage: Vec<Value> = batches(&ledger).iter().map(finished_usage).collect();
+    println!("usage {usage:?} over {suspended} then {served} served requests");
+    assert_eq!(usage.len(), 2, "one batch for each run: {usage:?}");
+    assert_eq!(usage[0][0]["calls"], json!(suspended), "{usage:?}");
+    assert_eq!(
+        usage[0][0]["input_tokens"],
+        json!(150 * suspended),
+        "{usage:?}"
+    );
+    assert_eq!(usage[1][0]["calls"], json!(served - suspended), "{usage:?}");
+    assert_eq!(
+        usage[1][0]["input_tokens"],
+        json!(150 * (served - suspended)),
+        "{usage:?}"
+    );
+}
+
+#[test]
+fn a_rejected_observed_run_exports_the_calls_it_charged() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("rejected");
+    world.ledgered(&ledger);
+    let run = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(run.code, Some(12), "{:#}", run.summary());
+    let served = world.gateway.served() as u64;
+    let posted = batches(&ledger);
+    assert_eq!(posted.len(), 1, "{:#}", run.summary());
+    let finished: Vec<&Value> = posted[0]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == "run.finished")
+        .collect();
+    println!("{} over {served} served requests", finished[0]);
+    assert_eq!(finished[0]["outcome"], json!("rejected"), "{:#}", posted[0]);
+    assert_eq!(
+        finished[0]["usage"][0]["calls"],
+        json!(served),
+        "{:#}",
+        posted[0]
+    );
+    assert!(run.stderr.contains("export = delivered"), "{}", run.stderr);
+    assert!(!run.stderr.contains(LEDGER_TOKEN) && !run.stdout.contains(LEDGER_TOKEN));
+}
+
+#[test]
+fn a_rerun_with_no_new_request_exports_no_usage_and_counts_nothing_twice() {
     let ledger = support::Ledger::answering(support::Answers::Factory);
     let world = World::leasing("eligible");
     world.ledgered(&ledger);
     let first = world.run_ledgered(LEDGER_TOKEN);
     assert_eq!(first.code, Some(0), "{:#}", first.summary());
     let paid = world.gateway.served() as u64;
-    assert_eq!(
-        first.payload()["export"]["status"],
-        json!("delivered"),
-        "{:#}",
-        first.summary()
-    );
     std::thread::sleep(LEASE_LAPSE);
     world.clone_the_record();
     let rerun = world.run_ledgered(LEDGER_TOKEN);
@@ -1748,25 +1856,15 @@ fn a_rerun_over_charged_requests_refuses_its_export_rather_than_report_part_of_t
         paid,
         "the rerun sends no request"
     );
-    let export = &rerun.payload()["export"];
-    println!("rerun export {export} after {paid} charged requests");
     assert_eq!(
-        export["status"],
-        json!("unexported"),
+        rerun.payload()["export"]["status"],
+        json!("delivered"),
         "{:#}",
         rerun.summary()
     );
-    let diagnostics = export["diagnostics"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic["diagnostic"] == "usage_unrecorded"
-                && diagnostic["observed"] == json!(paid)
-                && diagnostic["recorded"] == json!(0)),
-        "{export:#}"
-    );
-    assert_eq!(ledger.posted().len(), 1, "only the first run posts a batch");
+    let usage: Vec<Value> = batches(&ledger).iter().map(finished_usage).collect();
+    println!("usage {usage:?} after {paid} served requests");
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    assert_eq!(usage[0][0]["calls"], json!(paid), "{usage:?}");
+    assert_eq!(usage[1], json!([]), "the rerun charged nothing: {usage:?}");
 }

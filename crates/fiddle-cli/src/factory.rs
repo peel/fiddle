@@ -1806,9 +1806,79 @@ pub struct RunReport {
     pub context: ContextView,
     pub scheduling: SchedulingView,
     pub completion: Option<Completion>,
-    pub calls: Vec<ModelCall>,
-    pub started: SystemTime,
-    pub finished: SystemTime,
+}
+
+pub struct RunLog {
+    started: SystemTime,
+    held: std::sync::Mutex<Logged>,
+}
+
+#[derive(Default)]
+struct Logged {
+    capability: Option<&'static str>,
+    calls: Option<Calls>,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl RunLog {
+    pub fn new() -> RunLog {
+        RunLog {
+            started: SystemTime::now(),
+            held: Default::default(),
+        }
+    }
+
+    pub fn started(&self) -> SystemTime {
+        self.started
+    }
+
+    pub fn capability(&self) -> Option<&'static str> {
+        self.locked().capability
+    }
+
+    pub fn calls(&self) -> Vec<ModelCall> {
+        self.locked()
+            .calls
+            .as_ref()
+            .map(Calls::taken)
+            .unwrap_or_default()
+    }
+
+    pub fn charged(&self) -> Option<u64> {
+        let logged = self.locked();
+        Some(logged.after?.saturating_sub(logged.before?))
+    }
+
+    fn opened(&self, capability: &'static str, calls: Option<Calls>) {
+        let mut logged = self.locked();
+        logged.capability = Some(capability);
+        logged.calls = calls;
+    }
+
+    fn charged_before(&self, calls: u64) {
+        self.locked().before = Some(calls);
+    }
+
+    fn charged_after(&self, calls: u64) {
+        self.locked().after = Some(calls);
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, Logged> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Default for RunLog {
+    fn default() -> RunLog {
+        RunLog::new()
+    }
+}
+
+fn charged_calls(head: &RecordHead, generation: GenerationId) -> u64 {
+    budget_view(head.record(), generation).map_or(0, |view| view.actual.calls)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2438,7 +2508,27 @@ pub async fn run(
     capability: Option<&str>,
     input: Option<&str>,
 ) -> Result<RunReport, FactoryError> {
-    let started = SystemTime::now();
+    run_logged(
+        application,
+        config,
+        path,
+        reference,
+        capability,
+        input,
+        &RunLog::new(),
+    )
+    .await
+}
+
+pub async fn run_logged(
+    application: &Application,
+    config: &Config,
+    path: &Path,
+    reference: &InvocationRef,
+    capability: Option<&str>,
+    input: Option<&str>,
+    log: &RunLog,
+) -> Result<RunReport, FactoryError> {
     let factory = selected(config, path)?;
     let store = factory
         .record
@@ -2457,6 +2547,7 @@ pub async fn run(
         .model_name()
         .ok()
         .and_then(|model| Calls::new(descriptor.id.0, model));
+    log.opened(descriptor.id.0, calls.clone());
     let boundary = composed.input.clone();
     let observation = Observation {
         config,
@@ -2585,11 +2676,16 @@ pub async fn run(
     };
     let metered = gated.as_ref().is_some_and(|gated| gated.metering.is_some());
     let opened = match metered {
-        true => authority
-            .read(&cancel)
-            .await
-            .map_err(|error| store.store_refusal(error))?
-            .and_then(|head| {
+        true => {
+            let head = authority
+                .read(&cancel)
+                .await
+                .map_err(|error| store.store_refusal(error))?;
+            log.charged_before(
+                head.as_ref()
+                    .map_or(0, |head| charged_calls(head, generation)),
+            );
+            head.and_then(|head| {
                 let room = implementation_room(head.record(), generation).ok()??;
                 head.record()
                     .accounts
@@ -2600,7 +2696,8 @@ pub async fn run(
                         verification: account.verification,
                         room,
                     })
-            }),
+            })
+        }
         false => None,
     };
     let planned = Work {
@@ -2669,7 +2766,14 @@ pub async fn run(
         Err(error) if error.exhausts_the_budget() => {
             (None, Some(store.redacted(&error.to_string())))
         }
-        Err(error) => return Err(store.run_refusal(error)),
+        Err(error) => {
+            if metered {
+                if let Ok(Some(head)) = authority.read(&cancel).await {
+                    log.charged_after(charged_calls(&head, generation));
+                }
+            }
+            return Err(store.run_refusal(error));
+        }
     };
     let completing = observing.and_then(|observing| observing.completion);
     let completion = match (&ran, completing) {
@@ -2696,6 +2800,9 @@ pub async fn run(
         }
         false => (None, None),
     };
+    if let Some(view) = &budget {
+        log.charged_after(view.actual.calls);
+    }
     let producer = gated.as_ref().map(|gated| ProducerView::of(&gated.profile));
     let record_ref = authority.record_ref();
     let reference = invocation.clone();
@@ -2703,7 +2810,6 @@ pub async fn run(
     let isolation = factory.isolation_profile;
     let settings = factory.context.settings();
     let pools = factory.resources.pools();
-    let finished = SystemTime::now();
     Ok(match ran {
         Some(ran) => RunReport {
             reference,
@@ -2734,9 +2840,6 @@ pub async fn run(
                 fan_outs: ran.fan_outs,
             },
             completion,
-            calls: calls.as_ref().map(Calls::taken).unwrap_or_default(),
-            started,
-            finished,
         },
         None => RunReport {
             reference,
@@ -2769,9 +2872,6 @@ pub async fn run(
                 fan_outs: vec![],
             },
             completion: None,
-            calls: calls.as_ref().map(Calls::taken).unwrap_or_default(),
-            started,
-            finished,
         },
     })
 }

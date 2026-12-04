@@ -1999,50 +1999,41 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let reference = reference_from(invocation_ref)?;
             if routed(&cli.config)? {
                 let config = config::load(&cli.config)?;
-                let report = factory::run(
+                let log = factory::RunLog::new();
+                let ran = factory::run_logged(
                     &factory::BUILT_IN,
                     &config,
                     &cli.config,
                     &reference,
                     capability.as_deref(),
                     input.as_deref(),
-                )
-                .await?;
-                let outcome = report.outcome();
-                let activation = fiddle_runtime::ledger::observed_activation(&ObservedRun {
-                    attempt: fiddle_runtime::evidence::mint_attempt_id(),
-                    reference: &report.reference,
-                    outcome: &outcome,
-                    calls: &report.calls,
-                    trigger: trigger_of(&config),
-                    started: report.started,
-                    finished: report.finished,
-                });
-                let charged = report
-                    .budget
-                    .as_ref()
-                    .map_or(0, |budget| budget.actual.calls);
-                let cancel = CancellationToken::new();
-                let (_, export) = exported(
-                    &config,
-                    fiddle_core::CapabilityId(report.capability),
-                    &reference,
-                    &activation,
-                    |projection| {
-                        fiddle_runtime::ledger::usage_gap(
-                            projection.run_id(),
-                            &Ok(report.calls.clone()),
-                            charged,
-                            &[],
-                        )
-                    },
-                    &cancel,
+                    &log,
                 )
                 .await;
+                let ended = match &ran {
+                    Ok(report) => Some(report.outcome()),
+                    Err(error) => spent_before(error, &log),
+                };
+                let export = match (&ended, log.capability()) {
+                    (Some(outcome), Some(capability)) => {
+                        Some(observed_export(&config, capability, &reference, outcome, &log).await)
+                    }
+                    _ => None,
+                };
+                let report = match ran {
+                    Ok(report) => report,
+                    Err(error) => {
+                        if let Some(export) = &export {
+                            eprintln!("{}", render::export_note(export));
+                        }
+                        return Err(error.into());
+                    }
+                };
                 match *json {
-                    true => println!("{}", render::factory_run_json(&report, Some(&export))),
+                    true => println!("{}", render::factory_run_json(&report, export.as_ref())),
                     false => println!("{}", render::factory_run_human(&report)),
                 }
+                let outcome = report.outcome();
                 render::rejection(&outcome);
                 return Ok(outcome);
             }
@@ -2171,6 +2162,70 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
         }
     }
 }
+
+fn spent_before(error: &factory::FactoryError, log: &factory::RunLog) -> Option<RunOutcome> {
+    if log.calls().is_empty() && log.charged().unwrap_or(0) == 0 {
+        return None;
+    }
+    let reason = fiddle_core::Published::of(error.to_string());
+    Some(match error.exit() {
+        Exit::Waiting => RunOutcome::Suspended { reason },
+        Exit::Rejected => RunOutcome::Rejected {
+            findings: vec![reason],
+        },
+        Exit::Retryable => RunOutcome::Retryable { reason },
+        Exit::Ran(_) | Exit::InvalidInput | Exit::Failed => RunOutcome::Failed { error: reason },
+    })
+}
+
+async fn observed_export(
+    config: &config::Config,
+    capability: &'static str,
+    reference: &InvocationRef,
+    outcome: &RunOutcome,
+    log: &factory::RunLog,
+) -> ExportReport {
+    let calls = log.calls();
+    let invocation = reference.as_str();
+    let activation = fiddle_runtime::ledger::observed_activation(&ObservedRun {
+        attempt: fiddle_runtime::evidence::mint_attempt_id(),
+        reference: &invocation,
+        outcome,
+        calls: &calls,
+        trigger: trigger_of(config),
+        started: log.started(),
+        finished: std::time::SystemTime::now(),
+    });
+    let charged = log.charged();
+    let cancel = CancellationToken::new();
+    let (_, export) = exported(
+        config,
+        fiddle_core::CapabilityId(capability),
+        reference,
+        &activation,
+        |projection| match charged {
+            Some(charged) => fiddle_runtime::ledger::usage_gap(
+                projection.run_id(),
+                &Ok(calls.clone()),
+                charged,
+                &[],
+            ),
+            None if calls.is_empty() => None,
+            None => fiddle_runtime::ledger::usage_gap(
+                projection.run_id(),
+                &Ok(calls.clone()),
+                0,
+                &[UNREAD_CHARGES.to_string()],
+            ),
+        },
+        &cancel,
+    )
+    .await;
+    export
+}
+
+const UNREAD_CHARGES: &str =
+    "the record was not read after the run, so the calls it charged are unknown";
 
 fn trigger_of(config: &config::Config) -> fiddle_runtime::ledger::Trigger {
     config

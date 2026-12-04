@@ -1599,6 +1599,10 @@ pub fn run_human(reported: &Reported<'_>) -> String {
     out
 }
 
+pub fn export_note(export: &ExportReport) -> String {
+    format!("export = {}", export_line(export))
+}
+
 fn export_line(export: &ExportReport) -> String {
     let status = serde_json::to_value(export.status)
         .ok()
