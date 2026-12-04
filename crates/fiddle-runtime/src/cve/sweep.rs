@@ -357,6 +357,8 @@ mod tests {
         assert_eq!(compared, 20, "10 pairs of 5 outcomes, each in both orders");
     }
 
+    type Written = Option<(Option<&'static str>, Option<bool>)>;
+
     #[test]
     fn a_fixed_advisory_writes_no_row_and_an_open_one_writes_the_legacy_row() {
         let chosen = selected(
@@ -387,7 +389,7 @@ mod tests {
             (Some(TerminalKind::Rejected), rejected(), false),
             (None, RunOutcome::Failed { error: reason() }, false),
         ];
-        let rows: Vec<(Settled, Option<(Option<&str>, Option<bool>)>)> = cases
+        let rows: Vec<(Settled, Written)> = cases
             .into_iter()
             .map(|(terminal, outcome, bounded)| {
                 let sweep = Sweep {
