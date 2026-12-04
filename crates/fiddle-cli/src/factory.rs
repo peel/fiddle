@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 use fiddle_core::{
@@ -66,6 +66,7 @@ use fiddle_runtime::factory::worker::{
 };
 use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::git::GitCli;
+use fiddle_runtime::ledger::{Calls, ModelCall};
 use fiddle_runtime::workspace::WorkspacePath;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -1805,6 +1806,9 @@ pub struct RunReport {
     pub context: ContextView,
     pub scheduling: SchedulingView,
     pub completion: Option<Completion>,
+    pub calls: Vec<ModelCall>,
+    pub started: SystemTime,
+    pub finished: SystemTime,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2434,6 +2438,7 @@ pub async fn run(
     capability: Option<&str>,
     input: Option<&str>,
 ) -> Result<RunReport, FactoryError> {
+    let started = SystemTime::now();
     let factory = selected(config, path)?;
     let store = factory
         .record
@@ -2448,6 +2453,7 @@ pub async fn run(
     }
     let cancel = CancellationToken::new();
     let descriptor = composed.entry.descriptor();
+    let calls = Calls::new(descriptor.id.0, clients.model_name().unwrap_or_default());
     let boundary = composed.input.clone();
     let observation = Observation {
         config,
@@ -2604,7 +2610,11 @@ pub async fn run(
         tail: gated.as_ref().and_then(Gated::tail),
         budget: gated
             .as_ref()
-            .and_then(|gated| gated.budget(factory, opened)),
+            .and_then(|gated| gated.budget(factory, opened))
+            .map(|budget| runner::Budget {
+                calls: Some(calls.clone()),
+                ..budget
+            }),
         context: Some(factory.context.settings()),
         resources: factory.resources.pools(),
     };
@@ -2690,6 +2700,7 @@ pub async fn run(
     let isolation = factory.isolation_profile;
     let settings = factory.context.settings();
     let pools = factory.resources.pools();
+    let finished = SystemTime::now();
     Ok(match ran {
         Some(ran) => RunReport {
             reference,
@@ -2720,6 +2731,9 @@ pub async fn run(
                 fan_outs: ran.fan_outs,
             },
             completion,
+            calls: calls.taken(),
+            started,
+            finished,
         },
         None => RunReport {
             reference,
@@ -2752,6 +2766,9 @@ pub async fn run(
                 fan_outs: vec![],
             },
             completion: None,
+            calls: calls.taken(),
+            started,
+            finished,
         },
     })
 }
@@ -3230,7 +3247,7 @@ async fn serve(
             )
             .await?;
             let answer = match json {
-                true => render::factory_run_json(&report),
+                true => render::factory_run_json(&report, None),
                 false => render::factory_run_human(&report),
             };
             Ok((answer, report.outcome()))

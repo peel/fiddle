@@ -16,7 +16,10 @@ use fiddle_runtime::effect::{DeploymentPolicy, EffectContext, Executor, StepPara
 use fiddle_runtime::human::interpret::InterpretationBounds;
 use fiddle_runtime::human::DecisionChannel;
 use fiddle_runtime::journal::{MeteredModel, ModelMeter};
-use fiddle_runtime::ledger::{Activated, ExportContext, ExportReport, Exporter};
+use fiddle_runtime::ledger::{
+    Activated, Activation, ExportContext, ExportDiagnostic, ExportReport, Exporter, ObservedRun,
+    Projection, ProjectionError,
+};
 use fiddle_runtime::ports::{ChangePort, WorkItemPort};
 use fiddle_runtime::toil::{Eligible, Refusal, Source, TicketFacts};
 use fiddle_runtime::{
@@ -2005,11 +2008,41 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                     input.as_deref(),
                 )
                 .await?;
+                let outcome = report.outcome();
+                let activation = fiddle_runtime::ledger::observed_activation(&ObservedRun {
+                    attempt: fiddle_runtime::evidence::mint_attempt_id(),
+                    reference: &report.reference,
+                    outcome: &outcome,
+                    calls: &report.calls,
+                    trigger: trigger_of(&config),
+                    started: report.started,
+                    finished: report.finished,
+                });
+                let charged = report
+                    .budget
+                    .as_ref()
+                    .map_or(0, |budget| budget.actual.calls);
+                let cancel = CancellationToken::new();
+                let (_, export) = exported(
+                    &config,
+                    fiddle_core::CapabilityId(report.capability),
+                    &reference,
+                    &activation,
+                    |projection| {
+                        fiddle_runtime::ledger::usage_gap(
+                            projection.run_id(),
+                            &Ok(report.calls.clone()),
+                            charged,
+                            &[],
+                        )
+                    },
+                    &cancel,
+                )
+                .await;
                 match *json {
-                    true => println!("{}", render::factory_run_json(&report)),
+                    true => println!("{}", render::factory_run_json(&report, Some(&export))),
                     false => println!("{}", render::factory_run_human(&report)),
                 }
-                let outcome = report.outcome();
                 render::rejection(&outcome);
                 return Ok(outcome);
             }
@@ -2093,43 +2126,26 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let activation = fiddle_runtime::ledger::activation(&Activated {
                 bundle: &record.bundle,
                 calls,
-                trigger: config
-                    .ledger
-                    .as_ref()
-                    .map(|ledger| ledger.trigger)
-                    .unwrap_or(fiddle_runtime::ledger::Trigger::Manual),
+                trigger: trigger_of(&config),
                 started,
                 finished,
             });
-            let projection = fiddle_runtime::ledger::declared(
-                config.ledger.as_ref().map(|ledger| &ledger.declaration),
+            let (projection, export) = exported(
+                &config,
+                selection.id(),
+                &reference,
                 &activation,
-            );
-            let export = match (&config.ledger, &projection) {
-                (None, _) => ExportReport::unconfigured(),
-                (Some(_), Err(error)) => ExportReport::unprojected(error),
-                (Some(ledger), Ok(projection)) => {
-                    let gap = fiddle_runtime::ledger::usage_gap(
+                |projection| {
+                    fiddle_runtime::ledger::usage_gap(
                         projection.run_id(),
                         &record.model_calls,
                         meter.observed(),
                         &meter.unrecorded(),
-                    );
-                    ledger_exporter(ledger, config.ledger_rule())
-                        .export(
-                            projection,
-                            gap,
-                            &ExportContext {
-                                capability: selection.id(),
-                                project: &config.project.name,
-                                invocation_ref: &reference.as_str(),
-                                work: config.report.dir.clone(),
-                                cancel: &cancel,
-                            },
-                        )
-                        .await
-                }
-            };
+                    )
+                },
+                &cancel,
+            )
+            .await;
 
             if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
                 eprintln!("{note}");
@@ -2154,6 +2170,48 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             Ok(record.bundle.outcome)
         }
     }
+}
+
+fn trigger_of(config: &config::Config) -> fiddle_runtime::ledger::Trigger {
+    config
+        .ledger
+        .as_ref()
+        .map(|ledger| ledger.trigger)
+        .unwrap_or(fiddle_runtime::ledger::Trigger::Manual)
+}
+
+async fn exported(
+    config: &config::Config,
+    capability: fiddle_core::CapabilityId,
+    reference: &InvocationRef,
+    activation: &Activation,
+    gap: impl FnOnce(&Projection) -> Option<ExportDiagnostic>,
+    cancel: &CancellationToken,
+) -> (Result<Projection, ProjectionError>, ExportReport) {
+    let projection = fiddle_runtime::ledger::declared(
+        config.ledger.as_ref().map(|ledger| &ledger.declaration),
+        activation,
+    );
+    let export = match (&config.ledger, &projection) {
+        (None, _) => ExportReport::unconfigured(),
+        (Some(_), Err(error)) => ExportReport::unprojected(error),
+        (Some(ledger), Ok(projection)) => {
+            ledger_exporter(ledger, config.ledger_rule())
+                .export(
+                    projection,
+                    gap(projection),
+                    &ExportContext {
+                        capability,
+                        project: &config.project.name,
+                        invocation_ref: &reference.as_str(),
+                        work: config.report.dir.clone(),
+                        cancel,
+                    },
+                )
+                .await
+        }
+    };
+    (projection, export)
 }
 
 #[cfg(test)]

@@ -18,14 +18,15 @@ table.
 
 `fiddle run` reads the document first (`routed` in
 `crates/fiddle-cli/src/main.rs`). A document with a `[factory]` table runs
-`factory::run` and returns before the export. Only the legacy branch calls
-`ledger_exporter(...).export`. An observed run therefore exports no ledger
-batch, as "Spool retention" in `docs/factory/observed-operations.md` says.
+`factory::run`. Both branches then call `exported`, which calls
+`ledger_exporter(...).export`. An observed run exports one activation, as
+"Spool retention" in `docs/factory/observed-operations.md` says. The lane
+still runs the legacy route, because the script refuses any other report.
 
 The two routes print different schemas. The legacy route prints `RUN_SCHEMA`,
 `fiddle.run.v0`, with an `export` object. The observed route prints
-`FACTORY_RUN_SCHEMA`, `fiddle.run.v1`. The lane refuses a run report that is
-not `fiddle.run.v0` with an `export` object.
+`FACTORY_RUN_SCHEMA`, `fiddle.run.v1`, also with an `export` object. The
+lane refuses a run report that is not `fiddle.run.v0` with an `export` object.
 
 ## Prerequisites
 

@@ -757,6 +757,10 @@ impl World {
     }
 
     fn launch(&self, config: &Path, args: &[&str]) -> Launched {
+        self.launch_with(config, args, &[])
+    }
+
+    fn launch_with(&self, config: &Path, args: &[&str], extra: &[(&str, &str)]) -> Launched {
         let mut command = std::process::Command::new(support::fiddle_binary());
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
@@ -768,6 +772,7 @@ impl World {
             .env(FORGE_CREDENTIAL, FORGE_SENTINEL)
             .env(JIRA_USER, "nobody@example.com")
             .env(JIRA_TOKEN, JIRA_SENTINEL)
+            .envs(extra.iter().copied())
             .output()
             .unwrap();
         Launched {
@@ -1640,4 +1645,72 @@ fn compose_toil_through_the_observed_runtime() {
     assert_eq!(present["branch_unmoved"], json!(true), "{present:#}");
     assert_eq!(present["pull_requests"], json!([1, 1]), "{present:#}");
     assert_eq!(present["links"], json!([1, 1]), "{present:#}");
+}
+
+#[test]
+fn an_observed_toil_run_exports_one_run_with_one_usage_line_for_its_model() {
+    let token = "fl-observed-ledger-token-never-printed-4b1c";
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::paired("eligible", Route::Observed);
+    let spool = world
+        .scenario
+        .dir()
+        .join("ledger-spool")
+        .join("fiddle.ndjson");
+    let mut document = std::fs::read_to_string(&world.observed_config).unwrap();
+    document.push_str(&format!(
+        "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"FIDDLE_LEDGER_TOKEN_UNDER_TEST\" }}\n\
+         actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
+         finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n",
+        ledger.url,
+        toml_string(&spool),
+    ));
+    std::fs::write(&world.observed_config, document).unwrap();
+    let run = world.launch_with(
+        &world.observed_config,
+        &[
+            "run",
+            REFERENCE,
+            "--capability",
+            CAPABILITY,
+            "--input",
+            "{}",
+        ],
+        &[("FIDDLE_LEDGER_TOKEN_UNDER_TEST", token)],
+    );
+    let served = world.gateway.served() as u64;
+    let posted = ledger.posted();
+    assert_eq!(
+        posted.len(),
+        1,
+        "one batch at the activation boundary: {:#}",
+        run.summary()
+    );
+    let batch: Value = serde_json::from_slice(&posted[0]).unwrap();
+    let finished: Vec<&Value> = batch["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == "run.finished")
+        .collect();
+    assert_eq!(finished.len(), 1, "{batch:#}");
+    let usage = &finished[0]["usage"];
+    println!("usage {usage} over {served} model requests");
+    assert!(served > 0);
+    assert_eq!(usage.as_array().map(Vec::len), Some(1), "{batch:#}");
+    assert_eq!(usage[0]["model"], json!("a-model"), "{batch:#}");
+    assert_eq!(
+        usage[0]["calls"],
+        json!(served),
+        "one call per served request: {batch:#}"
+    );
+    assert_eq!(usage[0]["input_tokens"], json!(150 * served), "{batch:#}");
+    assert_eq!(
+        run.payload()["export"]["status"],
+        json!("delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert!(!run.stdout.contains(token) && !run.stderr.contains(token));
+    assert!(!String::from_utf8_lossy(&posted[0]).contains(token));
 }
