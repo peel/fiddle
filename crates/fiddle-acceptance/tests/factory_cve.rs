@@ -1863,7 +1863,11 @@ fn exercise(input: Value) -> Value {
             .collect();
         let world = World::new(script, Shared::None, Checks::Failing);
         world.leased(SHORT_LEASE);
-        world.tracker.down(true);
+        let pulls = world
+            .stub
+            .join("script")
+            .join(format!("POST_repos_{}_pulls", REPOSITORY.replace('/', "_")));
+        std::fs::write(&pulls, "429 1 normal").unwrap();
         let first = world.observed("run", CAPABILITY, &selected());
         let held = world.generation(&selected());
         let paid = world.gateway.served();
@@ -1879,7 +1883,7 @@ fn exercise(input: Value) -> Value {
         ));
         git(&world.clone, &["fetch", "-q", "origin", "main"]);
         world.write(&base, "trusted-host", "");
-        world.tracker.down(false);
+        std::fs::remove_file(&pulls).unwrap();
         let (ruled, ruled_held) = world.after_the_lease(&selected());
         let rule_invalidates = ruled.code == Some(0)
             && generation(&ruled) == held
@@ -3042,7 +3046,7 @@ fn a_sweep_refuses_a_scan_it_cannot_read_before_any_unit() {
 }
 
 #[test]
-fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_its_verdict() {
+fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_no_row_for_its_fix() {
     let world = World::new(
         repaired_and_judged("satisfied"),
         Shared::Under,
@@ -3065,8 +3069,18 @@ fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_its_verdict() {
     let verdicts: Value =
         serde_json::from_slice(&std::fs::read(world.reports().join("verdicts.json")).unwrap())
             .unwrap();
-    assert_eq!(verdicts.as_array().map(Vec::len), Some(1), "{verdicts:#}");
-    assert_eq!(verdicts[0]["cve"], json!(SELECTED), "{verdicts:#}");
+    assert_eq!(
+        payload["units"][0]["settled"],
+        json!("fixed"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert_eq!(
+        verdicts,
+        json!([]),
+        "a fix that landed writes no row, as the legacy route writes none"
+    );
     assert!(world.gateway.served() > 0, "the one unit asked the model");
     assert!(!printed(&[&run]), "no secret is printed");
 }
