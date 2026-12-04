@@ -149,6 +149,7 @@ refusal does not replace the decoded path.
 | `fiddle::factory::ineligible` | 2 | the route does not take this work |
 | `fiddle::factory::unobservable` | 2 | the capability cannot observe this reference |
 | `fiddle::factory::record_refused` | 2 | the store refuses the record namespace, the remote or the repository: an invalid `record_prefix`; a remote form, URL rewrite or configured remote of the same name that the store does not accept; a repository that takes its git directory or objects from another repository; a shallow repository; a github.com remote of another repository than `[github]`, or with no `[github]` table |
+| `fiddle::factory::transcript_switch` | 2 | `FIDDLE_TRANSCRIPT` holds a value other than `1` or `0`; nothing was sent to the model |
 | `fiddle::factory::record_unavailable` | 11 | the record repository or the remote does not answer, the remote could not lock the record ref, or a record write cannot be settled now |
 | `fiddle::factory::record_moved` | 11 | another writer moved the record during this run |
 | `fiddle::factory::facts_unavailable` | 11 | a fact source cannot be read now |
