@@ -3128,3 +3128,123 @@ fn a_fixed_advisory_files_no_ticket_and_a_declined_one_files_its_legacy_ticket()
     );
     assert!(!printed(&[&published, &blocked]), "no secret is printed");
 }
+
+const SECOND: &str = "CVE-2026-3333";
+
+fn two_advisories_scan() -> Value {
+    json!({
+        "status": {"state": "SUCCESS"},
+        "result": {
+            "libraries": [{
+                "name": PACKAGE,
+                "version": CURRENT,
+                "vulnerabilities": [
+                    {"name": SELECTED, "severity": "HIGH", "fixedVersion": FIXED, "hasExploit": false},
+                    {"name": SECOND, "severity": "HIGH", "fixedVersion": FIXED, "hasExploit": false},
+                ],
+            }],
+            "osPackages": [],
+        },
+    })
+}
+
+fn repaired_for(advisory: &str, version: &str) -> Vec<Answering> {
+    let report = said(
+        &json!({
+            "changed_files": ["go.mod"],
+            "summary": FIXED_NOTE,
+            "claimed_complete": true,
+            "findings": [{"cve": advisory, "attempted": true, "note": FIXED_NOTE}],
+        })
+        .to_string(),
+    );
+    [
+        usage(calls(
+            "write_file",
+            json!({"path": "go.mod", "contents": manifest(version)}),
+        )),
+        report,
+        said("satisfied"),
+    ]
+    .into_iter()
+    .map(Answering::Always)
+    .collect()
+}
+
+fn branch_claims(world: &World) -> Vec<Value> {
+    world
+        .claims()
+        .into_iter()
+        .filter(|claim| claim["operation"] == json!("ensure_branch_published"))
+        .collect()
+}
+
+#[test]
+fn a_unit_whose_branch_push_was_refused_does_not_fail_the_next_unit() {
+    let script = repaired_for(SELECTED, FIXED)
+        .into_iter()
+        .chain(repaired_for(SECOND, FIXED))
+        .collect();
+    let world = World::new(script, Shared::None, Checks::Failing);
+    let refusing = world.remote().join("hooks").join("pre-receive");
+    std::fs::write(
+        &refusing,
+        "#!/bin/sh\nwhile read old new name; do\n  case \"$name\" in refs/heads/security/*)\n    [ -e \"$GIT_DIR/refused-once\" ] && exit 0\n    touch \"$GIT_DIR/refused-once\"; exit 1 ;;\n  esac\ndone\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &refusing,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    println!("run: {:#}", run.summary());
+    println!("branch claims: {:#}", json!(branch_claims(&world)));
+    println!("branches: {:?}", world.remediation_branches());
+    let units = run.payload()["units"].clone();
+    assert_eq!(
+        units.as_array().map(Vec::len),
+        Some(2),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(units[1]["advisory"], json!(SECOND), "{:#}", run.summary());
+    assert_eq!(
+        units[1]["settled"],
+        json!("fixed"),
+        "the second unit's fix lands although the first unit's push was refused: {:#}",
+        run.summary()
+    );
+}
+
+#[test]
+fn two_units_that_both_publish_land_on_one_shared_pull_request() {
+    let script = repaired_for(SELECTED, FIXED)
+        .into_iter()
+        .chain(repaired_for(SECOND, FIXED))
+        .collect();
+    let world = World::new(script, Shared::None, Checks::Failing);
+    for read in ["reviews", "issue-comments"] {
+        let at = world.stub.join(read).join("pr-7");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("page-1.json"), "[]").unwrap();
+    }
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    println!("run: {:#}", run.summary());
+    println!("branch claims: {:#}", json!(branch_claims(&world)));
+    println!("branches: {:?}", world.remediation_branches());
+    let units = run.payload()["units"].clone();
+    assert_eq!(
+        units.as_array().map(Vec::len),
+        Some(2),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(
+        [units[0]["settled"].clone(), units[1]["settled"].clone()],
+        [json!("fixed"), json!("fixed")],
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+}
