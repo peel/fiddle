@@ -262,4 +262,68 @@ mod tests {
             "each refused unit keeps its own outcome, and only a spent budget is the bound"
         );
     }
+
+    #[test]
+    fn an_unclear_unit_writes_no_row_ends_the_sweep_non_zero_and_is_named() {
+        let unclear = finding();
+        let sweep = Sweep {
+            findings: selected(
+                &ScanReport {
+                    document: serde_json::json!({
+                        "status": {"state": "SUCCESS"},
+                        "result": {"libraries": [], "osPackages": []},
+                    }),
+                    scanner_version: String::new(),
+                    image_digest: String::new(),
+                },
+                &Severities::of(&[Severity::High]).unwrap(),
+                1,
+            )
+            .unwrap()
+            .findings,
+            units: vec![Unit {
+                finding: unclear.clone(),
+                outcome: RunOutcome::Retryable {
+                    reason: Published::of("the tail broke"),
+                },
+                terminal: Some(TerminalKind::Finished),
+                bounded: false,
+                note: String::new(),
+                receipt: None,
+            }],
+            filing: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let written = sweep.write(dir.path()).unwrap();
+        let verdicts: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written[0]).unwrap()).unwrap();
+        let exit = crate::exit::code(Exit::Ran(&sweep.worst()));
+        let report = SweepReport {
+            sweep,
+            deferred: 0,
+            written,
+        };
+        let payload: serde_json::Value =
+            serde_json::from_str(&crate::render::sweep_json(&report)).unwrap();
+        let human = crate::render::sweep_human(&report);
+        assert_eq!(
+            verdicts,
+            serde_json::json!([]),
+            "an unclear unit writes no row"
+        );
+        assert_eq!(exit, 11, "the sweep ends with the unclear unit's outcome");
+        assert_eq!(
+            payload["unclear"],
+            serde_json::json!([{
+                "advisory": unclear.cve.as_str(),
+                "outcome": {"retryable": {"reason": "the tail broke"}},
+            }]),
+            "{payload:#}"
+        );
+        assert_eq!(payload["units"][0]["settled"], serde_json::json!("unclear"));
+        assert!(
+            human.contains(&format!("wrote no row: {}", unclear.cve.as_str())),
+            "{human}"
+        );
+    }
 }

@@ -1395,6 +1395,11 @@ pub fn sweep_json(report: &crate::factory::sweep::SweepReport) -> String {
                 "outcome": unit.outcome,
                 "terminal": unit.terminal.map(|terminal| terminal.as_str()),
                 "receipt": unit.receipt,
+                "settled": unit.settled().as_str(),
+            })).collect::<Vec<_>>(),
+            "unclear": report.sweep.unclear().map(|unit| serde_json::json!({
+                "advisory": unit.finding.cve.as_str(),
+                "outcome": unit.outcome,
             })).collect::<Vec<_>>(),
             "reports": report.written,
         }),
@@ -1410,9 +1415,23 @@ pub fn sweep_human(report: &crate::factory::sweep::SweepReport) -> String {
     )];
     for unit in &report.sweep.units {
         lines.push(format!(
-            "  {} = {:?}",
+            "  {} = {:?} ({})",
             unit.finding.cve.as_str(),
-            unit.outcome
+            unit.outcome,
+            unit.settled().as_str()
+        ));
+    }
+    let unclear: Vec<&str> = report
+        .sweep
+        .unclear()
+        .map(|unit| unit.finding.cve.as_str())
+        .collect();
+    if !unclear.is_empty() {
+        lines.push(format!(
+            "{} of {} units ended with a fix state the sweep cannot read, and wrote no row: {}",
+            unclear.len(),
+            report.sweep.units.len(),
+            unclear.join(", ")
         ));
     }
     lines.join("\n")

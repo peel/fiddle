@@ -60,6 +60,16 @@ pub enum Settled {
     Unclear,
 }
 
+impl Settled {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Settled::Fixed => "fixed",
+            Settled::Open { .. } => "open",
+            Settled::Unclear => "unclear",
+        }
+    }
+}
+
 impl Unit {
     pub fn settled(&self) -> Settled {
         let open = |row, attempted| Settled::Open { row, attempted };
@@ -165,6 +175,12 @@ impl Sweep {
             written(dir, FINDINGS_FILE, &self.findings)?,
             written(dir, FILINGS_FILE, &filed)?,
         ])
+    }
+
+    pub fn unclear(&self) -> impl Iterator<Item = &Unit> + '_ {
+        self.units
+            .iter()
+            .filter(|unit| unit.settled() == Settled::Unclear)
     }
 
     pub fn worst(&self) -> RunOutcome {
