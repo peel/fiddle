@@ -62,7 +62,8 @@ fn receipt(report: &RunReport) -> Option<String> {
 }
 
 fn refused(finding: ProjectedFinding, refusal: FactoryError) -> Unit {
-    let reason = Published::of(&refusal.to_string());
+    let note = refusal.to_string();
+    let reason = Published::of(&note);
     Unit {
         finding,
         bounded: matches!(refusal, FactoryError::BudgetExhausted { .. }),
@@ -77,7 +78,7 @@ fn refused(finding: ProjectedFinding, refusal: FactoryError) -> Unit {
             }
         },
         terminal: None,
-        note: refusal.to_string(),
+        note,
         receipt: None,
     }
 }
