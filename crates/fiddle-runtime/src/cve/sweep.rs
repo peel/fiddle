@@ -75,6 +75,21 @@ impl Settled {
 }
 
 impl Unit {
+    fn outcome_text(&self) -> String {
+        match &self.outcome {
+            RunOutcome::Completed => "the unit completed".to_string(),
+            RunOutcome::Suspended { reason } | RunOutcome::Retryable { reason } => {
+                reason.to_string()
+            }
+            RunOutcome::Rejected { findings } => findings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+            RunOutcome::Failed { error } => error.to_string(),
+        }
+    }
+
     pub fn settled(&self) -> Settled {
         let open = |row, attempted| Settled::Open { row, attempted };
         match self.unadmitted {
@@ -91,6 +106,7 @@ impl Unit {
                 open(Row::UnsafeWithoutDirection, true)
             }
             (Some(TerminalKind::NoChange), _) => open(Row::UnsafeWithoutDirection, false),
+            (Some(TerminalKind::Rejected), _) => open(Row::UnsafeWithoutDirection, true),
             (Some(TerminalKind::NeedsInput), _) => open(Row::NeedsInput, false),
             (
                 Some(TerminalKind::Finished),
@@ -98,7 +114,6 @@ impl Unit {
                 | RunOutcome::Retryable { .. }
                 | RunOutcome::Failed { .. },
             )
-            | (Some(TerminalKind::Rejected), _)
             | (None, _) => Settled::Unclear,
         }
     }
@@ -156,7 +171,7 @@ impl Sweep {
         };
         let mut tickets = Vec::new();
         for unit in &self.units {
-            let (Some(verdict), Some(issue)) = (unit.verdict().transpose()?, &unit.receipt) else {
+            let Some(verdict) = unit.verdict().transpose()? else {
                 continue;
             };
             let Some(proposal) = ticket_proposals(
@@ -167,10 +182,22 @@ impl Sweep {
             .next() else {
                 continue;
             };
-            tickets.push(TicketFiled::Filed {
-                cve: verdict.cve.clone(),
-                marker: proposal.marker().to_string(),
-                issue: issue.clone(),
+            let cve = verdict.cve.clone();
+            let marker = proposal.marker().to_string();
+            tickets.push(match &unit.receipt {
+                Some(issue) => TicketFiled::Filed {
+                    cve,
+                    marker,
+                    issue: issue.clone(),
+                },
+                None => TicketFiled::Refused {
+                    cve,
+                    marker,
+                    why: format!(
+                        "the unit wrote this row and returned no receipt for its ticket: {}",
+                        unit.outcome_text()
+                    ),
+                },
             });
         }
         Ok(FiledTickets::Attempted { tickets })
@@ -469,11 +496,95 @@ mod tests {
                 (Settled::AtTheBound, None),
                 (Settled::Unclear, None),
                 (Settled::Unclear, None),
-                (Settled::Unclear, None),
+                (
+                    open(Row::UnsafeWithoutDirection, true),
+                    Some((Some("upstream-blocked"), Some(true)))
+                ),
                 (Settled::Unclear, None),
                 (Settled::Unclear, None),
             ],
             "a fix that landed writes no row, an advisory still open writes its legacy row, and an unclear end writes none"
+        );
+    }
+
+    #[test]
+    fn every_labelled_row_is_in_filings_and_a_row_without_a_receipt_is_refused() {
+        let chosen = selected(
+            &scanned(serde_json::Value::Array(
+                [
+                    "CVE-2026-0001",
+                    "CVE-2026-0002",
+                    "CVE-2026-0003",
+                    "CVE-2026-0004",
+                ]
+                .iter()
+                .map(|name| advisory(name))
+                .collect(),
+            )),
+            &high(),
+            5,
+        )
+        .unwrap();
+        let ended = [
+            (Some(TerminalKind::NoChange), Some("SEC-7")),
+            (Some(TerminalKind::Finished), None),
+            (Some(TerminalKind::NoChange), None),
+            (Some(TerminalKind::NeedsInput), None),
+        ];
+        let units = chosen
+            .chosen
+            .iter()
+            .zip(ended)
+            .map(|(finding, (terminal, receipt))| Unit {
+                finding: finding.clone(),
+                outcome: match terminal {
+                    Some(TerminalKind::Finished) => RunOutcome::Rejected {
+                        findings: vec![Published::of("the check refused it")],
+                    },
+                    _ => RunOutcome::Completed,
+                },
+                terminal,
+                unadmitted: None,
+                note: "a note".to_string(),
+                receipt: receipt.map(str::to_string),
+            })
+            .collect();
+        let sweep = Sweep {
+            findings: chosen.findings,
+            units,
+            filing: Some((
+                TicketFiling {
+                    project_key: "SEC".to_string(),
+                    issue_type: "Task".to_string(),
+                    ledger_issue: "SEC-1".to_string(),
+                },
+                "icecube".to_string(),
+            )),
+        };
+        let filed: Vec<(String, &str)> = sweep
+            .filed()
+            .unwrap()
+            .attempted()
+            .unwrap()
+            .iter()
+            .map(|ticket| {
+                (
+                    ticket.cve().as_str().to_string(),
+                    match ticket {
+                        TicketFiled::Filed { .. } => "filed",
+                        TicketFiled::Refused { .. } => "refused",
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            filed,
+            vec![
+                ("CVE-2026-0001".to_string(), "filed"),
+                ("CVE-2026-0002".to_string(), "refused"),
+                ("CVE-2026-0003".to_string(), "refused"),
+            ],
+            "3 labelled rows of 4 units: each is in filings.json, a missing receipt is refused, and the needs_input row has no label and no ticket"
         );
     }
 }

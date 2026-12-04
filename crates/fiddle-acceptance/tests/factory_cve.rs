@@ -1098,6 +1098,11 @@ fn labels_of(created: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn filed_upstream_blocked(world: &World) -> bool {
+    let created = world.tracker.created();
+    created.len() == 1 && labels_of(&created[0]) == vec![UPSTREAM_BLOCKED.to_string(), marker()]
+}
+
 fn committed_tail(payload: &Value) -> bool {
     let segments = [
         "repair/branch",
@@ -1293,12 +1298,12 @@ fn exercise(input: Value) -> Value {
         );
         let rejected = world.observed("run", CAPABILITY, &selected());
         let held_back = rejected.code == Some(12)
-            && world.tracker.created().is_empty()
+            && filed_upstream_blocked(&world)
             && world.remediation_branches().is_empty()
             && world.forge_writes("/pulls") == 0
             && world.gateway.served() == 3;
         qualification.push((
-            "unsatisfied_review_rejects_and_publishes_nothing",
+            "unsatisfied_review_rejects_publishes_nothing_and_files_upstream_blocked",
             held_back,
         ));
         measured.insert(
@@ -1523,7 +1528,7 @@ fn exercise(input: Value) -> Value {
             && described.len() == 1
             && counted_once(&world)
             && world.shared_commits() == "0"
-            && world.tracker.created().is_empty()
+            && filed_upstream_blocked(&world)
             && world.gateway.served() == 3;
         qualification.push(("rejected_attempt_on_a_shared_pull_request_counts", held));
         measured.insert(
@@ -1604,7 +1609,7 @@ fn exercise(input: Value) -> Value {
             && described.len() == 1
             && counted_once(&world)
             && world.shared_commits() == "0"
-            && world.tracker.created().is_empty();
+            && filed_upstream_blocked(&world);
         qualification.push(("undeclared_edit_on_a_shared_pull_request_counts", held));
         measured.insert(
             "undeclared_shared".to_string(),
@@ -3127,6 +3132,56 @@ fn a_fixed_advisory_files_no_ticket_and_a_declined_one_files_its_legacy_ticket()
         "an advisory still open files its legacy ticket"
     );
     assert!(!printed(&[&published, &blocked]), "no secret is printed");
+}
+
+fn without_optional_findings(shapes: &Value) -> Value {
+    let mut shapes = shapes.clone();
+    if let Some(scanned) = shapes["findings.json"]["scanned"].as_object_mut() {
+        for key in support::OPTIONAL_FINDINGS_KEYS {
+            scanned.remove(key);
+        }
+    }
+    shapes
+}
+
+#[test]
+fn an_advisory_whose_candidate_the_review_refuses_files_its_legacy_ticket_and_row() {
+    let single = World::new(
+        repaired_and_judged("unsatisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let refused = single.observed("run", CAPABILITY, &selected());
+    assert_eq!(refused.code, Some(12), "{:#}", refused.summary());
+    assert!(
+        filed_upstream_blocked(&single),
+        "an advisory still open after a refused candidate files the ticket legacy files for it: {:#}",
+        json!(single.tracker.created())
+    );
+
+    let world = World::new(
+        repaired_and_judged("unsatisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&scan("HIGH")));
+    let observed = swept_case(&world, &run);
+    println!("observed = {observed:#}");
+    assert_eq!(run.code, Some(12), "{:#}", run.summary());
+    assert_eq!(
+        (&observed["rows"], &observed["tickets"]),
+        (
+            &json!([{"finding": 0, "legacy_label": "upstream-blocked", "attempted": true}]),
+            &json!([{"finding": 0, "state": "filed"}]),
+        ),
+        "the refused advisory writes its legacy row and its filed ticket: {observed:#}"
+    );
+    assert_eq!(
+        without_optional_findings(&observed["reports"]),
+        without_optional_findings(&support::sweep_fixture("legacy-one-filed.json")),
+        "the three reports have the shapes legacy writes for a refused repair with filing"
+    );
+    assert!(!printed(&[&refused, &run]), "no secret is printed");
 }
 
 const SECOND: &str = "CVE-2026-3333";

@@ -379,7 +379,7 @@ impl RecordSettings {
                 cause: Blocking::Lost,
                 ..
             } => FactoryError::RecordCorrupt { reason },
-            RunError::Rejected(_) => FactoryError::Rejected { reason },
+            RunError::Rejected(_, effects) => FactoryError::Rejected { reason, effects },
             RunError::Effect { source, .. } => match source.recurrence() {
                 Recurrence::Correctable => FactoryError::TailIncomplete { reason },
                 Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
@@ -389,7 +389,10 @@ impl RecordSettings {
                 self.lease_refusal(lease)
             }
             RunError::FanOutSuspended { .. } => FactoryError::JoinWaiting { reason },
-            RunError::FanOutUnreachable { .. } => FactoryError::Rejected { reason },
+            RunError::FanOutUnreachable { .. } => FactoryError::Rejected {
+                reason,
+                effects: Vec::new(),
+            },
             RunError::FanOut(FanOutError::Moved { held, current, .. }) => {
                 FactoryError::RecordMoved { held, current }
             }
@@ -1568,7 +1571,7 @@ pub enum FactoryError {
 
     #[error("independent acceptance rejected the candidate: {reason}")]
     #[diagnostic(code(fiddle::factory::rejected))]
-    Rejected { reason: String },
+    Rejected { reason: String, effects: Vec<Stage> },
 
     #[error("the acceptance scratch directory under [report] dir cannot be created: {reason}")]
     #[diagnostic(
@@ -3563,7 +3566,10 @@ mod tests {
             remote: "/srv/record.git".to_string(),
             policy: DeploymentRule::Allow,
         };
-        let rejected = store.run_refusal(RunError::Rejected("\"unsatisfied\"".to_string()));
+        let rejected = store.run_refusal(RunError::Rejected(
+            "\"unsatisfied\"".to_string(),
+            Vec::new(),
+        ));
         let unscratched = FactoryError::ScratchUnavailable {
             reason: "not a directory".to_string(),
         };

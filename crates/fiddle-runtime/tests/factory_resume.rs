@@ -1056,7 +1056,7 @@ fn a_rejected_evaluation_retries_only_its_incomplete_rejection_tail() {
         &[],
         true,
     );
-    assert!(matches!(retry, Err(RunError::Rejected(_))), "{retry:?}");
+    assert!(matches!(retry, Err(RunError::Rejected(..))), "{retry:?}");
     assert_eq!(
         world.calls().since(before),
         json!({"model": 0, "checks": 0, "reviews": 0, "publish": 0, "link": 1})
@@ -1071,7 +1071,7 @@ fn a_rejected_evaluation_retries_only_its_incomplete_rejection_tail() {
         true,
     );
     assert!(
-        matches!(final_run, Err(RunError::Rejected(_))),
+        matches!(final_run, Err(RunError::Rejected(..))),
         "{final_run:?}"
     );
     assert_eq!(
@@ -3131,7 +3131,7 @@ fn outcome(ran: &Result<Ran, RunError>) -> String {
                 Blocking::Unreadable => "unreadable",
             }
         ),
-        Err(RunError::Rejected(_)) => "rejected".to_string(),
+        Err(RunError::Rejected(..)) => "rejected".to_string(),
         Err(RunError::Admission { .. }) => "admission".to_string(),
         Err(RunError::Unsettled { .. }) => "unsettled".to_string(),
         Err(RunError::Lease(_)) => "lease".to_string(),

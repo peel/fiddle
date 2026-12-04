@@ -541,7 +541,7 @@ pub enum RunError {
     Acceptance(#[from] AcceptanceError),
 
     #[error("independent acceptance did not accept the candidate: {0}")]
-    Rejected(String),
+    Rejected(String, Vec<Stage>),
 
     #[error("the tail step `{segment}` did not complete: {source}")]
     Effect {
@@ -1398,7 +1398,7 @@ async fn run_with(
     match ran {
         Err(error)
             if error.exhausts_the_budget()
-                || matches!(error, RunError::Development(_) | RunError::Rejected(_)) =>
+                || matches!(error, RunError::Development(_) | RunError::Rejected(..)) =>
         {
             match session.release().await {
                 Ok(()) => Err(error),
@@ -2236,10 +2236,10 @@ async fn developed(
             candidate,
             binding,
         };
-        told(session, work, nodes, &reached, Some(&accepted), &findings).await?;
+        let told = told(session, work, nodes, &reached, Some(&accepted), &findings).await?;
         let verdict = serde_json::to_value(&verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
-        return Err(RunError::Rejected(verdict.to_string()));
+        return Err(RunError::Rejected(verdict.to_string(), told.effects));
     }
     let terminal = TerminalKind::of(&output);
     finish(
@@ -3056,10 +3056,10 @@ async fn evaluated(
                         .as_ref()
                         .map(|judgment| judgment.rationale.as_str()),
                 );
-                told(session, work, nodes, reached, Some(&id), &findings).await?;
+                let told = told(session, work, nodes, reached, Some(&id), &findings).await?;
                 let verdict = serde_json::to_value(&evaluated.verdict)
                     .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
-                return Err(RunError::Rejected(verdict.to_string()));
+                return Err(RunError::Rejected(verdict.to_string(), told.effects));
             }
             None => {}
         }
@@ -3116,10 +3116,10 @@ async fn evaluated(
                 .as_ref()
                 .map(|judgment| judgment.rationale.as_str()),
         );
-        told(session, work, nodes, reached, Some(&id), &findings).await?;
+        let told = told(session, work, nodes, reached, Some(&id), &findings).await?;
         let verdict = serde_json::to_value(&evaluated.verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
-        return Err(RunError::Rejected(verdict.to_string()));
+        return Err(RunError::Rejected(verdict.to_string(), told.effects));
     }
     Ok((
         Stage {

@@ -66,6 +66,8 @@ pub const ORACLE_CHECK: &str = "fiddle/acceptance/cve.sh";
 
 pub const DECLINED_FILING_SEGMENT: &str = "declined-filing";
 
+pub const REJECTED_FILING_SEGMENT: &str = "rejected-filing";
+
 pub const REPAIR: &str = "repair";
 
 pub const ACCEPTANCE: &str = "the change clears the selected advisory and changes nothing the \
@@ -228,6 +230,7 @@ pub struct Answer {
 pub struct Refused {
     pub finding: Finding,
     pub reason: String,
+    pub tracker: Tracker,
     pub counted: Option<Counted>,
 }
 
@@ -1338,6 +1341,7 @@ impl CveEditor {
                     "the repair attempt {breach}, and an undeclared change refuses the whole \
                      attempt"
                 ),
+                tracker: deployment.tracker(),
                 counted: self.counted()?,
             }));
             return serde_json::to_value(&refused).map_err(|_| RepairError::Unserializable);
@@ -1585,8 +1589,41 @@ pub fn declined_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
     steps
 }
 
+pub fn rejected_ticket(output: &Value, project: &str) -> Result<TicketProposal, String> {
+    match serde_json::from_value::<Repaired>(output.clone()) {
+        Ok(Repaired::Finished(mitigation)) => ticket(
+            &mitigation.finding,
+            &mitigation.note,
+            true,
+            Row::UnsafeWithoutDirection,
+            &mitigation.tracker,
+            project,
+        ),
+        Ok(Repaired::Rejected(refused)) => ticket(
+            &refused.finding,
+            &refused.reason,
+            true,
+            Row::UnsafeWithoutDirection,
+            &refused.tracker,
+            project,
+        ),
+        Ok(Repaired::NoChange(_) | Repaired::NeedsInput(_)) | Err(_) => Err(
+            "the output is neither a rejected candidate nor a refused attempt, so it names no \
+             advisory still open"
+                .to_string(),
+        ),
+    }
+}
+
 pub fn rejected_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
-    counted_tail(shared, REJECTED_COUNT)
+    let mut steps = vec![TailStep {
+        segment: REJECTED_FILING_SEGMENT,
+        kind: EffectName::shipped(JIRA_ISSUE_FILED),
+        delivery: DeliveryClass::Claimed,
+        effect: TailEffect::Claimed(&rejected_filing),
+    }];
+    steps.extend(counted_tail(shared, REJECTED_COUNT));
+    steps
 }
 
 pub fn needs_input_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
@@ -1690,6 +1727,20 @@ fn counting(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, Ef
         counted.pull_request,
         counted.body,
         delivered,
+    )))
+}
+
+fn rejected_filing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
+    let proposal = rejected_ticket(delivered.output, delivered.project).map_err(|reason| {
+        EffectError::Unbuildable {
+            kind: EffectName::shipped(JIRA_ISSUE_FILED),
+            reason,
+        }
+    })?;
+    Ok(Box::new(Filing::new(
+        proposal,
+        delivered.context.clone(),
+        delivered.project,
     )))
 }
 

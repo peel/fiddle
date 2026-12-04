@@ -164,7 +164,7 @@ fn exercise(input: Value) -> Value {
             "unedited" => {
                 let editor = Bumping::writing(WRONG);
                 let ran = world.run(&editor, Form::Edit);
-                let rejected = matches!(&ran, Err(EditError::Run(RunError::Rejected(_))));
+                let rejected = matches!(&ran, Err(EditError::Run(RunError::Rejected(..))));
                 let evaluated = world.evaluated_candidates();
                 let harvested = world.harvested_versions(&evaluated);
                 measured.insert(
@@ -225,7 +225,7 @@ fn outcome(ran: &Result<Ran, EditError>) -> String {
         Err(EditError::Refused(EditRefusal::Shape { .. })) => "shape".to_string(),
         Err(EditError::Refused(EditRefusal::Ambiguous)) => "ambiguous".to_string(),
         Err(EditError::Refused(EditRefusal::Sensors)) => "sensors".to_string(),
-        Err(EditError::Run(RunError::Rejected(_))) => "rejected".to_string(),
+        Err(EditError::Run(RunError::Rejected(..))) => "rejected".to_string(),
         Err(other) => format!("error: {other}"),
     }
 }

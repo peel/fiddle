@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 
 use fiddle_core::{InvocationRef, ProjectedFinding, Published, RunOutcome};
 use fiddle_runtime::cve::factory::Unadmission;
-use fiddle_runtime::cve::factory::{DECLINED_FILING_SEGMENT, MITIGATE};
+use fiddle_runtime::cve::factory::{DECLINED_FILING_SEGMENT, MITIGATE, REJECTED_FILING_SEGMENT};
 use fiddle_runtime::cve::sweep::{selected, Settled, Sweep, Unit, SWEEP};
 use fiddle_runtime::cve::verdict::CompleteFindings;
 use fiddle_runtime::factory::agent_profile::TerminalKind;
+use fiddle_runtime::factory::runner::Stage;
 use fiddle_runtime::{ScanReport, Scanner, Wizcli};
 use tokio_util::sync::CancellationToken;
 
@@ -51,11 +52,13 @@ fn read_scan(file: &Path) -> Result<ScanReport, FactoryError> {
     })
 }
 
-fn receipt(report: &RunReport) -> Option<String> {
-    report
-        .effects
+fn receipt(effects: &[Stage]) -> Option<String> {
+    effects
         .iter()
-        .find(|stage| stage.node.as_str().ends_with(DECLINED_FILING_SEGMENT))
+        .find(|stage| {
+            let node = stage.node.as_str();
+            node.ends_with(DECLINED_FILING_SEGMENT) || node.ends_with(REJECTED_FILING_SEGMENT)
+        })
         .and_then(|stage| stage.claim.as_ref())
         .and_then(|claim| claim.receipt.clone())
 }
@@ -71,6 +74,10 @@ fn refused(finding: ProjectedFinding, refusal: FactoryError) -> Unit {
         unadmitted,
         Some(Unadmission::AtTheBound | Unadmission::Unasked)
     );
+    let (terminal, receipt) = match &refusal {
+        FactoryError::Rejected { effects, .. } => (Some(TerminalKind::Finished), receipt(effects)),
+        _ => (None, None),
+    };
     Unit {
         finding,
         unadmitted,
@@ -85,9 +92,9 @@ fn refused(finding: ProjectedFinding, refusal: FactoryError) -> Unit {
                 RunOutcome::Failed { error: reason }
             }
         },
-        terminal: None,
+        terminal,
         note,
-        receipt: None,
+        receipt,
     }
 }
 
@@ -107,7 +114,7 @@ fn unit(finding: ProjectedFinding, report: RunReport) -> Unit {
         finding,
         unadmitted: None,
         terminal: report.terminal,
-        receipt: receipt(&report),
+        receipt: receipt(&report.effects),
         outcome,
         note,
     }
@@ -252,7 +259,10 @@ mod tests {
         let refusals = [
             FactoryError::Failed { reason: reason() },
             FactoryError::RecordUnavailable { reason: reason() },
-            FactoryError::Rejected { reason: reason() },
+            FactoryError::Rejected {
+                reason: reason(),
+                effects: Vec::new(),
+            },
             FactoryError::RecordAwaiting { reason: reason() },
             FactoryError::BudgetExhausted { reason: reason() },
             FactoryError::InputUnreadable { reason: reason() },
@@ -281,7 +291,7 @@ mod tests {
             vec![
                 (20, "unclear"),
                 (11, "unclear"),
-                (12, "unclear"),
+                (12, "open"),
                 (10, "unclear"),
                 (10, "unclear"),
                 (20, "unclear"),
