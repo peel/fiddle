@@ -44,6 +44,8 @@ const JIRA_TOKEN: &str = "JIRA_API_TOKEN";
 const MODEL_SENTINEL: &str = "sk-observed-toil-sentinel-never-printed-5e1d";
 const FORGE_SENTINEL: &str = "ghp_observed_toil_sentinel_never_printed_77ac";
 const JIRA_SENTINEL: &str = "observed-toil-tracker-token-never-printed-c0de";
+const LEDGER_TOKEN: &str = "fl-observed-ledger-token-never-printed-4b1c";
+const LEDGER_TOKEN_VARIABLE: &str = "FIDDLE_LEDGER_TOKEN_UNDER_TEST";
 const SECRETS: [&str; 3] = [MODEL_SENTINEL, FORGE_SENTINEL, JIRA_SENTINEL];
 
 const REPAIRED: &str = support::REPAIRED_FIXTURE;
@@ -754,6 +756,38 @@ impl World {
             ],
         );
         git(&self.record_clone, &["config", "maintenance.auto", "false"]);
+    }
+
+    fn ledgered(&self, ledger: &support::Ledger) {
+        let spool = self
+            .scenario
+            .dir()
+            .join("ledger-spool")
+            .join("fiddle.ndjson");
+        let mut document = std::fs::read_to_string(&self.observed_config).unwrap();
+        document.push_str(&format!(
+            "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\n\
+             actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
+             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n",
+            ledger.url,
+            toml_string(&spool),
+        ));
+        std::fs::write(&self.observed_config, document).unwrap();
+    }
+
+    fn run_ledgered(&self, token: &str) -> Launched {
+        self.launch_with(
+            &self.observed_config,
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                "{}",
+            ],
+            &[(LEDGER_TOKEN_VARIABLE, token)],
+        )
     }
 
     fn launch(&self, config: &Path, args: &[&str]) -> Launched {
@@ -1649,35 +1683,11 @@ fn compose_toil_through_the_observed_runtime() {
 
 #[test]
 fn an_observed_toil_run_exports_one_run_with_one_usage_line_for_its_model() {
-    let token = "fl-observed-ledger-token-never-printed-4b1c";
+    let token = LEDGER_TOKEN;
     let ledger = support::Ledger::answering(support::Answers::Factory);
     let world = World::paired("eligible", Route::Observed);
-    let spool = world
-        .scenario
-        .dir()
-        .join("ledger-spool")
-        .join("fiddle.ndjson");
-    let mut document = std::fs::read_to_string(&world.observed_config).unwrap();
-    document.push_str(&format!(
-        "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"FIDDLE_LEDGER_TOKEN_UNDER_TEST\" }}\n\
-         actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
-         finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n",
-        ledger.url,
-        toml_string(&spool),
-    ));
-    std::fs::write(&world.observed_config, document).unwrap();
-    let run = world.launch_with(
-        &world.observed_config,
-        &[
-            "run",
-            REFERENCE,
-            "--capability",
-            CAPABILITY,
-            "--input",
-            "{}",
-        ],
-        &[("FIDDLE_LEDGER_TOKEN_UNDER_TEST", token)],
-    );
+    world.ledgered(&ledger);
+    let run = world.run_ledgered(token);
     let served = world.gateway.served() as u64;
     let posted = ledger.posted();
     assert_eq!(
@@ -1713,4 +1723,50 @@ fn an_observed_toil_run_exports_one_run_with_one_usage_line_for_its_model() {
     );
     assert!(!run.stdout.contains(token) && !run.stderr.contains(token));
     assert!(!String::from_utf8_lossy(&posted[0]).contains(token));
+}
+
+#[test]
+fn a_rerun_over_charged_requests_refuses_its_export_rather_than_report_part_of_them() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("eligible");
+    world.ledgered(&ledger);
+    let first = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(first.code, Some(0), "{:#}", first.summary());
+    let paid = world.gateway.served() as u64;
+    assert_eq!(
+        first.payload()["export"]["status"],
+        json!("delivered"),
+        "{:#}",
+        first.summary()
+    );
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let rerun = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(rerun.code, Some(0), "{:#}", rerun.summary());
+    assert_eq!(
+        world.gateway.served() as u64,
+        paid,
+        "the rerun sends no request"
+    );
+    let export = &rerun.payload()["export"];
+    println!("rerun export {export} after {paid} charged requests");
+    assert_eq!(
+        export["status"],
+        json!("unexported"),
+        "{:#}",
+        rerun.summary()
+    );
+    let diagnostics = export["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["diagnostic"] == "usage_unrecorded"
+                && diagnostic["observed"] == json!(paid)
+                && diagnostic["recorded"] == json!(0)),
+        "{export:#}"
+    );
+    assert_eq!(ledger.posted().len(), 1, "only the first run posts a batch");
 }
