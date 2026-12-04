@@ -1,3 +1,4 @@
+use crate::agent::exchange::{Recorded, Recorder};
 use rig_core::client::CompletionClient;
 use rig_core::completion::{CompletionError, CompletionRequest, CompletionResponse};
 use rig_core::providers::{anthropic, openai};
@@ -232,6 +233,13 @@ fn cut(text: &str, limit: usize) -> Redacted {
 pub struct Gateway {
     pub model: GatewayModel,
     pub redaction: Redaction,
+    pub recorder: Recorder,
+}
+
+impl Gateway {
+    pub fn recorded<M>(&self, model: M) -> Recorded<M> {
+        self.recorder.wrap(model)
+    }
 }
 
 pub fn completion_model(
@@ -268,7 +276,11 @@ pub fn completion_model(
             thinking,
         ),
     };
-    Ok(Gateway { model, redaction })
+    Ok(Gateway {
+        model,
+        redaction,
+        recorder: Recorder::off(),
+    })
 }
 
 pub fn captured_messages_model(
