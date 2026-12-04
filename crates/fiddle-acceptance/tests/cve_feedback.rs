@@ -802,3 +802,40 @@ fn an_attempt_that_lands_no_fix_raises_the_count_the_commit_log_cannot_show() {
          {shared}"
     );
 }
+
+#[test]
+fn the_legacy_sweep_at_the_bound_and_on_an_unasked_pull_request_keeps_its_rows() {
+    let bounded = Feedback::bounded_at(2, an_attempt_declining());
+    let head_sha = bounded.seed_shared_pull_request(&body_counting(2));
+    bounded.seed_checks(&head_sha, &[(VERIFY_CHECK, "failure")]);
+    let at_bound = bounded.run();
+    let bound_case = support::sweep_case(&bounded.scenario.report_dir(), at_bound.status.code());
+    println!("legacy-bound.json = {bound_case:#}");
+
+    let unasked = Feedback::bounded_at(3, an_attempt_declining());
+    let head_sha = unasked.seed_shared_pull_request(&body_counting(0));
+    unasked.seed_checks(
+        &head_sha,
+        &[(VERIFY_CHECK, "success"), (RESCAN_CHECK, "success")],
+    );
+    let quiet = unasked.run();
+    let unasked_case = support::sweep_case(&unasked.scenario.report_dir(), quiet.status.code());
+    println!("legacy-unasked.json = {unasked_case:#}");
+
+    assert_eq!(
+        bounded.gateway.served(),
+        0,
+        "a run at the bound asks no model"
+    );
+    assert_eq!(unasked.gateway.served(), 0, "an unasked run asks no model");
+    for (case, measured) in [
+        ("legacy-bound.json", &bound_case),
+        ("legacy-unasked.json", &unasked_case),
+    ] {
+        assert_eq!(
+            &support::sweep_fixture(case),
+            measured,
+            "{case} drifted from the legacy route"
+        );
+    }
+}

@@ -4153,3 +4153,21 @@ fn a_sweep_that_files_prints_no_jira_credential_on_any_surface_it_writes() {
         "the jira credential reached a surface a reader sees: {leaking:?}"
     );
 }
+
+#[test]
+fn the_legacy_sweep_over_an_unusable_scan_keeps_its_reports() {
+    let sweep = Sweep::scanning(
+        VULNERABLE,
+        "exit-nonzero-no-file",
+        2,
+        a_script_no_attempt_consumes(),
+    );
+    let run = sweep.run();
+    let unusable = support::sweep_case(&sweep.scenario.report_dir(), run.status.code());
+    println!("legacy-unusable.json = {unusable:#}");
+    assert_eq!(
+        support::sweep_fixture("legacy-unusable.json"),
+        unusable,
+        "legacy-unusable.json drifted from the legacy route"
+    );
+}

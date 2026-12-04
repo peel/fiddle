@@ -1,0 +1,32 @@
+{
+  "exit": 0,
+  "filing": "not_configured",
+  "reports": {
+    "filings.json": {
+      "filing": "string"
+    },
+    "findings.json": {
+      "scanned": {
+        "checks_already_passing": [
+          "string"
+        ],
+        "findings": [
+          {
+            "current": "string",
+            "cve": "string",
+            "fixedVersion": "string",
+            "package": "string",
+            "packageType": "string",
+            "severity": "string"
+          }
+        ],
+        "libraries": "string",
+        "os_packages": "string",
+        "projected": "number"
+      }
+    },
+    "verdicts.json": []
+  },
+  "rows": [],
+  "tickets": []
+}

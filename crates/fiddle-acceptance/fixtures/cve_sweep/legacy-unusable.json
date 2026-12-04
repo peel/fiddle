@@ -1,0 +1,17 @@
+{
+  "exit": 11,
+  "filing": "not_configured",
+  "reports": {
+    "filings.json": {
+      "filing": "string"
+    },
+    "findings.json": {
+      "unusable": {
+        "why": "string"
+      }
+    },
+    "verdicts.json": []
+  },
+  "rows": [],
+  "tickets": []
+}

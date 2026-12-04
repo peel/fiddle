@@ -2931,6 +2931,66 @@ pub fn optional_keys_present(shapes: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+pub fn sweep_case(dir: &std::path::Path, exit: Option<i32>) -> serde_json::Value {
+    let read = |file: &str| {
+        std::fs::read(dir.join(file))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let findings: Vec<String> = read("findings.json")["scanned"]["findings"]
+        .as_array()
+        .map(|found| {
+            found
+                .iter()
+                .filter_map(|finding| finding["cve"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let finding = |cve: &serde_json::Value| {
+        cve.as_str()
+            .and_then(|cve| findings.iter().position(|named| named == cve))
+            .map_or(serde_json::Value::Null, |at| serde_json::json!(at))
+    };
+    let rows: Vec<serde_json::Value> = read("verdicts.json")
+        .as_array()
+        .map(|verdicts| {
+            verdicts
+                .iter()
+                .map(|verdict| {
+                    serde_json::json!({
+                        "finding": finding(&verdict["cve"]),
+                        "legacy_label": verdict["legacy_label"],
+                        "attempted": verdict["attempted"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let filings = read("filings.json");
+    let tickets: Vec<serde_json::Value> = filings["tickets"]
+        .as_array()
+        .map(|tickets| {
+            tickets
+                .iter()
+                .map(|ticket| {
+                    serde_json::json!({
+                        "finding": finding(&ticket["cve"]),
+                        "state": ticket["state"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "exit": exit,
+        "rows": rows,
+        "filing": filings["filing"],
+        "tickets": tickets,
+        "reports": report_shapes(dir),
+    })
+}
+
 pub fn sweep_fixture(name: &str) -> serde_json::Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
