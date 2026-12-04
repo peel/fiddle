@@ -53,21 +53,41 @@ pub struct Unit {
     pub receipt: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Settled {
+    Fixed,
+    Open { row: Row, attempted: bool },
+    Unclear,
+}
+
 impl Unit {
-    fn row(&self) -> Option<(Row, bool)> {
+    pub fn settled(&self) -> Settled {
+        let open = |row, attempted| Settled::Open { row, attempted };
         if self.bounded {
-            return Some((Row::AttemptBoundReached, true));
+            return open(Row::AttemptBoundReached, true);
         }
-        match self.terminal {
-            Some(TerminalKind::Finished) => Some((Row::PullRequest, true)),
-            Some(TerminalKind::NoChange) => Some((Row::UnsafeWithoutDirection, false)),
-            Some(TerminalKind::NeedsInput) => Some((Row::NeedsInput, false)),
-            Some(TerminalKind::Rejected) | None => None,
+        match (self.terminal, &self.outcome) {
+            (Some(TerminalKind::Finished), RunOutcome::Completed) => Settled::Fixed,
+            (Some(TerminalKind::Finished), RunOutcome::Rejected { .. }) => {
+                open(Row::UnsafeWithoutDirection, true)
+            }
+            (Some(TerminalKind::NoChange), _) => open(Row::UnsafeWithoutDirection, false),
+            (Some(TerminalKind::NeedsInput), _) => open(Row::NeedsInput, false),
+            (
+                Some(TerminalKind::Finished),
+                RunOutcome::Suspended { .. }
+                | RunOutcome::Retryable { .. }
+                | RunOutcome::Failed { .. },
+            )
+            | (Some(TerminalKind::Rejected), _)
+            | (None, _) => Settled::Unclear,
         }
     }
 
     fn verdict(&self) -> Option<Result<Verdict, String>> {
-        let (row, attempted) = self.row()?;
+        let Settled::Open { row, attempted } = self.settled() else {
+            return None;
+        };
         Some(verdict_of(
             &Finding::of(&self.finding),
             &self.note,
@@ -280,8 +300,8 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            vec![Some("needs-work"), Some("upstream-blocked"), None],
-            "3 of 4 units carry a verdict; the failed unit carries none and hides no other"
+            vec![Some("upstream-blocked"), None],
+            "2 of 4 units carry a verdict: the fixed unit and the failed unit carry none and hide no other"
         );
         assert_eq!(
             sweep.worst(),
@@ -335,5 +355,82 @@ mod tests {
             }
         }
         assert_eq!(compared, 20, "10 pairs of 5 outcomes, each in both orders");
+    }
+
+    #[test]
+    fn a_fixed_advisory_writes_no_row_and_an_open_one_writes_the_legacy_row() {
+        let chosen = selected(
+            &scanned(serde_json::json!([advisory("CVE-2026-0001")])),
+            &high(),
+            1,
+        )
+        .unwrap();
+        let reason = || Published::of("a reason");
+        let rejected = || RunOutcome::Rejected {
+            findings: vec![reason()],
+        };
+        let cases = [
+            (Some(TerminalKind::Finished), RunOutcome::Completed, false),
+            (Some(TerminalKind::Finished), rejected(), false),
+            (Some(TerminalKind::NoChange), RunOutcome::Completed, false),
+            (
+                Some(TerminalKind::NeedsInput),
+                RunOutcome::Suspended { reason: reason() },
+                false,
+            ),
+            (None, RunOutcome::Suspended { reason: reason() }, true),
+            (
+                Some(TerminalKind::Finished),
+                RunOutcome::Suspended { reason: reason() },
+                false,
+            ),
+            (Some(TerminalKind::Rejected), rejected(), false),
+            (None, RunOutcome::Failed { error: reason() }, false),
+        ];
+        let rows: Vec<(Settled, Option<(Option<&str>, Option<bool>)>)> = cases
+            .into_iter()
+            .map(|(terminal, outcome, bounded)| {
+                let sweep = Sweep {
+                    findings: chosen.findings.clone(),
+                    units: vec![Unit {
+                        finding: chosen.chosen[0].clone(),
+                        outcome,
+                        terminal,
+                        bounded,
+                        note: String::new(),
+                        receipt: None,
+                    }],
+                    filing: None,
+                };
+                let written = sweep.verdicts().unwrap().first().map(|verdict| {
+                    (
+                        verdict.legacy_label,
+                        verdict.disposed.as_ref().map(|disposed| disposed.attempted),
+                    )
+                });
+                (sweep.units[0].settled(), written)
+            })
+            .collect();
+        let open = |row, attempted| Settled::Open { row, attempted };
+        assert_eq!(
+            rows,
+            vec![
+                (Settled::Fixed, None),
+                (
+                    open(Row::UnsafeWithoutDirection, true),
+                    Some((Some("upstream-blocked"), Some(true)))
+                ),
+                (
+                    open(Row::UnsafeWithoutDirection, false),
+                    Some((Some("upstream-blocked"), Some(false)))
+                ),
+                (open(Row::NeedsInput, false), Some((None, Some(false)))),
+                (open(Row::AttemptBoundReached, true), Some((None, Some(true)))),
+                (Settled::Unclear, None),
+                (Settled::Unclear, None),
+                (Settled::Unclear, None),
+            ],
+            "a fix that landed writes no row, an advisory still open writes its legacy row, and an unclear end writes none"
+        );
     }
 }
