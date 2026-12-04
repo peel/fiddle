@@ -139,8 +139,19 @@ pub async fn sweep(
         .as_ref()
         .and_then(|orchestration| orchestration.cve.as_ref())
         .ok_or_else(|| unusable("the document names no [orchestration.cve] table".to_string()))?;
-    let report = match &given.scan {
-        Some(file) => read_scan(file)?,
+    let filing = match config.jira.as_ref().and_then(|jira| jira.filing.as_ref()) {
+        None => None,
+        Some(_) => Some((
+            Clients::configured(config)
+                .cve()
+                .map_err(FactoryError::ClientUnresolved)?
+                .filing
+                .clone(),
+            config.project.name.clone(),
+        )),
+    };
+    let scanned = match &given.scan {
+        Some(file) => Ok(read_scan(file)?),
         None => {
             let scanner = config.scanner.as_ref().ok_or_else(|| {
                 unusable(
@@ -157,15 +168,31 @@ pub async fn sweep(
             )
             .scan(&orchestration.image)
             .await
-            .map_err(|error| unusable(error.to_string()))?
+            .map_err(|error| error.to_string())
         }
     };
-    let chosen = selected(
-        &report,
-        &orchestration.severities,
-        orchestration.max_findings,
-    )
-    .map_err(unusable)?;
+    let selection = scanned.and_then(|report| {
+        selected(
+            &report,
+            &orchestration.severities,
+            orchestration.max_findings,
+        )
+        .map(|chosen| (report, chosen))
+    });
+    let (report, chosen) = match selection {
+        Ok(selection) => selection,
+        Err(why) => {
+            let sweep = Sweep {
+                findings: CompleteFindings::Unusable { why: why.clone() },
+                units: Vec::new(),
+                filing,
+                halted: Some(RunOutcome::Retryable {
+                    reason: Published::of(&why),
+                }),
+            };
+            return written(sweep, 0, config);
+        }
+    };
     let deferred = chosen
         .findings
         .projected()
@@ -200,22 +227,16 @@ pub async fn sweep(
             break;
         }
     }
-    let filing = match config.jira.as_ref().and_then(|jira| jira.filing.as_ref()) {
-        None => None,
-        Some(_) => Some((
-            Clients::configured(config)
-                .cve()
-                .map_err(FactoryError::ClientUnresolved)?
-                .filing
-                .clone(),
-            config.project.name.clone(),
-        )),
-    };
     let sweep = Sweep {
         findings,
         units,
         filing,
+        halted: None,
     };
+    written(sweep, deferred, config)
+}
+
+fn written(sweep: Sweep, deferred: usize, config: &Config) -> Result<SweepReport, FactoryError> {
     let written = sweep
         .write(&config.report.dir)
         .map_err(|error| FactoryError::Failed {
@@ -332,6 +353,7 @@ mod tests {
                 receipt: None,
             }],
             filing: None,
+            halted: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let written = sweep.write(dir.path()).unwrap();

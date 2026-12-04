@@ -135,6 +135,7 @@ pub struct Sweep {
     pub findings: CompleteFindings,
     pub units: Vec<Unit>,
     pub filing: Option<(TicketFiling, String)>,
+    pub halted: Option<RunOutcome>,
 }
 
 fn rank(outcome: &RunOutcome) -> u8 {
@@ -223,6 +224,7 @@ impl Sweep {
         self.units
             .iter()
             .map(|unit| &unit.outcome)
+            .chain(self.halted.as_ref())
             .max_by_key(|outcome| rank(outcome))
             .cloned()
             .unwrap_or(RunOutcome::Completed)
@@ -274,6 +276,7 @@ mod tests {
             findings: chosen.findings,
             units: vec![],
             filing: None,
+            halted: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let written = sweep.write(dir.path()).unwrap();
@@ -344,6 +347,7 @@ mod tests {
             findings: chosen.findings,
             units,
             filing: None,
+            halted: None,
         };
         let verdicts = sweep.verdicts().unwrap();
         let labels: Vec<Option<&str>> = verdicts
@@ -400,6 +404,7 @@ mod tests {
                         findings: chosen.findings.clone(),
                         units,
                         filing: None,
+                        halted: None,
                     };
                     assert_eq!(&sweep.worst(), worse, "{worse:?} is worse than {better:?}");
                     compared += 1;
@@ -468,6 +473,7 @@ mod tests {
                         receipt: None,
                     }],
                     filing: None,
+                    halted: None,
                 };
                 let written = sweep.verdicts().unwrap().first().map(|verdict| {
                     (
@@ -560,6 +566,7 @@ mod tests {
                 },
                 "icecube".to_string(),
             )),
+            halted: None,
         };
         let filed: Vec<(String, &str)> = sweep
             .filed()

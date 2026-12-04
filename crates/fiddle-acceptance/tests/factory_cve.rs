@@ -1707,7 +1707,6 @@ fn exercise(input: Value) -> Value {
             Checks::Failing,
         );
         world.leased(SHORT_LEASE);
-        world.tracker.down(true);
         let pulls = world
             .stub
             .join("script")
@@ -1948,14 +1947,14 @@ fn exercise(input: Value) -> Value {
             .tracker
             .holding(LEGACY_KEY, NEEDS_WORK, &rationale(FIXED_NOTE));
         let mismatched = world.observed("run", CAPABILITY, &selected());
-        let legacy_refused = mismatched.code == Some(0)
+        let fixed_run_files_nothing = mismatched.code == Some(0)
             && mismatched.payload()["terminal"] == json!("finished")
             && world.tracker.created().is_empty()
             && !world.stored_objects().contains(LEGACY_KEY)
             && world.remediation_branches().len() == 1;
         qualification.push((
             "a_fixed_run_neither_files_nor_adopts_a_ticket",
-            legacy_refused,
+            fixed_run_files_nothing,
         ));
         measured.insert(
             "mismatched".to_string(),
@@ -3106,6 +3105,18 @@ fn a_fixed_advisory_files_no_ticket_and_a_declined_one_files_its_legacy_ticket()
     let published = fixed.observed("run", CAPABILITY, &selected());
     let declined = World::new(declining(), Shared::None, Checks::Failing);
     let blocked = declined.observed("run", CAPABILITY, &selected());
+    let refusing = World::new(
+        repaired_and_judged("unsatisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let refused = refusing.observed("run", CAPABILITY, &selected());
+    assert_eq!(refused.code, Some(12), "{:#}", refused.summary());
+    assert!(
+        filed_upstream_blocked(&refusing),
+        "an advisory still open after its candidate is refused files its legacy ticket too: {:#}",
+        json!(refusing.tracker.created())
+    );
     assert_eq!(published.code, Some(0), "{:#}", published.summary());
     assert_eq!(
         published.payload()["terminal"],
@@ -3131,7 +3142,10 @@ fn a_fixed_advisory_files_no_ticket_and_a_declined_one_files_its_legacy_ticket()
         vec![UPSTREAM_BLOCKED.to_string(), marker()],
         "an advisory still open files its legacy ticket"
     );
-    assert!(!printed(&[&published, &blocked]), "no secret is printed");
+    assert!(
+        !printed(&[&published, &blocked, &refused]),
+        "no secret is printed"
+    );
 }
 
 fn without_optional_findings(shapes: &Value) -> Value {
@@ -3384,4 +3398,120 @@ fn a_sweep_on_an_unasked_pull_request_writes_what_the_legacy_sweep_writes() {
         without_the_filing_table(&support::sweep_fixture("legacy-unasked.json")),
         "the observed sweep writes the legacy exit, rows and reports on a pull request nothing blames"
     );
+}
+
+#[test]
+fn a_sweep_over_an_unprojectable_scan_writes_what_the_legacy_sweep_writes() {
+    let world = World::new(vec![], Shared::None, Checks::Failing);
+    let run = world.swept(&world.scan_file(&json!({
+        "status": {"state": "SUCCESS"},
+        "result": {"libraries": 5, "osPackages": []},
+    })));
+    let observed = swept_case(&world, &run);
+    println!("observed = {observed:#}");
+    assert_eq!(world.gateway.served(), 0, "an unusable scan asks no model");
+    assert_eq!(run.payload()["units"], json!([]), "{:#}", run.summary());
+    assert_eq!(
+        without_the_filing_table(&observed),
+        without_the_filing_table(&support::sweep_fixture("legacy-unusable.json")),
+        "the observed sweep writes findings.json as unusable and exits 11, as legacy does"
+    );
+}
+
+#[test]
+fn a_sweep_refuses_a_scan_file_that_is_not_json_before_any_unit() {
+    let world = World::new(vec![], Shared::None, Checks::Failing);
+    let at = world.dir.path().join("not-json-scan.json");
+    std::fs::write(&at, "this is not a scan").unwrap();
+    let run = world.swept(&json!({"scan": at}).to_string());
+    assert_eq!(run.code, Some(2), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains("not-json-scan.json"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(world.gateway.served(), 0, "no unit asked the model");
+    assert!(
+        !world.reports().join("verdicts.json").exists(),
+        "a refused sweep writes no report"
+    );
+}
+
+#[test]
+fn a_sweep_runs_max_findings_units_and_counts_the_rest_deferred() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let text = std::fs::read_to_string(&world.config).unwrap();
+    let severities = "severities = [\"HIGH\", \"CRITICAL\"]\n";
+    assert!(
+        text.contains(severities),
+        "the document names the severities"
+    );
+    std::fs::write(
+        &world.config,
+        text.replace(severities, &format!("{severities}max_findings = 1\n")),
+    )
+    .unwrap();
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    let payload = run.payload();
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert_eq!(
+        (&payload["selected"], &payload["deferred"]),
+        (&json!(1), &json!(1)),
+        "2 selected advisories, a bound of 1: one unit, one deferred: {:#}",
+        run.summary()
+    );
+    assert_eq!(
+        payload["units"][0]["advisory"],
+        json!(SELECTED),
+        "{payload:#}"
+    );
+    assert_eq!(
+        payload["units"][0]["settled"],
+        json!("fixed"),
+        "{payload:#}"
+    );
+}
+
+#[test]
+fn a_unit_that_ends_in_an_error_does_not_stop_the_next_unit() {
+    let script = [Answering::Always(support::refused(
+        400,
+        "Bad Request",
+        json!({"error": {"message": "the gateway refused this request"}}),
+    ))]
+    .into_iter()
+    .chain(repaired_for(SECOND, FIXED))
+    .collect();
+    let world = World::new(script, Shared::None, Checks::Failing);
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    let payload = run.payload();
+    println!("run = {:#}", run.summary());
+    let settled: Vec<(Value, Value)> = payload["units"]
+        .as_array()
+        .map(|units| {
+            units
+                .iter()
+                .map(|unit| (unit["advisory"].clone(), unit["settled"].clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        settled,
+        vec![
+            (json!(SELECTED), json!("unclear")),
+            (json!(SECOND), json!("fixed")),
+        ],
+        "the first unit's error does not stop the second: {:#}",
+        run.summary()
+    );
+    assert_eq!(
+        payload["unclear"][0]["advisory"],
+        json!(SELECTED),
+        "{payload:#}"
+    );
+    assert_ne!(run.code, Some(0), "{:#}", run.summary());
 }
