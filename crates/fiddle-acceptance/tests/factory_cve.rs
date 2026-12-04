@@ -1863,11 +1863,17 @@ fn exercise(input: Value) -> Value {
             .collect();
         let world = World::new(script, Shared::None, Checks::Failing);
         world.leased(SHORT_LEASE);
-        let pulls = world
-            .stub
-            .join("script")
-            .join(format!("POST_repos_{}_pulls", REPOSITORY.replace('/', "_")));
-        std::fs::write(&pulls, "429 1 normal").unwrap();
+        let refusing = world.remote().join("hooks").join("pre-receive");
+        std::fs::write(
+            &refusing,
+            "#!/bin/sh\nwhile read old new name; do\n  case \"$name\" in refs/heads/security/*) exit 1 ;; esac\ndone\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &refusing,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
         let first = world.observed("run", CAPABILITY, &selected());
         let held = world.generation(&selected());
         let paid = world.gateway.served();
@@ -1883,7 +1889,7 @@ fn exercise(input: Value) -> Value {
         ));
         git(&world.clone, &["fetch", "-q", "origin", "main"]);
         world.write(&base, "trusted-host", "");
-        std::fs::remove_file(&pulls).unwrap();
+        std::fs::remove_file(&refusing).unwrap();
         let (ruled, ruled_held) = world.after_the_lease(&selected());
         let rule_invalidates = ruled.code == Some(0)
             && generation(&ruled) == held
