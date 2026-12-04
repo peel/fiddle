@@ -3248,3 +3248,85 @@ fn two_units_that_both_publish_land_on_one_shared_pull_request() {
     );
     assert_eq!(run.code, Some(0), "{:#}", run.summary());
 }
+
+fn without_the_filing_table(case: &Value) -> Value {
+    let mut case = case.clone();
+    if let Some(case) = case.as_object_mut() {
+        case.remove("filing");
+    }
+    if let Some(reports) = case["reports"].as_object_mut() {
+        reports.remove("filings.json");
+    }
+    if let Some(scanned) = case["reports"]["findings.json"]["scanned"].as_object_mut() {
+        for key in support::OPTIONAL_FINDINGS_KEYS {
+            scanned.remove(key);
+        }
+    }
+    case
+}
+
+fn swept_case(world: &World, run: &Launched) -> Value {
+    support::sweep_case(&world.reports(), run.code)
+}
+
+#[test]
+fn a_sweep_at_the_attempt_bound_writes_what_the_legacy_sweep_writes() {
+    let world = World::new(vec![], Shared::Under, Checks::Failing);
+    world.seed(
+        SHARED_BRANCH,
+        &format!(
+            "{SHARED_BODY}\n\n{ATTEMPTS_START}\nAttempts: {ATTEMPT_BOUND}\n\
+             <!-- fiddle-attempts:end -->"
+        ),
+    );
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    let observed = swept_case(&world, &run);
+    println!("observed = {observed:#}");
+    assert_eq!(
+        world.gateway.served(),
+        0,
+        "a sweep at the bound asks no model"
+    );
+    assert_eq!(
+        run.payload()["units"],
+        json!([{
+            "advisory": SELECTED,
+            "outcome": "completed",
+            "receipt": null,
+            "settled": "at_the_bound",
+            "terminal": null,
+        }]),
+        "the bound holds for the one shared pull request, so the sweep stops at the first unit: {:#}",
+        run.summary()
+    );
+    assert_eq!(observed["filing"], json!("attempted"), "{observed:#}");
+    assert_eq!(
+        without_the_filing_table(&observed),
+        without_the_filing_table(&support::sweep_fixture("legacy-bound.json")),
+        "the observed sweep writes the legacy exit, rows and reports at the bound"
+    );
+}
+
+#[test]
+fn a_sweep_on_an_unasked_pull_request_writes_what_the_legacy_sweep_writes() {
+    let world = World::new(vec![], Shared::Under, Checks::Passing);
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    let observed = swept_case(&world, &run);
+    println!("observed = {observed:#}");
+    assert_eq!(world.gateway.served(), 0, "an unasked sweep asks no model");
+    let settled: Vec<Value> = run.payload()["units"]
+        .as_array()
+        .map(|units| units.iter().map(|unit| unit["settled"].clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        settled,
+        vec![json!("in_progress"), json!("in_progress")],
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(
+        without_the_filing_table(&observed),
+        without_the_filing_table(&support::sweep_fixture("legacy-unasked.json")),
+        "the observed sweep writes the legacy exit, rows and reports on a pull request nothing blames"
+    );
+}

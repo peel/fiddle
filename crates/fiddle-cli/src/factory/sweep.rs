@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use fiddle_core::{InvocationRef, ProjectedFinding, Published, RunOutcome};
+use fiddle_runtime::cve::factory::Unadmission;
 use fiddle_runtime::cve::factory::{DECLINED_FILING_SEGMENT, MITIGATE};
-use fiddle_runtime::cve::sweep::{selected, Sweep, Unit, SWEEP};
+use fiddle_runtime::cve::sweep::{selected, Settled, Sweep, Unit, SWEEP};
+use fiddle_runtime::cve::verdict::CompleteFindings;
 use fiddle_runtime::factory::agent_profile::TerminalKind;
 use fiddle_runtime::{ScanReport, Scanner, Wizcli};
 use tokio_util::sync::CancellationToken;
@@ -61,10 +63,19 @@ fn receipt(report: &RunReport) -> Option<String> {
 fn refused(finding: ProjectedFinding, refusal: FactoryError) -> Unit {
     let note = refusal.to_string();
     let reason = Published::of(&note);
+    let unadmitted = match &refusal {
+        FactoryError::Unadmitted { kind, .. } => Some(*kind),
+        _ => None,
+    };
+    let stopping = matches!(
+        unadmitted,
+        Some(Unadmission::AtTheBound | Unadmission::Unasked)
+    );
     Unit {
         finding,
-        bounded: matches!(refusal, FactoryError::BudgetExhausted { .. }),
+        unadmitted,
         outcome: match refusal.exit() {
+            _ if stopping => RunOutcome::Completed,
             Exit::Waiting => RunOutcome::Suspended { reason },
             Exit::Retryable => RunOutcome::Retryable { reason },
             Exit::Rejected => RunOutcome::Rejected {
@@ -94,7 +105,7 @@ fn unit(finding: ProjectedFinding, report: RunReport) -> Unit {
     };
     Unit {
         finding,
-        bounded: report.exhausted.is_some(),
+        unadmitted: None,
         terminal: report.terminal,
         receipt: receipt(&report),
         outcome,
@@ -153,6 +164,7 @@ pub async fn sweep(
         .projected()
         .unwrap_or(0)
         .saturating_sub(chosen.chosen.len());
+    let mut findings = chosen.findings;
     let mut units = Vec::with_capacity(chosen.chosen.len());
     for finding in chosen.chosen {
         let asked = serde_json::json!({"scan": report.document, "advisory": finding.cve.as_str()})
@@ -166,10 +178,20 @@ pub async fn sweep(
             Some(&asked),
         )
         .await;
-        units.push(match ran {
+        let ended = match ran {
             Ok(report) => unit(finding, report),
             Err(refusal) => refused(finding, refusal),
-        });
+        };
+        let at_the_bound = ended.settled() == Settled::AtTheBound;
+        if at_the_bound {
+            findings = CompleteFindings::Unusable {
+                why: ended.note.clone(),
+            };
+        }
+        units.push(ended);
+        if at_the_bound {
+            break;
+        }
     }
     let filing = match config.jira.as_ref().and_then(|jira| jira.filing.as_ref()) {
         None => None,
@@ -183,7 +205,7 @@ pub async fn sweep(
         )),
     };
     let sweep = Sweep {
-        findings: chosen.findings,
+        findings,
         units,
         filing,
     };
@@ -235,28 +257,39 @@ mod tests {
             FactoryError::BudgetExhausted { reason: reason() },
             FactoryError::InputUnreadable { reason: reason() },
         ];
-        let ended: Vec<(u8, bool, Option<TerminalKind>)> = refusals
-            .into_iter()
+        let unadmitted = |kind| FactoryError::Unadmitted {
+            stated: reason(),
+            remedy: reason(),
+            kind,
+        };
+        let refusals = refusals.into_iter().chain([
+            unadmitted(Unadmission::AtTheBound),
+            unadmitted(Unadmission::Unasked),
+            unadmitted(Unadmission::Uncounted),
+        ]);
+        let ended: Vec<(u8, &str)> = refusals
             .map(|refusal| {
                 let unit = refused(finding(), refusal);
                 (
                     crate::exit::code(Exit::Ran(&unit.outcome)),
-                    unit.bounded,
-                    unit.terminal,
+                    unit.settled().as_str(),
                 )
             })
             .collect();
         assert_eq!(
             ended,
             vec![
-                (20, false, None),
-                (11, false, None),
-                (12, false, None),
-                (10, false, None),
-                (10, true, None),
-                (20, false, None),
+                (20, "unclear"),
+                (11, "unclear"),
+                (12, "unclear"),
+                (10, "unclear"),
+                (10, "unclear"),
+                (20, "unclear"),
+                (0, "at_the_bound"),
+                (0, "in_progress"),
+                (20, "unclear"),
             ],
-            "each refused unit keeps its own outcome, and only a spent budget is the bound"
+            "each refused unit keeps its own outcome, a spent budget is unclear, and the bound and an unasked pull request end the unit as legacy ends the sweep"
         );
     }
 
@@ -284,7 +317,7 @@ mod tests {
                     reason: Published::of("the tail broke"),
                 },
                 terminal: Some(TerminalKind::Finished),
-                bounded: false,
+                unadmitted: None,
                 note: String::new(),
                 receipt: None,
             }],

@@ -287,10 +287,19 @@ const FRESH_REMEDY: &str = "close the shared pull request, so that the next run 
 const UNASKED_REMEDY: &str = "review the shared pull request: merge it, or request changes on its \
      head so that the next run answers them";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unadmission {
+    OutsideThePushablePrefix,
+    Uncounted,
+    AtTheBound,
+    Unasked,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Unadmitted {
     pub stated: String,
     pub remedy: &'static str,
+    pub kind: Unadmission,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -333,7 +342,13 @@ impl Answering {
 
 impl SharedHead {
     pub fn admitted(&self, bound: u32) -> Result<(), Unadmitted> {
-        let refused = |stated: String, remedy: &'static str| Err(Unadmitted { stated, remedy });
+        let refused = |stated: String, remedy: &'static str, kind: Unadmission| {
+            Err(Unadmitted {
+                stated,
+                remedy,
+                kind,
+            })
+        };
         if !self.branch.starts_with(PUSHABLE_PREFIX) {
             return refused(
                 Refusal::HeadOutsideThePushablePrefix {
@@ -343,6 +358,7 @@ impl SharedHead {
                 }
                 .to_string(),
                 PREFIX_REMEDY,
+                Unadmission::OutsideThePushablePrefix,
             );
         }
         match self.attempts {
@@ -353,6 +369,7 @@ impl SharedHead {
                     self.number
                 ),
                 FRESH_REMEDY,
+                Unadmission::Uncounted,
             ),
             Some(spent) if spent >= bound => refused(
                 format!(
@@ -361,6 +378,7 @@ impl SharedHead {
                     self.number
                 ),
                 FRESH_REMEDY,
+                Unadmission::AtTheBound,
             ),
             Some(_) => Ok(()),
         }
@@ -386,6 +404,7 @@ impl SharedWork {
                     head.number
                 ),
                 remedy: UNASKED_REMEDY,
+                kind: Unadmission::Unasked,
             }),
             false => Ok(()),
         }

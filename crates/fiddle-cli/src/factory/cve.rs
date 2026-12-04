@@ -144,9 +144,10 @@ fn admit(observation: &Observation<'_>, facts: &Facts) -> Result<(), FactoryErro
         .max_attempts;
     shared(facts)?
         .admitted(bound)
-        .map_err(|refused| FactoryError::Ineligible {
+        .map_err(|refused| FactoryError::Unadmitted {
             stated: refused.stated,
             remedy: refused.remedy.to_string(),
+            kind: refused.kind,
         })
 }
 

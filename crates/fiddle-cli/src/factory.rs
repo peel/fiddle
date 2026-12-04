@@ -1617,6 +1617,14 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::ineligible), help("{remedy}"))]
     Ineligible { stated: String, remedy: String },
 
+    #[error("{stated}")]
+    #[diagnostic(code(fiddle::factory::ineligible), help("{remedy}"))]
+    Unadmitted {
+        stated: String,
+        remedy: String,
+        kind: fiddle_runtime::cve::factory::Unadmission,
+    },
+
     #[error("the capability cannot observe this work: {reason}")]
     #[diagnostic(code(fiddle::factory::unobservable))]
     Unobservable { reason: String },
@@ -1697,6 +1705,7 @@ impl FactoryError {
             | FactoryError::AmendmentRefused { .. }
             | FactoryError::BudgetUnserved { .. }
             | FactoryError::Ineligible { .. }
+            | FactoryError::Unadmitted { .. }
             | FactoryError::Unobservable { .. }
             | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }

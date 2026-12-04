@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use fiddle_core::{ProjectedFinding, RunOutcome, Severities};
 
-use crate::cve::factory::{verdict_of, Finding, LEGACY_REFERENCE};
+use crate::cve::factory::{verdict_of, Finding, Unadmission, LEGACY_REFERENCE};
 use crate::cve::project::project;
 use crate::cve::verdict::{
     ticket_proposals, CompleteFindings, FiledTickets, Row, TicketFiled, TicketFiling, Verdict,
@@ -48,7 +48,7 @@ pub struct Unit {
     pub finding: ProjectedFinding,
     pub outcome: RunOutcome,
     pub terminal: Option<TerminalKind>,
-    pub bounded: bool,
+    pub unadmitted: Option<Unadmission>,
     pub note: String,
     pub receipt: Option<String>,
 }
@@ -57,6 +57,8 @@ pub struct Unit {
 pub enum Settled {
     Fixed,
     Open { row: Row, attempted: bool },
+    InProgress,
+    AtTheBound,
     Unclear,
 }
 
@@ -65,6 +67,8 @@ impl Settled {
         match self {
             Settled::Fixed => "fixed",
             Settled::Open { .. } => "open",
+            Settled::InProgress => "in_progress",
+            Settled::AtTheBound => "at_the_bound",
             Settled::Unclear => "unclear",
         }
     }
@@ -73,8 +77,13 @@ impl Settled {
 impl Unit {
     pub fn settled(&self) -> Settled {
         let open = |row, attempted| Settled::Open { row, attempted };
-        if self.bounded {
-            return open(Row::AttemptBoundReached, true);
+        match self.unadmitted {
+            Some(Unadmission::Unasked) => return Settled::InProgress,
+            Some(Unadmission::AtTheBound) => return Settled::AtTheBound,
+            Some(Unadmission::OutsideThePushablePrefix | Unadmission::Uncounted) => {
+                return Settled::Unclear
+            }
+            None => {}
         }
         match (self.terminal, &self.outcome) {
             (Some(TerminalKind::Finished), RunOutcome::Completed) => Settled::Fixed,
@@ -299,7 +308,7 @@ mod tests {
                 finding: finding.clone(),
                 outcome,
                 terminal,
-                bounded: false,
+                unadmitted: None,
                 note: "a note".to_string(),
                 receipt: None,
             })
@@ -349,7 +358,7 @@ mod tests {
             finding: chosen.chosen[0].clone(),
             outcome: outcome.clone(),
             terminal: None,
-            bounded: false,
+            unadmitted: None,
             note: String::new(),
             receipt: None,
         };
@@ -388,33 +397,46 @@ mod tests {
             findings: vec![reason()],
         };
         let cases = [
-            (Some(TerminalKind::Finished), RunOutcome::Completed, false),
-            (Some(TerminalKind::Finished), rejected(), false),
-            (Some(TerminalKind::NoChange), RunOutcome::Completed, false),
+            (Some(TerminalKind::Finished), RunOutcome::Completed, None),
+            (Some(TerminalKind::Finished), rejected(), None),
+            (Some(TerminalKind::NoChange), RunOutcome::Completed, None),
             (
                 Some(TerminalKind::NeedsInput),
                 RunOutcome::Suspended { reason: reason() },
-                false,
+                None,
             ),
-            (None, RunOutcome::Suspended { reason: reason() }, true),
+            (None, RunOutcome::Completed, Some(Unadmission::Unasked)),
+            (None, RunOutcome::Completed, Some(Unadmission::AtTheBound)),
+            (
+                None,
+                RunOutcome::Suspended {
+                    reason: Published::of("budget_exhausted"),
+                },
+                None,
+            ),
             (
                 Some(TerminalKind::Finished),
                 RunOutcome::Suspended { reason: reason() },
-                false,
+                None,
             ),
-            (Some(TerminalKind::Rejected), rejected(), false),
-            (None, RunOutcome::Failed { error: reason() }, false),
+            (Some(TerminalKind::Rejected), rejected(), None),
+            (None, RunOutcome::Failed { error: reason() }, None),
+            (
+                None,
+                RunOutcome::Failed { error: reason() },
+                Some(Unadmission::Uncounted),
+            ),
         ];
         let rows: Vec<(Settled, Written)> = cases
             .into_iter()
-            .map(|(terminal, outcome, bounded)| {
+            .map(|(terminal, outcome, unadmitted)| {
                 let sweep = Sweep {
                     findings: chosen.findings.clone(),
                     units: vec![Unit {
                         finding: chosen.chosen[0].clone(),
                         outcome,
                         terminal,
-                        bounded,
+                        unadmitted,
                         note: String::new(),
                         receipt: None,
                     }],
@@ -443,7 +465,10 @@ mod tests {
                     Some((Some("upstream-blocked"), Some(false)))
                 ),
                 (open(Row::NeedsInput, false), Some((None, Some(false)))),
-                (open(Row::AttemptBoundReached, true), Some((None, Some(true)))),
+                (Settled::InProgress, None),
+                (Settled::AtTheBound, None),
+                (Settled::Unclear, None),
+                (Settled::Unclear, None),
                 (Settled::Unclear, None),
                 (Settled::Unclear, None),
                 (Settled::Unclear, None),
