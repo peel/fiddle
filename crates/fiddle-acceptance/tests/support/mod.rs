@@ -325,6 +325,8 @@ fn executable_from(build_log: &[u8], name: &str) -> Option<PathBuf> {
         .find_map(|message| Some(PathBuf::from(message["executable"].as_str()?)))
 }
 
+pub const TRANSCRIPT_SWITCH: &str = "FIDDLE_TRANSCRIPT";
+
 pub const CREDENTIAL_VARS: [&str; 10] = [
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -410,6 +412,7 @@ impl Scenario {
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command.env_remove(TRANSCRIPT_SWITCH);
         command
     }
 
@@ -1930,6 +1933,7 @@ impl World {
         for name in CREDENTIAL_VARS.iter().chain(WORLD_CREDENTIAL_VARS.iter()) {
             command.env_remove(name);
         }
+        command.env_remove(TRANSCRIPT_SWITCH);
         command.args(args);
         command.args(["--config", self.scenario.config_path().to_str().unwrap()]);
         if credentialled {

@@ -676,6 +676,7 @@ impl Checkout {
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command.env_remove(support::TRANSCRIPT_SWITCH);
         command.env_remove(BARRIER);
         command.env_remove(SINK_URL);
         command.env_remove(PROVIDER_URL);
@@ -1744,6 +1745,7 @@ fn live_gate() -> Value {
     for name in CREDENTIAL_VARS.iter().chain(LIVE_VARIABLES.iter()) {
         command.env_remove(name);
     }
+    command.env_remove(support::TRANSCRIPT_SWITCH);
     let out = command
         .arg(&script)
         .args(["--require-live", "--only", "live", "--evidence"])

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use support::{
     accepted, calls, completion, expected_ticket_marker, fiddle_binary, gh_stub_binary, git,
-    toml_string, Answering, Reply, StubGateway, CREDENTIAL_VARS,
+    toml_string, Answering, Reply, StubGateway, CREDENTIAL_VARS, TRANSCRIPT_SWITCH,
 };
 
 const CAPABILITY: &str = "fiddle.cve";
@@ -852,11 +852,11 @@ impl World {
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command.env_remove(TRANSCRIPT_SWITCH);
         command.env_remove(IMAGE_VARIABLE);
-        match switch {
-            Some(value) => command.env(TRANSCRIPT_SWITCH, value),
-            None => command.env_remove(TRANSCRIPT_SWITCH),
-        };
+        if let Some(value) = switch {
+            command.env(TRANSCRIPT_SWITCH, value);
+        }
         command
             .args(args)
             .args(["--config", self.config.to_str().unwrap()]);
@@ -2972,8 +2972,6 @@ fn framed(prompt: &str) -> (&str, &str) {
     );
     (&prompt[direction..earlier], &prompt[earlier..scope])
 }
-
-const TRANSCRIPT_SWITCH: &str = "FIDDLE_TRANSCRIPT";
 
 impl World {
     fn observed_switched(&self, switch: Option<&str>) -> Launched {

@@ -268,6 +268,7 @@ impl Checkout {
         for name in support::CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command.env_remove(support::TRANSCRIPT_SWITCH);
         command
             .args(args)
             .args(["--json", "--config", self.config.to_str().unwrap()])
