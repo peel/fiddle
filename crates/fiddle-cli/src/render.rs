@@ -1380,6 +1380,44 @@ pub fn factory_run_human(report: &RunReport) -> String {
     out
 }
 
+pub const SWEEP_SCHEMA: &str = "fiddle.sweep.v1";
+
+pub fn sweep_json(report: &crate::factory::sweep::SweepReport) -> String {
+    payload(
+        SWEEP_SCHEMA,
+        serde_json::json!({
+            "capability": fiddle_runtime::cve::sweep::SWEEP,
+            "outcome": report.sweep.worst(),
+            "selected": report.sweep.units.len(),
+            "deferred": report.deferred,
+            "units": report.sweep.units.iter().map(|unit| serde_json::json!({
+                "advisory": unit.finding.cve.as_str(),
+                "outcome": unit.outcome,
+                "terminal": unit.terminal.map(|terminal| terminal.as_str()),
+                "receipt": unit.receipt,
+            })).collect::<Vec<_>>(),
+            "reports": report.written,
+        }),
+    )
+}
+
+pub fn sweep_human(report: &crate::factory::sweep::SweepReport) -> String {
+    let mut lines = vec![format!(
+        "fiddle.cve_sweep ran {} units ({} deferred past the bound) and wrote {} of 3 reports",
+        report.sweep.units.len(),
+        report.deferred,
+        report.written.len()
+    )];
+    for unit in &report.sweep.units {
+        lines.push(format!(
+            "  {} = {:?}",
+            unit.finding.cve.as_str(),
+            unit.outcome
+        ));
+    }
+    lines.join("\n")
+}
+
 pub const FACTORY_BUDGET_SCHEMA: &str = "fiddle.budget.v1";
 
 pub fn factory_raise_json(report: &RaiseReport) -> String {

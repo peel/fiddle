@@ -66,6 +66,8 @@ pub const ORACLE_CHECK: &str = "fiddle/acceptance/cve.sh";
 
 pub const FILING_SEGMENT: &str = "cve-filing";
 
+pub const DECLINED_FILING_SEGMENT: &str = "declined-filing";
+
 pub const REPAIR: &str = "repair";
 
 pub const ACCEPTANCE: &str = "the change clears the selected advisory and changes nothing the \
@@ -1575,7 +1577,7 @@ pub fn declined_ticket(declined: &Declined, project: &str) -> Result<TicketPropo
 
 pub fn declined_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
     let mut steps = vec![TailStep {
-        segment: "declined-filing",
+        segment: DECLINED_FILING_SEGMENT,
         kind: EffectName::shipped(JIRA_ISSUE_FILED),
         delivery: DeliveryClass::Claimed,
         effect: TailEffect::Claimed(&declined_filing),

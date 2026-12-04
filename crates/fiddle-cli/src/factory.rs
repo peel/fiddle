@@ -75,6 +75,7 @@ mod clients;
 mod cve;
 pub mod pilot;
 mod pull_request;
+pub mod sweep;
 mod toil;
 
 pub use clients::{ClientRefusal, Clients};
@@ -1444,6 +1445,10 @@ pub enum FactoryError {
     #[diagnostic(code(fiddle::factory::input_unreadable))]
     InputUnreadable { reason: String },
 
+    #[error("the CVE sweep cannot select its advisories: {reason}")]
+    #[diagnostic(code(fiddle::factory::sweep_unusable))]
+    SweepUnusable { reason: String },
+
     #[error("the linked effect descriptors do not install: {0}")]
     #[diagnostic(code(fiddle::factory::effects))]
     Effects(RegistryError),
@@ -1672,6 +1677,7 @@ impl FactoryError {
             | FactoryError::InputWithoutFactory { .. }
             | FactoryError::Unnamed { .. }
             | FactoryError::InputUnreadable { .. }
+            | FactoryError::SweepUnusable { .. }
             | FactoryError::Effects(_)
             | FactoryError::Assembly(_)
             | FactoryError::Gate { .. }

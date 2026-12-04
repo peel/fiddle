@@ -1,0 +1,264 @@
+use std::path::{Path, PathBuf};
+
+use fiddle_core::{InvocationRef, ProjectedFinding, Published, RunOutcome};
+use fiddle_runtime::cve::factory::{DECLINED_FILING_SEGMENT, FILING_SEGMENT, MITIGATE};
+use fiddle_runtime::cve::sweep::{selected, Sweep, Unit, SWEEP};
+use fiddle_runtime::factory::agent_profile::TerminalKind;
+use fiddle_runtime::{ScanReport, Scanner, Wizcli};
+use tokio_util::sync::CancellationToken;
+
+use super::clients::Clients;
+use super::{run, Application, FactoryError, RunReport};
+use crate::config::Config;
+use crate::exit::Exit;
+
+const PUBLISHED: &str = "fiddle published a change for this advisory on the shared pull request";
+
+const DECLINED: &str = "fiddle declined this advisory and filed it as blocked upstream";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SweepInput {
+    scan: Option<PathBuf>,
+}
+
+pub struct SweepReport {
+    pub sweep: Sweep,
+    pub deferred: usize,
+    pub written: Vec<PathBuf>,
+}
+
+fn unusable(reason: String) -> FactoryError {
+    FactoryError::SweepUnusable { reason }
+}
+
+fn read_scan(file: &Path) -> Result<ScanReport, FactoryError> {
+    let bytes = std::fs::read(file).map_err(|error| {
+        unusable(format!(
+            "{} cannot be read: {}",
+            file.display(),
+            error.kind()
+        ))
+    })?;
+    let document = serde_json::from_slice(&bytes)
+        .map_err(|_| unusable(format!("{} is not one JSON document", file.display())))?;
+    Ok(ScanReport {
+        document,
+        scanner_version: String::new(),
+        image_digest: String::new(),
+    })
+}
+
+fn receipt(report: &RunReport) -> Option<String> {
+    report
+        .effects
+        .iter()
+        .find(|stage| {
+            let node = stage.node.as_str();
+            node.ends_with(FILING_SEGMENT) || node.ends_with(DECLINED_FILING_SEGMENT)
+        })
+        .and_then(|stage| stage.claim.as_ref())
+        .and_then(|claim| claim.receipt.clone())
+}
+
+fn refused(finding: ProjectedFinding, refusal: FactoryError) -> Unit {
+    let reason = Published::of(&refusal.to_string());
+    Unit {
+        finding,
+        bounded: matches!(refusal, FactoryError::BudgetExhausted { .. }),
+        outcome: match refusal.exit() {
+            Exit::Waiting => RunOutcome::Suspended { reason },
+            Exit::Retryable => RunOutcome::Retryable { reason },
+            Exit::Rejected => RunOutcome::Rejected {
+                findings: vec![reason],
+            },
+            Exit::Ran(_) | Exit::InvalidInput | Exit::Failed => {
+                RunOutcome::Failed { error: reason }
+            }
+        },
+        terminal: None,
+        note: refusal.to_string(),
+        receipt: None,
+    }
+}
+
+fn unit(finding: ProjectedFinding, report: RunReport) -> Unit {
+    let outcome = report.outcome();
+    let note = match report.terminal {
+        Some(TerminalKind::Finished) => PUBLISHED.to_string(),
+        Some(TerminalKind::NoChange) => DECLINED.to_string(),
+        _ => report
+            .suspended
+            .as_ref()
+            .map(|suspension| suspension.detail.clone())
+            .or_else(|| report.rejection.clone())
+            .unwrap_or_default(),
+    };
+    Unit {
+        finding,
+        bounded: report.exhausted.is_some(),
+        terminal: report.terminal,
+        receipt: receipt(&report),
+        outcome,
+        note,
+    }
+}
+
+pub async fn sweep(
+    application: &Application,
+    config: &Config,
+    path: &Path,
+    reference: &InvocationRef,
+    input: Option<&str>,
+) -> Result<SweepReport, FactoryError> {
+    let input = input.ok_or_else(|| FactoryError::InputUnreadable {
+        reason: format!("{SWEEP} takes {{}} or {{\"scan\": <path>}}"),
+    })?;
+    let given: SweepInput =
+        serde_json::from_str(input).map_err(|error| FactoryError::InputUnreadable {
+            reason: error.to_string(),
+        })?;
+    let orchestration = config
+        .orchestration
+        .as_ref()
+        .and_then(|orchestration| orchestration.cve.as_ref())
+        .ok_or_else(|| unusable("the document names no [orchestration.cve] table".to_string()))?;
+    let report = match &given.scan {
+        Some(file) => read_scan(file)?,
+        None => {
+            let scanner = config.scanner.as_ref().ok_or_else(|| {
+                unusable(
+                    "the input names no scan file and the document names no [scanner] table"
+                        .to_string(),
+                )
+            })?;
+            Wizcli::new(
+                PathBuf::from(&scanner.cli.program),
+                scanner.cli.args.clone(),
+                config.report.dir.join("scan"),
+                scanner.timeout.as_duration(),
+                CancellationToken::new(),
+            )
+            .scan(&orchestration.image)
+            .await
+            .map_err(|error| unusable(error.to_string()))?
+        }
+    };
+    let chosen = selected(
+        &report,
+        &orchestration.severities,
+        orchestration.max_findings,
+    )
+    .map_err(unusable)?;
+    let deferred = chosen
+        .findings
+        .projected()
+        .unwrap_or(0)
+        .saturating_sub(chosen.chosen.len());
+    let mut units = Vec::with_capacity(chosen.chosen.len());
+    for finding in chosen.chosen {
+        let asked = serde_json::json!({"scan": report.document, "advisory": finding.cve.as_str()})
+            .to_string();
+        let ran = run(
+            application,
+            config,
+            path,
+            reference,
+            Some(MITIGATE),
+            Some(&asked),
+        )
+        .await;
+        units.push(match ran {
+            Ok(report) => unit(finding, report),
+            Err(refusal) => refused(finding, refusal),
+        });
+    }
+    let filing = match config.jira.as_ref().and_then(|jira| jira.filing.as_ref()) {
+        None => None,
+        Some(_) => Some((
+            Clients::configured(config)
+                .cve()
+                .map_err(FactoryError::ClientUnresolved)?
+                .filing
+                .clone(),
+            config.project.name.clone(),
+        )),
+    };
+    let sweep = Sweep {
+        findings: chosen.findings,
+        units,
+        filing,
+    };
+    let written = sweep
+        .write(&config.report.dir)
+        .map_err(|error| FactoryError::Failed {
+            reason: format!("the sweep reports could not be written: {}", error.kind()),
+        })?;
+    Ok(SweepReport {
+        sweep,
+        deferred,
+        written,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fiddle_core::{Severities, Severity};
+
+    fn finding() -> ProjectedFinding {
+        let scanned = ScanReport {
+            document: serde_json::json!({
+                "status": {"state": "SUCCESS"},
+                "result": {
+                    "libraries": [{
+                        "name": "example.com/lib",
+                        "version": "v1.0.0",
+                        "vulnerabilities": [{"name": "CVE-2026-0001", "severity": "HIGH", "fixedVersion": "v1.0.1", "hasExploit": false}],
+                    }],
+                    "osPackages": [],
+                },
+            }),
+            scanner_version: String::new(),
+            image_digest: String::new(),
+        };
+        let high = Severities::of(&[Severity::High]).unwrap();
+        selected(&scanned, &high, 1).unwrap().chosen.remove(0)
+    }
+
+    #[test]
+    fn a_unit_that_ends_in_an_error_keeps_the_outcome_its_exit_code_names() {
+        let reason = || "the unit stopped".to_string();
+        let refusals = [
+            FactoryError::Failed { reason: reason() },
+            FactoryError::RecordUnavailable { reason: reason() },
+            FactoryError::Rejected { reason: reason() },
+            FactoryError::RecordAwaiting { reason: reason() },
+            FactoryError::BudgetExhausted { reason: reason() },
+            FactoryError::InputUnreadable { reason: reason() },
+        ];
+        let ended: Vec<(u8, bool, Option<TerminalKind>)> = refusals
+            .into_iter()
+            .map(|refusal| {
+                let unit = refused(finding(), refusal);
+                (
+                    crate::exit::code(Exit::Ran(&unit.outcome)),
+                    unit.bounded,
+                    unit.terminal,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ended,
+            vec![
+                (20, false, None),
+                (11, false, None),
+                (12, false, None),
+                (10, false, None),
+                (10, true, None),
+                (20, false, None),
+            ],
+            "each refused unit keeps its own outcome, and only a spent budget is the bound"
+        );
+    }
+}

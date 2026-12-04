@@ -2964,3 +2964,82 @@ fn framed(prompt: &str) -> (&str, &str) {
     );
     (&prompt[direction..earlier], &prompt[earlier..scope])
 }
+
+const SWEEP: &str = "fiddle.cve_sweep";
+
+impl World {
+    fn swept(&self, input: &str) -> Launched {
+        self.launch(&[
+            "run",
+            REFERENCE,
+            "--capability",
+            SWEEP,
+            "--input",
+            input,
+            "--json",
+        ])
+    }
+
+    fn reports(&self) -> std::path::PathBuf {
+        self.dir.path().join("reports")
+    }
+
+    fn scan_file(&self, document: &Value) -> String {
+        let at = self.dir.path().join("sweep-scan.json");
+        std::fs::write(&at, document.to_string()).unwrap();
+        json!({"scan": at}).to_string()
+    }
+}
+
+#[test]
+fn a_sweep_refuses_a_scan_it_cannot_read_before_any_unit() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let missing = world.dir.path().join("no-such-scan.json");
+    let run = world.swept(&json!({"scan": missing}).to_string());
+    assert_eq!(run.code, Some(2), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains("no-such-scan.json"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(world.gateway.served(), 0, "no unit asked the model");
+    assert!(
+        !world.reports().join("verdicts.json").exists(),
+        "a refused sweep writes no report"
+    );
+    assert!(!printed(&[&run]), "no secret is printed");
+}
+
+#[test]
+fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_its_verdict() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&scan("HIGH")));
+    let payload = run.payload();
+    assert_eq!(
+        payload["units"].as_array().map(Vec::len),
+        Some(1),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(
+        payload["units"][0]["advisory"],
+        json!(SELECTED),
+        "{:#}",
+        run.summary()
+    );
+    let verdicts: Value =
+        serde_json::from_slice(&std::fs::read(world.reports().join("verdicts.json")).unwrap())
+            .unwrap();
+    assert_eq!(verdicts.as_array().map(Vec::len), Some(1), "{verdicts:#}");
+    assert_eq!(verdicts[0]["cve"], json!(SELECTED), "{verdicts:#}");
+    assert!(world.gateway.served() > 0, "the one unit asked the model");
+    assert!(!printed(&[&run]), "no secret is printed");
+}

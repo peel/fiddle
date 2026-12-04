@@ -1996,6 +1996,23 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let reference = reference_from(invocation_ref)?;
             if routed(&cli.config)? {
                 let config = config::load(&cli.config)?;
+                if capability.as_deref() == Some(fiddle_runtime::cve::sweep::SWEEP) {
+                    let swept = factory::sweep::sweep(
+                        &factory::BUILT_IN,
+                        &config,
+                        &cli.config,
+                        &reference,
+                        input.as_deref(),
+                    )
+                    .await?;
+                    match *json {
+                        true => println!("{}", render::sweep_json(&swept)),
+                        false => println!("{}", render::sweep_human(&swept)),
+                    }
+                    let outcome = swept.sweep.worst();
+                    render::rejection(&outcome);
+                    return Ok(outcome);
+                }
                 let report = factory::run(
                     &factory::BUILT_IN,
                     &config,
