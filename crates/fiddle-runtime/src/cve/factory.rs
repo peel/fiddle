@@ -73,8 +73,8 @@ pub const REPAIR: &str = "repair";
 pub const ACCEPTANCE: &str = "the change clears the selected advisory and changes nothing the \
      advisory does not need";
 
-const PUBLISHED: &str = "the accepted candidate is filed on the tracker under the legacy marker \
-     of its advisory, and published on the shared pull request of the label security/cve";
+const PUBLISHED: &str = "the accepted candidate is published on the shared pull request of the \
+     label security/cve, and no ticket is filed for an advisory whose fix landed";
 
 const PRODUCER_PROMPT: &str = "cve.migration";
 
