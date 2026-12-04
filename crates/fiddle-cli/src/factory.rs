@@ -1817,8 +1817,7 @@ pub struct RunLog {
 struct Logged {
     capability: Option<&'static str>,
     calls: Option<Calls>,
-    before: Option<u64>,
-    after: Option<u64>,
+    charged: Option<u64>,
 }
 
 impl RunLog {
@@ -1846,8 +1845,7 @@ impl RunLog {
     }
 
     pub fn charged(&self) -> Option<u64> {
-        let logged = self.locked();
-        Some(logged.after?.saturating_sub(logged.before?))
+        self.locked().charged
     }
 
     fn opened(&self, capability: &'static str, calls: Option<Calls>) {
@@ -1856,12 +1854,24 @@ impl RunLog {
         logged.calls = calls;
     }
 
-    fn charged_before(&self, calls: u64) {
-        self.locked().before = Some(calls);
-    }
-
-    fn charged_after(&self, calls: u64) {
-        self.locked().after = Some(calls);
+    fn settled(&self, head: Option<&RecordHead>, generation: GenerationId) {
+        let mut logged = self.locked();
+        let charged = logged.calls.as_ref().and_then(|calls| {
+            calls
+                .envelopes()
+                .iter()
+                .try_fold(0u64, |charged, envelope| {
+                    let settled = head?
+                        .record()
+                        .reservations
+                        .iter()
+                        .find(|entry| entry.id == *envelope && entry.generation == generation)?
+                        .settlement
+                        .as_ref()?;
+                    Some(charged.saturating_add(settled.charged.calls))
+                })
+        });
+        logged.charged = charged;
     }
 
     fn locked(&self) -> std::sync::MutexGuard<'_, Logged> {
@@ -1877,8 +1887,14 @@ impl Default for RunLog {
     }
 }
 
-fn charged_calls(head: &RecordHead, generation: GenerationId) -> u64 {
-    budget_view(head.record(), generation).map_or(0, |view| view.actual.calls)
+async fn read_twice(
+    authority: &RecordAuthority,
+    cancel: &CancellationToken,
+) -> Result<Option<RecordHead>, StoreError> {
+    match authority.read(cancel).await {
+        Ok(head) => Ok(head),
+        Err(_) => authority.read(cancel).await,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2681,10 +2697,6 @@ pub async fn run_logged(
                 .read(&cancel)
                 .await
                 .map_err(|error| store.store_refusal(error))?;
-            log.charged_before(
-                head.as_ref()
-                    .map_or(0, |head| charged_calls(head, generation)),
-            );
             head.and_then(|head| {
                 let room = implementation_room(head.record(), generation).ok()??;
                 head.record()
@@ -2768,12 +2780,26 @@ pub async fn run_logged(
         }
         Err(error) => {
             if metered {
-                if let Ok(Some(head)) = authority.read(&cancel).await {
-                    log.charged_after(charged_calls(&head, generation));
+                if let Ok(head) = read_twice(&authority, &cancel).await {
+                    log.settled(head.as_ref(), generation);
                 }
             }
             return Err(store.run_refusal(error));
         }
+    };
+    let (revision, budget) = match metered {
+        true => {
+            let head = read_twice(&authority, &cancel)
+                .await
+                .map_err(|error| store.store_refusal(error))?;
+            log.settled(head.as_ref(), generation);
+            (
+                head.as_ref().map(|head| head.revision().to_string()),
+                head.as_ref()
+                    .and_then(|head| budget_view(head.record(), generation)),
+            )
+        }
+        false => (None, None),
     };
     let completing = observing.and_then(|observing| observing.completion);
     let completion = match (&ran, completing) {
@@ -2786,23 +2812,6 @@ pub async fn run_logged(
         }
         _ => None,
     };
-    let (revision, budget) = match metered {
-        true => {
-            let head = authority
-                .read(&cancel)
-                .await
-                .map_err(|error| store.store_refusal(error))?;
-            (
-                head.as_ref().map(|head| head.revision().to_string()),
-                head.as_ref()
-                    .and_then(|head| budget_view(head.record(), generation)),
-            )
-        }
-        false => (None, None),
-    };
-    if let Some(view) = &budget {
-        log.charged_after(view.actual.calls);
-    }
     let producer = gated.as_ref().map(|gated| ProducerView::of(&gated.profile));
     let record_ref = authority.record_ref();
     let reference = invocation.clone();

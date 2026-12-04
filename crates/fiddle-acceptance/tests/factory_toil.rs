@@ -809,6 +809,22 @@ impl World {
         .unwrap();
     }
 
+    fn run_ledgered_human(&self) -> Launched {
+        self.launched(
+            &self.observed_config,
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                "{}",
+            ],
+            &[(LEDGER_TOKEN_VARIABLE, LEDGER_TOKEN)],
+            &[],
+        )
+    }
+
     fn run_ledgered(&self, token: &str) -> Launched {
         self.launch_with(
             &self.observed_config,
@@ -829,13 +845,24 @@ impl World {
     }
 
     fn launch_with(&self, config: &Path, args: &[&str], extra: &[(&str, &str)]) -> Launched {
+        self.launched(config, args, extra, &["--json"])
+    }
+
+    fn launched(
+        &self,
+        config: &Path,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        format: &[&str],
+    ) -> Launched {
         let mut command = std::process::Command::new(support::fiddle_binary());
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
         let out = command
             .args(args)
-            .args(["--config", path(config), "--json"])
+            .args(["--config", path(config)])
+            .args(format)
             .env(MODEL_CREDENTIAL, MODEL_SENTINEL)
             .env(FORGE_CREDENTIAL, FORGE_SENTINEL)
             .env(JIRA_USER, "nobody@example.com")
@@ -1867,4 +1894,57 @@ fn a_rerun_with_no_new_request_exports_no_usage_and_counts_nothing_twice() {
     assert_eq!(usage.len(), 2, "{usage:?}");
     assert_eq!(usage[0][0]["calls"], json!(paid), "{usage:?}");
     assert_eq!(usage[1], json!([]), "the rerun charged nothing: {usage:?}");
+}
+
+#[test]
+fn a_human_observed_run_prints_its_export() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("eligible");
+    world.ledgered(&ledger);
+    let run = world.run_ledgered_human();
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    println!("{}", run.stdout);
+    assert!(
+        run.stdout.lines().any(|line| line == "export = delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(ledger.posted().len(), 1);
+    assert!(!run.stdout.contains(LEDGER_TOKEN) && !run.stderr.contains(LEDGER_TOKEN));
+}
+
+#[test]
+fn a_charged_request_the_log_never_saw_refuses_the_export() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let unanswered = (0..12)
+        .map(|_| {
+            choosing(
+                vec![
+                    (AMBIGUITY_NEEDLE, said(&judgement("eligible").to_string())),
+                    (
+                        VERDICT_NEEDLE,
+                        support::refused(500, "Internal Server Error", json!({"error": "lost"})),
+                    ),
+                ],
+                said(&observed_answer("eligible")),
+            )
+        })
+        .collect();
+    let world = World::built("eligible", unanswered, SHORT_LEASE, "");
+    world.ledgered(&ledger);
+    let run = world.run_ledgered(LEDGER_TOKEN);
+    let served = world.gateway.served();
+    println!("{:#} after {served} served requests", run.summary());
+    assert!(served > 0);
+    assert!(
+        run.stderr.contains("export = unexported"),
+        "{:#}",
+        run.summary()
+    );
+    let unrecorded = format!(
+        "{served} model calls were answered and the journal holds {}",
+        served - 1
+    );
+    assert!(run.stderr.contains(&unrecorded), "{:#}", run.summary());
+    assert!(ledger.posted().is_empty(), "nothing is posted");
 }

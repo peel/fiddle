@@ -52,7 +52,13 @@ impl ModelCall {
 pub struct Calls {
     agent: String,
     model: String,
-    held: std::sync::Arc<std::sync::Mutex<Vec<ModelCall>>>,
+    held: std::sync::Arc<std::sync::Mutex<Held>>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    calls: Vec<ModelCall>,
+    envelopes: Vec<fiddle_core::Digest>,
 }
 
 impl Calls {
@@ -66,14 +72,23 @@ impl Calls {
 
     pub fn record(&self, usage: &rig_core::completion::Usage) {
         self.locked()
+            .calls
             .push(ModelCall::observed(&self.agent, &self.model, usage, None));
     }
 
-    pub fn taken(&self) -> Vec<ModelCall> {
-        self.locked().clone()
+    pub fn opened(&self, envelope: fiddle_core::Digest) {
+        self.locked().envelopes.push(envelope);
     }
 
-    fn locked(&self) -> std::sync::MutexGuard<'_, Vec<ModelCall>> {
+    pub fn taken(&self) -> Vec<ModelCall> {
+        self.locked().calls.clone()
+    }
+
+    pub fn envelopes(&self) -> Vec<fiddle_core::Digest> {
+        self.locked().envelopes.clone()
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, Held> {
         self.held
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

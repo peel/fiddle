@@ -2031,7 +2031,12 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                 };
                 match *json {
                     true => println!("{}", render::factory_run_json(&report, export.as_ref())),
-                    false => println!("{}", render::factory_run_human(&report)),
+                    false => {
+                        println!("{}", render::factory_run_human(&report));
+                        if let Some(export) = &export {
+                            println!("{}", render::export_note(export));
+                        }
+                    }
                 }
                 let outcome = report.outcome();
                 render::rejection(&outcome);

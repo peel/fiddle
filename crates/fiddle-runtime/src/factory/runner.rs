@@ -1057,7 +1057,11 @@ impl Session<'_, '_> {
             Some(calls) if !account.recording_calls(calls) => {
                 Err(AccountError::CallsLogged { id: envelope })
             }
-            _ => Ok(account),
+            Some(calls) => {
+                calls.opened(envelope);
+                Ok(account)
+            }
+            None => Ok(account),
         });
         self.head = Some(head);
         self.account = Some(opened?);
