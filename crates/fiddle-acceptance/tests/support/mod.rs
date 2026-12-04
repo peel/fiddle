@@ -2864,7 +2864,18 @@ pub fn shape(value: &serde_json::Value) -> serde_json::Value {
         Value::Bool(_) => Value::String("bool".to_string()),
         Value::Number(_) => Value::String("number".to_string()),
         Value::String(_) => Value::String("string".to_string()),
-        Value::Array(items) => Value::Array(items.first().map(shape).into_iter().collect()),
+        Value::Array(items) => {
+            let mut shapes: Vec<Value> = Vec::new();
+            for item in items.iter().map(shape) {
+                if !shapes.contains(&item) {
+                    shapes.push(item);
+                }
+            }
+            match shapes.len() {
+                0 | 1 => Value::Array(shapes),
+                _ => serde_json::json!({ "mixed_elements": shapes }),
+            }
+        }
         Value::Object(fields) => Value::Object(
             fields
                 .iter()
@@ -2891,6 +2902,33 @@ pub fn report_shapes(dir: &std::path::Path) -> serde_json::Value {
             })
             .collect(),
     )
+}
+
+pub const OPTIONAL_FINDINGS_KEYS: [&str; 7] = [
+    "checks_unsettled",
+    "ignored_citation",
+    "stopped_by_this_question",
+    "changed_with_the_question",
+    "question_unposted",
+    "checks_already_failing",
+    "checks_already_passing",
+];
+
+pub const OPTIONAL_VERDICT_KEYS: [&str; 2] = ["attempted", "note"];
+
+pub fn optional_keys_present(shapes: &serde_json::Value) -> Vec<String> {
+    let scanned = &shapes["findings.json"]["scanned"];
+    let verdict = &shapes["verdicts.json"][0];
+    OPTIONAL_FINDINGS_KEYS
+        .iter()
+        .filter(|key| scanned.get(**key).is_some())
+        .chain(
+            OPTIONAL_VERDICT_KEYS
+                .iter()
+                .filter(|key| verdict.get(**key).is_some()),
+        )
+        .map(|key| key.to_string())
+        .collect()
 }
 
 pub fn sweep_fixture(name: &str) -> serde_json::Value {

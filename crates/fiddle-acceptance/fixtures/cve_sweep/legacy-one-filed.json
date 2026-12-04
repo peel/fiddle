@@ -1,0 +1,45 @@
+{
+  "filings.json": {
+    "filing": "string",
+    "tickets": [
+      {
+        "cve": "string",
+        "issue": "string",
+        "marker": "string",
+        "state": "string"
+      }
+    ]
+  },
+  "findings.json": {
+    "scanned": {
+      "checks_already_failing": [
+        "string"
+      ],
+      "findings": [
+        {
+          "current": "string",
+          "cve": "string",
+          "fixedVersion": "string",
+          "package": "string",
+          "packageType": "string",
+          "severity": "string"
+        }
+      ],
+      "libraries": "string",
+      "os_packages": "string",
+      "projected": "number"
+    }
+  },
+  "verdicts.json": [
+    {
+      "attempted": "bool",
+      "cve": "string",
+      "legacy_label": "string",
+      "note": "string",
+      "package": "string",
+      "rationale": "string",
+      "severity": "string",
+      "verdict": "string"
+    }
+  ]
+}

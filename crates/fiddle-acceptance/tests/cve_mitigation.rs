@@ -1967,6 +1967,11 @@ fn the_legacy_sweep_reports_keep_the_shapes_the_observed_sweep_must_write() {
         support::shape(&serde_json::json!({"b": 1})),
         "a shape names its keys, so two documents with other keys differ"
     );
+    assert_ne!(
+        support::shape(&serde_json::json!([{"a": 1}, {"b": 1}])),
+        support::shape(&serde_json::json!([{"a": 1}])),
+        "a shape reads every element, so a second element with other keys is not hidden by the first"
+    );
     let nothing = Sweep::scanning(FIXED, SCAN_CLEAN, 2, a_script_no_attempt_consumes());
     let ran = nothing.run();
     let nothing_shapes = support::report_shapes(&nothing.scenario.report_dir());
@@ -1977,18 +1982,30 @@ fn the_legacy_sweep_reports_keep_the_shapes_the_observed_sweep_must_write() {
     let one_shapes = support::report_shapes(&one.scenario.report_dir());
     println!("legacy-one.json = {one_shapes:#}");
 
-    assert_eq!(
-        ran.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&ran.stderr)
+    let site = support::StubJira::filing_as(FILED_ISSUE);
+    let filed = a_repair_the_check_judges(REFUSING_CHECK);
+    filed.filing_into(
+        FILING_PROJECT,
+        FILING_ISSUE_TYPE,
+        FILING_LEDGER,
+        &site.base_url(),
     );
-    assert_eq!(
-        published.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&published.stderr)
-    );
+    let filing = filed.run_filing();
+    let filed_shapes = support::report_shapes(&filed.scenario.report_dir());
+    println!("legacy-one-filed.json = {filed_shapes:#}");
+
+    for (case, run) in [
+        ("legacy-nothing.json", &ran),
+        ("legacy-one.json", &published),
+        ("legacy-one-filed.json", &filing),
+    ] {
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "{case}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
     assert_eq!(
         nothing.verdicts(),
         serde_json::json!([]),
@@ -1999,15 +2016,41 @@ fn the_legacy_sweep_reports_keep_the_shapes_the_observed_sweep_must_write() {
         Some(1),
         "one advisory, one verdict"
     );
-    for (case, shapes) in [
-        ("legacy-nothing.json", &nothing_shapes),
-        ("legacy-one.json", &one_shapes),
+    assert_eq!(
+        filed.filings()["filing"],
+        serde_json::json!("attempted"),
+        "a document with [jira.filing] files"
+    );
+    assert_eq!(
+        filed.filings()["tickets"].as_array().map(Vec::len),
+        Some(1),
+        "one verdict, one ticket: {}",
+        filed.filings()
+    );
+    for (case, shapes, optional) in [
+        (
+            "legacy-nothing.json",
+            &nothing_shapes,
+            vec!["checks_already_passing"],
+        ),
+        (
+            "legacy-one.json",
+            &one_shapes,
+            vec!["checks_already_failing", "attempted", "note"],
+        ),
+        (
+            "legacy-one-filed.json",
+            &filed_shapes,
+            vec!["checks_already_failing", "attempted", "note"],
+        ),
     ] {
+        let fixture = support::sweep_fixture(case);
         assert_eq!(
-            &support::sweep_fixture(case),
-            shapes,
-            "{case} drifted from the legacy route"
+            support::optional_keys_present(&fixture),
+            optional,
+            "{case}: of the keys the legacy route writes only when they hold a value, these are present"
         );
+        assert_eq!(&fixture, shapes, "{case} drifted from the legacy route");
         let present = support::SWEEP_REPORTS
             .iter()
             .filter(|file| !shapes[**file].is_null())
@@ -2018,6 +2061,7 @@ fn the_legacy_sweep_reports_keep_the_shapes_the_observed_sweep_must_write() {
         );
     }
 }
+
 #[test]
 fn a_tree_that_settles_every_finding_reaches_already_fixed() {
     let sweep = Sweep::scanning_rescanning(
