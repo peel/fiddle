@@ -1813,7 +1813,6 @@ pub struct RunReport {
     pub context: ContextView,
     pub scheduling: SchedulingView,
     pub completion: Option<Completion>,
-    pub transcripts: Option<Transcripts>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2443,13 +2442,34 @@ pub async fn run(
     capability: Option<&str>,
     input: Option<&str>,
 ) -> Result<RunReport, FactoryError> {
+    let recording = transcripts(config, reference)?;
+    run_recorded(
+        application,
+        config,
+        path,
+        reference,
+        capability,
+        input,
+        recording,
+    )
+    .await
+}
+
+pub async fn run_recorded(
+    application: &Application,
+    config: &Config,
+    path: &Path,
+    reference: &InvocationRef,
+    capability: Option<&str>,
+    input: Option<&str>,
+    recording: Option<Transcripts>,
+) -> Result<RunReport, FactoryError> {
     let factory = selected(config, path)?;
     let store = factory
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let recording = transcripts(config, reference)?;
-    let clients = Arc::new(Clients::configured(config).recording(recording.clone()));
+    let clients = Arc::new(Clients::configured(config).recording(recording));
     let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
     let composed = composed(registry, config, reference, capability, input)?;
@@ -2730,7 +2750,6 @@ pub async fn run(
                 fan_outs: ran.fan_outs,
             },
             completion,
-            transcripts: recording,
         },
         None => RunReport {
             reference,
@@ -2763,7 +2782,6 @@ pub async fn run(
                 fan_outs: vec![],
             },
             completion: None,
-            transcripts: recording,
         },
     })
 }

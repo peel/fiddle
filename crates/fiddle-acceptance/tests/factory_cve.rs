@@ -3083,3 +3083,66 @@ fn an_unknown_transcript_switch_is_refused_before_any_model_request() {
     assert_eq!(world.gateway.served(), 0);
     assert!(world.transcript_lines().is_empty());
 }
+
+#[test]
+fn a_model_key_the_agent_handles_is_redacted_in_the_transcript() {
+    let script = std::iter::once(usage(calls("read_file", json!({"path": MODEL_KEY}))))
+        .chain(repair_turns())
+        .chain([said("satisfied")])
+        .map(Answering::Always)
+        .collect();
+    let world = World::new(script, Shared::Under, Checks::Failing);
+    let run = world.observed_switched(None);
+    let lines = world.transcript_lines();
+    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+    println!(
+        "{} transcript records, {} of them redacted, over {} model requests",
+        text.len(),
+        text.iter()
+            .filter(|line| line.contains("[redacted]"))
+            .count(),
+        world.gateway.served()
+    );
+    assert!(world.gateway.served() > 0, "{:#}", run.summary());
+    assert!(
+        text.iter()
+            .any(|line| line.contains("read_file") && line.contains("[redacted]")),
+        "the tool call that carried the key is recorded with the key redacted: {:#}",
+        run.summary()
+    );
+    assert!(
+        text.iter().all(|line| !line.contains(MODEL_KEY)),
+        "the model key is in no transcript record"
+    );
+}
+
+#[test]
+fn a_run_that_fails_after_the_editor_recorded_still_names_its_transcript() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.leased(SHORT_LEASE);
+    world.tracker.down(true);
+    let run = world.observed_switched(None);
+    let lines = world.transcript_lines();
+    println!(
+        "exit {:?}, {} transcript records over {} model requests",
+        run.code,
+        lines.len(),
+        world.gateway.served()
+    );
+    assert_eq!(run.code, Some(11), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains("fiddle::factory::tail_incomplete"),
+        "{:#}",
+        run.summary()
+    );
+    assert!(!lines.is_empty(), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains("fiddle wrote the model transcript"),
+        "a run that ends in an error still names the transcript it wrote: {:#}",
+        run.summary()
+    );
+}

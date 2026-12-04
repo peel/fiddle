@@ -1996,25 +1996,24 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let reference = reference_from(invocation_ref)?;
             if routed(&cli.config)? {
                 let config = config::load(&cli.config)?;
-                let report = factory::run(
+                let recording = factory::transcripts(&config, &reference)?;
+                let ran = factory::run_recorded(
                     &factory::BUILT_IN,
                     &config,
                     &cli.config,
                     &reference,
                     capability.as_deref(),
                     input.as_deref(),
+                    recording.clone(),
                 )
-                .await?;
+                .await;
+                if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
+                    eprintln!("{note}");
+                }
+                let report = ran?;
                 match *json {
                     true => println!("{}", render::factory_run_json(&report)),
                     false => println!("{}", render::factory_run_human(&report)),
-                }
-                if let Some(note) = report
-                    .transcripts
-                    .as_ref()
-                    .and_then(render::transcript_note)
-                {
-                    eprintln!("{note}");
                 }
                 let outcome = report.outcome();
                 render::rejection(&outcome);
