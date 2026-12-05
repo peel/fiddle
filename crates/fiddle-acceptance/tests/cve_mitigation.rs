@@ -4171,3 +4171,73 @@ fn the_legacy_sweep_over_an_unusable_scan_keeps_its_reports() {
         "legacy-unusable.json drifted from the legacy route"
     );
 }
+
+fn a_filed_group(
+    rescan: &str,
+    script: Vec<Reply>,
+    check: &[&str],
+    site: &support::StubJira,
+) -> Sweep {
+    let sweep = Sweep::world(TWO_LIBRARIES, SCAN_TWO_LIBRARIES, rescan, 2, script, check);
+    sweep.filing_into(
+        FILING_PROJECT,
+        FILING_ISSUE_TYPE,
+        FILING_LEDGER,
+        &site.base_url(),
+    );
+    sweep
+}
+
+#[test]
+fn the_legacy_sweep_over_one_group_of_two_advisories_keeps_its_rows_and_tickets() {
+    let both = || {
+        an_attempt(
+            &[
+                ("go.mod", two_libraries_manifest()),
+                ("go.sum", two_libraries_sums()),
+            ],
+            &[LIBRARY_CVE, SECOND_LIBRARY_CVE],
+            &[],
+        )
+    };
+    let site = support::StubJira::filing_as(FILED_ISSUE);
+    let cases = [
+        (
+            "legacy-two-fixed.json",
+            a_filed_group(RESCAN_CLEAN, both(), PASSING_CHECK, &site),
+        ),
+        (
+            "legacy-two-mixed.json",
+            a_filed_group(
+                SCAN_TWO_LIBRARIES,
+                an_attempt(
+                    &a_repair_moving_only_the_first_of_two_requirements(),
+                    &[LIBRARY_CVE],
+                    &[SECOND_LIBRARY_CVE],
+                ),
+                PASSING_CHECK,
+                &site,
+            ),
+        ),
+        (
+            "legacy-two-refused.json",
+            a_filed_group(RESCAN_CLEAN, both(), REFUSING_CHECK, &site),
+        ),
+    ];
+    let measured: Vec<(&str, serde_json::Value)> = cases
+        .iter()
+        .map(|(case, sweep)| {
+            let run = sweep.run_filing();
+            let measured = support::sweep_case(&sweep.scenario.report_dir(), run.status.code());
+            println!("{case} = {measured:#}");
+            (*case, measured)
+        })
+        .collect();
+    for (case, measured) in measured {
+        assert_eq!(
+            support::sweep_fixture(case),
+            measured,
+            "{case} drifted from the legacy route"
+        );
+    }
+}
