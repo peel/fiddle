@@ -217,7 +217,6 @@ struct Issue {
 #[derive(Default)]
 struct Held {
     lose_create_answer: bool,
-    creates_left: Option<usize>,
     down: bool,
     issues: Vec<Issue>,
     properties: HashMap<String, String>,
@@ -273,10 +272,6 @@ impl Tracker {
 
     fn lose_create_answer(&self) {
         self.state().lose_create_answer = true;
-    }
-
-    fn creates_only(&self, left: Option<usize>) {
-        self.state().creates_left = left;
     }
 
     fn holding(&self, key: &str, label: &str, rationale: &str) {
@@ -459,13 +454,6 @@ fn answered(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
             (200, json!({"issues": issues}).to_string())
         }
         ("POST", "/rest/api/3/issue") => {
-            if held.creates_left == Some(0) {
-                return (
-                    503,
-                    r#"{"errorMessages":["the site refuses more creates"]}"#.to_string(),
-                );
-            }
-            held.creates_left = held.creates_left.map(|left| left - 1);
             let body: Value = serde_json::from_str(sent).unwrap_or(Value::Null);
             held.next += 1;
             let key = format!("{FILING_PROJECT}-{}", held.next);
@@ -3973,15 +3961,15 @@ fn a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_f
         Checks::Failing,
     );
     world.leased(SHORT_LEASE);
-    world.tracker.creates_only(Some(1));
+    world.tracker.down(true);
     let input = world.scan_file(&two_advisories_scan());
     let broke = world.swept(&input);
     let failed = swept_case(&world, &broke);
     println!("failed = {failed:#}");
     assert_eq!(
         broke.code,
-        Some(10),
-        "the second create was refused, so its claim is unresolved and the run waits: {:#}",
+        Some(11),
+        "the second create was refused before it was sent, so the tail is incomplete: {:#}",
         broke.summary()
     );
     assert_eq!(
@@ -3989,26 +3977,21 @@ fn a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_f
         1,
         "the push ran before the filings"
     );
-    assert_eq!(
-        world.tracker.created().len(),
-        1,
-        "one ticket was filed before the failure"
-    );
-    let claimed: Vec<Value> = failed["tickets"]
-        .as_array()
-        .map(|tickets| {
-            tickets
-                .iter()
-                .filter(|ticket| ticket["state"] == json!("filed"))
-                .map(|ticket| ticket["finding"].clone())
-                .collect()
-        })
-        .unwrap_or_default();
     assert!(
-        claimed.iter().all(|finding| finding == &json!(0)),
+        world.tracker.created().is_empty(),
+        "the tracker was down, so nothing was filed"
+    );
+    assert_eq!(
+        failed["tickets"],
+        json!([]),
         "the failing run claims no ticket it did not file: {failed:#}"
     );
-    world.tracker.creates_only(None);
+    world.tracker.down(false);
+    for read in ["reviews", "issue-comments"] {
+        let at = world.stub.join(read).join("pr-7");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("page-1.json"), "[]").unwrap();
+    }
     let resumed = swept_again(&world, &input);
     let observed = swept_case(&world, &resumed);
     println!("observed = {observed:#}");
