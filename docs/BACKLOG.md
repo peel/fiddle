@@ -3595,3 +3595,25 @@ Origin: evaluation (fiddle-4izo U2, RULINGS item 12)
 Owner: F8 (fiddle-4izo)
 Tags: #docs #cve
 2026-12-05 addition: the sweep that runs one such run is `fiddle_cli::factory::sweep::sweep`.
+
+### 2026-12-05 — Leftovers from the CVE sweep as one group run
+U2 of fiddle-4izo (beans `fiddle-mjtb`, `fiddle-84tj`, `fiddle-6x15`, `fiddle-m2qu`) passed its last
+evaluations at 5b91889 and d064ec5, after two failed rounds. These points file no wrong ticket:
+
+- The sweep writes no `checks_already_passing` or `checks_already_failing`: a run does not return the
+  checks it read (SYSTEM.md names this).
+- If `max_findings` cuts between two findings of one CVE, `locate` repairs both but the sweep writes a
+  row only for the chosen one.
+- Three places remove duplicate CVEs (the CLI `named`, `filed_dispositions`, `Sweep::filed`).
+- The rerun lane checks ticket state, not which issue belongs to which CVE.
+- The legacy fixtures for the attempt bound, the unasked pull request and the unusable scan were cut
+  without `[jira.filing]`, so their filing tables are not compared.
+- Bugs filed instead of listed here: a refused Jira create wedges every rerun; the cve ledger export
+  names no request; a later generation may meet its own committed branch claim.
+
+Action: share one CVE dedup helper, keep every finding of a chosen CVE, compare issue-to-CVE in the
+rerun lane, recut the three fixtures with filing configured.
+
+Origin: evaluation (fiddle-4izo U2, evaluations 1-5)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory #cve
