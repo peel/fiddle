@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use fiddle_core::{ProjectedFinding, Published, RunOutcome, Severities};
 use serde_json::Value;
 
+use crate::capability::mitigate::{unposted_already_answered, UNPOSTED_WITHOUT_A_PULL_REQUEST};
 use crate::cve::factory::{
     verdict_of, Disposition, Finding, Repaired, Unadmission, LEGACY_REFERENCE,
 };
@@ -11,6 +12,7 @@ use crate::cve::verdict::{
     ticket_proposals, CompleteFindings, FiledTickets, Row, TicketFiled, TicketFiling, Verdict,
     FILINGS_FILE, FINDINGS_FILE, REPORT_FILE,
 };
+use crate::factory::runner::NEEDS_INPUT;
 use crate::scanner::ScanReport;
 
 pub const SWEEP: &str = "fiddle.cve_sweep";
@@ -235,7 +237,9 @@ pub fn concluded(outcome: &RunOutcome, advisories: &[Advisory]) -> RunOutcome {
         RunOutcome::Rejected { .. } if every(|state| matches!(state, Settled::Open { .. })) => {
             RunOutcome::Completed
         }
-        RunOutcome::Suspended { .. } if every(|state| *state == Settled::Asked) => {
+        RunOutcome::Suspended { reason }
+            if reason.to_string() == NEEDS_INPUT && every(|state| *state == Settled::Asked) =>
+        {
             RunOutcome::Rejected {
                 findings: advisories
                     .first()
@@ -245,6 +249,45 @@ pub fn concluded(outcome: &RunOutcome, advisories: &[Advisory]) -> RunOutcome {
             }
         }
         _ => outcome.clone(),
+    }
+}
+
+pub fn questioned(findings: CompleteFindings, output: Option<&Value>) -> CompleteFindings {
+    let Some(Repaired::NeedsInput(asked)) =
+        output.and_then(|output| serde_json::from_value::<Repaired>(output.clone()).ok())
+    else {
+        return findings;
+    };
+    let unposted = match (&asked.answer, &asked.counted) {
+        (Some(_), _) => Vec::new(),
+        (None, None) => vec![UNPOSTED_WITHOUT_A_PULL_REQUEST.to_string()],
+        (None, Some(counted)) => vec![unposted_already_answered(counted.pull_request)],
+    };
+    match findings {
+        CompleteFindings::Scanned {
+            projected,
+            libraries,
+            os_packages,
+            findings,
+            checks_unsettled,
+            ignored_citation,
+            checks_already_failing,
+            checks_already_passing,
+            ..
+        } => CompleteFindings::Scanned {
+            projected,
+            libraries,
+            os_packages,
+            findings,
+            checks_unsettled,
+            ignored_citation,
+            stopped_by_this_question: Some(asked.question.clone()),
+            changed_with_the_question: asked.changed_files.clone(),
+            question_unposted: unposted,
+            checks_already_failing,
+            checks_already_passing,
+        },
+        unusable => unusable,
     }
 }
 
@@ -676,6 +719,9 @@ mod tests {
         let waiting = RunOutcome::Suspended {
             reason: Published::of("needs_input"),
         };
+        let unresolved = RunOutcome::Suspended {
+            reason: Published::of("unresolved_effect"),
+        };
         assert_eq!(
             [
                 concluded(&refused, &recorded),
@@ -683,6 +729,7 @@ mod tests {
                 concluded(&refused, &[]),
                 concluded(&RunOutcome::Completed, &partly),
                 concluded(&waiting, &asked),
+                concluded(&unresolved, &asked),
             ],
             [
                 RunOutcome::Completed,
@@ -692,6 +739,7 @@ mod tests {
                 RunOutcome::Rejected {
                     findings: vec![Published::of("which release?")],
                 },
+                unresolved.clone(),
             ],
             "every advisory with its row concludes a refused sweep; one without keeps the rejection; a question ends the sweep rejected, as legacy"
         );

@@ -641,10 +641,7 @@ where
             }
         }
         if numbers.is_empty() {
-            return Ok(vec![
-                "no open pull request holds this work, so the question is only in this report"
-                    .to_string(),
-            ]);
+            return Ok(vec![UNPOSTED_WITHOUT_A_PULL_REQUEST.to_string()]);
         }
         let gh = self.context.gh_client().map_err(CapabilityError::Forge)?;
         let mut unposted = Vec::new();
@@ -652,10 +649,7 @@ where
         for number in numbers {
             match self.answering(gh, number).await {
                 Ok(Some(answered)) => asking.push((number, answered)),
-                Ok(None) => unposted.push(format!(
-                    "pull request #{number} holds nothing fiddle has not answered already, so \
-                     the question was not posted on it again"
-                )),
+                Ok(None) => unposted.push(unposted_already_answered(number)),
                 Err(why) => unposted.push(format!(
                     "the {why} of pull request #{number} could not be read, so the question was \
                      not posted on it"
@@ -1182,6 +1176,16 @@ pub fn rendered_title(template: &str, project: &str, advisories: usize) -> Strin
 
 fn counted_advisories(attempted: &[Attempted]) -> usize {
     attempted.iter().map(|it| it.findings.len()).sum()
+}
+
+pub const UNPOSTED_WITHOUT_A_PULL_REQUEST: &str =
+    "no open pull request holds this work, so the question is only in this report";
+
+pub fn unposted_already_answered(number: u64) -> String {
+    format!(
+        "pull request #{number} holds nothing fiddle has not answered already, so the question \
+         was not posted on it again"
+    )
 }
 
 pub fn summary_of(attempted: &[Attempted]) -> String {
