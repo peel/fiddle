@@ -757,11 +757,18 @@ impl World {
     }
 
     fn launch(&self, config: &Path, args: &[&str]) -> Launched {
+        self.launch_switched(config, args, None)
+    }
+
+    fn launch_switched(&self, config: &Path, args: &[&str], switch: Option<&str>) -> Launched {
         let mut command = std::process::Command::new(support::fiddle_binary());
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
         command.env_remove(support::TRANSCRIPT_SWITCH);
+        if let Some(value) = switch {
+            command.env(support::TRANSCRIPT_SWITCH, value);
+        }
         let out = command
             .args(args)
             .args(["--config", path(config), "--json"])
@@ -779,9 +786,15 @@ impl World {
     }
 
     fn run(&self, route: Route) -> Launched {
+        self.run_switched(route, None)
+    }
+
+    fn run_switched(&self, route: Route, switch: Option<&str>) -> Launched {
         match route {
-            Route::Legacy => self.launch(&self.scenario.config_path(), &["run", REFERENCE]),
-            Route::Observed => self.launch(
+            Route::Legacy => {
+                self.launch_switched(&self.scenario.config_path(), &["run", REFERENCE], switch)
+            }
+            Route::Observed => self.launch_switched(
                 &self.observed_config,
                 &[
                     "run",
@@ -791,6 +804,7 @@ impl World {
                     "--input",
                     "{}",
                 ],
+                switch,
             ),
         }
     }
@@ -1641,4 +1655,72 @@ fn compose_toil_through_the_observed_runtime() {
     assert_eq!(present["branch_unmoved"], json!(true), "{present:#}");
     assert_eq!(present["pull_requests"], json!([1, 1]), "{present:#}");
     assert_eq!(present["links"], json!([1, 1]), "{present:#}");
+}
+
+impl World {
+    fn transcript_lines(&self) -> Vec<Value> {
+        let dir = self.scenario.report_dir().join("transcript");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .flat_map(|entry| {
+                std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn transcript_records(&self, kind: &str) -> usize {
+        self.transcript_lines()
+            .iter()
+            .filter(|line| line["record"] == json!(kind))
+            .count()
+    }
+}
+
+#[test]
+fn an_observed_toil_run_records_one_sent_record_for_each_model_request() {
+    let world = World::paired("eligible", Route::Observed);
+    let run = world.run(Route::Observed);
+    let served = world.gateway.served();
+    let sent = world.transcript_records("sent");
+    println!("{sent} sent records for {served} model requests");
+    assert!(served > 0, "{:#}", run.summary());
+    assert_eq!(
+        sent,
+        served,
+        "every model request is in the transcript: {:#}",
+        run.summary()
+    );
+    assert_eq!(world.transcript_records("spent"), served);
+    let text: Vec<String> = world
+        .transcript_lines()
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    for secret in SECRETS {
+        assert!(
+            text.iter().all(|line| !line.contains(secret)),
+            "no secret in the transcript"
+        );
+    }
+    assert!(
+        run.stderr.contains("fiddle wrote the model transcript"),
+        "{:#}",
+        run.summary()
+    );
+
+    let off = World::paired("eligible", Route::Observed);
+    let quiet = off.run_switched(Route::Observed, Some("0"));
+    assert!(off.gateway.served() > 0, "{:#}", quiet.summary());
+    assert_eq!(
+        off.transcript_records("sent"),
+        0,
+        "0 turns the transcript off"
+    );
 }

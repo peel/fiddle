@@ -178,6 +178,7 @@ fn ambiguity_gate(
         },
         redaction: gateway.redaction.clone(),
         noted: refusal_note,
+        recorder: gateway.recorder.clone(),
     })
 }
 
@@ -340,13 +341,16 @@ fn editor(
     let ticket = ticket(observation, facts)?;
     let planned = planned(observation, &ticket)?;
     let gate = ambiguity_gate(observation, &gateway)?;
-    Ok(Box::new(ToilEditor::new(
-        gateway.model,
-        ticket,
-        config::toil_bounds(observation.config).scope,
-        gate,
-        planned,
-    )))
+    Ok(Box::new(
+        ToilEditor::new(
+            gateway.model,
+            ticket,
+            config::toil_bounds(observation.config).scope,
+            gate,
+            planned,
+        )
+        .recorded(gateway.recorder),
+    ))
 }
 
 fn reviewer(
@@ -364,13 +368,16 @@ fn reviewer(
         .clients
         .git()
         .map_err(FactoryError::ClientUnresolved)?;
-    Ok(Box::new(ToilReviewer::new(
-        gateway.model,
-        ticket(observation, facts)?,
-        repository.to_path_buf(),
-        git,
-        observation.cancel.clone(),
-    )))
+    Ok(Box::new(
+        ToilReviewer::new(
+            gateway.model,
+            ticket(observation, facts)?,
+            repository.to_path_buf(),
+            git,
+            observation.cancel.clone(),
+        )
+        .recorded(gateway.recorder),
+    ))
 }
 
 struct Unrouted;

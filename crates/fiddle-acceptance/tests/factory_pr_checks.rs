@@ -1005,3 +1005,33 @@ fn compose_pull_request_and_checks_work_with_exact_head_evidence() {
     }
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
 }
+
+#[test]
+fn an_observed_pull_request_run_records_each_model_request() {
+    let world = World::new(Ci::Passed);
+    let run = world.run();
+    let dir = world.dir.path().join("reports").join("transcript");
+    let text: String = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect();
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let sent = records
+        .iter()
+        .filter(|record| record["record"] == json!("sent"))
+        .count();
+    println!(
+        "{sent} sent records for {} model requests",
+        world.gateway.served()
+    );
+    assert!(world.gateway.served() > 0, "{:#}", run.summary());
+    assert_eq!(sent, world.gateway.served(), "{:#}", run.summary());
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "no secret in the transcript");
+    }
+}

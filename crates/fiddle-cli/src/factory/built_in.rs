@@ -153,7 +153,13 @@ async fn completed(
 ) -> Result<Answered, String> {
     let max_tokens = output_limit(clients.agent_max_tokens())?;
     let gateway = clients.model().map_err(|refusal| refusal.to_string())?;
-    asked(gateway.model, account, prompt, max_tokens).await
+    asked(
+        gateway.recorded(gateway.model.clone()),
+        account,
+        prompt,
+        max_tokens,
+    )
+    .await
 }
 
 pub fn output_limit(configured: Option<u64>) -> Result<u64, String> {

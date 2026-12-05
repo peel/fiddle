@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fiddle_runtime::agent::exchange::Recorder;
 use fiddle_runtime::agent::transcript::Transcripts;
 use fiddle_runtime::agent::AgentBudget;
 use fiddle_runtime::capture::{Capture, Capturing, Costs};
@@ -306,6 +307,15 @@ impl Clients {
             &model.variable,
             &model.model,
         )
+        .map(|gateway| Gateway {
+            recorder: self
+                .transcripts
+                .clone()
+                .map_or_else(Recorder::off, |transcripts| {
+                    Recorder::into(transcripts, gateway.redaction.clone())
+                }),
+            ..gateway
+        })
         .map_err(|_| ClientRefusal::Unbuilt { table: AGENT_TABLE })
     }
 
