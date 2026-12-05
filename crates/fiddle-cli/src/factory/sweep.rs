@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use fiddle_core::{InvocationRef, Published, RunOutcome};
-use fiddle_runtime::cve::factory::{filed_advisory, Unadmission, MITIGATE};
+use fiddle_runtime::cve::factory::{filed_advisories, filed_advisory, Unadmission, MITIGATE};
 use fiddle_runtime::cve::sweep::{concluded, selected, settled, Ended, Sweep, SWEEP};
 use fiddle_runtime::cve::verdict::CompleteFindings;
 use fiddle_runtime::factory::agent_profile::TerminalKind;
@@ -48,14 +48,19 @@ fn read_scan(file: &Path) -> Result<ScanReport, FactoryError> {
     })
 }
 
-fn receipts(effects: &[Stage]) -> Vec<(usize, String)> {
+fn receipts(effects: &[Stage], output: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    let filed = output.map(filed_advisories).unwrap_or_default();
     effects
         .iter()
         .filter_map(|stage| {
             let segment = stage.node.as_str().rsplit('/').next()?;
-            let index = filed_advisory(segment)?;
-            let receipt = stage.claim.as_ref()?.receipt.clone()?;
-            Some((index, receipt))
+            let cve = filed.get(filed_advisory(segment)?)?.clone();
+            let receipt = stage
+                .claim
+                .as_ref()
+                .and_then(|claim| claim.receipt.clone())
+                .or_else(|| stage.held.clone())?;
+            Some((cve, receipt))
         })
         .collect()
 }
@@ -65,7 +70,7 @@ struct Ran {
     terminal: Option<TerminalKind>,
     output: Option<serde_json::Value>,
     unadmitted: Option<Unadmission>,
-    receipts: Vec<(usize, String)>,
+    receipts: Vec<(String, String)>,
     note: String,
 }
 
@@ -74,7 +79,7 @@ fn reported(report: RunReport) -> Ran {
         outcome: report.outcome(),
         terminal: report.terminal,
         unadmitted: None,
-        receipts: receipts(&report.effects),
+        receipts: receipts(&report.effects, report.output.as_ref()),
         note: report
             .suspended
             .as_ref()
@@ -108,7 +113,7 @@ fn refused(refusal: FactoryError) -> Ran {
     let (receipts, output) = match refusal {
         FactoryError::Rejected {
             effects, output, ..
-        } => (receipts(&effects), output),
+        } => (receipts(&effects, output.as_ref()), output),
         _ => (Vec::new(), None),
     };
     Ran {
@@ -210,11 +215,7 @@ pub async fn sweep(
     }
     let asked = serde_json::json!({
         "scan": report.document,
-        "advisories": chosen
-            .chosen
-            .iter()
-            .map(|finding| finding.cve.as_str())
-            .collect::<Vec<_>>(),
+        "advisories": named(&chosen.chosen),
     })
     .to_string();
     let ran = match run(
@@ -245,7 +246,7 @@ pub async fn sweep(
         },
         _ => chosen.findings,
     };
-    let outcome = concluded(&ran.outcome, &advisories, filing.is_some());
+    let outcome = concluded(&ran.outcome, &advisories);
     let sweep = Sweep {
         findings,
         advisories,
@@ -253,6 +254,16 @@ pub async fn sweep(
         filing,
     };
     written(sweep, deferred, ran.terminal, config)
+}
+
+fn named(chosen: &[fiddle_core::ProjectedFinding]) -> Vec<&str> {
+    let mut named: Vec<&str> = Vec::new();
+    for finding in chosen {
+        if !named.contains(&finding.cve.as_str()) {
+            named.push(finding.cve.as_str());
+        }
+    }
+    named
 }
 
 fn written(

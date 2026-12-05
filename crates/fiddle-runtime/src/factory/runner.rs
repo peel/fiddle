@@ -316,6 +316,7 @@ pub struct Stage {
     pub node: NodeId,
     pub reused: bool,
     pub claim: Option<ClaimStage>,
+    pub held: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2285,6 +2286,7 @@ async fn developed(
                 node: stage_node,
                 reused: false,
                 claim: None,
+                held: None,
             }),
             accepted: Some(accepted),
             terminal,
@@ -3073,6 +3075,7 @@ async fn evaluated(
                         node,
                         reused: true,
                         claim: None,
+                        held: None,
                     },
                     id,
                 ))
@@ -3163,6 +3166,7 @@ async fn evaluated(
             node,
             reused: false,
             claim: None,
+            held: None,
         },
         id,
     ))
@@ -3380,6 +3384,7 @@ async fn delivered(
                 node,
                 reused: true,
                 claim: None,
+                held: receipt["receipt"].as_str().map(str::to_string),
             },
             None,
             receipt,
@@ -3459,6 +3464,7 @@ async fn delivered(
                             node: node.clone(),
                             reused: false,
                             claim: Some(claim),
+                            held: None,
                         },
                         Some(Suspension {
                             node,
@@ -3476,6 +3482,7 @@ async fn delivered(
                             node: node.clone(),
                             reused: false,
                             claim: None,
+                            held: None,
                         },
                         Some(Suspension {
                             node,
@@ -3504,6 +3511,7 @@ async fn delivered(
             node,
             reused: false,
             claim,
+            held: None,
         },
         None,
         receipt,

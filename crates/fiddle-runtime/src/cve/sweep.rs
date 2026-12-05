@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use fiddle_core::{ProjectedFinding, RunOutcome, Severities};
+use fiddle_core::{ProjectedFinding, Published, RunOutcome, Severities};
 use serde_json::Value;
 
 use crate::cve::factory::{
@@ -49,6 +49,7 @@ pub fn selected(
 pub enum Settled {
     Fixed,
     Open { row: Row, attempted: bool },
+    Asked,
     InProgress,
     AtTheBound,
     Unclear,
@@ -59,6 +60,7 @@ impl Settled {
         match self {
             Settled::Fixed => "fixed",
             Settled::Open { .. } => "open",
+            Settled::Asked => "asked",
             Settled::InProgress => "in_progress",
             Settled::AtTheBound => "at_the_bound",
             Settled::Unclear => "unclear",
@@ -92,7 +94,7 @@ pub struct Ended<'a> {
     pub outcome: &'a RunOutcome,
     pub output: Option<&'a Value>,
     pub unadmitted: Option<Unadmission>,
-    pub receipts: Vec<(usize, String)>,
+    pub receipts: Vec<(String, String)>,
 }
 
 fn outcome_text(outcome: &RunOutcome) -> String {
@@ -159,16 +161,7 @@ fn dispositions(output: &Value, outcome: &RunOutcome) -> Option<Vec<(Finding, Se
             Repaired::NeedsInput(questioned) => questioned
                 .findings
                 .into_iter()
-                .map(|finding| {
-                    (
-                        finding,
-                        Settled::Open {
-                            row: Row::NeedsInput,
-                            attempted: false,
-                        },
-                        questioned.question.clone(),
-                    )
-                })
+                .map(|finding| (finding, Settled::Asked, questioned.question.clone()))
                 .collect(),
             Repaired::Rejected(refused) => refused
                 .findings
@@ -221,30 +214,35 @@ pub fn settled(chosen: &[ProjectedFinding], ended: &Ended<'_>) -> Vec<Advisory> 
     chosen
         .iter()
         .zip(states)
-        .enumerate()
-        .map(|(index, (finding, (state, note)))| Advisory {
+        .map(|(finding, (state, note))| Advisory {
             finding: finding.clone(),
             state,
             note,
             receipt: ended
                 .receipts
                 .iter()
-                .find(|(at, _)| *at == index)
+                .find(|(cve, _)| cve == finding.cve.as_str())
                 .map(|(_, receipt)| receipt.clone()),
         })
         .collect()
 }
 
-pub fn concluded(outcome: &RunOutcome, advisories: &[Advisory], filing: bool) -> RunOutcome {
-    let recorded = |advisory: &Advisory| match &advisory.state {
-        Settled::Open { row, .. } => !filing || row.legacy_label().is_some(),
-        Settled::Fixed | Settled::InProgress | Settled::AtTheBound | Settled::Unclear => false,
+pub fn concluded(outcome: &RunOutcome, advisories: &[Advisory]) -> RunOutcome {
+    let every = |state: fn(&Settled) -> bool| {
+        !advisories.is_empty() && advisories.iter().all(|advisory| state(&advisory.state))
     };
     match outcome {
-        RunOutcome::Rejected { .. }
-            if !advisories.is_empty() && advisories.iter().all(recorded) =>
-        {
+        RunOutcome::Rejected { .. } if every(|state| matches!(state, Settled::Open { .. })) => {
             RunOutcome::Completed
+        }
+        RunOutcome::Suspended { .. } if every(|state| *state == Settled::Asked) => {
+            RunOutcome::Rejected {
+                findings: advisories
+                    .first()
+                    .map(|advisory| Published::of(&advisory.note))
+                    .into_iter()
+                    .collect(),
+            }
         }
         _ => outcome.clone(),
     }
@@ -282,11 +280,14 @@ impl Sweep {
         let Some((filing, project)) = &self.filing else {
             return Ok(FiledTickets::NotConfigured);
         };
-        let mut tickets = Vec::new();
+        let mut tickets: Vec<TicketFiled> = Vec::new();
         for advisory in &self.advisories {
             let Some(verdict) = advisory.verdict().transpose()? else {
                 continue;
             };
+            if tickets.iter().any(|ticket| ticket.cve() == &verdict.cve) {
+                continue;
+            }
             let Some(proposal) = ticket_proposals(
                 std::slice::from_ref(&verdict),
                 &filing.over(project, LEGACY_REFERENCE),
@@ -337,7 +338,7 @@ impl Sweep {
 mod tests {
     use super::*;
     use crate::cve::factory::{Declined, Mitigation, Publishing, Questioned, Refused, Tracker};
-    use fiddle_core::{Published, Severity};
+    use fiddle_core::Severity;
 
     fn scanned(vulnerabilities: Value) -> ScanReport {
         ScanReport {
@@ -525,7 +526,7 @@ mod tests {
                 RunOutcome::Suspended { reason: reason() },
                 Some(&questioned),
                 None,
-                [open(Row::NeedsInput, false), open(Row::NeedsInput, false)],
+                [Settled::Asked, Settled::Asked],
             ),
             (
                 rejected(),
@@ -601,7 +602,7 @@ mod tests {
                 outcome: &RunOutcome::Completed,
                 output: Some(&mixed),
                 unadmitted: None,
-                receipts: vec![(0, "SEC-7".to_string())],
+                receipts: vec![("CVE-2026-0001".to_string(), "SEC-7".to_string())],
             },
         );
         let sweep = Sweep {
@@ -663,22 +664,106 @@ mod tests {
             partly[1].state = Settled::Unclear;
             partly
         };
+        let asked: Vec<Advisory> = recorded
+            .iter()
+            .cloned()
+            .map(|mut advisory| {
+                advisory.state = Settled::Asked;
+                advisory.note = "which release?".to_string();
+                advisory
+            })
+            .collect();
+        let waiting = RunOutcome::Suspended {
+            reason: Published::of("needs_input"),
+        };
         assert_eq!(
             [
-                concluded(&refused, &recorded, true),
-                concluded(&refused, &recorded, false),
-                concluded(&refused, &partly, true),
-                concluded(&refused, &[], true),
-                concluded(&RunOutcome::Completed, &partly, true),
+                concluded(&refused, &recorded),
+                concluded(&refused, &partly),
+                concluded(&refused, &[]),
+                concluded(&RunOutcome::Completed, &partly),
+                concluded(&waiting, &asked),
             ],
             [
                 RunOutcome::Completed,
-                RunOutcome::Completed,
                 refused.clone(),
                 refused.clone(),
                 RunOutcome::Completed,
+                RunOutcome::Rejected {
+                    findings: vec![Published::of("which release?")],
+                },
             ],
-            "every advisory with its row and its ticket concludes the sweep; one without keeps the rejection"
+            "every advisory with its row concludes a refused sweep; one without keeps the rejection; a question ends the sweep rejected, as legacy"
+        );
+    }
+
+    #[test]
+    fn one_advisory_in_two_packages_writes_a_row_for_each_and_one_ticket() {
+        let chosen = selected(
+            &ScanReport {
+                document: serde_json::json!({
+                    "status": {"state": "SUCCESS"},
+                    "result": {
+                        "libraries": [
+                            {"name": "example.com/lib", "version": "v1.0.0", "vulnerabilities": [advisory("CVE-2026-0001")]},
+                            {"name": "example.com/other", "version": "v2.0.0", "vulnerabilities": [advisory("CVE-2026-0001")]},
+                        ],
+                        "osPackages": [],
+                    },
+                }),
+                scanner_version: String::new(),
+                image_digest: String::new(),
+            },
+            &high(),
+            5,
+        )
+        .unwrap();
+        assert_eq!(
+            chosen.chosen.len(),
+            2,
+            "one advisory, two packages, two findings"
+        );
+        let refused = serde_json::to_value(Repaired::Rejected(Box::new(Refused {
+            findings: chosen.chosen.iter().map(Finding::of).collect(),
+            reason: "the check refused it".to_string(),
+            tracker: tracker(),
+            counted: None,
+        })))
+        .unwrap();
+        let rejected = RunOutcome::Rejected {
+            findings: vec![Published::of("the check refused it")],
+        };
+        let advisories = settled(
+            &chosen.chosen,
+            &Ended {
+                outcome: &rejected,
+                output: Some(&refused),
+                unadmitted: None,
+                receipts: vec![("CVE-2026-0001".to_string(), "SEC-9".to_string())],
+            },
+        );
+        let sweep = Sweep {
+            findings: chosen.findings,
+            advisories,
+            outcome: RunOutcome::Completed,
+            filing: Some((
+                TicketFiling {
+                    project_key: "SEC".to_string(),
+                    issue_type: "Task".to_string(),
+                    ledger_issue: "SEC-1".to_string(),
+                },
+                "icecube".to_string(),
+            )),
+        };
+        assert_eq!(
+            sweep.verdicts().unwrap().len(),
+            2,
+            "a row for each finding, as legacy"
+        );
+        assert_eq!(
+            sweep.filed().unwrap().attempted().map(<[TicketFiled]>::len),
+            Some(1),
+            "one ticket for the one advisory, as legacy"
         );
     }
 }

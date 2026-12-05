@@ -68,8 +68,8 @@ pub const GROUP_LIMIT: usize = 16;
 
 pub const REPAIR: &str = "repair";
 
-pub const ACCEPTANCE: &str = "the change clears the selected advisory and changes nothing the \
-     advisory does not need";
+pub const ACCEPTANCE: &str = "the change clears each selected advisory it claims to fix and \
+     changes nothing those advisories do not need";
 
 const PUBLISHED: &str = "the accepted candidate is published on the shared pull request of the \
      label security/cve, and no ticket is filed for an advisory whose fix landed";
@@ -590,16 +590,20 @@ pub fn locate(request: &CveRequest) -> Result<Vec<ProjectedFinding>, Unqualified
     if !projected.succeeded() {
         return Err(Unqualified::Unfinished);
     }
-    wanted
-        .iter()
-        .map(|wanted| {
+    let mut found = Vec::new();
+    for wanted in &wanted {
+        let before = found.len();
+        found.extend(
             projected
                 .all()
-                .find(|finding| &finding.cve == wanted)
-                .cloned()
-                .ok_or_else(|| Unqualified::Unreported(wanted.as_str().to_string()))
-        })
-        .collect()
+                .filter(|finding| &finding.cve == wanted)
+                .cloned(),
+        );
+        if found.len() == before {
+            return Err(Unqualified::Unreported(wanted.as_str().to_string()));
+        }
+    }
+    Ok(found)
 }
 
 pub fn qualify(
@@ -1579,8 +1583,29 @@ pub fn open_advisories(output: &Value) -> Option<Vec<Disposition>> {
     }
 }
 
+fn filed_dispositions(output: &Value) -> Option<Vec<Disposition>> {
+    let mut filed: Vec<Disposition> = Vec::new();
+    for disposed in open_advisories(output)? {
+        if !filed
+            .iter()
+            .any(|held| held.finding.advisory == disposed.finding.advisory)
+        {
+            filed.push(disposed);
+        }
+    }
+    Some(filed)
+}
+
+pub fn filed_advisories(output: &Value) -> Vec<String> {
+    filed_dispositions(output)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|disposed| disposed.finding.advisory)
+        .collect()
+}
+
 fn files_every(output: &Value, index: usize) -> bool {
-    open_advisories(output).is_some_and(|open| index < open.len())
+    filed_dispositions(output).is_some_and(|filed| index < filed.len())
 }
 
 fn files_when_mixed(output: &Value, index: usize) -> bool {
@@ -1590,7 +1615,7 @@ fn files_when_mixed(output: &Value, index: usize) -> bool {
                 .findings
                 .iter()
                 .any(|disposed| !disposed.attempted)
-                && index < mitigation.findings.len()
+                && files_every(output, index)
         }
         _ => false,
     }
@@ -1606,9 +1631,9 @@ fn tracker_of(output: &Value) -> Option<Tracker> {
 }
 
 pub fn open_ticket(output: &Value, index: usize, project: &str) -> Result<TicketProposal, String> {
-    let open = open_advisories(output)
+    let filed = filed_dispositions(output)
         .ok_or_else(|| "the output names no advisory still open".to_string())?;
-    let disposed = open
+    let disposed = filed
         .get(index)
         .ok_or_else(|| format!("the output names no advisory at position {index}"))?;
     let tracker =
@@ -1655,14 +1680,14 @@ fn filings(
 }
 
 pub fn tail() -> Vec<TailStep<'static>> {
-    let mut steps = filings(&FILING_SEGMENTS, &WHEN_MIXED);
-    steps.extend(publication::forge_tail::<Published>());
+    let mut steps = publication::forge_tail::<Published>();
     steps.push(TailStep {
         segment: BODY_SEGMENT,
         kind: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
         delivery: DeliveryClass::Claimed,
         effect: TailEffect::Claimed(&describing),
     });
+    steps.extend(filings(&FILING_SEGMENTS, &WHEN_MIXED));
     steps
 }
 
