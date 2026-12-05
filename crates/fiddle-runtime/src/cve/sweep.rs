@@ -1,14 +1,16 @@
 use std::path::{Path, PathBuf};
 
 use fiddle_core::{ProjectedFinding, RunOutcome, Severities};
+use serde_json::Value;
 
-use crate::cve::factory::{verdict_of, Finding, Unadmission, LEGACY_REFERENCE};
+use crate::cve::factory::{
+    verdict_of, Disposition, Finding, Repaired, Unadmission, LEGACY_REFERENCE,
+};
 use crate::cve::project::project;
 use crate::cve::verdict::{
     ticket_proposals, CompleteFindings, FiledTickets, Row, TicketFiled, TicketFiling, Verdict,
     FILINGS_FILE, FINDINGS_FILE, REPORT_FILE,
 };
-use crate::factory::agent_profile::TerminalKind;
 use crate::scanner::ScanReport;
 
 pub const SWEEP: &str = "fiddle.cve_sweep";
@@ -43,16 +45,6 @@ pub fn selected(
     })
 }
 
-#[derive(Clone, Debug)]
-pub struct Unit {
-    pub finding: ProjectedFinding,
-    pub outcome: RunOutcome,
-    pub terminal: Option<TerminalKind>,
-    pub unadmitted: Option<Unadmission>,
-    pub note: String,
-    pub receipt: Option<String>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Settled {
     Fixed,
@@ -74,78 +66,180 @@ impl Settled {
     }
 }
 
-impl Unit {
-    fn outcome_text(&self) -> String {
-        match &self.outcome {
-            RunOutcome::Completed => "the unit completed".to_string(),
-            RunOutcome::Suspended { reason } | RunOutcome::Retryable { reason } => {
-                reason.to_string()
-            }
-            RunOutcome::Rejected { findings } => findings
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; "),
-            RunOutcome::Failed { error } => error.to_string(),
-        }
-    }
+#[derive(Clone, Debug)]
+pub struct Advisory {
+    pub finding: ProjectedFinding,
+    pub state: Settled,
+    pub note: String,
+    pub receipt: Option<String>,
+}
 
-    pub fn settled(&self) -> Settled {
-        let open = |row, attempted| Settled::Open { row, attempted };
-        match self.unadmitted {
-            Some(Unadmission::Unasked) => return Settled::InProgress,
-            Some(Unadmission::AtTheBound) => return Settled::AtTheBound,
-            Some(Unadmission::OutsideThePushablePrefix | Unadmission::Uncounted) => {
-                return Settled::Unclear
-            }
-            None => {}
-        }
-        match (self.terminal, &self.outcome) {
-            (Some(TerminalKind::Finished), RunOutcome::Completed) => Settled::Fixed,
-            (Some(TerminalKind::Finished), RunOutcome::Rejected { .. }) => {
-                open(Row::UnsafeWithoutDirection, true)
-            }
-            (Some(TerminalKind::NoChange), _) => open(Row::UnsafeWithoutDirection, false),
-            (Some(TerminalKind::Rejected), _) => open(Row::UnsafeWithoutDirection, true),
-            (Some(TerminalKind::NeedsInput), _) => open(Row::NeedsInput, false),
-            (
-                Some(TerminalKind::Finished),
-                RunOutcome::Suspended { .. }
-                | RunOutcome::Retryable { .. }
-                | RunOutcome::Failed { .. },
-            )
-            | (None, _) => Settled::Unclear,
-        }
-    }
-
+impl Advisory {
     fn verdict(&self) -> Option<Result<Verdict, String>> {
-        let Settled::Open { row, attempted } = self.settled() else {
+        let Settled::Open { row, attempted } = &self.state else {
             return None;
         };
         Some(verdict_of(
             &Finding::of(&self.finding),
             &self.note,
-            attempted,
-            row,
+            *attempted,
+            row.clone(),
         ))
     }
 }
 
-pub struct Sweep {
-    pub findings: CompleteFindings,
-    pub units: Vec<Unit>,
-    pub filing: Option<(TicketFiling, String)>,
-    pub halted: Option<RunOutcome>,
+pub struct Ended<'a> {
+    pub outcome: &'a RunOutcome,
+    pub output: Option<&'a Value>,
+    pub unadmitted: Option<Unadmission>,
+    pub receipts: Vec<(usize, String)>,
 }
 
-fn rank(outcome: &RunOutcome) -> u8 {
+fn outcome_text(outcome: &RunOutcome) -> String {
     match outcome {
-        RunOutcome::Completed => 0,
-        RunOutcome::Suspended { .. } => 1,
-        RunOutcome::Retryable { .. } => 2,
-        RunOutcome::Rejected { .. } => 3,
-        RunOutcome::Failed { .. } => 4,
+        RunOutcome::Completed => "the run completed".to_string(),
+        RunOutcome::Suspended { reason } | RunOutcome::Retryable { reason } => reason.to_string(),
+        RunOutcome::Rejected { findings } => findings
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; "),
+        RunOutcome::Failed { error } => error.to_string(),
     }
+}
+
+fn dispositions(output: &Value, outcome: &RunOutcome) -> Option<Vec<(Finding, Settled, String)>> {
+    let open = |row: Row, disposed: &Disposition| {
+        (
+            disposed.finding.clone(),
+            Settled::Open {
+                row,
+                attempted: disposed.attempted,
+            },
+            disposed.note.clone(),
+        )
+    };
+    Some(
+        match serde_json::from_value::<Repaired>(output.clone()).ok()? {
+            Repaired::Finished(mitigation) => {
+                let mixed = mitigation
+                    .findings
+                    .iter()
+                    .any(|disposed| !disposed.attempted);
+                match (outcome, mixed) {
+                    (RunOutcome::Completed, false) => mitigation
+                        .findings
+                        .iter()
+                        .map(|disposed| {
+                            (
+                                disposed.finding.clone(),
+                                Settled::Fixed,
+                                disposed.note.clone(),
+                            )
+                        })
+                        .collect(),
+                    (RunOutcome::Completed | RunOutcome::Rejected { .. }, _) => mitigation
+                        .findings
+                        .iter()
+                        .map(|disposed| open(Row::UnsafeWithoutDirection, disposed))
+                        .collect(),
+                    (
+                        RunOutcome::Suspended { .. }
+                        | RunOutcome::Retryable { .. }
+                        | RunOutcome::Failed { .. },
+                        _,
+                    ) => return None,
+                }
+            }
+            Repaired::NoChange(declined) => declined
+                .findings
+                .iter()
+                .map(|disposed| open(Row::UnsafeWithoutDirection, disposed))
+                .collect(),
+            Repaired::NeedsInput(questioned) => questioned
+                .findings
+                .into_iter()
+                .map(|finding| {
+                    (
+                        finding,
+                        Settled::Open {
+                            row: Row::NeedsInput,
+                            attempted: false,
+                        },
+                        questioned.question.clone(),
+                    )
+                })
+                .collect(),
+            Repaired::Rejected(refused) => refused
+                .findings
+                .into_iter()
+                .map(|finding| {
+                    (
+                        finding,
+                        Settled::Open {
+                            row: Row::UnsafeWithoutDirection,
+                            attempted: true,
+                        },
+                        refused.reason.clone(),
+                    )
+                })
+                .collect(),
+        },
+    )
+}
+
+pub fn settled(chosen: &[ProjectedFinding], ended: &Ended<'_>) -> Vec<Advisory> {
+    let every = |state: Settled| -> Vec<(Settled, String)> {
+        chosen
+            .iter()
+            .map(|_| (state.clone(), outcome_text(ended.outcome)))
+            .collect()
+    };
+    let states = match ended.unadmitted {
+        Some(Unadmission::Unasked) => every(Settled::InProgress),
+        Some(Unadmission::AtTheBound) => every(Settled::AtTheBound),
+        Some(Unadmission::OutsideThePushablePrefix | Unadmission::Uncounted) => {
+            every(Settled::Unclear)
+        }
+        None => match ended
+            .output
+            .and_then(|output| dispositions(output, ended.outcome))
+        {
+            None => every(Settled::Unclear),
+            Some(disposed) => chosen
+                .iter()
+                .map(|finding| {
+                    disposed
+                        .iter()
+                        .find(|(named, _, _)| named.advisory == finding.cve.as_str())
+                        .map(|(_, state, note)| (state.clone(), note.clone()))
+                        .unwrap_or((Settled::Unclear, outcome_text(ended.outcome)))
+                })
+                .collect(),
+        },
+    };
+    chosen
+        .iter()
+        .zip(states)
+        .enumerate()
+        .map(|(index, (finding, (state, note)))| Advisory {
+            finding: finding.clone(),
+            state,
+            note,
+            receipt: ended
+                .receipts
+                .iter()
+                .find(|(at, _)| *at == index)
+                .map(|(_, receipt)| receipt.clone()),
+        })
+        .collect()
+}
+
+pub struct Sweep {
+    pub findings: CompleteFindings,
+    pub advisories: Vec<Advisory>,
+    pub outcome: RunOutcome,
+    pub filing: Option<(TicketFiling, String)>,
 }
 
 fn written(
@@ -163,7 +257,10 @@ fn written(
 
 impl Sweep {
     pub fn verdicts(&self) -> Result<Vec<Verdict>, String> {
-        self.units.iter().filter_map(Unit::verdict).collect()
+        self.advisories
+            .iter()
+            .filter_map(Advisory::verdict)
+            .collect()
     }
 
     pub fn filed(&self) -> Result<FiledTickets, String> {
@@ -171,8 +268,8 @@ impl Sweep {
             return Ok(FiledTickets::NotConfigured);
         };
         let mut tickets = Vec::new();
-        for unit in &self.units {
-            let Some(verdict) = unit.verdict().transpose()? else {
+        for advisory in &self.advisories {
+            let Some(verdict) = advisory.verdict().transpose()? else {
                 continue;
             };
             let Some(proposal) = ticket_proposals(
@@ -185,7 +282,7 @@ impl Sweep {
             };
             let cve = verdict.cve.clone();
             let marker = proposal.marker().to_string();
-            tickets.push(match &unit.receipt {
+            tickets.push(match &advisory.receipt {
                 Some(issue) => TicketFiled::Filed {
                     cve,
                     marker,
@@ -195,8 +292,8 @@ impl Sweep {
                     cve,
                     marker,
                     why: format!(
-                        "the unit wrote this row and returned no receipt for its ticket: {}",
-                        unit.outcome_text()
+                        "the run wrote this row and returned no receipt for its ticket: {}",
+                        outcome_text(&self.outcome)
                     ),
                 },
             });
@@ -214,31 +311,20 @@ impl Sweep {
         ])
     }
 
-    pub fn unclear(&self) -> impl Iterator<Item = &Unit> + '_ {
-        self.units
+    pub fn unclear(&self) -> impl Iterator<Item = &Advisory> + '_ {
+        self.advisories
             .iter()
-            .filter(|unit| unit.settled() == Settled::Unclear)
-    }
-
-    pub fn worst(&self) -> RunOutcome {
-        self.units
-            .iter()
-            .map(|unit| &unit.outcome)
-            .chain(self.halted.as_ref())
-            .max_by_key(|outcome| rank(outcome))
-            .cloned()
-            .unwrap_or(RunOutcome::Completed)
+            .filter(|advisory| advisory.state == Settled::Unclear)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::factory::agent_profile::TerminalKind;
-    use crate::scanner::ScanReport;
-    use fiddle_core::{Published, RunOutcome, Severities, Severity};
+    use crate::cve::factory::{Declined, Mitigation, Publishing, Questioned, Refused, Tracker};
+    use fiddle_core::{Published, Severity};
 
-    fn scanned(vulnerabilities: serde_json::Value) -> ScanReport {
+    fn scanned(vulnerabilities: Value) -> ScanReport {
         ScanReport {
             document: serde_json::json!({
                 "status": {"state": "SUCCESS"},
@@ -260,23 +346,81 @@ mod tests {
         Severities::of(&[Severity::Critical, Severity::High]).unwrap()
     }
 
-    fn advisory(name: &str) -> serde_json::Value {
+    fn advisory(name: &str) -> Value {
         serde_json::json!({"name": name, "severity": "HIGH", "fixedVersion": "v1.0.1", "hasExploit": false})
     }
 
-    fn read(dir: &std::path::Path, file: &str) -> serde_json::Value {
+    fn two() -> Selected {
+        selected(
+            &scanned(serde_json::json!([
+                advisory("CVE-2026-0001"),
+                advisory("CVE-2026-0002")
+            ])),
+            &high(),
+            5,
+        )
+        .unwrap()
+    }
+
+    fn tracker() -> Tracker {
+        Tracker {
+            project_key: "SEC".to_string(),
+            issue_type: "Task".to_string(),
+            ledger_issue: "SEC-1".to_string(),
+        }
+    }
+
+    fn disposed(chosen: &Selected, attempted: [bool; 2]) -> Vec<Disposition> {
+        chosen
+            .chosen
+            .iter()
+            .zip(attempted)
+            .map(|(finding, attempted)| Disposition {
+                finding: Finding::of(finding),
+                attempted,
+                note: "a note".to_string(),
+            })
+            .collect()
+    }
+
+    fn finished(chosen: &Selected, attempted: [bool; 2]) -> Value {
+        serde_json::to_value(Repaired::Finished(Box::new(Mitigation {
+            findings: disposed(chosen, attempted),
+            summary: String::new(),
+            changed_files: vec!["go.mod".to_string()],
+            shared_pull_request: None,
+            followed: None,
+            tracker: tracker(),
+            publishing: Publishing {
+                repo: "acme/r".to_string(),
+                head_owner: "acme".to_string(),
+                branch: "security/cve-remediation-2026-12-05".to_string(),
+                base: "main".to_string(),
+                title: String::new(),
+                body: String::new(),
+                described: String::new(),
+                draft: false,
+                extends: None,
+                pull_request: None,
+            },
+            counted: None,
+        })))
+        .unwrap()
+    }
+
+    fn read(dir: &Path, file: &str) -> Value {
         serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap()
     }
 
     #[test]
-    fn a_scan_with_no_selected_advisory_writes_the_three_reports_and_runs_no_unit() {
+    fn a_scan_with_no_selected_advisory_writes_the_three_reports() {
         let chosen = selected(&scanned(serde_json::json!([])), &high(), 5).unwrap();
         assert!(chosen.chosen.is_empty(), "a clean scan selects no advisory");
         let sweep = Sweep {
             findings: chosen.findings,
-            units: vec![],
+            advisories: vec![],
+            outcome: RunOutcome::Completed,
             filing: None,
-            halted: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let written = sweep.write(dir.path()).unwrap();
@@ -290,274 +434,165 @@ mod tests {
             read(dir.path(), FILINGS_FILE),
             serde_json::json!({"filing": "not_configured"})
         );
-        assert_eq!(sweep.worst(), RunOutcome::Completed);
     }
 
-    #[test]
-    fn each_unit_keeps_its_own_verdict_and_the_sweep_ends_with_the_worst_outcome() {
-        let names = [
-            "CVE-2026-0001",
-            "CVE-2026-0002",
-            "CVE-2026-0003",
-            "CVE-2026-0004",
-        ];
-        let chosen = selected(
-            &scanned(serde_json::Value::Array(
-                names.iter().map(|name| advisory(name)).collect(),
-            )),
-            &high(),
-            5,
-        )
-        .unwrap();
-        assert_eq!(
-            chosen.chosen.len(),
-            4,
-            "four high advisories, bound five, four units"
-        );
-        let ended = [
-            (RunOutcome::Completed, Some(TerminalKind::Finished)),
-            (RunOutcome::Completed, Some(TerminalKind::NoChange)),
-            (
-                RunOutcome::Suspended {
-                    reason: Published::of("needs_input"),
-                },
-                Some(TerminalKind::NeedsInput),
-            ),
-            (
-                RunOutcome::Failed {
-                    error: Published::of("the unit stopped"),
-                },
-                None,
-            ),
-        ];
-        let units = chosen
-            .chosen
-            .iter()
-            .zip(ended)
-            .map(|(finding, (outcome, terminal))| Unit {
-                finding: finding.clone(),
-                outcome,
-                terminal,
-                unadmitted: None,
-                note: "a note".to_string(),
-                receipt: None,
-            })
-            .collect();
-        let sweep = Sweep {
-            findings: chosen.findings,
-            units,
-            filing: None,
-            halted: None,
-        };
-        let verdicts = sweep.verdicts().unwrap();
-        let labels: Vec<Option<&str>> = verdicts
-            .iter()
-            .map(|verdict| verdict.legacy_label)
-            .collect();
-        assert_eq!(
-            labels,
-            vec![Some("upstream-blocked"), None],
-            "2 of 4 units carry a verdict: the fixed unit and the failed unit carry none and hide no other"
-        );
-        assert_eq!(
-            sweep.worst(),
-            RunOutcome::Failed {
-                error: Published::of("the unit stopped")
-            }
-        );
-    }
+    type Case<'a> = (
+        RunOutcome,
+        Option<&'a Value>,
+        Option<Unadmission>,
+        [Settled; 2],
+    );
 
     #[test]
-    fn the_worst_outcome_follows_the_exit_codes() {
-        let chosen = selected(
-            &scanned(serde_json::json!([advisory("CVE-2026-0001")])),
-            &high(),
-            1,
-        )
-        .unwrap();
-        let reason = || Published::of("a reason");
-        let ordered = [
-            RunOutcome::Completed,
-            RunOutcome::Suspended { reason: reason() },
-            RunOutcome::Retryable { reason: reason() },
-            RunOutcome::Rejected {
-                findings: vec![reason()],
-            },
-            RunOutcome::Failed { error: reason() },
-        ];
-        let ended = |outcome: &RunOutcome| Unit {
-            finding: chosen.chosen[0].clone(),
-            outcome: outcome.clone(),
-            terminal: None,
-            unadmitted: None,
-            note: String::new(),
-            receipt: None,
-        };
-        let mut compared = 0;
-        for (index, worse) in ordered.iter().enumerate() {
-            for better in &ordered[..index] {
-                for units in [
-                    vec![ended(worse), ended(better)],
-                    vec![ended(better), ended(worse)],
-                ] {
-                    let sweep = Sweep {
-                        findings: chosen.findings.clone(),
-                        units,
-                        filing: None,
-                        halted: None,
-                    };
-                    assert_eq!(&sweep.worst(), worse, "{worse:?} is worse than {better:?}");
-                    compared += 1;
-                }
-            }
-        }
-        assert_eq!(compared, 20, "10 pairs of 5 outcomes, each in both orders");
-    }
-
-    type Written = Option<(Option<&'static str>, Option<bool>)>;
-
-    #[test]
-    fn a_fixed_advisory_writes_no_row_and_an_open_one_writes_the_legacy_row() {
-        let chosen = selected(
-            &scanned(serde_json::json!([advisory("CVE-2026-0001")])),
-            &high(),
-            1,
-        )
-        .unwrap();
+    fn each_advisory_of_the_one_run_settles_as_legacy_settles_its_group() {
+        let chosen = two();
         let reason = || Published::of("a reason");
         let rejected = || RunOutcome::Rejected {
             findings: vec![reason()],
         };
-        let cases = [
-            (Some(TerminalKind::Finished), RunOutcome::Completed, None),
-            (Some(TerminalKind::Finished), rejected(), None),
-            (Some(TerminalKind::NoChange), RunOutcome::Completed, None),
+        let declined = serde_json::to_value(Repaired::NoChange(Box::new(Declined {
+            findings: disposed(&chosen, [false, false]),
+            tracker: tracker(),
+            counted: None,
+        })))
+        .unwrap();
+        let questioned = serde_json::to_value(Repaired::NeedsInput(Box::new(Questioned {
+            findings: disposed(&chosen, [false, false])
+                .into_iter()
+                .map(|disposed| disposed.finding)
+                .collect(),
+            question: "which release?".to_string(),
+            changed_files: vec![],
+            answer: None,
+            counted: None,
+        })))
+        .unwrap();
+        let breached = serde_json::to_value(Repaired::Rejected(Box::new(Refused {
+            findings: disposed(&chosen, [true, true])
+                .into_iter()
+                .map(|disposed| disposed.finding)
+                .collect(),
+            reason: "an undeclared change".to_string(),
+            tracker: tracker(),
+            counted: None,
+        })))
+        .unwrap();
+        let both = finished(&chosen, [true, true]);
+        let mixed = finished(&chosen, [true, false]);
+        let open = |row, attempted| Settled::Open { row, attempted };
+        let unsafe_row = |attempted| open(Row::UnsafeWithoutDirection, attempted);
+        let cases: Vec<Case<'_>> = vec![
             (
-                Some(TerminalKind::NeedsInput),
+                RunOutcome::Completed,
+                Some(&both),
+                None,
+                [Settled::Fixed, Settled::Fixed],
+            ),
+            (
+                RunOutcome::Completed,
+                Some(&mixed),
+                None,
+                [unsafe_row(true), unsafe_row(false)],
+            ),
+            (
+                rejected(),
+                Some(&both),
+                None,
+                [unsafe_row(true), unsafe_row(true)],
+            ),
+            (
+                RunOutcome::Completed,
+                Some(&declined),
+                None,
+                [unsafe_row(false), unsafe_row(false)],
+            ),
+            (
                 RunOutcome::Suspended { reason: reason() },
+                Some(&questioned),
                 None,
-            ),
-            (None, RunOutcome::Completed, Some(Unadmission::Unasked)),
-            (None, RunOutcome::Completed, Some(Unadmission::AtTheBound)),
-            (
-                None,
-                RunOutcome::Suspended {
-                    reason: Published::of("budget_exhausted"),
-                },
-                None,
+                [open(Row::NeedsInput, false), open(Row::NeedsInput, false)],
             ),
             (
-                Some(TerminalKind::Finished),
-                RunOutcome::Suspended { reason: reason() },
+                rejected(),
+                Some(&breached),
                 None,
+                [unsafe_row(true), unsafe_row(true)],
             ),
-            (Some(TerminalKind::Rejected), rejected(), None),
-            (None, RunOutcome::Failed { error: reason() }, None),
             (
+                RunOutcome::Retryable { reason: reason() },
+                Some(&both),
                 None,
+                [Settled::Unclear, Settled::Unclear],
+            ),
+            (
                 RunOutcome::Failed { error: reason() },
+                None,
+                None,
+                [Settled::Unclear, Settled::Unclear],
+            ),
+            (
+                RunOutcome::Completed,
+                None,
+                Some(Unadmission::Unasked),
+                [Settled::InProgress, Settled::InProgress],
+            ),
+            (
+                RunOutcome::Completed,
+                None,
+                Some(Unadmission::AtTheBound),
+                [Settled::AtTheBound, Settled::AtTheBound],
+            ),
+            (
+                RunOutcome::Failed { error: reason() },
+                None,
                 Some(Unadmission::Uncounted),
+                [Settled::Unclear, Settled::Unclear],
             ),
         ];
-        let rows: Vec<(Settled, Written)> = cases
-            .into_iter()
-            .map(|(terminal, outcome, unadmitted)| {
-                let sweep = Sweep {
-                    findings: chosen.findings.clone(),
-                    units: vec![Unit {
-                        finding: chosen.chosen[0].clone(),
+        let measured: Vec<Vec<Settled>> = cases
+            .iter()
+            .map(|(outcome, output, unadmitted, _)| {
+                settled(
+                    &chosen.chosen,
+                    &Ended {
                         outcome,
-                        terminal,
-                        unadmitted,
-                        note: String::new(),
-                        receipt: None,
-                    }],
-                    filing: None,
-                    halted: None,
-                };
-                let written = sweep.verdicts().unwrap().first().map(|verdict| {
-                    (
-                        verdict.legacy_label,
-                        verdict.disposed.as_ref().map(|disposed| disposed.attempted),
-                    )
-                });
-                (sweep.units[0].settled(), written)
+                        output: *output,
+                        unadmitted: *unadmitted,
+                        receipts: vec![],
+                    },
+                )
+                .into_iter()
+                .map(|advisory| advisory.state)
+                .collect()
             })
             .collect();
-        let open = |row, attempted| Settled::Open { row, attempted };
+        let expected: Vec<Vec<Settled>> = cases
+            .into_iter()
+            .map(|(_, _, _, states)| states.to_vec())
+            .collect();
         assert_eq!(
-            rows,
-            vec![
-                (Settled::Fixed, None),
-                (
-                    open(Row::UnsafeWithoutDirection, true),
-                    Some((Some("upstream-blocked"), Some(true)))
-                ),
-                (
-                    open(Row::UnsafeWithoutDirection, false),
-                    Some((Some("upstream-blocked"), Some(false)))
-                ),
-                (open(Row::NeedsInput, false), Some((None, Some(false)))),
-                (Settled::InProgress, None),
-                (Settled::AtTheBound, None),
-                (Settled::Unclear, None),
-                (Settled::Unclear, None),
-                (
-                    open(Row::UnsafeWithoutDirection, true),
-                    Some((Some("upstream-blocked"), Some(true)))
-                ),
-                (Settled::Unclear, None),
-                (Settled::Unclear, None),
-            ],
-            "a fix that landed writes no row, an advisory still open writes its legacy row, and an unclear end writes none"
+            measured, expected,
+            "a group that clears writes no row, a group still open writes a row for each advisory, and an unknown end writes none"
         );
     }
 
     #[test]
     fn every_labelled_row_is_in_filings_and_a_row_without_a_receipt_is_refused() {
-        let chosen = selected(
-            &scanned(serde_json::Value::Array(
-                [
-                    "CVE-2026-0001",
-                    "CVE-2026-0002",
-                    "CVE-2026-0003",
-                    "CVE-2026-0004",
-                ]
-                .iter()
-                .map(|name| advisory(name))
-                .collect(),
-            )),
-            &high(),
-            5,
-        )
-        .unwrap();
-        let ended = [
-            (Some(TerminalKind::NoChange), Some("SEC-7")),
-            (Some(TerminalKind::Finished), None),
-            (Some(TerminalKind::NoChange), None),
-            (Some(TerminalKind::NeedsInput), None),
-        ];
-        let units = chosen
-            .chosen
-            .iter()
-            .zip(ended)
-            .map(|(finding, (terminal, receipt))| Unit {
-                finding: finding.clone(),
-                outcome: match terminal {
-                    Some(TerminalKind::Finished) => RunOutcome::Rejected {
-                        findings: vec![Published::of("the check refused it")],
-                    },
-                    _ => RunOutcome::Completed,
-                },
-                terminal,
+        let chosen = two();
+        let mixed = finished(&chosen, [true, false]);
+        let advisories = settled(
+            &chosen.chosen,
+            &Ended {
+                outcome: &RunOutcome::Completed,
+                output: Some(&mixed),
                 unadmitted: None,
-                note: "a note".to_string(),
-                receipt: receipt.map(str::to_string),
-            })
-            .collect();
+                receipts: vec![(0, "SEC-7".to_string())],
+            },
+        );
         let sweep = Sweep {
             findings: chosen.findings,
-            units,
+            advisories,
+            outcome: RunOutcome::Completed,
             filing: Some((
                 TicketFiling {
                     project_key: "SEC".to_string(),
@@ -566,7 +601,6 @@ mod tests {
                 },
                 "icecube".to_string(),
             )),
-            halted: None,
         };
         let filed: Vec<(String, &str)> = sweep
             .filed()
@@ -589,9 +623,9 @@ mod tests {
             vec![
                 ("CVE-2026-0001".to_string(), "filed"),
                 ("CVE-2026-0002".to_string(), "refused"),
-                ("CVE-2026-0003".to_string(), "refused"),
             ],
-            "3 labelled rows of 4 units: each is in filings.json, a missing receipt is refused, and the needs_input row has no label and no ticket"
+            "2 rows of 2 advisories: each is in filings.json, and a missing receipt is refused"
         );
+        assert_eq!(sweep.verdicts().unwrap().len(), 2);
     }
 }

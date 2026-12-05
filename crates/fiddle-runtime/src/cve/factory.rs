@@ -64,9 +64,7 @@ pub const ORACLE_ROOT: &str = "fiddle/acceptance";
 
 pub const ORACLE_CHECK: &str = "fiddle/acceptance/cve.sh";
 
-pub const DECLINED_FILING_SEGMENT: &str = "declined-filing";
-
-pub const REJECTED_FILING_SEGMENT: &str = "rejected-filing";
+pub const GROUP_LIMIT: usize = 16;
 
 pub const REPAIR: &str = "repair";
 
@@ -116,7 +114,27 @@ const GRADES: [Severity; 5] = [
 #[serde(deny_unknown_fields)]
 pub struct CveRequest {
     pub scan: Value,
-    pub advisory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<String>,
+}
+
+impl CveRequest {
+    pub fn named(&self) -> Result<Vec<String>, Unqualified> {
+        let named = match (&self.advisory, self.advisories.as_slice()) {
+            (Some(one), []) => vec![one.clone()],
+            (None, many) if !many.is_empty() => many.to_vec(),
+            _ => return Err(Unqualified::Ambiguous),
+        };
+        if named.len() > GROUP_LIMIT {
+            return Err(Unqualified::TooMany {
+                named: named.len(),
+                limit: GROUP_LIMIT,
+            });
+        }
+        Ok(named)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -166,9 +184,16 @@ pub struct Publishing {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Mitigation {
+pub struct Disposition {
     pub finding: Finding,
+    pub attempted: bool,
     pub note: String,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Mitigation {
+    pub findings: Vec<Disposition>,
     pub summary: String,
     pub changed_files: Vec<String>,
     pub shared_pull_request: Option<u64>,
@@ -191,8 +216,7 @@ pub struct Counted {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Declined {
-    pub finding: Finding,
-    pub note: String,
+    pub findings: Vec<Disposition>,
     pub tracker: Tracker,
     pub counted: Option<Counted>,
 }
@@ -209,7 +233,7 @@ pub enum Repaired {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Questioned {
-    pub finding: Finding,
+    pub findings: Vec<Finding>,
     pub question: String,
     pub changed_files: Vec<String>,
     pub answer: Option<Answer>,
@@ -228,7 +252,7 @@ pub struct Answer {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Refused {
-    pub finding: Finding,
+    pub findings: Vec<Finding>,
     pub reason: String,
     pub tracker: Tracker,
     pub counted: Option<Counted>,
@@ -493,6 +517,15 @@ pub enum Unqualified {
     #[error("`{0}` is not an advisory id")]
     Unnamed(String),
 
+    #[error("the input names `advisory` or `advisories`, exactly one of the two")]
+    Ambiguous,
+
+    #[error("the input names {named} advisories, and one run takes at most {limit}")]
+    TooMany { named: usize, limit: usize },
+
+    #[error("the input names {0} twice")]
+    Repeated(String),
+
     #[error("the scan cannot be read as a scanner report: {0}")]
     Unreadable(String),
 
@@ -516,21 +549,35 @@ pub enum Unqualified {
 pub fn subject_of(input: &Value) -> Option<String> {
     let request: CveRequest = serde_json::from_value(input.clone()).ok()?;
     let found = locate(&request).ok()?;
-    let fixed = match &found.fixed_version {
-        Some(fixed) => format!(", fixed in {fixed}"),
-        None => ", with no fixed version named".to_string(),
-    };
-    Some(format!(
-        "{} in {} {}{fixed}",
-        found.cve.as_str(),
-        found.package,
-        found.current
-    ))
+    Some(
+        found
+            .iter()
+            .map(|found| {
+                let fixed = match &found.fixed_version {
+                    Some(fixed) => format!(", fixed in {fixed}"),
+                    None => ", with no fixed version named".to_string(),
+                };
+                format!(
+                    "{} in {} {}{fixed}",
+                    found.cve.as_str(),
+                    found.package,
+                    found.current
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
-pub fn locate(request: &CveRequest) -> Result<ProjectedFinding, Unqualified> {
-    let wanted = AdvisoryId::parse(&request.advisory)
-        .map_err(|_| Unqualified::Unnamed(request.advisory.clone()))?;
+pub fn locate(request: &CveRequest) -> Result<Vec<ProjectedFinding>, Unqualified> {
+    let mut wanted: Vec<AdvisoryId> = Vec::new();
+    for named in request.named()? {
+        let id = AdvisoryId::parse(&named).map_err(|_| Unqualified::Unnamed(named.clone()))?;
+        if wanted.contains(&id) {
+            return Err(Unqualified::Repeated(id.as_str().to_string()));
+        }
+        wanted.push(id);
+    }
     let report = ScanReport {
         document: request.scan.clone(),
         scanner_version: String::new(),
@@ -543,17 +590,22 @@ pub fn locate(request: &CveRequest) -> Result<ProjectedFinding, Unqualified> {
     if !projected.succeeded() {
         return Err(Unqualified::Unfinished);
     }
-    let found = projected
-        .all()
-        .find(|finding| finding.cve == wanted)
-        .cloned();
-    found.ok_or_else(|| Unqualified::Unreported(wanted.as_str().to_string()))
+    wanted
+        .iter()
+        .map(|wanted| {
+            projected
+                .all()
+                .find(|finding| &finding.cve == wanted)
+                .cloned()
+                .ok_or_else(|| Unqualified::Unreported(wanted.as_str().to_string()))
+        })
+        .collect()
 }
 
 pub fn qualify(
     request: &CveRequest,
     acted_on: &Severities,
-) -> Result<ProjectedFinding, Unqualified> {
+) -> Result<Vec<ProjectedFinding>, Unqualified> {
     let found = locate(request)?;
     let report = ScanReport {
         document: request.scan.clone(),
@@ -562,18 +614,20 @@ pub fn qualify(
     };
     let selected = project(&report, acted_on)
         .map_err(|refused| Unqualified::Unreadable(refused.to_string()))?;
-    if selected.all().any(|finding| finding.cve == found.cve) {
-        return Ok(found);
+    for finding in &found {
+        if !selected.all().any(|chosen| chosen.cve == finding.cve) {
+            return Err(Unqualified::Unselected {
+                cve: finding.cve.as_str().to_string(),
+                severity: finding.severity.as_str(),
+                acted: acted_on
+                    .grades()
+                    .map(Severity::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
     }
-    Err(Unqualified::Unselected {
-        cve: found.cve.as_str().to_string(),
-        severity: found.severity.as_str(),
-        acted: acted_on
-            .grades()
-            .map(Severity::as_str)
-            .collect::<Vec<_>>()
-            .join(", "),
-    })
+    Ok(found)
 }
 
 fn requirements() -> ContractRequirements {
@@ -624,10 +678,10 @@ impl Mitigate {
     }
 
     fn compose(&self, input: CveRequest) -> Result<Plan<Repaired>, PlanError> {
-        let finding =
+        let found =
             locate(&input).map_err(|refused| PlanError::BoundaryInput(refused.to_string()))?;
         Ok(Plan::new(
-            Finding::of(&finding),
+            found.iter().map(Finding::of).collect::<Vec<_>>(),
             step(
                 REPAIR,
                 Repair {
@@ -643,7 +697,7 @@ struct Repair {
 }
 
 impl PureStep for Repair {
-    type Input = Finding;
+    type Input = Vec<Finding>;
     type Output = Repaired;
 
     fn requirements(&self) -> ContractRequirements {
@@ -671,7 +725,7 @@ impl PureStep for Repair {
         })
     }
 
-    fn run(&self, _input: Finding) -> Result<Repaired, StepFailure> {
+    fn run(&self, _input: Vec<Finding>) -> Result<Repaired, StepFailure> {
         Err(StepFailure(
             "the repair edits a workspace cut from the approved base or the shared head, so it \
              runs only through its editor and sent no request"
@@ -1248,7 +1302,7 @@ impl CveEditor {
             .transpose()
     }
 
-    fn publishing(&self, summary: &str) -> Result<Publishing, RepairError> {
+    fn publishing(&self, summary: &str, advisories: usize) -> Result<Publishing, RepairError> {
         let deployment = &self.deployment;
         let approved = self.approved();
         let spent = self
@@ -1277,7 +1331,7 @@ impl CveEditor {
                 head_owner: deployment.head_owner.clone(),
                 branch: approved.branch().to_string(),
                 base: deployment.base.clone(),
-                title: rendered_title(&deployment.title, &deployment.project, 1),
+                title: rendered_title(&deployment.title, &deployment.project, advisories),
                 body: described.clone(),
                 described,
                 draft: false,
@@ -1291,7 +1345,8 @@ impl CveEditor {
         let deployment = &self.deployment;
         let request: CveRequest =
             serde_json::from_value(edit.input.clone()).map_err(|_| RepairError::Request)?;
-        let finding = qualify(&request, &deployment.severities)?;
+        let findings = qualify(&request, &deployment.severities)?;
+        let found: Vec<Finding> = findings.iter().map(Finding::of).collect();
         let account = edit.account.ok_or(RepairError::Unenveloped)?;
         let cancel = edit.workspace.cancel().clone();
         let attempt_root = edit.workspace.root().parent().ok_or(RepairError::Uncut)?;
@@ -1322,7 +1377,7 @@ impl CveEditor {
         let attempt = migration
             .migrate(
                 &inner,
-                std::slice::from_ref(&finding),
+                &findings,
                 self.shared.feedback().as_ref(),
                 &Baseline::default(),
                 &said,
@@ -1336,7 +1391,7 @@ impl CveEditor {
             })?;
         if let Some(breach) = &attempt.undeclared {
             let refused = Repaired::Rejected(Box::new(Refused {
-                finding: Finding::of(&finding),
+                findings: found,
                 reason: format!(
                     "the repair attempt {breach}, and an undeclared change refuses the whole \
                      attempt"
@@ -1348,7 +1403,7 @@ impl CveEditor {
         }
         if let Some(question) = attempt.report.question() {
             let asked = Repaired::NeedsInput(Box::new(Questioned {
-                finding: Finding::of(&finding),
+                findings: found,
                 question: question.to_string(),
                 changed_files: attempt
                     .changed
@@ -1360,18 +1415,23 @@ impl CveEditor {
             }));
             return serde_json::to_value(&asked).map_err(|_| RepairError::Unserializable);
         }
-        let disposed = attempt
-            .report
-            .findings
-            .iter()
-            .find(|disposed| disposed.cve.as_str() == finding.cve.as_str())
-            .ok_or_else(|| RepairError::Unaccounted(finding.cve.as_str().to_string()))?;
-        let found = Finding::of(&finding);
-        let note = disposed.note.clone();
-        let repaired = match disposed.attempted {
+        let mut dispositions = Vec::with_capacity(findings.len());
+        for (finding, of) in findings.iter().zip(found) {
+            let disposed = attempt
+                .report
+                .findings
+                .iter()
+                .find(|disposed| disposed.cve.as_str() == finding.cve.as_str())
+                .ok_or_else(|| RepairError::Unaccounted(finding.cve.as_str().to_string()))?;
+            dispositions.push(Disposition {
+                finding: of,
+                attempted: disposed.attempted,
+                note: disposed.note.clone(),
+            });
+        }
+        let repaired = match dispositions.iter().any(|disposed| disposed.attempted) {
             false => Repaired::NoChange(Box::new(Declined {
-                finding: found,
-                note,
+                findings: dispositions,
                 tracker: deployment.tracker(),
                 counted: self.counted()?,
             })),
@@ -1389,15 +1449,15 @@ impl CveEditor {
                     .as_deref()
                     .and_then(|sentence| Followed::quoted_in(&said, &self.shared.asked(), sentence))
                     .map(|followed| followed.to_string());
+                let advisories = findings.len();
                 let legacy = summary_of(&[Attempted {
-                    findings: vec![finding.clone()],
+                    findings,
                     status: GroupStatus::Clean,
                     attempt,
                 }]);
                 Repaired::Finished(Box::new(Mitigation {
-                    publishing: self.publishing(&legacy)?,
-                    finding: found,
-                    note,
+                    publishing: self.publishing(&legacy, advisories)?,
+                    findings: dispositions,
                     summary,
                     changed_files,
                     shared_pull_request: self.shared.pull_request.as_ref().map(|head| head.number),
@@ -1465,8 +1525,126 @@ fn removed(into: &Workspace, path: &WorkspacePath) -> Result<(), std::io::Error>
     }
 }
 
+type BuiltFiling = Result<Box<dyn ClaimedDestination>, EffectError>;
+
+macro_rules! indexed {
+    ($($index:literal),*) => {
+        static FILING_SEGMENTS: [&str; GROUP_LIMIT] = [$(concat!("filing-", $index)),*];
+        static DECLINED_SEGMENTS: [&str; GROUP_LIMIT] = [$(concat!("declined-filing-", $index)),*];
+        static REJECTED_SEGMENTS: [&str; GROUP_LIMIT] = [$(concat!("rejected-filing-", $index)),*];
+        static FILINGS: [fn(&Delivered<'_>) -> BuiltFiling; GROUP_LIMIT] =
+            [$(|delivered| open_filing(delivered, $index)),*];
+        static EVERY: [fn(&Value) -> bool; GROUP_LIMIT] = [$(|output| files_every(output, $index)),*];
+        static WHEN_MIXED: [fn(&Value) -> bool; GROUP_LIMIT] =
+            [$(|output| files_when_mixed(output, $index)),*];
+    };
+}
+
+indexed!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+
+pub fn filed_advisory(segment: &str) -> Option<usize> {
+    [&FILING_SEGMENTS, &DECLINED_SEGMENTS, &REJECTED_SEGMENTS]
+        .iter()
+        .find_map(|segments| segments.iter().position(|named| *named == segment))
+}
+
+pub fn open_advisories(output: &Value) -> Option<Vec<Disposition>> {
+    match serde_json::from_value::<Repaired>(output.clone()).ok()? {
+        Repaired::Finished(mitigation) => Some(mitigation.findings),
+        Repaired::NoChange(declined) => Some(declined.findings),
+        Repaired::Rejected(refused) => Some(
+            refused
+                .findings
+                .into_iter()
+                .map(|finding| Disposition {
+                    finding,
+                    attempted: true,
+                    note: refused.reason.clone(),
+                })
+                .collect(),
+        ),
+        Repaired::NeedsInput(_) => None,
+    }
+}
+
+fn files_every(output: &Value, index: usize) -> bool {
+    open_advisories(output).is_some_and(|open| index < open.len())
+}
+
+fn files_when_mixed(output: &Value, index: usize) -> bool {
+    match serde_json::from_value::<Repaired>(output.clone()) {
+        Ok(Repaired::Finished(mitigation)) => {
+            mitigation
+                .findings
+                .iter()
+                .any(|disposed| !disposed.attempted)
+                && index < mitigation.findings.len()
+        }
+        _ => false,
+    }
+}
+
+fn tracker_of(output: &Value) -> Option<Tracker> {
+    match serde_json::from_value::<Repaired>(output.clone()).ok()? {
+        Repaired::Finished(mitigation) => Some(mitigation.tracker),
+        Repaired::NoChange(declined) => Some(declined.tracker),
+        Repaired::Rejected(refused) => Some(refused.tracker),
+        Repaired::NeedsInput(_) => None,
+    }
+}
+
+pub fn open_ticket(output: &Value, index: usize, project: &str) -> Result<TicketProposal, String> {
+    let open = open_advisories(output)
+        .ok_or_else(|| "the output names no advisory still open".to_string())?;
+    let disposed = open
+        .get(index)
+        .ok_or_else(|| format!("the output names no advisory at position {index}"))?;
+    let tracker =
+        tracker_of(output).ok_or_else(|| "the output names no tracker to file into".to_string())?;
+    ticket(
+        &disposed.finding,
+        &disposed.note,
+        disposed.attempted,
+        Row::UnsafeWithoutDirection,
+        &tracker,
+        project,
+    )
+}
+
+fn open_filing(delivered: &Delivered<'_>, index: usize) -> BuiltFiling {
+    let proposal = open_ticket(delivered.output, index, delivered.project).map_err(|reason| {
+        EffectError::Unbuildable {
+            kind: EffectName::shipped(JIRA_ISSUE_FILED),
+            reason,
+        }
+    })?;
+    Ok(Box::new(Filing::new(
+        proposal,
+        delivered.context.clone(),
+        delivered.project,
+    )))
+}
+
+fn filings(
+    segments: &'static [&'static str; GROUP_LIMIT],
+    guards: &'static [fn(&Value) -> bool; GROUP_LIMIT],
+) -> Vec<TailStep<'static>> {
+    segments
+        .iter()
+        .zip(guards)
+        .zip(&FILINGS)
+        .map(|((segment, when), build)| TailStep {
+            segment,
+            kind: EffectName::shipped(JIRA_ISSUE_FILED),
+            delivery: DeliveryClass::Claimed,
+            effect: TailEffect::Guarded { when, build },
+        })
+        .collect()
+}
+
 pub fn tail() -> Vec<TailStep<'static>> {
-    let mut steps = publication::forge_tail::<Published>();
+    let mut steps = filings(&FILING_SEGMENTS, &WHEN_MIXED);
+    steps.extend(publication::forge_tail::<Published>());
     steps.push(TailStep {
         segment: BODY_SEGMENT,
         kind: EffectName::shipped(ENSURE_PULL_REQUEST_BODY),
@@ -1567,61 +1745,14 @@ fn ticket(
     .ok_or_else(|| "the output proposes no ticket".to_string())
 }
 
-pub fn declined_ticket(declined: &Declined, project: &str) -> Result<TicketProposal, String> {
-    ticket(
-        &declined.finding,
-        &declined.note,
-        false,
-        Row::UnsafeWithoutDirection,
-        &declined.tracker,
-        project,
-    )
-}
-
 pub fn declined_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
-    let mut steps = vec![TailStep {
-        segment: DECLINED_FILING_SEGMENT,
-        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-        delivery: DeliveryClass::Claimed,
-        effect: TailEffect::Claimed(&declined_filing),
-    }];
+    let mut steps = filings(&DECLINED_SEGMENTS, &EVERY);
     steps.extend(counted_tail(shared, DECLINED_COUNT));
     steps
 }
 
-pub fn rejected_ticket(output: &Value, project: &str) -> Result<TicketProposal, String> {
-    match serde_json::from_value::<Repaired>(output.clone()) {
-        Ok(Repaired::Finished(mitigation)) => ticket(
-            &mitigation.finding,
-            &mitigation.note,
-            true,
-            Row::UnsafeWithoutDirection,
-            &mitigation.tracker,
-            project,
-        ),
-        Ok(Repaired::Rejected(refused)) => ticket(
-            &refused.finding,
-            &refused.reason,
-            true,
-            Row::UnsafeWithoutDirection,
-            &refused.tracker,
-            project,
-        ),
-        Ok(Repaired::NoChange(_) | Repaired::NeedsInput(_)) | Err(_) => Err(
-            "the output is neither a rejected candidate nor a refused attempt, so it names no \
-             advisory still open"
-                .to_string(),
-        ),
-    }
-}
-
 pub fn rejected_tail(shared: &SharedWork) -> Vec<TailStep<'static>> {
-    let mut steps = vec![TailStep {
-        segment: REJECTED_FILING_SEGMENT,
-        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-        delivery: DeliveryClass::Claimed,
-        effect: TailEffect::Claimed(&rejected_filing),
-    }];
+    let mut steps = filings(&REJECTED_SEGMENTS, &EVERY);
     steps.extend(counted_tail(shared, REJECTED_COUNT));
     steps
 }
@@ -1727,38 +1858,6 @@ fn counting(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, Ef
         counted.pull_request,
         counted.body,
         delivered,
-    )))
-}
-
-fn rejected_filing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
-    let proposal = rejected_ticket(delivered.output, delivered.project).map_err(|reason| {
-        EffectError::Unbuildable {
-            kind: EffectName::shipped(JIRA_ISSUE_FILED),
-            reason,
-        }
-    })?;
-    Ok(Box::new(Filing::new(
-        proposal,
-        delivered.context.clone(),
-        delivered.project,
-    )))
-}
-
-fn declined_filing(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
-    let refused = |reason: String| EffectError::Unbuildable {
-        kind: EffectName::shipped(JIRA_ISSUE_FILED),
-        reason,
-    };
-    let output = serde_json::from_value::<Repaired>(delivered.output.clone())
-        .map_err(|_| refused("the output is not a CVE disposition".to_string()))?;
-    let Repaired::NoChange(declined) = output else {
-        return Err(refused("the output is not a declined advisory".to_string()));
-    };
-    let proposal = declined_ticket(&declined, delivered.project).map_err(refused)?;
-    Ok(Box::new(Filing::new(
-        proposal,
-        delivered.context.clone(),
-        delivered.project,
     )))
 }
 
@@ -2183,10 +2282,12 @@ mod tests {
         qualify(
             &CveRequest {
                 scan: scan(state),
-                advisory: advisory.to_string(),
+                advisory: Some(advisory.to_string()),
+                advisories: Vec::new(),
             },
             &Severities::default(),
         )
+        .map(|mut found| found.remove(0))
     }
 
     #[test]
@@ -2248,13 +2349,17 @@ mod tests {
 
     #[test]
     fn a_declined_advisory_files_as_upstream_blocked_under_the_legacy_marker() {
-        let declined = Declined {
-            finding: finding(),
-            note: "no release carries the fix".to_string(),
+        let declined = Repaired::NoChange(Box::new(Declined {
+            findings: vec![Disposition {
+                finding: finding(),
+                attempted: false,
+                note: "no release carries the fix".to_string(),
+            }],
             tracker: tracker(),
             counted: None,
-        };
-        let filed = declined_ticket(&declined, "icecube").unwrap().operation();
+        }));
+        let output = serde_json::to_value(&declined).unwrap();
+        let filed = open_ticket(&output, 0, "icecube").unwrap().operation();
         assert_eq!(filed.marker(), marker());
         assert_eq!(
             IntegrationOperation::target(&filed),

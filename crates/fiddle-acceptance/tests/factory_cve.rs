@@ -3065,13 +3065,13 @@ fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_no_row_for_its_fi
     let run = world.swept(&world.scan_file(&scan("HIGH")));
     let payload = run.payload();
     assert_eq!(
-        payload["units"].as_array().map(Vec::len),
+        payload["advisories"].as_array().map(Vec::len),
         Some(1),
         "{:#}",
         run.summary()
     );
     assert_eq!(
-        payload["units"][0]["advisory"],
+        payload["advisories"][0]["advisory"],
         json!(SELECTED),
         "{:#}",
         run.summary()
@@ -3080,7 +3080,7 @@ fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_no_row_for_its_fi
         serde_json::from_slice(&std::fs::read(world.reports().join("verdicts.json")).unwrap())
             .unwrap();
     assert_eq!(
-        payload["units"][0]["settled"],
+        payload["advisories"][0]["settled"],
         json!("fixed"),
         "{:#}",
         run.summary()
@@ -3215,29 +3215,6 @@ fn two_advisories_scan() -> Value {
             "osPackages": [],
         },
     })
-}
-
-fn repaired_for(advisory: &str, version: &str) -> Vec<Answering> {
-    let report = said(
-        &json!({
-            "changed_files": ["go.mod"],
-            "summary": FIXED_NOTE,
-            "claimed_complete": true,
-            "findings": [{"cve": advisory, "attempted": true, "note": FIXED_NOTE}],
-        })
-        .to_string(),
-    );
-    [
-        usage(calls(
-            "write_file",
-            json!({"path": "go.mod", "contents": manifest(version)}),
-        )),
-        report,
-        said("satisfied"),
-    ]
-    .into_iter()
-    .map(Answering::Always)
-    .collect()
 }
 
 fn repaired_group(dispositions: &[(&str, bool)], verdict: &str) -> Vec<Answering> {
@@ -3446,15 +3423,12 @@ fn a_sweep_at_the_attempt_bound_writes_what_the_legacy_sweep_writes() {
         "a sweep at the bound asks no model"
     );
     assert_eq!(
-        run.payload()["units"],
-        json!([{
-            "advisory": SELECTED,
-            "outcome": "completed",
-            "receipt": null,
-            "settled": "at_the_bound",
-            "terminal": null,
-        }]),
-        "the bound holds for the one shared pull request, so the sweep stops at the first unit: {:#}",
+        advisories_settled(&run),
+        vec![
+            (json!(SELECTED), json!("at_the_bound")),
+            (json!(SECOND), json!("at_the_bound")),
+        ],
+        "the bound holds for the one run over the shared pull request: {:#}",
         run.summary()
     );
     assert_eq!(observed["filing"], json!("attempted"), "{observed:#}");
@@ -3472,13 +3446,12 @@ fn a_sweep_on_an_unasked_pull_request_writes_what_the_legacy_sweep_writes() {
     let observed = swept_case(&world, &run);
     println!("observed = {observed:#}");
     assert_eq!(world.gateway.served(), 0, "an unasked sweep asks no model");
-    let settled: Vec<Value> = run.payload()["units"]
-        .as_array()
-        .map(|units| units.iter().map(|unit| unit["settled"].clone()).collect())
-        .unwrap_or_default();
     assert_eq!(
-        settled,
-        vec![json!("in_progress"), json!("in_progress")],
+        advisories_settled(&run),
+        vec![
+            (json!(SELECTED), json!("in_progress")),
+            (json!(SECOND), json!("in_progress")),
+        ],
         "{:#}",
         run.summary()
     );
@@ -3499,7 +3472,12 @@ fn a_sweep_over_an_unprojectable_scan_writes_what_the_legacy_sweep_writes() {
     let observed = swept_case(&world, &run);
     println!("observed = {observed:#}");
     assert_eq!(world.gateway.served(), 0, "an unusable scan asks no model");
-    assert_eq!(run.payload()["units"], json!([]), "{:#}", run.summary());
+    assert_eq!(
+        run.payload()["advisories"],
+        json!([]),
+        "{:#}",
+        run.summary()
+    );
     assert_eq!(
         without_the_filing_table(&observed),
         without_the_filing_table(&support::sweep_fixture("legacy-unusable.json")),
@@ -3554,53 +3532,45 @@ fn a_sweep_runs_max_findings_units_and_counts_the_rest_deferred() {
         run.summary()
     );
     assert_eq!(
-        payload["units"][0]["advisory"],
+        payload["advisories"][0]["advisory"],
         json!(SELECTED),
         "{payload:#}"
     );
     assert_eq!(
-        payload["units"][0]["settled"],
+        payload["advisories"][0]["settled"],
         json!("fixed"),
         "{payload:#}"
     );
 }
 
 #[test]
-fn a_unit_that_ends_in_an_error_does_not_stop_the_next_unit() {
-    let script = [Answering::Always(support::refused(
+fn a_run_that_ends_in_an_error_leaves_every_advisory_unclear_and_named() {
+    let script = vec![Answering::Always(support::refused(
         400,
         "Bad Request",
         json!({"error": {"message": "the gateway refused this request"}}),
-    ))]
-    .into_iter()
-    .chain(repaired_for(SECOND, FIXED))
-    .collect();
+    ))];
     let world = World::new(script, Shared::None, Checks::Failing);
     let run = world.swept(&world.scan_file(&two_advisories_scan()));
     let payload = run.payload();
     println!("run = {:#}", run.summary());
-    let settled: Vec<(Value, Value)> = payload["units"]
-        .as_array()
-        .map(|units| {
-            units
-                .iter()
-                .map(|unit| (unit["advisory"].clone(), unit["settled"].clone()))
-                .collect()
-        })
-        .unwrap_or_default();
     assert_eq!(
-        settled,
+        advisories_settled(&run),
         vec![
             (json!(SELECTED), json!("unclear")),
-            (json!(SECOND), json!("fixed")),
+            (json!(SECOND), json!("unclear")),
         ],
-        "the first unit's error does not stop the second: {:#}",
+        "an error leaves the fix state of every advisory unknown: {:#}",
         run.summary()
     );
-    assert_eq!(
-        payload["unclear"][0]["advisory"],
-        json!(SELECTED),
-        "{payload:#}"
-    );
+    let named: Vec<Value> = payload["unclear"]
+        .as_array()
+        .map(|unclear| unclear.iter().map(|it| it["advisory"].clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(named, vec![json!(SELECTED), json!(SECOND)], "{payload:#}");
+    let verdicts: Value =
+        serde_json::from_slice(&std::fs::read(world.reports().join("verdicts.json")).unwrap())
+            .unwrap();
+    assert_eq!(verdicts, json!([]), "an unknown fix state writes no row");
     assert_ne!(run.code, Some(0), "{:#}", run.summary());
 }

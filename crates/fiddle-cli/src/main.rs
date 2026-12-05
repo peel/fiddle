@@ -2009,7 +2009,7 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                         true => println!("{}", render::sweep_json(&swept)),
                         false => println!("{}", render::sweep_human(&swept)),
                     }
-                    let outcome = swept.sweep.worst();
+                    let outcome = swept.sweep.outcome.clone();
                     render::rejection(&outcome);
                     return Ok(outcome);
                 }

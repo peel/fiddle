@@ -1690,6 +1690,23 @@ fn validated(
             THINKING_NEEDS_MESSAGES.to_string(),
         ));
     }
+    let limit = fiddle_runtime::cve::factory::GROUP_LIMIT;
+    let bound = config
+        .orchestration
+        .as_ref()
+        .and_then(|orchestration| orchestration.cve.as_ref())
+        .map(|cve| cve.max_findings);
+    if let Some(bound) = bound.filter(|bound| *bound > limit) {
+        return Err(refusal(
+            path,
+            text,
+            span_of(document, &["orchestration", "cve", "max_findings"]),
+            format!(
+                "`[orchestration.cve] max_findings` is {bound}, and one fiddle.cve run takes at \
+                 most {limit} advisories; name {limit} or fewer"
+            ),
+        ));
+    }
     if let Err(refused) = spool_outside_workspace(config) {
         let span = match refused {
             SpoolRefusal::InsideTheWorkspace {
@@ -2469,6 +2486,25 @@ success = "artefact-written"
         )
         .unwrap();
         load(&path)
+    }
+
+    #[test]
+    fn a_sweep_bound_above_one_run_s_group_limit_is_refused_when_the_document_loads() {
+        let limit = fiddle_runtime::cve::factory::GROUP_LIMIT;
+        let bounded = |bound: usize| {
+            loaded_with(&format!(
+                "[orchestration.cve]\nimage = \"i\"\nmax_findings = {bound}"
+            ))
+        };
+        assert!(bounded(limit).is_ok(), "{limit} advisories fit one run");
+        let ConfigError::Invalid { at, message, .. } = bounded(limit + 1).unwrap_err() else {
+            panic!("a bound above {limit} is an invalid document");
+        };
+        assert!(!at.is_empty(), "the refusal names the line of max_findings");
+        assert!(
+            message.contains(&limit.to_string()) && message.contains("max_findings"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -148,10 +148,25 @@ pub trait ClaimedDestination: Send + Sync {
     }
 }
 
+pub type Guard = dyn Fn(&Value) -> bool + Send + Sync;
+
 #[derive(Clone, Copy)]
 pub enum TailEffect<'a> {
     Applied(&'a BuildEffect),
     Claimed(&'a BuildClaimed),
+    Guarded {
+        when: &'a Guard,
+        build: &'a BuildClaimed,
+    },
+}
+
+impl TailEffect<'_> {
+    fn applies_to(&self, output: &Value) -> bool {
+        match self {
+            TailEffect::Guarded { when, .. } => when(output),
+            TailEffect::Applied(_) | TailEffect::Claimed(_) => true,
+        }
+    }
 }
 
 pub struct TailStep<'a> {
@@ -348,6 +363,7 @@ pub struct Ran {
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
     pub rejection: Option<String>,
+    pub output: Option<Value>,
     pub lapses: Vec<Lapse>,
     pub context: Option<ContextMeasure>,
     pub fan_outs: Vec<FanOutView>,
@@ -541,7 +557,7 @@ pub enum RunError {
     Acceptance(#[from] AcceptanceError),
 
     #[error("independent acceptance did not accept the candidate: {0}")]
-    Rejected(String, Vec<Stage>),
+    Rejected(String, Vec<Stage>, Value),
 
     #[error("the tail step `{segment}` did not complete: {source}")]
     Effect {
@@ -1709,7 +1725,11 @@ async fn finish(
         let checkout =
             CandidateTree::new(&session.repository, &tail.context.work, &reached.candidate);
         let mut receipts = Vec::with_capacity(tail.steps.len());
-        for step in tail.steps {
+        for step in tail
+            .steps
+            .iter()
+            .filter(|step| step.effect.applies_to(&reached.output))
+        {
             let delivery = Delivering {
                 tail,
                 step,
@@ -1750,6 +1770,7 @@ async fn finish(
         suspended,
         terminal,
         rejection: None,
+        output: Some(reached.output.clone()),
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
         fan_outs: std::mem::take(&mut session.fan_outs),
@@ -2239,7 +2260,11 @@ async fn developed(
         let told = told(session, work, nodes, &reached, Some(&accepted), &findings).await?;
         let verdict = serde_json::to_value(&verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
-        return Err(RunError::Rejected(verdict.to_string(), told.effects));
+        return Err(RunError::Rejected(
+            verdict.to_string(),
+            told.effects,
+            reached.output,
+        ));
     }
     let terminal = TerminalKind::of(&output);
     finish(
@@ -2294,7 +2319,10 @@ async fn told(
         (None, Some(TerminalKind::NeedsInput)) => tail.needs_input,
         _ => tail.rejected,
     };
-    for step in steps {
+    for step in steps
+        .iter()
+        .filter(|step| step.effect.applies_to(&reached.output))
+    {
         let delivery = Delivering {
             tail,
             step,
@@ -2388,6 +2416,7 @@ async fn unfinished(
         },
         terminal: Some(kind),
         rejection,
+        output: Some(reached.output),
         lapses: std::mem::take(&mut session.lapses),
         context: session.measured.take(),
         fan_outs: std::mem::take(&mut session.fan_outs),
@@ -2540,7 +2569,7 @@ fn supported(work: &Work<'_>, nodes: &[NodeDescriptor], editing: bool) -> Result
         }
         match (step.delivery, step.effect) {
             (DeliveryClass::Convergent, TailEffect::Applied(_))
-            | (DeliveryClass::Claimed, TailEffect::Claimed(_)) => {}
+            | (DeliveryClass::Claimed, TailEffect::Claimed(_) | TailEffect::Guarded { .. }) => {}
             _ => {
                 return Err(RunError::Delivery {
                     segment: step.segment.to_string(),
@@ -3059,7 +3088,11 @@ async fn evaluated(
                 let told = told(session, work, nodes, reached, Some(&id), &findings).await?;
                 let verdict = serde_json::to_value(&evaluated.verdict)
                     .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
-                return Err(RunError::Rejected(verdict.to_string(), told.effects));
+                return Err(RunError::Rejected(
+                    verdict.to_string(),
+                    told.effects,
+                    reached.output.clone(),
+                ));
             }
             None => {}
         }
@@ -3119,7 +3152,11 @@ async fn evaluated(
         let told = told(session, work, nodes, reached, Some(&id), &findings).await?;
         let verdict = serde_json::to_value(&evaluated.verdict)
             .map_err(|error| RunError::Unserializable("verdict", error.to_string()))?;
-        return Err(RunError::Rejected(verdict.to_string(), told.effects));
+        return Err(RunError::Rejected(
+            verdict.to_string(),
+            told.effects,
+            reached.output.clone(),
+        ));
     }
     Ok((
         Stage {
@@ -3361,7 +3398,9 @@ async fn delivered(
             }
             Built::Applied(effect)
         }
-        TailEffect::Claimed(build) => Built::Claimed(build(&delivering).map_err(unbuilt)?),
+        TailEffect::Claimed(build) | TailEffect::Guarded { build, .. } => {
+            Built::Claimed(build(&delivering).map_err(unbuilt)?)
+        }
     };
     let (receipt, claim) = match built {
         Built::Applied(effect) => {

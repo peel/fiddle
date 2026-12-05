@@ -379,7 +379,11 @@ impl RecordSettings {
                 cause: Blocking::Lost,
                 ..
             } => FactoryError::RecordCorrupt { reason },
-            RunError::Rejected(_, effects) => FactoryError::Rejected { reason, effects },
+            RunError::Rejected(_, effects, output) => FactoryError::Rejected {
+                reason,
+                effects,
+                output: Some(output),
+            },
             RunError::Effect { source, .. } => match source.recurrence() {
                 Recurrence::Correctable => FactoryError::TailIncomplete { reason },
                 Recurrence::Awaiting => FactoryError::TailAwaiting { reason },
@@ -392,6 +396,7 @@ impl RecordSettings {
             RunError::FanOutUnreachable { .. } => FactoryError::Rejected {
                 reason,
                 effects: Vec::new(),
+                output: None,
             },
             RunError::FanOut(FanOutError::Moved { held, current, .. }) => {
                 FactoryError::RecordMoved { held, current }
@@ -1571,7 +1576,11 @@ pub enum FactoryError {
 
     #[error("independent acceptance rejected the candidate: {reason}")]
     #[diagnostic(code(fiddle::factory::rejected))]
-    Rejected { reason: String, effects: Vec<Stage> },
+    Rejected {
+        reason: String,
+        effects: Vec<Stage>,
+        output: Option<serde_json::Value>,
+    },
 
     #[error("the acceptance scratch directory under [report] dir cannot be created: {reason}")]
     #[diagnostic(
@@ -1815,6 +1824,7 @@ pub struct RunReport {
     pub suspended: Option<Suspension>,
     pub terminal: Option<TerminalKind>,
     pub rejection: Option<String>,
+    pub output: Option<serde_json::Value>,
     pub exhausted: Option<String>,
     pub budget: Option<BudgetView>,
     pub producer: Option<ProducerView>,
@@ -2724,6 +2734,7 @@ pub async fn run(
             suspended: ran.suspended,
             terminal: ran.terminal,
             rejection: ran.rejection.clone(),
+            output: ran.output,
             exhausted: None,
             budget,
             producer,
@@ -2756,6 +2767,7 @@ pub async fn run(
             suspended: None,
             terminal: None,
             rejection: None,
+            output: None,
             exhausted,
             budget,
             producer,
@@ -3569,6 +3581,7 @@ mod tests {
         let rejected = store.run_refusal(RunError::Rejected(
             "\"unsatisfied\"".to_string(),
             Vec::new(),
+            serde_json::Value::Null,
         ));
         let unscratched = FactoryError::ScratchUnavailable {
             reason: "not a directory".to_string(),

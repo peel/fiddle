@@ -1387,19 +1387,18 @@ pub fn sweep_json(report: &crate::factory::sweep::SweepReport) -> String {
         SWEEP_SCHEMA,
         serde_json::json!({
             "capability": fiddle_runtime::cve::sweep::SWEEP,
-            "outcome": report.sweep.worst(),
-            "selected": report.sweep.units.len(),
+            "outcome": report.sweep.outcome,
+            "terminal": report.terminal.map(|terminal| terminal.as_str()),
+            "selected": report.sweep.advisories.len(),
             "deferred": report.deferred,
-            "units": report.sweep.units.iter().map(|unit| serde_json::json!({
-                "advisory": unit.finding.cve.as_str(),
-                "outcome": unit.outcome,
-                "terminal": unit.terminal.map(|terminal| terminal.as_str()),
-                "receipt": unit.receipt,
-                "settled": unit.settled().as_str(),
+            "advisories": report.sweep.advisories.iter().map(|advisory| serde_json::json!({
+                "advisory": advisory.finding.cve.as_str(),
+                "settled": advisory.state.as_str(),
+                "receipt": advisory.receipt,
             })).collect::<Vec<_>>(),
-            "unclear": report.sweep.unclear().map(|unit| serde_json::json!({
-                "advisory": unit.finding.cve.as_str(),
-                "outcome": unit.outcome,
+            "unclear": report.sweep.unclear().map(|advisory| serde_json::json!({
+                "advisory": advisory.finding.cve.as_str(),
+                "outcome": report.sweep.outcome,
             })).collect::<Vec<_>>(),
             "reports": report.written,
         }),
@@ -1408,29 +1407,29 @@ pub fn sweep_json(report: &crate::factory::sweep::SweepReport) -> String {
 
 pub fn sweep_human(report: &crate::factory::sweep::SweepReport) -> String {
     let mut lines = vec![format!(
-        "fiddle.cve_sweep ran {} units ({} deferred past the bound) and wrote {} of 3 reports",
-        report.sweep.units.len(),
+        "fiddle.cve_sweep ran one fiddle.cve run over {} advisories ({} deferred past the bound), ended {:?}, and wrote {} of 3 reports",
+        report.sweep.advisories.len(),
         report.deferred,
+        report.sweep.outcome,
         report.written.len()
     )];
-    for unit in &report.sweep.units {
+    for advisory in &report.sweep.advisories {
         lines.push(format!(
-            "  {} = {:?} ({})",
-            unit.finding.cve.as_str(),
-            unit.outcome,
-            unit.settled().as_str()
+            "  {} = {}",
+            advisory.finding.cve.as_str(),
+            advisory.state.as_str()
         ));
     }
     let unclear: Vec<&str> = report
         .sweep
         .unclear()
-        .map(|unit| unit.finding.cve.as_str())
+        .map(|advisory| advisory.finding.cve.as_str())
         .collect();
     if !unclear.is_empty() {
         lines.push(format!(
-            "{} of {} units ended with a fix state the sweep cannot read, and wrote no row: {}",
+            "{} of {} advisories ended with a fix state the sweep cannot read, and wrote no row: {}",
             unclear.len(),
-            report.sweep.units.len(),
+            report.sweep.advisories.len(),
             unclear.join(", ")
         ));
     }

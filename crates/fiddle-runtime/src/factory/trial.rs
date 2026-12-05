@@ -589,10 +589,21 @@ fn rebuilt<'a, F, R: ?Sized>(arena: &'a Arena<'_, F, R>) -> Result<Vec<Case<'a>>
                     case: spec.name.clone(),
                     reason: error.to_string(),
                 })?;
-            let finding = qualify(&request, &severities).map_err(|error| TrialError::Advisory {
-                case: spec.name.clone(),
-                reason: error.to_string(),
-            })?;
+            let mut found =
+                qualify(&request, &severities).map_err(|error| TrialError::Advisory {
+                    case: spec.name.clone(),
+                    reason: error.to_string(),
+                })?;
+            if found.len() != 1 {
+                return Err(TrialError::Advisory {
+                    case: spec.name.clone(),
+                    reason: format!(
+                        "a pilot case names one advisory, and this one names {}",
+                        found.len()
+                    ),
+                });
+            }
+            let finding = found.remove(0);
             let subject = serde_json::from_str(&pinned.input)
                 .ok()
                 .and_then(|input: serde_json::Value| crate::cve::factory::subject_of(&input));
