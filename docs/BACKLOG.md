@@ -3531,6 +3531,60 @@ Origin: evaluation (fiddle-4izo U1, tasks 1.3 to 1.7)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory #records
 
+### 2026-12-03 — The pilot trial records no transcript
+factory/trial.rs:490 builds the pilot MigrationConfig with no transcript. No deployment runs pilot. Decide before a pilot runs in production.
+
+Origin: implementation (bean `fiddle-2sru`, fiddle-4izo Task 3.1)
+Tags: #debt #factory #transcript
+
+### 2026-12-04 — Leftovers from exporting observed runs to the ledger
+U4 of fiddle-4izo (beans `fiddle-lmaf`, `fiddle-j26w`) passed two evaluations at be9a774. These points
+cause no double count and print no token:
+
+- An error run with no logged call whose charge is unknown (a failed settlement or two failed reads)
+  exports nothing and prints no `export =` line, although a request may have been charged after it was
+  sent. ADR 099 says "no logged and no charged call", which is wider than the code.
+- No test covers `read_twice` when the first read fails, or when both fail.
+- `factory_pr_checks.rs` sets `LEDGER_TOKEN` but does not put it in `SECRETS`, so its completion test
+  does not check that the token stays out.
+- An unsettled envelope is refused with the "record was not read" reason. It needs its own reason.
+- The gap message says "3 model calls were answered and the journal holds 2". On the observed route the
+  record charged 3 and the log holds the 2 answered calls, so the roles are swapped.
+- ADR 099 does not cite `factory_pr_checks.rs`, keeps two Measured lists, and claims the per-envelope
+  charge excludes a concurrent holder without saying no test drives one.
+- A process that dies after its envelopes settle and before it exports leaves that spend out of the
+  ledger (ADR 099, known limit).
+
+Action: export `usage_unread` when the charge is unknown, add the two tests and the secret, give the
+unsettled envelope its own reason, fix the gap wording and the ADR.
+
+Origin: evaluation (fiddle-4izo U4, evaluations 1-4)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory #ledger
+
+### 2026-12-05 — Leftovers from transcripts on the observed route
+U3 of fiddle-4izo (beans `fiddle-2sru`, `fiddle-89s8`, `fiddle-hrp2`) passed three evaluations, the last at
+be7016d. These points print no secret:
+
+- No acceptance lane puts a forge or Jira token on the cve agent path; that path is covered by reading
+  the code only.
+- `run_logged` takes 8 arguments behind `#[allow(clippy::too_many_arguments)]`.
+- `agent::exchange::received` repeats the private `returned` in `agent/transcript.rs`, and the pull-request
+  lane carries its own copy of the `transcript_lines` helper.
+- The note on the extension route has no lane: the fixture capabilities build their own gateway and
+  record nothing.
+- `config_check` and `profile_pilot` launch without unsetting `FIDDLE_TRANSCRIPT`; neither reaches
+  `factory::transcripts` today.
+- `factory-doc-contracts.sh` checks each backticked span alone, so a serde tag such as `usage_unrecorded`
+  can only be written as plain text (bug bean filed for its silent exit on a missing table row).
+
+Action: add a cve-path token lane, fold `run_logged`'s arguments into a struct, share the helpers, and
+teach the contract script serde tags.
+
+Origin: evaluation (fiddle-4izo U3, evaluations 1-3)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory #transcript
+
 ### 2026-12-05 — Correction to 2026-10-27: one generation now mitigates a group of advisories
 The 2026-10-27 entry says one generation of `fiddle.cve` mitigates one advisory. Since U2 of
 fiddle-4izo, `fiddle.cve` takes `{"advisories": [..]}` as well as `{"advisory": ..}` and repairs

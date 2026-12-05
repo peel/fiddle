@@ -219,6 +219,7 @@ impl World {
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command.env_remove(support::TRANSCRIPT_SWITCH);
         command
             .args(args)
             .args(["--config", self.config.to_str().unwrap()]);
@@ -910,6 +911,7 @@ fn budget_raise_over_a_missing_document_reports_the_read_error() {
     for name in CREDENTIAL_VARS {
         command.env_remove(name);
     }
+    command.env_remove(support::TRANSCRIPT_SWITCH);
     let out = command
         .args([
             "budget",

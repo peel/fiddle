@@ -2,12 +2,9 @@ mod support;
 
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::{Arc, Mutex};
-use support::{accepted, Reply, Scenario, StubGateway};
+use support::{accepted, Answers, Ledger, Reply, Scenario, StubGateway};
 
 const WORK_ID: &str = "fiddle-l1-demo";
 const INVOCATION_REF: &str = "beans:fiddle-l1-demo";
@@ -16,167 +13,13 @@ const MODEL_CREDENTIAL: &str = "LITELLM_API_KEY";
 const MODEL_KEY: &str = "sk-model-key-for-the-ledger-lane-3c1e";
 const LEDGER_TOKEN: &str = "fl-factory-token-must-never-leave-the-controller-8d2a";
 const TOKEN_VARIABLE: &str = "FIDDLE_LEDGER_TOKEN_UNDER_TEST";
-const FACTORY: &str = "fiddle-lane";
+const FACTORY: &str = support::LEDGER_FACTORY;
 const ACTOR: &str = "fiddle-lane-agent";
 const LEDGER_VARIABLES: [&str; 3] = [
     "FACTORY_LEDGER_URL",
     "FACTORY_LEDGER_TOKEN",
     "FACTORY_LEDGER_SPOOL",
 ];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Answers {
-    Factory,
-    Person,
-    RefusingTheToken,
-    RefusingTheSchema,
-    IdentityUnavailable,
-}
-
-#[derive(Clone, Debug)]
-struct Seen {
-    method: String,
-    path: String,
-    authorization: String,
-    body: Vec<u8>,
-}
-
-struct Ledger {
-    url: String,
-    seen: Arc<Mutex<Vec<Seen>>>,
-}
-
-impl Ledger {
-    fn answering(answers: Answers) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Arc::clone(&seen);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { return };
-                let recorder = Arc::clone(&recorder);
-                std::thread::spawn(move || serve(stream, answers, &recorder));
-            }
-        });
-        Ledger { url, seen }
-    }
-
-    fn offline() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
-        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        drop(listener);
-        Ledger {
-            url,
-            seen: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    fn seen(&self) -> Vec<Seen> {
-        self.seen
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    fn posted(&self) -> Vec<Vec<u8>> {
-        self.seen()
-            .into_iter()
-            .filter(|seen| seen.method == "POST" && seen.path == "/v1/records")
-            .map(|seen| seen.body)
-            .collect()
-    }
-}
-
-fn serve(mut stream: TcpStream, answers: Answers, seen: &Arc<Mutex<Vec<Seen>>>) {
-    let mut request = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let head = loop {
-        if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-            break at + 4;
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(read) => request.extend_from_slice(&chunk[..read]),
-        }
-    };
-    let head_text = String::from_utf8_lossy(&request[..head]).to_string();
-    let header = |name: &str| {
-        head_text
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.trim().to_string())
-            .unwrap_or_default()
-    };
-    let length: usize = header("content-length").parse().unwrap_or(0);
-    while request.len() < head + length {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => request.extend_from_slice(&chunk[..read]),
-        }
-    }
-    let mut first = head_text.lines().next().unwrap_or("").split_whitespace();
-    let method = first.next().unwrap_or("").to_string();
-    let path = first.next().unwrap_or("").to_string();
-    let body = request[head..].to_vec();
-    seen.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(Seen {
-            method: method.clone(),
-            path: path.clone(),
-            authorization: header("authorization"),
-            body: body.clone(),
-        });
-    let (status, answer) = match (method.as_str(), path.as_str(), answers) {
-        ("GET", "/v1/whoami", Answers::Person) => (
-            200,
-            json!({"kind": "person", "subject": "someone@example.com"}),
-        ),
-        ("GET", "/v1/whoami", Answers::IdentityUnavailable) => {
-            (503, json!({"error": "unavailable"}))
-        }
-        ("POST", "/v1/records", Answers::IdentityUnavailable) => {
-            let records = serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|batch| batch["records"].as_array().map(Vec::len))
-                .unwrap_or(0);
-            (200, json!({"accepted": records, "duplicates": 0}))
-        }
-        ("GET", "/v1/whoami", Answers::RefusingTheToken) => {
-            (401, json!({"error": "the token is revoked"}))
-        }
-        ("GET", "/v1/whoami", _) => (200, json!({"kind": "factory", "subject": FACTORY})),
-        ("POST", "/v1/records", Answers::Factory) => {
-            let records = serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|batch| batch["records"].as_array().map(Vec::len))
-                .unwrap_or(0);
-            (200, json!({"accepted": records, "duplicates": 0}))
-        }
-        ("POST", "/v1/records", Answers::RefusingTheSchema) => (
-            400,
-            json!({"error": "records[0]: the schema refuses this record", "record_index": 0}),
-        ),
-        ("POST", "/v1/records", Answers::RefusingTheToken) => {
-            (401, json!({"error": "the token is revoked"}))
-        }
-        ("POST", "/v1/records", Answers::Person) => {
-            (403, json!({"error": "a person token writes no run"}))
-        }
-        _ => (404, json!({"error": "no such route"})),
-    };
-    let text = answer.to_string();
-    let _ = stream.write_all(
-        format!(
-            "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-            text.len()
-        )
-        .as_bytes(),
-    );
-    let _ = stream.flush();
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-}
 
 fn reported(mut reply: Reply, usage: Value) -> Reply {
     reply.body["usage"] = usage;

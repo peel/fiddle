@@ -211,6 +211,7 @@ pub struct Budget<'a> {
     pub allowance: Reservation,
     pub review: Reservation,
     pub metering: Metering,
+    pub calls: Option<crate::ledger::Calls>,
 }
 
 pub struct Acceptance<'a> {
@@ -1068,7 +1069,17 @@ impl Session<'_, '_> {
             budget.metering.clone(),
             budget.clock.clone(),
             self.scope.cancel,
-        );
+        )
+        .and_then(|account| match &budget.calls {
+            Some(calls) if !account.recording_calls(calls) => {
+                Err(AccountError::CallsLogged { id: envelope })
+            }
+            Some(calls) => {
+                calls.opened(envelope);
+                Ok(account)
+            }
+            None => Ok(account),
+        });
         self.head = Some(head);
         self.account = Some(opened?);
         Ok(())

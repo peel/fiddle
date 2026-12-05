@@ -10,9 +10,10 @@ use fiddle_runtime::{ScanReport, Scanner, Wizcli};
 use tokio_util::sync::CancellationToken;
 
 use super::clients::Clients;
-use super::{run, Application, FactoryError, RunReport};
+use super::{run_logged, Application, FactoryError, RunLog, RunReport};
 use crate::config::Config;
 use crate::exit::Exit;
+use fiddle_runtime::agent::transcript::Transcripts;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +25,7 @@ pub struct SweepReport {
     pub sweep: Sweep,
     pub deferred: usize,
     pub terminal: Option<TerminalKind>,
+    pub ran: Option<RunOutcome>,
     pub written: Vec<PathBuf>,
 }
 
@@ -132,6 +134,8 @@ pub async fn sweep(
     path: &Path,
     reference: &InvocationRef,
     input: Option<&str>,
+    log: &RunLog,
+    recording: Option<Transcripts>,
 ) -> Result<SweepReport, FactoryError> {
     let input = input.ok_or_else(|| FactoryError::InputUnreadable {
         reason: format!("{SWEEP} takes {{}} or {{\"scan\": <path>}}"),
@@ -196,7 +200,7 @@ pub async fn sweep(
                 },
                 filing,
             };
-            return written(sweep, 0, None, config);
+            return written(sweep, 0, None, None, config);
         }
     };
     let deferred = chosen
@@ -211,20 +215,22 @@ pub async fn sweep(
             outcome: RunOutcome::Completed,
             filing,
         };
-        return written(sweep, deferred, None, config);
+        return written(sweep, deferred, None, None, config);
     }
     let asked = serde_json::json!({
         "scan": report.document,
         "advisories": named(&chosen.chosen),
     })
     .to_string();
-    let ran = match run(
+    let ran = match run_logged(
         application,
         config,
         path,
         reference,
         Some(MITIGATE),
         Some(&asked),
+        log,
+        recording,
     )
     .await
     {
@@ -253,7 +259,7 @@ pub async fn sweep(
         outcome,
         filing,
     };
-    written(sweep, deferred, ran.terminal, config)
+    written(sweep, deferred, ran.terminal, Some(ran.outcome), config)
 }
 
 fn named(chosen: &[fiddle_core::ProjectedFinding]) -> Vec<&str> {
@@ -270,6 +276,7 @@ fn written(
     sweep: Sweep,
     deferred: usize,
     terminal: Option<TerminalKind>,
+    ran: Option<RunOutcome>,
     config: &Config,
 ) -> Result<SweepReport, FactoryError> {
     let written = sweep
@@ -281,6 +288,7 @@ fn written(
         sweep,
         deferred,
         terminal,
+        ran,
         written,
     })
 }

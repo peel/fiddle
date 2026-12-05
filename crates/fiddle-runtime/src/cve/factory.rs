@@ -11,6 +11,7 @@ use fiddle_core::{
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::transcript::Transcripts;
 use crate::agent::{AgentBudget, Offer};
 use crate::capability::cve::{
     noted_body, plan, today_utc, Approved, ChangesRequested, Followed, GroupMigration, GroupStatus,
@@ -1241,6 +1242,7 @@ pub struct CveEditor {
     gateway: Gateway,
     shared: SharedWork,
     extends: Option<ObjectId>,
+    transcripts: Option<Transcripts>,
 }
 
 impl CveEditor {
@@ -1266,7 +1268,13 @@ impl CveEditor {
             gateway,
             shared,
             extends,
+            transcripts: None,
         })
+    }
+
+    pub fn recording(mut self, transcripts: Option<Transcripts>) -> CveEditor {
+        self.transcripts = transcripts;
+        self
     }
 
     fn approved(&self) -> Approved {
@@ -1372,7 +1380,7 @@ impl CveEditor {
                 command_timeout: deployment.command_timeout,
                 budget: deployment.budget.clone(),
                 redaction: self.gateway.redaction.clone(),
-                transcripts: None,
+                transcripts: self.transcripts.clone(),
                 cancel,
             },
         )

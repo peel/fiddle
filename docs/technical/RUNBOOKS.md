@@ -1072,22 +1072,26 @@ the repository. ADR 094 records the decision.
 
 ## Record what the model was sent and what it returned
 
-Off by default. One run, one variable.
+On by default, on the legacy route and on the observed route (ADR 052). Every run
+records unless `FIDDLE_TRANSCRIPT=0`. `1` and an unset or empty variable record;
+any other value exits 2 before the run sends a model request.
 
 ```sh
-FIDDLE_TRANSCRIPT=1 fiddle run beans:fiddle-m1-demo --capability fixture_repair
+fiddle run beans:fiddle-m1-demo --capability fixture_repair
+FIDDLE_TRANSCRIPT=0 fiddle run beans:fiddle-m1-demo --capability fixture_repair
 ```
 
 The run writes `<report.dir>/transcript/<slug>-<token>.jsonl` and names the file
-on stderr. One JSON object per line. The first line is the brief, the offered
-tools and the bounds. Read it with `jq -c` or `jq 'select(.record=="received")'`.
+on stderr. One JSON object per line. Read it with `jq -c` or
+`jq 'select(.record=="received")'`.
 
-`[report] dir` is uploaded as a workflow artifact, so a transcript from CI needs
-no further plumbing. Set the variable on the step that runs fiddle.
-
-The file carries the repository's content and the model's replies. The resolved
-credential is replaced with `[redacted]`. Do not attach the artifact where the
-repository's content may not go.
+So every run's `[report] dir` carries `transcript/*.jsonl`, and the file carries
+the repository's content and the model's replies. A deployment that uploads
+`[report] dir` as a workflow artifact uploads the transcripts with it. The resolved
+model credential is replaced with `[redacted]`; on the observed route so is each
+`[github]`, `[jira]` and `[ledger]` token the run resolved. Do not upload the artifact where the
+repository's content may not go; to stop the file, set `FIDDLE_TRANSCRIPT=0` on the
+step that runs fiddle.
 
 ## Export runs to the factory ledger
 
@@ -1252,7 +1256,6 @@ document that loaded yesterday fails today. Delete the key. The table admits
 `image`, `severities` and `max_findings` and nothing else.
 
 **A run exits 2 naming `FIDDLE_TRANSCRIPT`.** The variable accepts `1` and `0` and nothing else. Unset it to record a transcript, which is the default since 2026-09-08; set it to `0` to record none. A value that reads like off, `false` among them, still exits 2 rather than being taken as off.
-Unset it to record nothing.
 
 **The Jira lane says `the site holds no issue KEY` for an issue you can open in a
 browser.** The credential is good and the key is wrong. The port asks

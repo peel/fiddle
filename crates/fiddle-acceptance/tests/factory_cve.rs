@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use support::{
     accepted, calls, completion, expected_ticket_marker, fiddle_binary, gh_stub_binary, git,
-    toml_string, Answering, Reply, StubGateway, CREDENTIAL_VARS,
+    toml_string, Answering, Reply, StubGateway, CREDENTIAL_VARS, TRANSCRIPT_SWITCH,
 };
 
 const CAPABILITY: &str = "fiddle.cve";
@@ -844,11 +844,19 @@ impl World {
     }
 
     fn launch(&self, args: &[&str]) -> Launched {
+        self.launch_switched(args, None)
+    }
+
+    fn launch_switched(&self, args: &[&str], switch: Option<&str>) -> Launched {
         let mut command = std::process::Command::new(fiddle_binary());
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command.env_remove(TRANSCRIPT_SWITCH);
         command.env_remove(IMAGE_VARIABLE);
+        if let Some(value) = switch {
+            command.env(TRANSCRIPT_SWITCH, value);
+        }
         command
             .args(args)
             .args(["--config", self.config.to_str().unwrap()]);
@@ -4005,5 +4013,178 @@ fn a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_f
         observed["tickets"],
         json!([{"finding": 0, "state": "filed"}, {"finding": 1, "state": "filed"}]),
         "{observed:#}"
+    );
+}
+
+impl World {
+    fn observed_switched(&self, switch: Option<&str>) -> Launched {
+        self.launch_switched(
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                &selected(),
+                "--json",
+            ],
+            switch,
+        )
+    }
+
+    fn transcript_lines(&self) -> Vec<Value> {
+        let dir = self.dir.path().join("reports").join("transcript");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .flat_map(|entry| {
+                std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn an_observed_cve_run_records_its_transcript_unless_the_switch_is_off() {
+    let recorded = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let run = recorded.observed_switched(None);
+    let lines = recorded.transcript_lines();
+    let kinds: std::collections::BTreeSet<&str> = lines
+        .iter()
+        .filter_map(|line| line["record"].as_str())
+        .collect();
+    println!(
+        "{} transcript records over {} model requests",
+        lines.len(),
+        recorded.gateway.served()
+    );
+    assert!(recorded.gateway.served() > 0, "{:#}", run.summary());
+    assert!(
+        kinds.contains("brief") && kinds.contains("sent") && kinds.contains("tool"),
+        "{kinds:?}"
+    );
+    for secret in SECRETS {
+        assert!(
+            lines.iter().all(|line| !line.to_string().contains(secret)),
+            "no transcript record holds a secret"
+        );
+        assert!(
+            !run.stderr.contains(secret),
+            "no stderr line holds a secret"
+        );
+    }
+    assert!(
+        run.stderr.contains("fiddle wrote the model transcript"),
+        "{:#}",
+        run.summary()
+    );
+
+    let off = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let quiet = off.observed_switched(Some("0"));
+    assert!(off.gateway.served() > 0, "{:#}", quiet.summary());
+    assert!(
+        off.transcript_lines().is_empty(),
+        "0 turns the transcript off"
+    );
+    assert!(
+        !quiet.stderr.contains("fiddle wrote the model transcript"),
+        "{:#}",
+        quiet.summary()
+    );
+}
+
+#[test]
+fn an_unknown_transcript_switch_is_refused_before_any_model_request() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let run = world.observed_switched(Some("true"));
+    assert_eq!(run.code, Some(2), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains(TRANSCRIPT_SWITCH),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(world.gateway.served(), 0);
+    assert!(world.transcript_lines().is_empty());
+}
+
+#[test]
+fn a_model_key_the_agent_handles_is_redacted_in_the_transcript() {
+    let script = std::iter::once(usage(calls("read_file", json!({"path": MODEL_KEY}))))
+        .chain(repair_turns())
+        .chain([said("satisfied")])
+        .map(Answering::Always)
+        .collect();
+    let world = World::new(script, Shared::Under, Checks::Failing);
+    let run = world.observed_switched(None);
+    let lines = world.transcript_lines();
+    let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+    println!(
+        "{} transcript records, {} of them redacted, over {} model requests",
+        text.len(),
+        text.iter()
+            .filter(|line| line.contains("[redacted]"))
+            .count(),
+        world.gateway.served()
+    );
+    assert!(world.gateway.served() > 0, "{:#}", run.summary());
+    assert!(
+        text.iter()
+            .any(|line| line.contains("read_file") && line.contains("[redacted]")),
+        "the tool call that carried the key is recorded with the key redacted: {:#}",
+        run.summary()
+    );
+    assert!(
+        text.iter().all(|line| !line.contains(MODEL_KEY)),
+        "the model key is in no transcript record"
+    );
+    assert!(!run.stderr.contains(MODEL_KEY), "{:#}", run.summary());
+}
+
+#[test]
+fn a_run_that_fails_after_the_editor_recorded_still_names_its_transcript() {
+    let world = World::new(
+        repaired_and_judged("satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.leased(SHORT_LEASE);
+    world.tracker.down(true);
+    let run = world.observed_switched(None);
+    let lines = world.transcript_lines();
+    println!(
+        "exit {:?}, {} transcript records over {} model requests",
+        run.code,
+        lines.len(),
+        world.gateway.served()
+    );
+    assert_eq!(run.code, Some(11), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains("fiddle::factory::tail_incomplete"),
+        "{:#}",
+        run.summary()
+    );
+    assert!(!lines.is_empty(), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains("fiddle wrote the model transcript"),
+        "a run that ends in an error still names the transcript it wrote: {:#}",
+        run.summary()
     );
 }

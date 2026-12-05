@@ -1191,58 +1191,60 @@ fn record_human(record: &RecordView) -> String {
     }
 }
 
-pub fn factory_run_json(report: &RunReport) -> String {
-    payload(
-        FACTORY_RUN_SCHEMA,
-        serde_json::json!({
-            "invocation_ref": report.reference,
-            "capability": report.capability,
-            "outcome": run_outcome(report),
-            "identities": {
-                "work": report.work,
-                "request": report.request,
-                "generation": report.generation,
-            },
-            "record": {
-                "ref": report.record_ref,
-                "revision": report.revision,
-            },
-            "executed": report.executed,
-            "reused": report.reused,
-            "outputs": report.outputs.iter().map(output_json).collect::<Vec<_>>(),
-            "evaluation": report.evaluation.as_ref().map(stage_json),
-            "effects": report.effects.iter().map(stage_json).collect::<Vec<_>>(),
-            "suspension": match &report.exhausted {
-                Some(reason) => Some(serde_json::json!({
-                    "node": null,
-                    "reason": BUDGET_EXHAUSTED,
-                    "detail": reason,
-                    "inspection": [],
-                })),
-                None => report.suspended.as_ref().map(|suspension| serde_json::json!({
-                    "node": suspension.node,
-                    "reason": suspension.reason,
-                    "detail": suspension.detail,
-                    "inspection": suspension.inspection,
-                })),
-            },
-            "terminal": report.terminal.map(|kind| kind.as_str()),
-            "rejection": match report.outcome() {
-                fiddle_core::RunOutcome::Rejected { findings } => Some(fiddle_core::joined(&findings)),
-                _ => None,
-            },
-            "budget": report.budget.as_ref().map(account_json),
-            "profiles": {
-                "producer": producer_json(report.producer.as_ref()),
-                "isolation": report.isolation.as_str(),
-            },
-            "context": run_context_json(&report.context),
-            "scheduling": scheduling_json(&report.scheduling),
-            "completion": report.completion.as_ref().map(|completion| {
-                serde_json::to_value(completion).unwrap_or(serde_json::Value::Null)
-            }),
+pub fn factory_run_json(report: &RunReport, export: Option<&ExportReport>) -> String {
+    let mut body = serde_json::json!({
+        "invocation_ref": report.reference,
+        "capability": report.capability,
+        "outcome": run_outcome(report),
+        "identities": {
+            "work": report.work,
+            "request": report.request,
+            "generation": report.generation,
+        },
+        "record": {
+            "ref": report.record_ref,
+            "revision": report.revision,
+        },
+        "executed": report.executed,
+        "reused": report.reused,
+        "outputs": report.outputs.iter().map(output_json).collect::<Vec<_>>(),
+        "evaluation": report.evaluation.as_ref().map(stage_json),
+        "effects": report.effects.iter().map(stage_json).collect::<Vec<_>>(),
+        "suspension": match &report.exhausted {
+            Some(reason) => Some(serde_json::json!({
+                "node": null,
+                "reason": BUDGET_EXHAUSTED,
+                "detail": reason,
+                "inspection": [],
+            })),
+            None => report.suspended.as_ref().map(|suspension| serde_json::json!({
+                "node": suspension.node,
+                "reason": suspension.reason,
+                "detail": suspension.detail,
+                "inspection": suspension.inspection,
+            })),
+        },
+        "terminal": report.terminal.map(|kind| kind.as_str()),
+        "rejection": match report.outcome() {
+            fiddle_core::RunOutcome::Rejected { findings } => Some(fiddle_core::joined(&findings)),
+            _ => None,
+        },
+        "budget": report.budget.as_ref().map(account_json),
+        "profiles": {
+            "producer": producer_json(report.producer.as_ref()),
+            "isolation": report.isolation.as_str(),
+        },
+        "context": run_context_json(&report.context),
+        "scheduling": scheduling_json(&report.scheduling),
+        "completion": report.completion.as_ref().map(|completion| {
+            serde_json::to_value(completion).unwrap_or(serde_json::Value::Null)
         }),
-    )
+    });
+    if let Some(export) = export {
+        body["export"] =
+            serde_json::to_value(export).expect("an export report holds no value serde can refuse");
+    }
+    payload(FACTORY_RUN_SCHEMA, body)
 }
 
 pub fn rejection(outcome: &fiddle_core::RunOutcome) {
@@ -1382,10 +1384,11 @@ pub fn factory_run_human(report: &RunReport) -> String {
 
 pub const SWEEP_SCHEMA: &str = "fiddle.sweep.v1";
 
-pub fn sweep_json(report: &crate::factory::sweep::SweepReport) -> String {
-    payload(
-        SWEEP_SCHEMA,
-        serde_json::json!({
+pub fn sweep_json(
+    report: &crate::factory::sweep::SweepReport,
+    export: Option<&ExportReport>,
+) -> String {
+    let mut body = serde_json::json!({
             "capability": fiddle_runtime::cve::sweep::SWEEP,
             "outcome": report.sweep.outcome,
             "terminal": report.terminal.map(|terminal| terminal.as_str()),
@@ -1401,8 +1404,12 @@ pub fn sweep_json(report: &crate::factory::sweep::SweepReport) -> String {
                 "outcome": report.sweep.outcome,
             })).collect::<Vec<_>>(),
             "reports": report.written,
-        }),
-    )
+    });
+    if let Some(export) = export {
+        body["export"] =
+            serde_json::to_value(export).expect("an export report holds no value serde can refuse");
+    }
+    payload(SWEEP_SCHEMA, body)
 }
 
 pub fn sweep_human(report: &crate::factory::sweep::SweepReport) -> String {
@@ -1651,6 +1658,10 @@ pub fn run_human(reported: &Reported<'_>) -> String {
         export_line(reported.export)
     ));
     out
+}
+
+pub fn export_note(export: &ExportReport) -> String {
+    format!("export = {}", export_line(export))
 }
 
 fn export_line(export: &ExportReport) -> String {

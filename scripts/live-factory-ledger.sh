@@ -71,7 +71,7 @@ try:
 except Exception:
     answer("missing", "the document is not valid TOML, and its text is not repeated here")
 if "factory" in document:
-    answer("missing", "the document has a factory table or key, so fiddle runs the observed route, and an observed run exports nothing to the ledger")
+    answer("missing", "the document has a factory table or key, so fiddle runs the observed route, which this lane does not measure")
 ledger = document.get("ledger")
 if not isinstance(ledger, dict):
     answer("missing", "the document has no [ledger] table, so the run exports nothing")
@@ -296,7 +296,7 @@ check_declaration
 
 [ "$COUNTED" -eq "$TOTAL" ] || cannot "the script counted $COUNTED prerequisites and expects $TOTAL"
 
-note "route: legacy. The lane loads a document with no [factory] table, because only the legacy route of fiddle run exports a ledger batch; an observed run exports nothing"
+note "route: legacy. The lane loads a document with no [factory] table, because it reads the legacy report fiddle.run.v0; an observed run also exports a ledger batch, and this lane does not measure it"
 note "scope: the declaration line reads the clone at its last fetch. That the ledger holds a factory token for $FACTORY is checked only by the live lane, with GET /v1/whoami"
 
 if [ "$PRESENT" -ne "$TOTAL" ]; then

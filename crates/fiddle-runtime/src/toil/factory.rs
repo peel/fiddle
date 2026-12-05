@@ -19,6 +19,7 @@ use super::review::{ModelReview, ReviewBounds};
 use super::scope::{Change as Measured, Scope};
 use super::TicketFacts;
 use crate::agent::account::{Refused, RequestAccount};
+use crate::agent::exchange::Recorder;
 use crate::capability::workflow::{question_note, rejection_note};
 use crate::evaluate::{Check, Success};
 use crate::factory::evaluation::{
@@ -292,6 +293,7 @@ pub fn validator() -> Validator {
 
 async fn answered(
     model: &GatewayModel,
+    recorder: &Recorder,
     account: &RequestAccount,
     prompt: String,
 ) -> Result<String, String> {
@@ -300,7 +302,7 @@ async fn answered(
         .max_tokens(MAX_OUTPUT_TOKENS)
         .build();
     let answered = account
-        .model(model.clone())
+        .model(recorder.wrap(model.clone()))
         .completion(request)
         .await
         .map_err(|error| match Refused::of(&error) {
@@ -322,6 +324,7 @@ pub struct AmbiguityGate {
     pub bounds: ReviewBounds,
     pub redaction: Redaction,
     pub noted: fn(&Refusal) -> String,
+    pub recorder: Recorder,
 }
 
 impl AmbiguityGate {
@@ -336,7 +339,7 @@ impl AmbiguityGate {
             Deterministic::Reached(reached) => reached,
         };
         let review = ModelReview::new(
-            account.model(model.clone()),
+            account.model(self.recorder.wrap(model.clone())),
             self.bounds.clone(),
             self.redaction.clone(),
         );
@@ -355,6 +358,7 @@ pub struct ToilEditor {
     gate: AmbiguityGate,
     planned: Planned,
     cleared: AtomicBool,
+    recorder: Recorder,
 }
 
 impl ToilEditor {
@@ -372,7 +376,13 @@ impl ToilEditor {
             gate,
             planned,
             cleared: AtomicBool::new(false),
+            recorder: Recorder::off(),
         }
+    }
+
+    pub fn recorded(mut self, recorder: Recorder) -> ToilEditor {
+        self.recorder = recorder;
+        self
     }
 
     async fn unclear(&self, account: &RequestAccount) -> Result<Option<Refusal>, String> {
@@ -509,7 +519,7 @@ impl Editor for ToilEditor {
             self.ticket.text,
             self.repository(edit.workspace)?
         );
-        let answer = answered(&self.model, account, prompt).await?;
+        let answer = answered(&self.model, &self.recorder, account, prompt).await?;
         let concluded: Value = serde_json::from_str(unfenced(&answer))
             .map_err(|_| "the model answered no JSON terminal value".to_string())?;
         let payload = &concluded["payload"];
@@ -532,6 +542,7 @@ pub struct ToilReviewer {
     repository: PathBuf,
     git: GitCli,
     cancel: CancellationToken,
+    recorder: Recorder,
 }
 
 #[derive(serde::Deserialize)]
@@ -592,7 +603,13 @@ impl ToilReviewer {
             repository,
             git,
             cancel,
+            recorder: Recorder::off(),
         }
+    }
+
+    pub fn recorded(mut self, recorder: Recorder) -> ToilReviewer {
+        self.recorder = recorder;
+        self
     }
 
     async fn diff(&self, base: &str, candidate: &str) -> Result<String, ReviewUnavailable> {
@@ -669,7 +686,7 @@ impl SemanticReviewer for ToilReviewer {
             request.clauses.join("\n"),
             checks.join("\n"),
         );
-        let answer = answered(&self.model, account, prompt)
+        let answer = answered(&self.model, &self.recorder, account, prompt)
             .await
             .map_err(ReviewUnavailable)?;
         judged(&answer)
@@ -950,6 +967,7 @@ mod tests {
                 std::time::Duration::from_secs(5),
             ),
             cancel,
+            recorder: Recorder::off(),
         };
         let refused = reviewer.diff("main", "main").await.unwrap_err();
         assert!(refused.0.contains("cancelled"), "{refused}");

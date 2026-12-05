@@ -218,7 +218,7 @@ async fn summarized(
         .max_tokens(MAX_OUTPUT_TOKENS)
         .build();
     let answered = account
-        .model(gateway.model)
+        .model(gateway.recorded(gateway.model.clone()))
         .completion(request)
         .await
         .map_err(|error| match Refused::of(&error) {

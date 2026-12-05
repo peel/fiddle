@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 use fiddle_core::{
@@ -12,6 +12,7 @@ use fiddle_core::{
     RequestKey, RunOutcome, Spent, TokenRates, WorkKey,
 };
 use fiddle_runtime::agent::account::Metering;
+use fiddle_runtime::agent::transcript::{self, Transcripts};
 use fiddle_runtime::effect::{
     install, registered, DeploymentPolicy, EffectContext, EffectDescriptor, EffectTrace,
     ExecutionStep, Recurrence, RegistryError,
@@ -66,6 +67,7 @@ use fiddle_runtime::factory::worker::{
 };
 use fiddle_runtime::gateway::Protocol;
 use fiddle_runtime::git::GitCli;
+use fiddle_runtime::ledger::{Calls, ModelCall};
 use fiddle_runtime::workspace::WorkspacePath;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -807,6 +809,7 @@ impl Gated {
                 cost: cost(verification.cost_micros),
             },
             metering,
+            calls: None,
         })
     }
 
@@ -1686,6 +1689,13 @@ pub enum FactoryError {
         help("add a [factory] table with mode = \"observed\" to select factory capabilities")
     )]
     BudgetUnserved { path: String },
+
+    #[error(transparent)]
+    #[diagnostic(
+        code(fiddle::factory::transcript_switch),
+        help("unset FIDDLE_TRANSCRIPT to record the transcript, or export FIDDLE_TRANSCRIPT=0 to record none")
+    )]
+    TranscriptSwitch(#[from] transcript::SwitchUnknown),
 }
 
 impl FactoryError {
@@ -1719,7 +1729,8 @@ impl FactoryError {
             | FactoryError::Ineligible { .. }
             | FactoryError::Unadmitted { .. }
             | FactoryError::Unobservable { .. }
-            | FactoryError::RecordRefused { .. } => Exit::InvalidInput,
+            | FactoryError::RecordRefused { .. }
+            | FactoryError::TranscriptSwitch(_) => Exit::InvalidInput,
             FactoryError::RecordUnavailable { .. }
             | FactoryError::RecordMoved { .. }
             | FactoryError::FactsUnavailable { .. }
@@ -1832,6 +1843,95 @@ pub struct RunReport {
     pub context: ContextView,
     pub scheduling: SchedulingView,
     pub completion: Option<Completion>,
+}
+
+pub struct RunLog {
+    started: SystemTime,
+    held: std::sync::Mutex<Logged>,
+}
+
+#[derive(Default)]
+struct Logged {
+    capability: Option<&'static str>,
+    calls: Option<Calls>,
+    charged: Option<u64>,
+}
+
+impl RunLog {
+    pub fn new() -> RunLog {
+        RunLog {
+            started: SystemTime::now(),
+            held: Default::default(),
+        }
+    }
+
+    pub fn started(&self) -> SystemTime {
+        self.started
+    }
+
+    pub fn capability(&self) -> Option<&'static str> {
+        self.locked().capability
+    }
+
+    pub fn calls(&self) -> Vec<ModelCall> {
+        self.locked()
+            .calls
+            .as_ref()
+            .map(Calls::taken)
+            .unwrap_or_default()
+    }
+
+    pub fn charged(&self) -> Option<u64> {
+        self.locked().charged
+    }
+
+    fn opened(&self, capability: &'static str, calls: Option<Calls>) {
+        let mut logged = self.locked();
+        logged.capability = Some(capability);
+        logged.calls = calls;
+    }
+
+    fn settled(&self, head: Option<&RecordHead>, generation: GenerationId) {
+        let mut logged = self.locked();
+        let charged = logged.calls.as_ref().and_then(|calls| {
+            calls
+                .envelopes()
+                .iter()
+                .try_fold(0u64, |charged, envelope| {
+                    let settled = head?
+                        .record()
+                        .reservations
+                        .iter()
+                        .find(|entry| entry.id == *envelope && entry.generation == generation)?
+                        .settlement
+                        .as_ref()?;
+                    Some(charged.saturating_add(settled.charged.calls))
+                })
+        });
+        logged.charged = charged;
+    }
+
+    fn locked(&self) -> std::sync::MutexGuard<'_, Logged> {
+        self.held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Default for RunLog {
+    fn default() -> RunLog {
+        RunLog::new()
+    }
+}
+
+async fn read_twice(
+    authority: &RecordAuthority,
+    cancel: &CancellationToken,
+) -> Result<Option<RecordHead>, StoreError> {
+    match authority.read(cancel).await {
+        Ok(head) => Ok(head),
+        Err(_) => authority.read(cancel).await,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2461,12 +2561,37 @@ pub async fn run(
     capability: Option<&str>,
     input: Option<&str>,
 ) -> Result<RunReport, FactoryError> {
+    let recording = transcripts(config, reference)?;
+    run_logged(
+        application,
+        config,
+        path,
+        reference,
+        capability,
+        input,
+        &RunLog::new(),
+        recording,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_logged(
+    application: &Application,
+    config: &Config,
+    path: &Path,
+    reference: &InvocationRef,
+    capability: Option<&str>,
+    input: Option<&str>,
+    log: &RunLog,
+    recording: Option<Transcripts>,
+) -> Result<RunReport, FactoryError> {
     let factory = selected(config, path)?;
     let store = factory
         .record
         .as_ref()
         .ok_or(FactoryError::RecordUnconfigured)?;
-    let clients = Arc::new(Clients::configured(config));
+    let clients = Arc::new(Clients::configured(config).recording(recording));
     let assembled = application.assemble(&clients)?;
     let registry = &assembled.registry;
     let composed = composed(registry, config, reference, capability, input)?;
@@ -2475,6 +2600,11 @@ pub async fn run(
     }
     let cancel = CancellationToken::new();
     let descriptor = composed.entry.descriptor();
+    let calls = clients
+        .model_name()
+        .ok()
+        .and_then(|model| Calls::new(descriptor.id.0, model));
+    log.opened(descriptor.id.0, calls.clone());
     let boundary = composed.input.clone();
     let observation = Observation {
         config,
@@ -2603,11 +2733,12 @@ pub async fn run(
     };
     let metered = gated.as_ref().is_some_and(|gated| gated.metering.is_some());
     let opened = match metered {
-        true => authority
-            .read(&cancel)
-            .await
-            .map_err(|error| store.store_refusal(error))?
-            .and_then(|head| {
+        true => {
+            let head = authority
+                .read(&cancel)
+                .await
+                .map_err(|error| store.store_refusal(error))?;
+            head.and_then(|head| {
                 let room = implementation_room(head.record(), generation).ok()??;
                 head.record()
                     .accounts
@@ -2618,7 +2749,8 @@ pub async fn run(
                         verification: account.verification,
                         room,
                     })
-            }),
+            })
+        }
         false => None,
     };
     let planned = Work {
@@ -2631,7 +2763,11 @@ pub async fn run(
         tail: gated.as_ref().and_then(Gated::tail),
         budget: gated
             .as_ref()
-            .and_then(|gated| gated.budget(factory, opened)),
+            .and_then(|gated| gated.budget(factory, opened))
+            .map(|budget| runner::Budget {
+                calls: calls.clone(),
+                ..budget
+            }),
         context: Some(factory.context.settings()),
         resources: factory.resources.pools(),
     };
@@ -2683,7 +2819,28 @@ pub async fn run(
         Err(error) if error.exhausts_the_budget() => {
             (None, Some(store.redacted(&error.to_string())))
         }
-        Err(error) => return Err(store.run_refusal(error)),
+        Err(error) => {
+            if metered {
+                if let Ok(head) = read_twice(&authority, &cancel).await {
+                    log.settled(head.as_ref(), generation);
+                }
+            }
+            return Err(store.run_refusal(error));
+        }
+    };
+    let (revision, budget) = match metered {
+        true => {
+            let head = read_twice(&authority, &cancel)
+                .await
+                .map_err(|error| store.store_refusal(error))?;
+            log.settled(head.as_ref(), generation);
+            (
+                head.as_ref().map(|head| head.revision().to_string()),
+                head.as_ref()
+                    .and_then(|head| budget_view(head.record(), generation)),
+            )
+        }
+        false => (None, None),
     };
     let completing = observing.and_then(|observing| observing.completion);
     let completion = match (&ran, completing) {
@@ -2695,20 +2852,6 @@ pub async fn run(
             completing(&observation, ran, head.as_ref(), &cancel).await?
         }
         _ => None,
-    };
-    let (revision, budget) = match metered {
-        true => {
-            let head = authority
-                .read(&cancel)
-                .await
-                .map_err(|error| store.store_refusal(error))?;
-            (
-                head.as_ref().map(|head| head.revision().to_string()),
-                head.as_ref()
-                    .and_then(|head| budget_view(head.record(), generation)),
-            )
-        }
-        false => (None, None),
     };
     let producer = gated.as_ref().map(|gated| ProducerView::of(&gated.profile));
     let record_ref = authority.record_ref();
@@ -2783,6 +2926,22 @@ pub async fn run(
             completion: None,
         },
     })
+}
+
+pub fn transcripts(
+    config: &Config,
+    reference: &InvocationRef,
+) -> Result<Option<Transcripts>, FactoryError> {
+    let asked = std::env::var(transcript::SWITCH).ok();
+    if !transcript::requested(asked.as_deref())? {
+        return Ok(None);
+    }
+    let name = format!(
+        "{}-{}",
+        reference.slug(),
+        fiddle_runtime::evidence::mint_attempt_id().0
+    );
+    Ok(Some(Transcripts::under(&config.report.dir, &name)))
 }
 
 pub async fn raise(
@@ -3249,17 +3408,24 @@ async fn serve(
         } => {
             let reference = reference(invocation_ref)?;
             let config = config::load(&cli.config)?;
-            let report = run(
+            let recording = transcripts(&config, &reference)?;
+            let ran = run_logged(
                 application,
                 &config,
                 &cli.config,
                 &reference,
                 capability.as_deref(),
                 input.as_deref(),
+                &RunLog::new(),
+                recording.clone(),
             )
-            .await?;
+            .await;
+            if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
+                eprintln!("{note}");
+            }
+            let report = ran?;
             let answer = match json {
-                true => render::factory_run_json(&report),
+                true => render::factory_run_json(&report, None),
                 false => render::factory_run_human(&report),
             };
             Ok((answer, report.outcome()))

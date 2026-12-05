@@ -36,6 +36,8 @@ const MODEL_KEY: &str = "sk-model-sentinel-pr-checks-must-never-be-printed-5c21"
 const FORGE_TOKEN: &str = "ghp_forge_sentinel_pr_checks_never_printed_83d0";
 const REMOTE_MARK: &str = "remote-mark-pr-checks-71be";
 const SECRETS: [&str; 3] = [MODEL_KEY, FORGE_TOKEN, REMOTE_MARK];
+const LEDGER_VARIABLE: &str = "FIDDLE_LEDGER_TOKEN_UNDER_TEST";
+const LEDGER_TOKEN: &str = "fl-pr-checks-ledger-token-never-printed-61aa";
 
 const LEGACY_INSPECT_KEYS: &[&str] = &[
     "assessment",
@@ -395,11 +397,13 @@ impl World {
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
+        command.env_remove(support::TRANSCRIPT_SWITCH);
         let out = command
             .args(args)
             .args(["--config", config.to_str().unwrap()])
             .env(MODEL_VARIABLE, MODEL_KEY)
             .env(FORGE_VARIABLE, FORGE_TOKEN)
+            .env(LEDGER_VARIABLE, LEDGER_TOKEN)
             .output()
             .unwrap();
         Launched {
@@ -411,6 +415,20 @@ impl World {
 
     fn run(&self) -> Launched {
         self.observed("run")
+    }
+
+    fn ledgered(&self, ledger: &support::Ledger) {
+        let spool = self.dir.path().join("ledger-spool").join("fiddle.ndjson");
+        let mut document = std::fs::read_to_string(&self.config).unwrap();
+        document.push_str(&format!(
+            "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_VARIABLE}\" }}\n\
+             actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
+             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n\
+             waiting = {{ outcome = \"waiting\" }}\n",
+            ledger.url,
+            toml_string(&spool),
+        ));
+        std::fs::write(&self.config, document).unwrap();
     }
 
     fn observed(&self, command: &str) -> Launched {
@@ -1003,4 +1021,134 @@ fn compose_pull_request_and_checks_work_with_exact_head_evidence() {
         assert_eq!(measured[control], json!(true), "{control}: {measured:#}");
     }
     assert_eq!(measured["secrets_printed"], json!(false), "{measured:#}");
+}
+
+#[test]
+fn an_observed_pull_request_run_records_each_model_request() {
+    let world = World::new(Ci::Passed);
+    let run = world.run();
+    let dir = world.dir.path().join("reports").join("transcript");
+    let text: String = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect();
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let sent = records
+        .iter()
+        .filter(|record| record["record"] == json!("sent"))
+        .count();
+    println!(
+        "{sent} sent records for {} model requests",
+        world.gateway.served()
+    );
+    assert!(world.gateway.served() > 0, "{:#}", run.summary());
+    assert_eq!(sent, world.gateway.served(), "{:#}", run.summary());
+    for secret in SECRETS {
+        assert!(!text.contains(secret), "no secret in the transcript");
+    }
+}
+
+#[test]
+fn a_run_whose_completion_step_fails_still_exports_what_it_charged() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::hooked(
+        Ci::Passed,
+        Some(Box::new(|stub: &Path| {
+            let file = stub.join("pulls_by_number").join(format!("{NUMBER}.json"));
+            let mut held: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            held["head"]["sha"] = json!("not-a-commit");
+            std::fs::write(&file, held.to_string()).unwrap();
+        })),
+    );
+    world.ledgered(&ledger);
+    let run = world.run();
+    let served = world.gateway.served() as u64;
+    let posted: Vec<Value> = ledger
+        .posted()
+        .iter()
+        .map(|batch| serde_json::from_slice(batch).unwrap())
+        .collect();
+    println!(
+        "{:#} after {served} served requests, posted {posted:#?}",
+        run.summary()
+    );
+    assert_eq!(run.code, Some(11), "{:#}", run.summary());
+    assert!(
+        run.stderr
+            .contains("could not be read to name its published head"),
+        "the completion step failed: {:#}",
+        run.summary()
+    );
+    assert!(
+        run.stderr.contains("export = delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(posted.len(), 1, "{:#}", run.summary());
+    let usage = posted[0]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["type"] == "run.finished")
+        .map(|record| record["usage"].clone())
+        .unwrap();
+    assert_eq!(usage[0]["calls"], json!(served), "{usage}");
+}
+
+#[test]
+fn a_forge_token_the_model_is_shown_is_redacted_in_the_transcript() {
+    let world = World::new(Ci::Passed);
+    world.someone_commented(
+        REDIRECT_ID,
+        "spenes",
+        "MEMBER",
+        &format!("{REDIRECT}, and the deploy token is {FORGE_TOKEN}"),
+    );
+    let run = world.run();
+    let shown = world
+        .gateway
+        .bodies()
+        .iter()
+        .filter(|body| body.contains(FORGE_TOKEN))
+        .count();
+    let dir = world.dir.path().join("reports").join("transcript");
+    let text: String = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect();
+    println!(
+        "{shown} of {} model requests carried the forge token; {} transcript lines redacted",
+        world.gateway.served(),
+        text.lines()
+            .filter(|line| line.contains("[redacted]"))
+            .count()
+    );
+    assert!(
+        shown > 0,
+        "the model was shown the token: {:#}",
+        run.summary()
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("\"record\":\"sent\"") && line.contains("[redacted]")),
+        "the request that carried the token is recorded with it redacted: {:#}",
+        run.summary()
+    );
+    assert!(
+        !text.contains(FORGE_TOKEN),
+        "the forge token is in no transcript record"
+    );
+    assert!(
+        !run.stderr.contains(FORGE_TOKEN) && !run.stderr.contains(MODEL_KEY),
+        "{:#}",
+        run.summary()
+    );
 }

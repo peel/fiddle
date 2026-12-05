@@ -3,15 +3,16 @@ mod export;
 mod project;
 mod record;
 mod spool;
+mod usage;
 
 pub use client::{
     names_userinfo, Appended, FactoryIdentity, LedgerClient, LedgerClientError, Rejection,
     MAX_DIAGNOSTIC_BYTES, MAX_RESPONSE_BYTES,
 };
 pub use export::{
-    activation, activation_outcome, declared, timestamp, usage_gap, Activated, AppendRecords,
-    ExportContext, ExportFailure, ExportReport, ExportStatus, Exporter, FlushReport,
-    IdentityRefused, Kept, Landed, RECORDS_APPENDED,
+    activation, activation_outcome, declared, observed_activation, timestamp, usage_gap, Activated,
+    AppendRecords, ExportContext, ExportFailure, ExportReport, ExportStatus, Exporter, FlushReport,
+    IdentityRefused, Kept, Landed, ObservedRun, RECORDS_APPENDED,
 };
 pub use project::{
     project, project_unexported, run_id, Activation, ActivationOutcome, ActivationReport, Artifact,
@@ -30,3 +31,4 @@ pub use record::{
 pub use spool::{
     Delivery, Flushed, Refusal, Spool, SpoolError, LOCK_PATIENCE, MAX_SPOOL_BYTES, SPOOL_ENV,
 };
+pub use usage::{CallTokens, Calls, ModelCall};

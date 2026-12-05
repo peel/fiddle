@@ -16,7 +16,10 @@ use fiddle_runtime::effect::{DeploymentPolicy, EffectContext, Executor, StepPara
 use fiddle_runtime::human::interpret::InterpretationBounds;
 use fiddle_runtime::human::DecisionChannel;
 use fiddle_runtime::journal::{MeteredModel, ModelMeter};
-use fiddle_runtime::ledger::{Activated, ExportContext, ExportReport, Exporter};
+use fiddle_runtime::ledger::{
+    Activated, Activation, ExportContext, ExportDiagnostic, ExportReport, Exporter, ObservedRun,
+    Projection, ProjectionError,
+};
 use fiddle_runtime::ports::{ChangePort, WorkItemPort};
 use fiddle_runtime::toil::{Eligible, Refusal, Source, TicketFacts};
 use fiddle_runtime::{
@@ -1997,34 +2000,96 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             if routed(&cli.config)? {
                 let config = config::load(&cli.config)?;
                 if capability.as_deref() == Some(fiddle_runtime::cve::sweep::SWEEP) {
+                    let recording = factory::transcripts(&config, &reference)?;
+                    let log = factory::RunLog::new();
                     let swept = factory::sweep::sweep(
                         &factory::BUILT_IN,
                         &config,
                         &cli.config,
                         &reference,
                         input.as_deref(),
+                        &log,
+                        recording.clone(),
                     )
-                    .await?;
+                    .await;
+                    if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
+                        eprintln!("{note}");
+                    }
+                    let ended = match &swept {
+                        Ok(report) => report.ran.clone(),
+                        Err(error) => spent_before(error, &log),
+                    };
+                    let export = match (&ended, log.capability()) {
+                        (Some(outcome), Some(capability)) => Some(
+                            observed_export(&config, capability, &reference, outcome, &log).await,
+                        ),
+                        _ => None,
+                    };
+                    let swept = match swept {
+                        Ok(swept) => swept,
+                        Err(error) => {
+                            if let Some(export) = &export {
+                                eprintln!("{}", render::export_note(export));
+                            }
+                            return Err(error.into());
+                        }
+                    };
                     match *json {
-                        true => println!("{}", render::sweep_json(&swept)),
-                        false => println!("{}", render::sweep_human(&swept)),
+                        true => println!("{}", render::sweep_json(&swept, export.as_ref())),
+                        false => {
+                            println!("{}", render::sweep_human(&swept));
+                            if let Some(export) = &export {
+                                println!("{}", render::export_note(export));
+                            }
+                        }
                     }
                     let outcome = swept.sweep.outcome.clone();
                     render::rejection(&outcome);
                     return Ok(outcome);
                 }
-                let report = factory::run(
+                let recording = factory::transcripts(&config, &reference)?;
+                let log = factory::RunLog::new();
+                let ran = factory::run_logged(
                     &factory::BUILT_IN,
                     &config,
                     &cli.config,
                     &reference,
                     capability.as_deref(),
                     input.as_deref(),
+                    &log,
+                    recording.clone(),
                 )
-                .await?;
+                .await;
+                if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
+                    eprintln!("{note}");
+                }
+                let ended = match &ran {
+                    Ok(report) => Some(report.outcome()),
+                    Err(error) => spent_before(error, &log),
+                };
+                let export = match (&ended, log.capability()) {
+                    (Some(outcome), Some(capability)) => {
+                        Some(observed_export(&config, capability, &reference, outcome, &log).await)
+                    }
+                    _ => None,
+                };
+                let report = match ran {
+                    Ok(report) => report,
+                    Err(error) => {
+                        if let Some(export) = &export {
+                            eprintln!("{}", render::export_note(export));
+                        }
+                        return Err(error.into());
+                    }
+                };
                 match *json {
-                    true => println!("{}", render::factory_run_json(&report)),
-                    false => println!("{}", render::factory_run_human(&report)),
+                    true => println!("{}", render::factory_run_json(&report, export.as_ref())),
+                    false => {
+                        println!("{}", render::factory_run_human(&report));
+                        if let Some(export) = &export {
+                            println!("{}", render::export_note(export));
+                        }
+                    }
                 }
                 let outcome = report.outcome();
                 render::rejection(&outcome);
@@ -2110,43 +2175,26 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             let activation = fiddle_runtime::ledger::activation(&Activated {
                 bundle: &record.bundle,
                 calls,
-                trigger: config
-                    .ledger
-                    .as_ref()
-                    .map(|ledger| ledger.trigger)
-                    .unwrap_or(fiddle_runtime::ledger::Trigger::Manual),
+                trigger: trigger_of(&config),
                 started,
                 finished,
             });
-            let projection = fiddle_runtime::ledger::declared(
-                config.ledger.as_ref().map(|ledger| &ledger.declaration),
+            let (projection, export) = exported(
+                &config,
+                selection.id(),
+                &reference,
                 &activation,
-            );
-            let export = match (&config.ledger, &projection) {
-                (None, _) => ExportReport::unconfigured(),
-                (Some(_), Err(error)) => ExportReport::unprojected(error),
-                (Some(ledger), Ok(projection)) => {
-                    let gap = fiddle_runtime::ledger::usage_gap(
+                |projection| {
+                    fiddle_runtime::ledger::usage_gap(
                         projection.run_id(),
                         &record.model_calls,
                         meter.observed(),
                         &meter.unrecorded(),
-                    );
-                    ledger_exporter(ledger, config.ledger_rule())
-                        .export(
-                            projection,
-                            gap,
-                            &ExportContext {
-                                capability: selection.id(),
-                                project: &config.project.name,
-                                invocation_ref: &reference.as_str(),
-                                work: config.report.dir.clone(),
-                                cancel: &cancel,
-                            },
-                        )
-                        .await
-                }
-            };
+                    )
+                },
+                &cancel,
+            )
+            .await;
 
             if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
                 eprintln!("{note}");
@@ -2171,6 +2219,112 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
             Ok(record.bundle.outcome)
         }
     }
+}
+
+fn spent_before(error: &factory::FactoryError, log: &factory::RunLog) -> Option<RunOutcome> {
+    if log.calls().is_empty() && log.charged().unwrap_or(0) == 0 {
+        return None;
+    }
+    let reason = fiddle_core::Published::of(error.to_string());
+    Some(match error.exit() {
+        Exit::Waiting => RunOutcome::Suspended { reason },
+        Exit::Rejected => RunOutcome::Rejected {
+            findings: vec![reason],
+        },
+        Exit::Retryable => RunOutcome::Retryable { reason },
+        Exit::Ran(_) | Exit::InvalidInput | Exit::Failed => RunOutcome::Failed { error: reason },
+    })
+}
+
+async fn observed_export(
+    config: &config::Config,
+    capability: &'static str,
+    reference: &InvocationRef,
+    outcome: &RunOutcome,
+    log: &factory::RunLog,
+) -> ExportReport {
+    let calls = log.calls();
+    let invocation = reference.as_str();
+    let activation = fiddle_runtime::ledger::observed_activation(&ObservedRun {
+        attempt: fiddle_runtime::evidence::mint_attempt_id(),
+        reference: &invocation,
+        outcome,
+        calls: &calls,
+        trigger: trigger_of(config),
+        started: log.started(),
+        finished: std::time::SystemTime::now(),
+    });
+    let charged = log.charged();
+    let cancel = CancellationToken::new();
+    let (_, export) = exported(
+        config,
+        fiddle_core::CapabilityId(capability),
+        reference,
+        &activation,
+        |projection| match charged {
+            Some(charged) => fiddle_runtime::ledger::usage_gap(
+                projection.run_id(),
+                &Ok(calls.clone()),
+                charged,
+                &[],
+            ),
+            None if calls.is_empty() => None,
+            None => fiddle_runtime::ledger::usage_gap(
+                projection.run_id(),
+                &Ok(calls.clone()),
+                0,
+                &[UNREAD_CHARGES.to_string()],
+            ),
+        },
+        &cancel,
+    )
+    .await;
+    export
+}
+
+const UNREAD_CHARGES: &str =
+    "the record was not read after the run, so the calls it charged are unknown";
+
+fn trigger_of(config: &config::Config) -> fiddle_runtime::ledger::Trigger {
+    config
+        .ledger
+        .as_ref()
+        .map(|ledger| ledger.trigger)
+        .unwrap_or(fiddle_runtime::ledger::Trigger::Manual)
+}
+
+async fn exported(
+    config: &config::Config,
+    capability: fiddle_core::CapabilityId,
+    reference: &InvocationRef,
+    activation: &Activation,
+    gap: impl FnOnce(&Projection) -> Option<ExportDiagnostic>,
+    cancel: &CancellationToken,
+) -> (Result<Projection, ProjectionError>, ExportReport) {
+    let projection = fiddle_runtime::ledger::declared(
+        config.ledger.as_ref().map(|ledger| &ledger.declaration),
+        activation,
+    );
+    let export = match (&config.ledger, &projection) {
+        (None, _) => ExportReport::unconfigured(),
+        (Some(_), Err(error)) => ExportReport::unprojected(error),
+        (Some(ledger), Ok(projection)) => {
+            ledger_exporter(ledger, config.ledger_rule())
+                .export(
+                    projection,
+                    gap(projection),
+                    &ExportContext {
+                        capability,
+                        project: &config.project.name,
+                        invocation_ref: &reference.as_str(),
+                        work: config.report.dir.clone(),
+                        cancel,
+                    },
+                )
+                .await
+        }
+    };
+    (projection, export)
 }
 
 #[cfg(test)]
