@@ -4254,7 +4254,7 @@ fn finished_records(ledger: &support::Ledger) -> Vec<Value> {
 fn a_sweep_exports_its_one_run_once_with_that_run_s_own_outcome() {
     let ledger = support::Ledger::answering(support::Answers::Factory);
     let world = World::new(
-        repaired_group(&[(SELECTED, true), (SECOND, true)], "unsatisfied"),
+        asking_about(&[SELECTED, SECOND]),
         Shared::None,
         Checks::Failing,
     );
@@ -4263,19 +4263,19 @@ fn a_sweep_exports_its_one_run_once_with_that_run_s_own_outcome() {
     let served = world.gateway.served() as u64;
     let finished = finished_records(&ledger);
     println!("finished = {:#}", json!(finished));
-    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert_eq!(run.code, Some(12), "{:#}", run.summary());
     assert_eq!(
-        run.payload()["outcome"],
-        json!("completed"),
-        "the sweep concludes the refused group: {:#}",
+        run.payload()["outcome"]["rejected"]["findings"],
+        json!([QUESTION]),
+        "the sweep concludes the question as legacy, rejected: {:#}",
         run.summary()
     );
     assert_eq!(ledger.posted().len(), 1, "one export: {:#}", run.summary());
     assert_eq!(finished.len(), 1, "one finished run: {:#}", json!(finished));
     assert_eq!(
         finished[0]["outcome"],
-        json!("rejected"),
-        "the export carries the run's own outcome, not the sweep's conclusion"
+        json!("waiting"),
+        "the export carries the run's own outcome, suspended on the question, not the sweep's conclusion"
     );
     assert_eq!(
         finished[0]["usage"][0]["calls"],
