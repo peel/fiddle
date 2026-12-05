@@ -3240,82 +3240,171 @@ fn repaired_for(advisory: &str, version: &str) -> Vec<Answering> {
     .collect()
 }
 
-fn branch_claims(world: &World) -> Vec<Value> {
-    world
-        .claims()
-        .into_iter()
-        .filter(|claim| claim["operation"] == json!("ensure_branch_published"))
-        .collect()
+fn repaired_group(dispositions: &[(&str, bool)], verdict: &str) -> Vec<Answering> {
+    let report = said(
+        &json!({
+            "changed_files": ["go.mod"],
+            "summary": FIXED_NOTE,
+            "claimed_complete": dispositions.iter().all(|(_, attempted)| *attempted),
+            "findings": dispositions
+                .iter()
+                .map(|(cve, attempted)| json!({
+                    "cve": cve,
+                    "attempted": attempted,
+                    "note": match attempted {
+                        true => FIXED_NOTE,
+                        false => DECLINED_NOTE,
+                    },
+                }))
+                .collect::<Vec<_>>(),
+        })
+        .to_string(),
+    );
+    [
+        usage(calls(
+            "write_file",
+            json!({"path": "go.mod", "contents": manifest(FIXED)}),
+        )),
+        report,
+        said(verdict),
+    ]
+    .into_iter()
+    .map(Answering::Always)
+    .collect()
 }
 
-#[test]
-fn a_unit_whose_branch_push_was_refused_does_not_fail_the_next_unit() {
-    let script = repaired_for(SELECTED, FIXED)
-        .into_iter()
-        .chain(repaired_for(SECOND, FIXED))
-        .collect();
-    let world = World::new(script, Shared::None, Checks::Failing);
-    let refusing = world.remote().join("hooks").join("pre-receive");
-    std::fs::write(
-        &refusing,
-        "#!/bin/sh\nwhile read old new name; do\n  case \"$name\" in refs/heads/security/*)\n    [ -e \"$GIT_DIR/refused-once\" ] && exit 0\n    touch \"$GIT_DIR/refused-once\"; exit 1 ;;\n  esac\ndone\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &refusing,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
-    let run = world.swept(&world.scan_file(&two_advisories_scan()));
-    println!("run: {:#}", run.summary());
-    println!("branch claims: {:#}", json!(branch_claims(&world)));
-    println!("branches: {:?}", world.remediation_branches());
-    let units = run.payload()["units"].clone();
-    assert_eq!(
-        units.as_array().map(Vec::len),
-        Some(2),
-        "{:#}",
-        run.summary()
-    );
-    assert_eq!(units[1]["advisory"], json!(SECOND), "{:#}", run.summary());
-    assert_eq!(
-        units[1]["settled"],
-        json!("fixed"),
-        "the second unit's fix lands although the first unit's push was refused: {:#}",
-        run.summary()
-    );
-}
-
-#[test]
-fn two_units_that_both_publish_land_on_one_shared_pull_request() {
-    let script = repaired_for(SELECTED, FIXED)
-        .into_iter()
-        .chain(repaired_for(SECOND, FIXED))
-        .collect();
-    let world = World::new(script, Shared::None, Checks::Failing);
-    for read in ["reviews", "issue-comments"] {
-        let at = world.stub.join(read).join("pr-7");
-        std::fs::create_dir_all(&at).unwrap();
-        std::fs::write(at.join("page-1.json"), "[]").unwrap();
+fn without_optional_keys(case: &Value) -> Value {
+    let mut case = case.clone();
+    if let Some(scanned) = case["reports"]["findings.json"]["scanned"].as_object_mut() {
+        for key in support::OPTIONAL_FINDINGS_KEYS {
+            scanned.remove(key);
+        }
     }
+    case
+}
+
+fn advisories_settled(run: &Launched) -> Vec<(Value, Value)> {
+    run.payload()["advisories"]
+        .as_array()
+        .map(|advisories| {
+            advisories
+                .iter()
+                .map(|advisory| (advisory["advisory"].clone(), advisory["settled"].clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_sweep_of_two_advisories_is_one_run_one_branch_and_one_pull_request() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, true)], "satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
     let run = world.swept(&world.scan_file(&two_advisories_scan()));
-    println!("run: {:#}", run.summary());
-    println!("branch claims: {:#}", json!(branch_claims(&world)));
-    println!("branches: {:?}", world.remediation_branches());
-    let units = run.payload()["units"].clone();
+    let observed = swept_case(&world, &run);
+    println!("observed = {observed:#}");
     assert_eq!(
-        units.as_array().map(Vec::len),
-        Some(2),
+        advisories_settled(&run),
+        vec![
+            (json!(SELECTED), json!("fixed")),
+            (json!(SECOND), json!("fixed")),
+        ],
         "{:#}",
         run.summary()
     );
     assert_eq!(
-        [units[0]["settled"].clone(), units[1]["settled"].clone()],
-        [json!("fixed"), json!("fixed")],
+        world.gateway.served(),
+        3,
+        "one repair, one report, one review"
+    );
+    assert_eq!(world.remediation_branches().len(), 1, "one branch");
+    assert_eq!(world.forge_writes("/pulls"), 1, "one pull request");
+    assert_eq!(world.tracker.created(), Vec::<Value>::new(), "no ticket");
+    assert_eq!(
+        without_optional_keys(&observed),
+        without_optional_keys(&support::sweep_fixture("legacy-two-fixed.json")),
+        "the group writes what legacy writes when both advisories clear"
+    );
+    assert!(!printed(&[&run]), "no secret is printed");
+}
+
+#[test]
+fn a_mixed_group_publishes_its_fix_and_files_every_advisory() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, false)], "satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    let observed = swept_case(&world, &run);
+    println!("observed = {observed:#}");
+    assert_eq!(
+        advisories_settled(&run),
+        vec![
+            (json!(SELECTED), json!("open")),
+            (json!(SECOND), json!("open")),
+        ],
         "{:#}",
         run.summary()
     );
-    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert_eq!(
+        world.remediation_branches().len(),
+        1,
+        "the fix of the attempted advisory is published"
+    );
+    assert_eq!(world.forge_writes("/pulls"), 1, "on one pull request");
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "one ticket for each advisory"
+    );
+    assert_eq!(
+        without_optional_keys(&observed),
+        without_optional_keys(&support::sweep_fixture("legacy-two-mixed.json")),
+        "the group writes the rows and tickets legacy writes for a needs-work group"
+    );
+    assert!(!printed(&[&run]), "no secret is printed");
+}
+
+#[test]
+fn a_refused_group_files_every_advisory_and_publishes_nothing() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, true)], "unsatisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    let observed = swept_case(&world, &run);
+    println!("observed = {observed:#}");
+    assert_eq!(
+        run.code,
+        Some(12),
+        "a refused candidate rejects the run: {:#}",
+        run.summary()
+    );
+    assert!(
+        world.remediation_branches().is_empty(),
+        "nothing is published"
+    );
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "one ticket for each advisory"
+    );
+    let mut legacy = without_optional_keys(&support::sweep_fixture("legacy-two-refused.json"));
+    let mut observed = without_optional_keys(&observed);
+    for case in [&mut legacy, &mut observed] {
+        if let Some(case) = case.as_object_mut() {
+            case.remove("exit");
+        }
+    }
+    assert_eq!(
+        observed, legacy,
+        "the group writes the rows and tickets legacy writes when the check refuses the repair"
+    );
+    assert!(!printed(&[&run]), "no secret is printed");
 }
 
 fn without_the_filing_table(case: &Value) -> Value {
