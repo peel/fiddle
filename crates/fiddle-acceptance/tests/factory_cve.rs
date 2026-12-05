@@ -4166,7 +4166,11 @@ fn a_run_that_fails_after_the_editor_recorded_still_names_its_transcript() {
         Checks::Failing,
     );
     world.leased(SHORT_LEASE);
-    world.tracker.down(true);
+    let pulls = world
+        .stub
+        .join("script")
+        .join(format!("POST_repos_{}_pulls", REPOSITORY.replace('/', "_")));
+    std::fs::write(&pulls, "429 1 normal").unwrap();
     let run = world.observed_switched(None);
     let lines = world.transcript_lines();
     println!(
