@@ -3540,3 +3540,4 @@ every finding of those advisories in one attempt, as the legacy route groups the
 Origin: evaluation (fiddle-4izo U2, RULINGS item 12)
 Owner: F8 (fiddle-4izo)
 Tags: #docs #cve
+2026-12-05 addition: the sweep that runs one such run is `fiddle_cli::factory::sweep::sweep`.
