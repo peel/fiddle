@@ -149,7 +149,7 @@ refusal does not replace the decoded path.
 | `fiddle::factory::ineligible` | 2 | the route does not take this work |
 | `fiddle::factory::unobservable` | 2 | the capability cannot observe this reference |
 | `fiddle::factory::record_refused` | 2 | the store refuses the record namespace, the remote or the repository: an invalid `record_prefix`; a remote form, URL rewrite or configured remote of the same name that the store does not accept; a repository that takes its git directory or objects from another repository; a shallow repository; a github.com remote of another repository than `[github]`, or with no `[github]` table |
-| `fiddle::factory::transcript_switch` | 2 | `FIDDLE_TRANSCRIPT` holds a value other than `1` or `0`; nothing was sent to the model |
+| `fiddle::factory::transcript_switch` | 2 | `FIDDLE_TRANSCRIPT` holds a value other than `1`, `0` or nothing, after surrounding spaces are trimmed; nothing was sent to the model |
 | `fiddle::factory::record_unavailable` | 11 | the record repository or the remote does not answer, the remote could not lock the record ref, or a record write cannot be settled now |
 | `fiddle::factory::record_moved` | 11 | another writer moved the record during this run |
 | `fiddle::factory::facts_unavailable` | 11 | a fact source cannot be read now |
@@ -255,7 +255,7 @@ ADR 098 records these rules.
 
 ## Transcripts
 
-Every observed capability records its model requests under `[report] dir/transcript` unless `FIDDLE_TRANSCRIPT=0`. `fiddle.cve` records its agent loop. `toil`, `github.pull_request` and `brief` record each single request: what was sent, the tokens it spent and each block it received. The file carries the project's content and the model's replies; fiddle writes a redaction marker in place of the model credential. The run names the file on stderr, also when it ends in an error. Any value other than `1` or `0` exits 2 with `fiddle::factory::transcript_switch` before a model request.
+An observed `run` of a built-in capability records its model requests under `[report] dir/transcript` unless `FIDDLE_TRANSCRIPT=0`. An unset or empty variable records, and so does `1`; surrounding spaces are trimmed. Any other value exits 2 with `fiddle::factory::transcript_switch` before a model request. `fiddle.cve` records its agent loop. `toil`, `github.pull_request` and `brief` record each single request: what was sent, the tokens it spent and each block it received, numbered by turn over the one file. `fiddle pilot` records nothing, and an extension capability records only the requests it sends through the gateway fiddle builds for it. The file carries the project's content and the model's replies. fiddle writes a redaction marker in place of the model credential and of each `[github]`, `[jira]` and `[ledger]` token the run resolved. The run names the file on stderr, on `fiddle run` and on an extension binary's `run`, also when it ends in an error.
 
 ## Spool retention
 

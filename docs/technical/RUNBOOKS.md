@@ -1088,7 +1088,8 @@ on stderr. One JSON object per line. Read it with `jq -c` or
 So every run's `[report] dir` carries `transcript/*.jsonl`, and the file carries
 the repository's content and the model's replies. A deployment that uploads
 `[report] dir` as a workflow artifact uploads the transcripts with it. The resolved
-model credential is replaced with `[redacted]`. Do not upload the artifact where the
+model credential is replaced with `[redacted]`; on the observed route so is each
+`[github]`, `[jira]` and `[ledger]` token the run resolved. Do not upload the artifact where the
 repository's content may not go; to stop the file, set `FIDDLE_TRANSCRIPT=0` on the
 step that runs fiddle.
 
