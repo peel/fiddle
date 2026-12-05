@@ -41,8 +41,8 @@ pub fn cut_note(left_out: usize) -> String {
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "{SWITCH} accepts {ON} or {OFF}, and this run set it to {given:?}; unset it to \
-     record a transcript, or set it to {OFF} to record none"
+    "{SWITCH} accepts nothing, an empty value, {ON} or {OFF}, and this run set it to \
+     {given:?}; unset it to record a transcript, or set it to {OFF} to record none"
 )]
 pub struct SwitchUnknown {
     pub given: String,

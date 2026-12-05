@@ -189,7 +189,7 @@ impl Redaction {
     }
 
     pub fn also(mut self, secret: &str) -> Self {
-        if !secret.is_empty() {
+        if !secret.trim().is_empty() {
             self.also.push(secret.to_string());
             self.also.sort_by_key(|held| std::cmp::Reverse(held.len()));
         }
@@ -462,12 +462,21 @@ mod tests {
     fn a_redaction_replaces_every_secret_it_was_given() {
         const FORGE: &str = "ghp_unit_forge_must_not_appear_7c1e";
         const TRACKER: &str = "tracker-unit-must-not-appear-90ad";
-        let redaction = Redaction::of(SECRET).also(FORGE).also("").also(TRACKER);
+        let redaction = Redaction::of(SECRET)
+            .also(FORGE)
+            .also("")
+            .also(" \t\n")
+            .also(TRACKER);
         let held = redaction
             .redacted(&format!("{SECRET} {FORGE} {TRACKER} kept"), usize::MAX)
             .expect("a known credential yields text")
             .text;
         assert_eq!(held, "[redacted] [redacted] [redacted] kept");
+        let spaced = redaction
+            .redacted("a b\tc", usize::MAX)
+            .expect("a known credential yields text")
+            .text;
+        assert_eq!(spaced, "a b\tc", "a whitespace-only secret redacts nothing");
         assert!(
             Redaction::unknown()
                 .also(FORGE)

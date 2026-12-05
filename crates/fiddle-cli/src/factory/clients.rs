@@ -272,7 +272,8 @@ impl Clients {
             ledger_token: config
                 .ledger
                 .as_ref()
-                .and_then(|ledger| std::env::var(&ledger.token.env).ok()),
+                .and_then(|ledger| std::env::var(&ledger.token.env).ok())
+                .filter(|token| !token.trim().is_empty()),
             transcripts: None,
             recorder: Recorder::off(),
         }
