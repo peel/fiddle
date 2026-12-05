@@ -3181,7 +3181,12 @@ fn an_advisory_whose_candidate_the_review_refuses_files_its_legacy_ticket_and_ro
     let run = world.swept(&world.scan_file(&scan("HIGH")));
     let observed = swept_case(&world, &run);
     println!("observed = {observed:#}");
-    assert_eq!(run.code, Some(12), "{:#}", run.summary());
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a sweep whose refused advisory has its row and its ticket exits 0, as legacy: {:#}",
+        run.summary()
+    );
     assert_eq!(
         (&observed["rows"], &observed["tickets"]),
         (
@@ -3342,6 +3347,26 @@ fn a_mixed_group_publishes_its_fix_and_files_every_advisory() {
         without_optional_keys(&support::sweep_fixture("legacy-two-mixed.json")),
         "the group writes the rows and tickets legacy writes for a needs-work group"
     );
+    let body = world
+        .forge_bodies("POST", "/pulls")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    println!("pull request body = {body}");
+    let row_of = |cve: &str| {
+        body.lines()
+            .find(|line| line.starts_with(&format!("| {cve} |")))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(
+        row_of(SECOND).contains("declined") && !row_of(SECOND).contains("cleared by this change"),
+        "the declined advisory's row names its real state: {body}"
+    );
+    assert!(
+        !row_of(SELECTED).contains("cleared by this change"),
+        "as legacy, the whole group needs work, so no row says the change cleared it: {body}"
+    );
     assert!(!printed(&[&run]), "no secret is printed");
 }
 
@@ -3356,9 +3381,9 @@ fn a_refused_group_files_every_advisory_and_publishes_nothing() {
     let observed = swept_case(&world, &run);
     println!("observed = {observed:#}");
     assert_eq!(
-        run.code,
-        Some(12),
-        "a refused candidate rejects the run: {:#}",
+        run.payload()["outcome"],
+        json!("completed"),
+        "every refused advisory has its row and its ticket, so the sweep completes: {:#}",
         run.summary()
     );
     assert!(
@@ -3370,16 +3395,10 @@ fn a_refused_group_files_every_advisory_and_publishes_nothing() {
         2,
         "one ticket for each advisory"
     );
-    let mut legacy = without_optional_keys(&support::sweep_fixture("legacy-two-refused.json"));
-    let mut observed = without_optional_keys(&observed);
-    for case in [&mut legacy, &mut observed] {
-        if let Some(case) = case.as_object_mut() {
-            case.remove("exit");
-        }
-    }
     assert_eq!(
-        observed, legacy,
-        "the group writes the rows and tickets legacy writes when the check refuses the repair"
+        without_optional_keys(&observed),
+        without_optional_keys(&support::sweep_fixture("legacy-two-refused.json")),
+        "the group writes the exit, rows and tickets legacy writes when the check refuses the repair"
     );
     assert!(!printed(&[&run]), "no secret is printed");
 }
