@@ -848,6 +848,10 @@ impl World {
     }
 
     fn launch_switched(&self, args: &[&str], switch: Option<&str>) -> Launched {
+        self.launch_with(args, switch, &[])
+    }
+
+    fn launch_with(&self, args: &[&str], switch: Option<&str>, extra: &[(&str, &str)]) -> Launched {
         let mut command = std::process::Command::new(fiddle_binary());
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
@@ -865,7 +869,10 @@ impl World {
             (JIRA_USER_VARIABLE, JIRA_USER),
             (JIRA_TOKEN_VARIABLE, JIRA_TOKEN),
             (FORGE_VARIABLE, FORGE_TOKEN),
-        ] {
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        {
             command.env(variable, value);
         }
         let out = command.output().unwrap();
@@ -3952,11 +3959,16 @@ fn a_question_post_that_does_not_resolve_keeps_its_own_reason() {
     std::fs::write(&answered, "201 1 commit_then_die").unwrap();
     let run = world.swept(&world.scan_file(&two_advisories_scan()));
     println!("run = {:#}", run.summary());
-    assert_ne!(run.code, Some(0), "{:#}", run.summary());
-    assert_ne!(
+    assert_eq!(
         run.code,
-        Some(12),
-        "a question whose post did not resolve is not read as a settled question: {:#}",
+        Some(10),
+        "the post's unknown claim keeps the run waiting: {:#}",
+        run.summary()
+    );
+    assert_eq!(
+        run.payload()["outcome"],
+        json!({"suspended": {"reason": "unresolved_effect"}}),
+        "the sweep keeps the post step's own reason, not a settled question: {:#}",
         run.summary()
     );
 }
@@ -3977,7 +3989,7 @@ fn a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_f
     assert_eq!(
         broke.code,
         Some(11),
-        "the second create was refused before it was sent, so the tail is incomplete: {:#}",
+        "the tracker is down, so both creates are refused before they are sent and the tail is incomplete: {:#}",
         broke.summary()
     );
     assert_eq!(
@@ -4190,5 +4202,172 @@ fn a_run_that_fails_after_the_editor_recorded_still_names_its_transcript() {
         run.stderr.contains("fiddle wrote the model transcript"),
         "a run that ends in an error still names the transcript it wrote: {:#}",
         run.summary()
+    );
+}
+
+const LEDGER_TOKEN: &str = "fl-sweep-ledger-token-never-printed-7d2e";
+const LEDGER_TOKEN_VARIABLE: &str = "FIDDLE_LEDGER_TOKEN_UNDER_TEST";
+
+impl World {
+    fn ledgered(&self, ledger: &support::Ledger) {
+        let spool = self.dir.path().join("ledger-spool").join("fiddle.ndjson");
+        let mut document = std::fs::read_to_string(&self.config).unwrap();
+        document.push_str(&format!(
+            "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\n\
+             actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
+             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n\
+             waiting = {{ outcome = \"waiting\" }}\nhanded_off = {{ outcome = \"rejected\" }}\n",
+            ledger.url,
+            toml_string(&spool),
+        ));
+        std::fs::write(&self.config, document).unwrap();
+    }
+
+    fn swept_ledgered(&self, input: &str) -> Launched {
+        self.launch_with(
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                SWEEP,
+                "--input",
+                input,
+                "--json",
+            ],
+            None,
+            &[(LEDGER_TOKEN_VARIABLE, LEDGER_TOKEN)],
+        )
+    }
+}
+
+fn finished_records(ledger: &support::Ledger) -> Vec<Value> {
+    ledger
+        .posted()
+        .iter()
+        .map(|batch| serde_json::from_slice::<Value>(batch).unwrap())
+        .flat_map(|batch| batch["records"].as_array().cloned().unwrap_or_default())
+        .filter(|record| record["type"] == json!("run.finished"))
+        .collect()
+}
+
+#[test]
+fn a_sweep_exports_its_one_run_once_with_that_run_s_own_outcome() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, true)], "unsatisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.ledgered(&ledger);
+    let run = world.swept_ledgered(&world.scan_file(&two_advisories_scan()));
+    let served = world.gateway.served() as u64;
+    let finished = finished_records(&ledger);
+    println!("finished = {:#}", json!(finished));
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    assert_eq!(
+        run.payload()["outcome"],
+        json!("completed"),
+        "the sweep concludes the refused group: {:#}",
+        run.summary()
+    );
+    assert_eq!(ledger.posted().len(), 1, "one export: {:#}", run.summary());
+    assert_eq!(finished.len(), 1, "one finished run: {:#}", json!(finished));
+    assert_eq!(
+        finished[0]["outcome"],
+        json!("rejected"),
+        "the export carries the run's own outcome, not the sweep's conclusion"
+    );
+    assert_eq!(
+        finished[0]["usage"][0]["calls"],
+        json!(served),
+        "one call per served request: {:#}",
+        json!(finished)
+    );
+    assert_eq!(
+        run.payload()["export"]["status"],
+        json!("delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert!(
+        run.stderr.contains("fiddle wrote the model transcript"),
+        "with FIDDLE_TRANSCRIPT unset the run records and says so: {:#}",
+        run.summary()
+    );
+    assert!(
+        !run.stdout.contains(LEDGER_TOKEN)
+            && !run.stderr.contains(LEDGER_TOKEN)
+            && ledger
+                .posted()
+                .iter()
+                .all(|batch| !String::from_utf8_lossy(batch).contains(LEDGER_TOKEN)),
+        "the ledger token is printed nowhere"
+    );
+}
+
+#[test]
+fn a_sweep_refused_at_the_attempt_bound_exports_nothing_as_a_plain_run() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::new(vec![], Shared::Under, Checks::Failing);
+    world.seed(
+        SHARED_BRANCH,
+        &format!(
+            "{SHARED_BODY}\n\n{ATTEMPTS_START}\nAttempts: {ATTEMPT_BOUND}\n\
+             <!-- fiddle-attempts:end -->"
+        ),
+    );
+    world.ledgered(&ledger);
+    let swept = world.swept_ledgered(&world.scan_file(&two_advisories_scan()));
+    assert_eq!(swept.code, Some(0), "{:#}", swept.summary());
+    assert_eq!(world.gateway.served(), 0, "refused before any model call");
+    assert!(
+        ledger.posted().is_empty() && swept.payload().get("export").is_none(),
+        "a run refused before work exports nothing: {:#}",
+        swept.summary()
+    );
+    let plain = world.launch_with(
+        &[
+            "run",
+            REFERENCE,
+            "--capability",
+            CAPABILITY,
+            "--input",
+            &selected(),
+            "--json",
+        ],
+        None,
+        &[(LEDGER_TOKEN_VARIABLE, LEDGER_TOKEN)],
+    );
+    assert_eq!(plain.code, Some(2), "{:#}", plain.summary());
+    assert!(
+        ledger.posted().is_empty(),
+        "a plain run refused at the bound exports nothing either: {:#}",
+        plain.summary()
+    );
+}
+
+#[test]
+fn a_sweep_refuses_a_reference_other_than_cve_before_any_work() {
+    let world = World::new(vec![], Shared::None, Checks::Failing);
+    let input = world.scan_file(&two_advisories_scan());
+    let run = world.launch(&[
+        "run",
+        ANOTHER_REFERENCE,
+        "--capability",
+        SWEEP,
+        "--input",
+        &input,
+        "--json",
+    ]);
+    assert_eq!(run.code, Some(2), "{:#}", run.summary());
+    assert!(
+        run.stderr.contains("fiddle::factory::ineligible"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(world.gateway.served(), 0, "no model call");
+    assert!(
+        !world.reports().join("verdicts.json").exists(),
+        "a refused sweep writes no report"
     );
 }
