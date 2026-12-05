@@ -36,7 +36,7 @@ Every interval overlaps every other, so 4 trials per arm prove no arm better. Th
 In paid run 2, each of those 27 responses was a 200 with the content `Potential OpenAI API key detected - do not share secrets with LLMs`, `stop_reason` end_turn and usage `{input_tokens: 0, output_tokens: 0}`. The model never ran. The trigger was first put down to the `go.sum` module hashes. It was later found to be the guardrail's swapped `regex_match` arguments, which the proxy owner has fixed.
 
 Such an answer is now an `intercepted` fault, which stops the pilot at the first one.
-Cites: fiddle-b3ec, fiddle-uk8f, scripts/compare-factory-profiles.sh, scripts/tests/factory-profile-pilot.sh, scripts/test-compare-factory-profiles.sh, tests/fixtures/factory/cve-pilot.json, tests/fixtures/factory/cve-pilot-corpus.json, tests/fixtures/factory/pilot-cve, tests/fixtures/factory/profile-pilot.json, tests/fixtures/factory/profile-pilot-corpus.json, crates/fiddle-runtime/src/factory/comparison.rs, crates/fiddle-runtime/src/factory/pilot.rs, crates/fiddle-runtime/tests/factory_comparison.rs, crates/fiddle-runtime/tests/factory_pilot_corpus.rs, Pilot::launch, PilotAccount, Omission, TRIAL_CEILING_MICROS
+Cites: fiddle-b3ec, fiddle-uk8f, scripts/compare-factory-profiles.sh, scripts/tests/factory-profile-pilot.sh, scripts/test-compare-factory-profiles.sh, tests/fixtures/factory/cve-pilot.json, tests/fixtures/factory/cve-pilot-corpus.json, tests/fixtures/factory/pilot-cve, tests/fixtures/factory/profile-pilot.json, tests/fixtures/factory/profile-pilot-corpus.json, crates/fiddle-runtime/src/factory/comparison.rs, crates/fiddle-runtime/src/factory/pilot.rs, crates/fiddle-runtime/tests/factory_comparison.rs, crates/fiddle-runtime/tests/factory_pilot_corpus.rs, crates/fiddle-runtime/src/cve/factory.rs, Pilot::launch, PilotAccount, Omission, TRIAL_CEILING_MICROS
 
 ## Scope
 
@@ -188,3 +188,11 @@ The design compares a pilot with the ledger baseline only where corpus and contr
 | trial executor | `fiddle pilot`, on `factory::trial::run` |
 | protocol and usage support | `trial::preflight`, before the first request |
 | cancellation | an interrupt cancels the pilot between trials and stops running tools |
+
+## Note, 2026-12-05: the acceptance clause changed
+
+48277e0 changed the `ACCEPTANCE` clause in `crates/fiddle-runtime/src/cve/factory.rs` for group runs. The old clause was "the change clears the selected advisory and changes nothing the advisory does not need". The new clause is "the change clears each selected advisory it claims to fix and changes nothing those advisories do not need".
+
+The acceptance digest covers this clause. 170646c moved the pins in `cve-pilot.json` and `cve-pilot-corpus.json` from 460331b8 to e6114669. The source and case digests did not change.
+
+Paid run 8 was measured under the old clause. A later paid pilot is graded by a different oracle, so its results are not directly comparable with paid run 8.
