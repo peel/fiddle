@@ -3530,3 +3530,13 @@ its own message, and make check 2 fail when neither racer reached GitHub.
 Origin: evaluation (fiddle-4izo U1, tasks 1.3 to 1.7)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory #records
+
+### 2026-12-05 — Correction to 2026-10-27: one generation now mitigates a group of advisories
+The 2026-10-27 entry says one generation of `fiddle.cve` mitigates one advisory. Since U2 of
+fiddle-4izo, `fiddle.cve` takes `{"advisories": [..]}` as well as `{"advisory": ..}` and repairs
+every finding of those advisories in one attempt, as the legacy route groups them, and
+`fiddle.cve_sweep` runs one such run over the selected advisories (`cve::sweep::settled`).
+
+Origin: evaluation (fiddle-4izo U2, RULINGS item 12)
+Owner: F8 (fiddle-4izo)
+Tags: #docs #cve
