@@ -1,5 +1,5 @@
 use crate::agent::FindingDisposition;
-use crate::capability::cve::{GroupStatus, MigrationAttempt};
+use crate::capability::cve::{GroupStatus, MigrationAttempt, NeedsWork};
 use crate::cve::project::{Arm, Projection};
 use crate::jira::file_verdict::FileVerdict;
 use fiddle_core::{effect_id, AdvisoryId, Published, RunOutcome, Severity, JIRA_ISSUE_FILED};
@@ -273,7 +273,11 @@ impl Attempted {
     pub fn committed(&self) -> bool {
         let stands = matches!(
             self.status,
-            GroupStatus::Clean | GroupStatus::Directed { .. }
+            GroupStatus::Clean
+                | GroupStatus::Directed { .. }
+                | GroupStatus::NeedsWork {
+                    reason: NeedsWork::Declined(_)
+                }
         );
         stands && !self.attempt.changed.is_empty()
     }

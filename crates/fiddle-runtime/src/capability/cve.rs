@@ -637,6 +637,8 @@ pub enum NeedsWork {
     CheckFailed { check: String, already: bool },
 
     Unproved(RescanVerdict),
+
+    Declined(Vec<AdvisoryId>),
 }
 
 impl std::fmt::Display for NeedsWork {
@@ -658,6 +660,15 @@ impl std::fmt::Display for NeedsWork {
                  so the tree is not proved and this attempt did not break it"
             ),
             NeedsWork::Unproved(verdict) => write!(f, "{}", unproved_sentence(verdict)),
+            NeedsWork::Declined(cves) => write!(
+                f,
+                "the attempt declined {}, so this group still needs work; the change is published \
+                 for the advisories it attempted",
+                cves.iter()
+                    .map(|cve| cve.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
         }
     }
 }

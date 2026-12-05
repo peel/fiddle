@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{AgentBudget, Offer};
 use crate::capability::cve::{
     noted_body, plan, today_utc, Approved, ChangesRequested, Followed, GroupMigration, GroupStatus,
-    HumanSaid, Refusal, CVE_LABEL, PUSHABLE_PREFIX,
+    HumanSaid, NeedsWork, Refusal, CVE_LABEL, PUSHABLE_PREFIX,
 };
 use crate::capability::mitigate::{rendered_title, summary_of};
 use crate::capability::{speaks, CapabilityError, Direction, MigrationConfig};
@@ -1450,9 +1450,21 @@ impl CveEditor {
                     .and_then(|sentence| Followed::quoted_in(&said, &self.shared.asked(), sentence))
                     .map(|followed| followed.to_string());
                 let advisories = findings.len();
+                let declined: Vec<AdvisoryId> = findings
+                    .iter()
+                    .zip(&dispositions)
+                    .filter(|(_, disposed)| !disposed.attempted)
+                    .map(|(finding, _)| finding.cve.clone())
+                    .collect();
+                let status = match declined.is_empty() {
+                    true => GroupStatus::Clean,
+                    false => GroupStatus::NeedsWork {
+                        reason: NeedsWork::Declined(declined),
+                    },
+                };
                 let legacy = summary_of(&[Attempted {
                     findings,
-                    status: GroupStatus::Clean,
+                    status,
                     attempt,
                 }]);
                 Repaired::Finished(Box::new(Mitigation {
