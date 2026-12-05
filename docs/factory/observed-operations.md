@@ -255,7 +255,7 @@ ADR 098 records these rules.
 
 ## Transcripts
 
-Every observed capability records its model requests under `[report] dir/transcript` unless `FIDDLE_TRANSCRIPT=0`. `fiddle.cve` records its agent loop. `toil`, `github.pull_request` and `brief` record each single request: what was sent, the tokens it spent and each block it received. The file carries the project's content and the model's replies; the model credential is replaced with `[redacted]`. The run names the file on stderr, also when it ends in an error. Any value other than `1` or `0` exits 2 with `fiddle::factory::transcript_switch` before a model request.
+Every observed capability records its model requests under `[report] dir/transcript` unless `FIDDLE_TRANSCRIPT=0`. `fiddle.cve` records its agent loop. `toil`, `github.pull_request` and `brief` record each single request: what was sent, the tokens it spent and each block it received. The file carries the project's content and the model's replies; fiddle writes a redaction marker in place of the model credential. The run names the file on stderr, also when it ends in an error. Any value other than `1` or `0` exits 2 with `fiddle::factory::transcript_switch` before a model request.
 
 ## Spool retention
 

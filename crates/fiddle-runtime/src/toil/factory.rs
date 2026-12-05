@@ -967,6 +967,7 @@ mod tests {
                 std::time::Duration::from_secs(5),
             ),
             cancel,
+            recorder: Recorder::off(),
         };
         let refused = reviewer.diff("main", "main").await.unwrap_err();
         assert!(refused.0.contains("cancelled"), "{refused}");
