@@ -2272,6 +2272,7 @@ fn go_noting(
                     cost: None,
                 },
                 metering: Metering::Tokens(contract()),
+                calls: None,
             }),
             context: None,
             resources: Pools::default(),

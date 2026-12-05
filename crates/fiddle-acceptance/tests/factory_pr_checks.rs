@@ -36,6 +36,8 @@ const MODEL_KEY: &str = "sk-model-sentinel-pr-checks-must-never-be-printed-5c21"
 const FORGE_TOKEN: &str = "ghp_forge_sentinel_pr_checks_never_printed_83d0";
 const REMOTE_MARK: &str = "remote-mark-pr-checks-71be";
 const SECRETS: [&str; 3] = [MODEL_KEY, FORGE_TOKEN, REMOTE_MARK];
+const LEDGER_VARIABLE: &str = "FIDDLE_LEDGER_TOKEN_UNDER_TEST";
+const LEDGER_TOKEN: &str = "fl-pr-checks-ledger-token-never-printed-61aa";
 
 const LEGACY_INSPECT_KEYS: &[&str] = &[
     "assessment",
@@ -401,6 +403,7 @@ impl World {
             .args(["--config", config.to_str().unwrap()])
             .env(MODEL_VARIABLE, MODEL_KEY)
             .env(FORGE_VARIABLE, FORGE_TOKEN)
+            .env(LEDGER_VARIABLE, LEDGER_TOKEN)
             .output()
             .unwrap();
         Launched {
@@ -412,6 +415,20 @@ impl World {
 
     fn run(&self) -> Launched {
         self.observed("run")
+    }
+
+    fn ledgered(&self, ledger: &support::Ledger) {
+        let spool = self.dir.path().join("ledger-spool").join("fiddle.ndjson");
+        let mut document = std::fs::read_to_string(&self.config).unwrap();
+        document.push_str(&format!(
+            "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_VARIABLE}\" }}\n\
+             actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
+             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n\
+             waiting = {{ outcome = \"waiting\" }}\n",
+            ledger.url,
+            toml_string(&spool),
+        ));
+        std::fs::write(&self.config, document).unwrap();
     }
 
     fn observed(&self, command: &str) -> Launched {
@@ -1034,4 +1051,52 @@ fn an_observed_pull_request_run_records_each_model_request() {
     for secret in SECRETS {
         assert!(!text.contains(secret), "no secret in the transcript");
     }
+}
+
+#[test]
+fn a_run_whose_completion_step_fails_still_exports_what_it_charged() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::hooked(
+        Ci::Passed,
+        Some(Box::new(|stub: &Path| {
+            let file = stub.join("pulls_by_number").join(format!("{NUMBER}.json"));
+            let mut held: Value =
+                serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            held["head"]["sha"] = json!("not-a-commit");
+            std::fs::write(&file, held.to_string()).unwrap();
+        })),
+    );
+    world.ledgered(&ledger);
+    let run = world.run();
+    let served = world.gateway.served() as u64;
+    let posted: Vec<Value> = ledger
+        .posted()
+        .iter()
+        .map(|batch| serde_json::from_slice(batch).unwrap())
+        .collect();
+    println!(
+        "{:#} after {served} served requests, posted {posted:#?}",
+        run.summary()
+    );
+    assert_eq!(run.code, Some(11), "{:#}", run.summary());
+    assert!(
+        run.stderr
+            .contains("could not be read to name its published head"),
+        "the completion step failed: {:#}",
+        run.summary()
+    );
+    assert!(
+        run.stderr.contains("export = delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(posted.len(), 1, "{:#}", run.summary());
+    let usage = posted[0]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["type"] == "run.finished")
+        .map(|record| record["usage"].clone())
+        .unwrap();
+    assert_eq!(usage[0]["calls"], json!(served), "{usage}");
 }

@@ -3,7 +3,7 @@ use super::record::{
     RunStarted, StateChange, StateChanged, Timestamp, Trigger, Usage, UsageCounts, UsageLine,
     WriteBatch, WriteRecord,
 };
-use crate::journal::ModelCall;
+use super::usage::ModelCall;
 use fiddle_core::AttemptId;
 use serde::Serialize;
 use std::collections::BTreeMap;

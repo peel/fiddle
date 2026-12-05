@@ -44,6 +44,8 @@ const JIRA_TOKEN: &str = "JIRA_API_TOKEN";
 const MODEL_SENTINEL: &str = "sk-observed-toil-sentinel-never-printed-5e1d";
 const FORGE_SENTINEL: &str = "ghp_observed_toil_sentinel_never_printed_77ac";
 const JIRA_SENTINEL: &str = "observed-toil-tracker-token-never-printed-c0de";
+const LEDGER_TOKEN: &str = "fl-observed-ledger-token-never-printed-4b1c";
+const LEDGER_TOKEN_VARIABLE: &str = "FIDDLE_LEDGER_TOKEN_UNDER_TEST";
 const SECRETS: [&str; 3] = [MODEL_SENTINEL, FORGE_SENTINEL, JIRA_SENTINEL];
 
 const REPAIRED: &str = support::REPAIRED_FIXTURE;
@@ -756,26 +758,117 @@ impl World {
         git(&self.record_clone, &["config", "maintenance.auto", "false"]);
     }
 
-    fn launch(&self, config: &Path, args: &[&str]) -> Launched {
-        self.launch_switched(config, args, None)
+    fn ledgered(&self, ledger: &support::Ledger) {
+        let spool = self
+            .scenario
+            .dir()
+            .join("ledger-spool")
+            .join("fiddle.ndjson");
+        let mut document = std::fs::read_to_string(&self.observed_config).unwrap();
+        document.push_str(&format!(
+            "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\n\
+             actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
+             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n\
+             waiting = {{ outcome = \"waiting\" }}\nhanded_off = {{ outcome = \"rejected\" }}\n",
+            ledger.url,
+            toml_string(&spool),
+        ));
+        std::fs::write(&self.observed_config, document).unwrap();
     }
 
-    fn launch_switched(&self, config: &Path, args: &[&str], switch: Option<&str>) -> Launched {
+    fn raise_ledgered(&self, calls: u64) -> Launched {
+        let calls = calls.to_string();
+        self.launch_with(
+            &self.observed_config,
+            &[
+                "budget",
+                "raise",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                "{}",
+                "--operator",
+                "an-operator",
+                "--reason",
+                "the run needs more calls",
+                "--max-calls",
+                &calls,
+            ],
+            &[(LEDGER_TOKEN_VARIABLE, LEDGER_TOKEN)],
+        )
+    }
+
+    fn budgeted(&self, calls: u64) {
+        let document = std::fs::read_to_string(&self.observed_config).unwrap();
+        assert!(document.contains("max_calls = 12\n"));
+        std::fs::write(
+            &self.observed_config,
+            document.replace("max_calls = 12\n", &format!("max_calls = {calls}\n")),
+        )
+        .unwrap();
+    }
+
+    fn run_ledgered_human(&self) -> Launched {
+        self.launched(
+            &self.observed_config,
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                "{}",
+            ],
+            &[(LEDGER_TOKEN_VARIABLE, LEDGER_TOKEN)],
+            &[],
+        )
+    }
+
+    fn run_ledgered(&self, token: &str) -> Launched {
+        self.launch_with(
+            &self.observed_config,
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                "{}",
+            ],
+            &[(LEDGER_TOKEN_VARIABLE, token)],
+        )
+    }
+
+    fn launch(&self, config: &Path, args: &[&str]) -> Launched {
+        self.launch_with(config, args, &[])
+    }
+
+    fn launch_with(&self, config: &Path, args: &[&str], extra: &[(&str, &str)]) -> Launched {
+        self.launched(config, args, extra, &["--json"])
+    }
+
+    fn launched(
+        &self,
+        config: &Path,
+        args: &[&str],
+        extra: &[(&str, &str)],
+        format: &[&str],
+    ) -> Launched {
         let mut command = std::process::Command::new(support::fiddle_binary());
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
         }
         command.env_remove(support::TRANSCRIPT_SWITCH);
-        if let Some(value) = switch {
-            command.env(support::TRANSCRIPT_SWITCH, value);
-        }
         let out = command
             .args(args)
-            .args(["--config", path(config), "--json"])
+            .args(["--config", path(config)])
+            .args(format)
             .env(MODEL_CREDENTIAL, MODEL_SENTINEL)
             .env(FORGE_CREDENTIAL, FORGE_SENTINEL)
             .env(JIRA_USER, "nobody@example.com")
             .env(JIRA_TOKEN, JIRA_SENTINEL)
+            .envs(extra.iter().copied())
             .output()
             .unwrap();
         Launched {
@@ -790,11 +883,15 @@ impl World {
     }
 
     fn run_switched(&self, route: Route, switch: Option<&str>) -> Launched {
+        let extra: Vec<(&str, &str)> = switch
+            .map(|value| (support::TRANSCRIPT_SWITCH, value))
+            .into_iter()
+            .collect();
         match route {
             Route::Legacy => {
-                self.launch_switched(&self.scenario.config_path(), &["run", REFERENCE], switch)
+                self.launch_with(&self.scenario.config_path(), &["run", REFERENCE], &extra)
             }
-            Route::Observed => self.launch_switched(
+            Route::Observed => self.launch_with(
                 &self.observed_config,
                 &[
                     "run",
@@ -804,7 +901,7 @@ impl World {
                     "--input",
                     "{}",
                 ],
-                switch,
+                &extra,
             ),
         }
     }
@@ -1723,4 +1820,211 @@ fn an_observed_toil_run_records_one_sent_record_for_each_model_request() {
         0,
         "0 turns the transcript off"
     );
+}
+
+#[test]
+fn an_observed_toil_run_exports_one_run_with_one_usage_line_for_its_model() {
+    let token = LEDGER_TOKEN;
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::paired("eligible", Route::Observed);
+    world.ledgered(&ledger);
+    let run = world.run_ledgered(token);
+    let served = world.gateway.served() as u64;
+    let posted = ledger.posted();
+    assert_eq!(
+        posted.len(),
+        1,
+        "one batch at the activation boundary: {:#}",
+        run.summary()
+    );
+    let batch: Value = serde_json::from_slice(&posted[0]).unwrap();
+    let finished: Vec<&Value> = batch["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == "run.finished")
+        .collect();
+    assert_eq!(finished.len(), 1, "{batch:#}");
+    let usage = &finished[0]["usage"];
+    println!("usage {usage} over {served} model requests");
+    assert!(served > 0);
+    assert_eq!(usage.as_array().map(Vec::len), Some(1), "{batch:#}");
+    assert_eq!(usage[0]["model"], json!("a-model"), "{batch:#}");
+    assert_eq!(
+        usage[0]["calls"],
+        json!(served),
+        "one call per served request: {batch:#}"
+    );
+    assert_eq!(usage[0]["input_tokens"], json!(150 * served), "{batch:#}");
+    assert_eq!(
+        run.payload()["export"]["status"],
+        json!("delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert!(!run.stdout.contains(token) && !run.stderr.contains(token));
+    assert!(!String::from_utf8_lossy(&posted[0]).contains(token));
+}
+
+fn batches(ledger: &support::Ledger) -> Vec<Value> {
+    ledger
+        .posted()
+        .iter()
+        .map(|batch| serde_json::from_slice(batch).unwrap())
+        .collect()
+}
+
+fn finished_usage(batch: &Value) -> Value {
+    batch["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["type"] == "run.finished")
+        .map(|record| record["usage"].clone())
+        .unwrap_or(Value::Null)
+}
+
+#[test]
+fn a_suspended_run_and_its_resume_export_every_charged_call_once() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("eligible");
+    world.budgeted(3);
+    world.ledgered(&ledger);
+    let first = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(first.code, Some(10), "{:#}", first.summary());
+    let suspended = world.gateway.served() as u64;
+    assert!(suspended > 0, "the run spends before it suspends");
+    std::thread::sleep(LEASE_LAPSE);
+    let raised = world.raise_ledgered(12);
+    assert_eq!(raised.code, Some(0), "{:#}", raised.summary());
+    let resumed = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(resumed.code, Some(0), "{:#}", resumed.summary());
+    let served = world.gateway.served() as u64;
+    assert!(served > suspended, "the resume sends its own requests");
+    let usage: Vec<Value> = batches(&ledger).iter().map(finished_usage).collect();
+    println!("usage {usage:?} over {suspended} then {served} served requests");
+    assert_eq!(usage.len(), 2, "one batch for each run: {usage:?}");
+    assert_eq!(usage[0][0]["calls"], json!(suspended), "{usage:?}");
+    assert_eq!(
+        usage[0][0]["input_tokens"],
+        json!(150 * suspended),
+        "{usage:?}"
+    );
+    assert_eq!(usage[1][0]["calls"], json!(served - suspended), "{usage:?}");
+    assert_eq!(
+        usage[1][0]["input_tokens"],
+        json!(150 * (served - suspended)),
+        "{usage:?}"
+    );
+}
+
+#[test]
+fn a_rejected_observed_run_exports_the_calls_it_charged() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("rejected");
+    world.ledgered(&ledger);
+    let run = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(run.code, Some(12), "{:#}", run.summary());
+    let served = world.gateway.served() as u64;
+    let posted = batches(&ledger);
+    assert_eq!(posted.len(), 1, "{:#}", run.summary());
+    let finished: Vec<&Value> = posted[0]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["type"] == "run.finished")
+        .collect();
+    println!("{} over {served} served requests", finished[0]);
+    assert_eq!(finished[0]["outcome"], json!("rejected"), "{:#}", posted[0]);
+    assert_eq!(
+        finished[0]["usage"][0]["calls"],
+        json!(served),
+        "{:#}",
+        posted[0]
+    );
+    assert!(run.stderr.contains("export = delivered"), "{}", run.stderr);
+    assert!(!run.stderr.contains(LEDGER_TOKEN) && !run.stdout.contains(LEDGER_TOKEN));
+}
+
+#[test]
+fn a_rerun_with_no_new_request_exports_no_usage_and_counts_nothing_twice() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("eligible");
+    world.ledgered(&ledger);
+    let first = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(first.code, Some(0), "{:#}", first.summary());
+    let paid = world.gateway.served() as u64;
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let rerun = world.run_ledgered(LEDGER_TOKEN);
+    assert_eq!(rerun.code, Some(0), "{:#}", rerun.summary());
+    assert_eq!(
+        world.gateway.served() as u64,
+        paid,
+        "the rerun sends no request"
+    );
+    assert_eq!(
+        rerun.payload()["export"]["status"],
+        json!("delivered"),
+        "{:#}",
+        rerun.summary()
+    );
+    let usage: Vec<Value> = batches(&ledger).iter().map(finished_usage).collect();
+    println!("usage {usage:?} after {paid} served requests");
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    assert_eq!(usage[0][0]["calls"], json!(paid), "{usage:?}");
+    assert_eq!(usage[1], json!([]), "the rerun charged nothing: {usage:?}");
+}
+
+#[test]
+fn a_human_observed_run_prints_its_export() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::leasing("eligible");
+    world.ledgered(&ledger);
+    let run = world.run_ledgered_human();
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
+    println!("{}", run.stdout);
+    assert!(
+        run.stdout.lines().any(|line| line == "export = delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(ledger.posted().len(), 1);
+    assert!(!run.stdout.contains(LEDGER_TOKEN) && !run.stderr.contains(LEDGER_TOKEN));
+}
+
+#[test]
+fn a_charged_request_the_log_never_saw_refuses_the_export() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let unanswered = (0..12)
+        .map(|_| {
+            choosing(
+                vec![
+                    (AMBIGUITY_NEEDLE, said(&judgement("eligible").to_string())),
+                    (
+                        VERDICT_NEEDLE,
+                        support::refused(500, "Internal Server Error", json!({"error": "lost"})),
+                    ),
+                ],
+                said(&observed_answer("eligible")),
+            )
+        })
+        .collect();
+    let world = World::built("eligible", unanswered, SHORT_LEASE, "");
+    world.ledgered(&ledger);
+    let run = world.run_ledgered(LEDGER_TOKEN);
+    let served = world.gateway.served();
+    println!("{:#} after {served} served requests", run.summary());
+    assert!(served > 0);
+    assert!(
+        run.stderr.contains("export = unexported"),
+        "{:#}",
+        run.summary()
+    );
+    let unrecorded = format!(
+        "{served} model calls were answered and the journal holds {}",
+        served - 1
+    );
+    assert!(run.stderr.contains(&unrecorded), "{:#}", run.summary());
+    assert!(ledger.posted().is_empty(), "nothing is posted");
 }

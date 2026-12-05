@@ -4,14 +4,14 @@ use super::project::{
 };
 use super::record::{LedgerRecordError, Name, RecordId, Ref, Timestamp, Trigger, WriteBatch};
 use super::spool::{Delivery, Flushed, Spool, SpoolError};
+use super::usage::ModelCall;
 use crate::effect::{
     AdapterError, AuthorizedEffect, DeploymentPolicy, DynEffect, Effect, EffectContext,
     EffectError, EffectOutcome, EffectPhase, EffectTrace, ErasedReceipt, ExecutionStep, Executor,
     FromStepParams, ObservedState, ReadRetry, StepParams,
 };
 use crate::evidence::EvidenceError;
-use crate::journal::ModelCall;
-use fiddle_core::{CapabilityId, DeploymentRule, EffectName, ReportBundle, RunOutcome};
+use fiddle_core::{AttemptId, CapabilityId, DeploymentRule, EffectName, ReportBundle, RunOutcome};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -71,6 +71,32 @@ pub fn activation(activated: &Activated<'_>) -> Activation {
         produced: Vec::new(),
         checks: Vec::new(),
         calls: activated.calls.to_vec(),
+        estimate: None,
+    }
+}
+
+pub struct ObservedRun<'a> {
+    pub attempt: AttemptId,
+    pub reference: &'a str,
+    pub outcome: &'a RunOutcome,
+    pub calls: &'a [ModelCall],
+    pub trigger: Trigger,
+    pub started: SystemTime,
+    pub finished: SystemTime,
+}
+
+pub fn observed_activation(run: &ObservedRun<'_>) -> Activation {
+    Activation {
+        attempt: run.attempt.clone(),
+        resumes: None,
+        trigger: run.trigger,
+        started_at: timestamp(run.started),
+        finished_at: timestamp(run.finished),
+        request: Ref::parse(run.reference).ok(),
+        outcome: activation_outcome(run.outcome),
+        produced: Vec::new(),
+        checks: Vec::new(),
+        calls: run.calls.to_vec(),
         estimate: None,
     }
 }

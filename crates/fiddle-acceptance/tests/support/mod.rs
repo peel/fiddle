@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tempfile::TempDir;
 
+pub const LEDGER_FACTORY: &str = "fiddle-lane";
+
 pub fn fiddle_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
@@ -2859,4 +2861,173 @@ pub fn tracked_files(tree: &Path) -> std::collections::BTreeMap<String, Vec<u8>>
         tree.display()
     );
     files
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Answers {
+    Factory,
+    Person,
+    RefusingTheToken,
+    RefusingTheSchema,
+    IdentityUnavailable,
+}
+
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub method: String,
+    pub path: String,
+    pub authorization: String,
+    pub body: Vec<u8>,
+}
+
+pub struct Ledger {
+    pub url: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
+}
+
+impl Ledger {
+    pub fn answering(answers: Answers) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorder = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let recorder = std::sync::Arc::clone(&recorder);
+                std::thread::spawn(move || serve(stream, answers, &recorder));
+            }
+        });
+        Ledger { url, seen }
+    }
+
+    pub fn offline() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        drop(listener);
+        Ledger {
+            url,
+            seen: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn seen(&self) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn posted(&self) -> Vec<Vec<u8>> {
+        self.seen()
+            .into_iter()
+            .filter(|seen| seen.method == "POST" && seen.path == "/v1/records")
+            .map(|seen| seen.body)
+            .collect()
+    }
+}
+
+pub fn serve(
+    mut stream: std::net::TcpStream,
+    answers: Answers,
+    seen: &std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
+) {
+    use std::io::{Read, Write};
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head = loop {
+        if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    };
+    let head_text = String::from_utf8_lossy(&request[..head]).to_string();
+    let header = |name: &str| {
+        head_text
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let length: usize = header("content-length").parse().unwrap_or(0);
+    while request.len() < head + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let mut first = head_text.lines().next().unwrap_or("").split_whitespace();
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let body = request[head..].to_vec();
+    seen.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(Seen {
+            method: method.clone(),
+            path: path.clone(),
+            authorization: header("authorization"),
+            body: body.clone(),
+        });
+    let (status, answer) = match (method.as_str(), path.as_str(), answers) {
+        ("GET", "/v1/whoami", Answers::Person) => (
+            200,
+            serde_json::json!({"kind": "person", "subject": "someone@example.com"}),
+        ),
+        ("GET", "/v1/whoami", Answers::IdentityUnavailable) => {
+            (503, serde_json::json!({"error": "unavailable"}))
+        }
+        ("POST", "/v1/records", Answers::IdentityUnavailable) => {
+            let records = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|batch| batch["records"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            (
+                200,
+                serde_json::json!({"accepted": records, "duplicates": 0}),
+            )
+        }
+        ("GET", "/v1/whoami", Answers::RefusingTheToken) => {
+            (401, serde_json::json!({"error": "the token is revoked"}))
+        }
+        ("GET", "/v1/whoami", _) => (
+            200,
+            serde_json::json!({"kind": "factory", "subject": LEDGER_FACTORY}),
+        ),
+        ("POST", "/v1/records", Answers::Factory) => {
+            let records = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|batch| batch["records"].as_array().map(Vec::len))
+                .unwrap_or(0);
+            (
+                200,
+                serde_json::json!({"accepted": records, "duplicates": 0}),
+            )
+        }
+        ("POST", "/v1/records", Answers::RefusingTheSchema) => (
+            400,
+            serde_json::json!({"error": "records[0]: the schema refuses this record", "record_index": 0}),
+        ),
+        ("POST", "/v1/records", Answers::RefusingTheToken) => {
+            (401, serde_json::json!({"error": "the token is revoked"}))
+        }
+        ("POST", "/v1/records", Answers::Person) => (
+            403,
+            serde_json::json!({"error": "a person token writes no run"}),
+        ),
+        _ => (404, serde_json::json!({"error": "no such route"})),
+    };
+    let text = answer.to_string();
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+            text.len()
+        )
+        .as_bytes(),
+    );
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Both);
 }

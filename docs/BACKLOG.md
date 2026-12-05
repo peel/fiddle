@@ -3536,3 +3536,28 @@ factory/trial.rs:490 builds the pilot MigrationConfig with no transcript. No dep
 
 Origin: implementation (bean `fiddle-2sru`, fiddle-4izo Task 3.1)
 Tags: #debt #factory #transcript
+
+### 2026-12-04 — Leftovers from exporting observed runs to the ledger
+U4 of fiddle-4izo (beans `fiddle-lmaf`, `fiddle-j26w`) passed two evaluations at be9a774. These points
+cause no double count and print no token:
+
+- An error run with no logged call whose charge is unknown (a failed settlement or two failed reads)
+  exports nothing and prints no `export =` line, although a request may have been charged after it was
+  sent. ADR 099 says "no logged and no charged call", which is wider than the code.
+- No test covers `read_twice` when the first read fails, or when both fail.
+- `factory_pr_checks.rs` sets `LEDGER_TOKEN` but does not put it in `SECRETS`, so its completion test
+  does not check that the token stays out.
+- An unsettled envelope is refused with the "record was not read" reason. It needs its own reason.
+- The gap message says "3 model calls were answered and the journal holds 2". On the observed route the
+  record charged 3 and the log holds the 2 answered calls, so the roles are swapped.
+- ADR 099 does not cite `factory_pr_checks.rs`, keeps two Measured lists, and claims the per-envelope
+  charge excludes a concurrent holder without saying no test drives one.
+- A process that dies after its envelopes settle and before it exports leaves that spend out of the
+  ledger (ADR 099, known limit).
+
+Action: export `usage_unread` when the charge is unknown, add the two tests and the secret, give the
+unsettled envelope its own reason, fix the gap wording and the ADR.
+
+Origin: evaluation (fiddle-4izo U4, evaluations 1-4)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory #ledger
