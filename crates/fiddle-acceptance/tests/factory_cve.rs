@@ -3112,6 +3112,7 @@ fn a_model_key_the_agent_handles_is_redacted_in_the_transcript() {
         text.iter().all(|line| !line.contains(MODEL_KEY)),
         "the model key is in no transcript record"
     );
+    assert!(!run.stderr.contains(MODEL_KEY), "{:#}", run.summary());
 }
 
 #[test]

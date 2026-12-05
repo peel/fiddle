@@ -170,6 +170,7 @@ const EXCERPT_LIMIT: usize = 240;
 #[derive(Clone, Default)]
 pub struct Redaction {
     credential: Option<String>,
+    also: Vec<String>,
 }
 
 impl Redaction {
@@ -178,12 +179,21 @@ impl Redaction {
             true => Redaction::unknown(),
             false => Redaction {
                 credential: Some(credential.to_string()),
+                also: Vec::new(),
             },
         }
     }
 
     pub fn unknown() -> Self {
-        Redaction { credential: None }
+        Redaction::default()
+    }
+
+    pub fn also(mut self, secret: &str) -> Self {
+        if !secret.is_empty() {
+            self.also.push(secret.to_string());
+            self.also.sort_by_key(|held| std::cmp::Reverse(held.len()));
+        }
+        self
     }
 
     pub fn excerpt(&self, text: &str) -> Option<String> {
@@ -196,7 +206,12 @@ impl Redaction {
 
     pub fn redacted(&self, text: &str, limit: usize) -> Option<Redacted> {
         let credential = self.credential.as_deref()?;
-        let replaced = text.replace(credential, REDACTED);
+        let replaced = self
+            .also
+            .iter()
+            .fold(text.replace(credential, REDACTED), |held, secret| {
+                held.replace(secret.as_str(), REDACTED)
+            });
         Some(cut(replaced.trim(), limit))
     }
 }
@@ -440,6 +455,30 @@ mod tests {
         assert_eq!(
             newline, "\"first\\nsecond\"",
             "an excerpt is escaped, so a body cannot forge a second line: {newline}"
+        );
+    }
+
+    #[test]
+    fn a_redaction_replaces_every_secret_it_was_given() {
+        const FORGE: &str = "ghp_unit_forge_must_not_appear_7c1e";
+        const TRACKER: &str = "tracker-unit-must-not-appear-90ad";
+        let redaction = Redaction::of(SECRET).also(FORGE).also("").also(TRACKER);
+        let held = redaction
+            .redacted(&format!("{SECRET} {FORGE} {TRACKER} kept"), usize::MAX)
+            .expect("a known credential yields text")
+            .text;
+        assert_eq!(held, "[redacted] [redacted] [redacted] kept");
+        assert!(
+            Redaction::unknown()
+                .also(FORGE)
+                .redacted(FORGE, usize::MAX)
+                .is_none(),
+            "a redaction without the model credential still withholds every text"
+        );
+        let rendered = format!("{redaction:?}");
+        assert!(
+            !rendered.contains(FORGE) && !rendered.contains(TRACKER),
+            "{rendered}"
         );
     }
 

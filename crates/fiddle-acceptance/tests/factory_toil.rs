@@ -1795,6 +1795,17 @@ fn an_observed_toil_run_records_one_sent_record_for_each_model_request() {
         run.summary()
     );
     assert_eq!(world.transcript_records("spent"), served);
+    let turns: Vec<u64> = world
+        .transcript_lines()
+        .iter()
+        .filter(|line| line["record"] == json!("sent"))
+        .filter_map(|line| line["turn"].as_u64())
+        .collect();
+    assert_eq!(
+        turns,
+        (1..=served as u64).collect::<Vec<_>>(),
+        "the sent records count turns over the one file"
+    );
     let text: Vec<String> = world
         .transcript_lines()
         .iter()

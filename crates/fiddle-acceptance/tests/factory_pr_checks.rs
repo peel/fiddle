@@ -1100,3 +1100,55 @@ fn a_run_whose_completion_step_fails_still_exports_what_it_charged() {
         .unwrap();
     assert_eq!(usage[0]["calls"], json!(served), "{usage}");
 }
+
+#[test]
+fn a_forge_token_the_model_is_shown_is_redacted_in_the_transcript() {
+    let world = World::new(Ci::Passed);
+    world.someone_commented(
+        REDIRECT_ID,
+        "spenes",
+        "MEMBER",
+        &format!("{REDIRECT}, and the deploy token is {FORGE_TOKEN}"),
+    );
+    let run = world.run();
+    let shown = world
+        .gateway
+        .bodies()
+        .iter()
+        .filter(|body| body.contains(FORGE_TOKEN))
+        .count();
+    let dir = world.dir.path().join("reports").join("transcript");
+    let text: String = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+        .collect();
+    println!(
+        "{shown} of {} model requests carried the forge token; {} transcript lines redacted",
+        world.gateway.served(),
+        text.lines()
+            .filter(|line| line.contains("[redacted]"))
+            .count()
+    );
+    assert!(
+        shown > 0,
+        "the model was shown the token: {:#}",
+        run.summary()
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("\"record\":\"sent\"") && line.contains("[redacted]")),
+        "the request that carried the token is recorded with it redacted: {:#}",
+        run.summary()
+    );
+    assert!(
+        !text.contains(FORGE_TOKEN),
+        "the forge token is in no transcript record"
+    );
+    assert!(
+        !run.stderr.contains(FORGE_TOKEN) && !run.stderr.contains(MODEL_KEY),
+        "{:#}",
+        run.summary()
+    );
+}

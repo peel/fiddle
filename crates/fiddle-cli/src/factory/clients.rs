@@ -9,7 +9,7 @@ use fiddle_runtime::capture::{Capture, Capturing, Costs};
 use fiddle_runtime::cve::factory::Deployment;
 use fiddle_runtime::effect::EffectContext;
 use fiddle_runtime::gateway::{
-    captured_messages_model, completion_model, Gateway, Protocol, Thinking,
+    captured_messages_model, completion_model, Gateway, Protocol, Redaction, Thinking,
 };
 use fiddle_runtime::git::GitCli;
 use fiddle_runtime::github::GhCli;
@@ -92,7 +92,9 @@ pub struct Clients {
     github: Resolved<GitHubSettings>,
     cve: Resolved<Deployment>,
     result_bytes: Option<usize>,
+    ledger_token: Option<String>,
     transcripts: Option<Transcripts>,
+    recorder: Recorder,
 }
 
 impl std::fmt::Debug for Clients {
@@ -267,13 +269,42 @@ impl Clients {
                 .as_ref()
                 .and_then(|orchestration| orchestration.cve.as_ref())
                 .map(|sweep| deployment(config, sweep)),
+            ledger_token: config
+                .ledger
+                .as_ref()
+                .and_then(|ledger| std::env::var(&ledger.token.env).ok()),
             transcripts: None,
+            recorder: Recorder::off(),
         }
     }
 
     pub fn recording(mut self, transcripts: Option<Transcripts>) -> Clients {
+        let key = self
+            .model
+            .as_ref()
+            .and_then(|model| model.as_ref().ok())
+            .map_or("", |model| model.key.as_str());
+        let redaction = self.covering(Redaction::of(key));
+        self.recorder = transcripts
+            .clone()
+            .map_or_else(Recorder::off, |transcripts| {
+                Recorder::into(transcripts, redaction)
+            });
         self.transcripts = transcripts;
         self
+    }
+
+    fn covering(&self, redaction: Redaction) -> Redaction {
+        let jira = self.jira.as_ref().and_then(|jira| jira.as_ref().ok());
+        let github = self.github.as_ref().and_then(|github| github.as_ref().ok());
+        [
+            jira.map(|jira| jira.token.as_str()),
+            github.map(|github| github.token.as_str()),
+            self.ledger_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(redaction, Redaction::also)
     }
 
     pub fn transcripts(&self) -> Option<&Transcripts> {
@@ -308,12 +339,8 @@ impl Clients {
             &model.model,
         )
         .map(|gateway| Gateway {
-            recorder: self
-                .transcripts
-                .clone()
-                .map_or_else(Recorder::off, |transcripts| {
-                    Recorder::into(transcripts, gateway.redaction.clone())
-                }),
+            redaction: self.covering(gateway.redaction),
+            recorder: self.recorder.clone(),
             ..gateway
         })
         .map_err(|_| ClientRefusal::Unbuilt { table: AGENT_TABLE })

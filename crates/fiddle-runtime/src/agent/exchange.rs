@@ -12,7 +12,14 @@ use crate::gateway::{Protocol, Redaction, Transport};
 
 #[derive(Clone, Default)]
 pub struct Recorder {
-    held: Option<(Transcripts, Redaction)>,
+    held: Option<Held>,
+}
+
+#[derive(Clone)]
+struct Held {
+    transcripts: Transcripts,
+    redaction: Redaction,
+    turns: Arc<AtomicU64>,
 }
 
 impl Recorder {
@@ -22,7 +29,11 @@ impl Recorder {
 
     pub fn into(transcripts: Transcripts, redaction: Redaction) -> Recorder {
         Recorder {
-            held: Some((transcripts, redaction)),
+            held: Some(Held {
+                transcripts,
+                redaction,
+                turns: Arc::new(AtomicU64::new(0)),
+            }),
         }
     }
 
@@ -30,7 +41,6 @@ impl Recorder {
         Recorded {
             model,
             recorder: self.clone(),
-            calls: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -39,7 +49,6 @@ impl Recorder {
 pub struct Recorded<M> {
     model: M,
     recorder: Recorder,
-    calls: Arc<AtomicU64>,
 }
 
 impl<M: Transport> Transport for Recorded<M> {
@@ -79,10 +88,15 @@ where
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        let Some((transcripts, redaction)) = &self.recorder.held else {
+        let Some(Held {
+            transcripts,
+            redaction,
+            turns,
+        }) = &self.recorder.held
+        else {
             return self.model.completion(request).await;
         };
-        let turn = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let turn = turns.fetch_add(1, Ordering::Relaxed) + 1;
         transcripts.append(
             redaction,
             Record::of(SENT).number("turn", turn).text(
@@ -164,5 +178,23 @@ mod tests {
             AssistantContent::text("unseen"),
             "an off recorder passes the answer through"
         );
+    }
+
+    #[tokio::test]
+    async fn every_wrapper_of_one_recorder_counts_turns_in_one_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcripts = Transcripts::under(dir.path(), "turns");
+        let recorder = Recorder::into(transcripts.clone(), Redaction::of(SECRET));
+        for answer in ["first", "second", "third"] {
+            let model = recorder.wrap(MockCompletionModel::new([MockTurn::text(answer)]));
+            let request = model.completion_request(answer).max_tokens(64).build();
+            model.completion(request).await.unwrap();
+        }
+        let turns: Vec<u64> = lines(transcripts.path())
+            .iter()
+            .filter(|line| line["record"] == serde_json::json!(SENT))
+            .filter_map(|line| line["turn"].as_u64())
+            .collect();
+        assert_eq!(turns, vec![1, 2, 3], "three wrappers share one count");
     }
 }
