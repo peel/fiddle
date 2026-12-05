@@ -3561,3 +3561,26 @@ unsettled envelope its own reason, fix the gap wording and the ADR.
 Origin: evaluation (fiddle-4izo U4, evaluations 1-4)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory #ledger
+
+### 2026-12-05 — Leftovers from transcripts on the observed route
+U3 of fiddle-4izo (beans `fiddle-2sru`, `fiddle-89s8`, `fiddle-hrp2`) passed three evaluations, the last at
+be7016d. These points print no secret:
+
+- No acceptance lane puts a forge or Jira token on the cve agent path; that path is covered by reading
+  the code only.
+- `run_logged` takes 8 arguments behind `#[allow(clippy::too_many_arguments)]`.
+- `agent::exchange::received` repeats the private `returned` in `agent/transcript.rs`, and the pull-request
+  lane carries its own copy of the `transcript_lines` helper.
+- The note on the extension route has no lane: the fixture capabilities build their own gateway and
+  record nothing.
+- `config_check` and `profile_pilot` launch without unsetting `FIDDLE_TRANSCRIPT`; neither reaches
+  `factory::transcripts` today.
+- `factory-doc-contracts.sh` checks each backticked span alone, so a serde tag such as `usage_unrecorded`
+  can only be written as plain text (bug bean filed for its silent exit on a missing table row).
+
+Action: add a cve-path token lane, fold `run_logged`'s arguments into a struct, share the helpers, and
+teach the contract script serde tags.
+
+Origin: evaluation (fiddle-4izo U3, evaluations 1-3)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory #transcript
