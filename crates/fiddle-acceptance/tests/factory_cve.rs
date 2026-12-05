@@ -217,6 +217,7 @@ struct Issue {
 #[derive(Default)]
 struct Held {
     lose_create_answer: bool,
+    creates_left: Option<usize>,
     down: bool,
     issues: Vec<Issue>,
     properties: HashMap<String, String>,
@@ -272,6 +273,10 @@ impl Tracker {
 
     fn lose_create_answer(&self) {
         self.state().lose_create_answer = true;
+    }
+
+    fn creates_only(&self, left: Option<usize>) {
+        self.state().creates_left = left;
     }
 
     fn holding(&self, key: &str, label: &str, rationale: &str) {
@@ -454,6 +459,13 @@ fn answered(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
             (200, json!({"issues": issues}).to_string())
         }
         ("POST", "/rest/api/3/issue") => {
+            if held.creates_left == Some(0) {
+                return (
+                    503,
+                    r#"{"errorMessages":["the site refuses more creates"]}"#.to_string(),
+                );
+            }
+            held.creates_left = held.creates_left.map(|left| left - 1);
             let body: Value = serde_json::from_str(sent).unwrap_or(Value::Null);
             held.next += 1;
             let key = format!("{FILING_PROJECT}-{}", held.next);
@@ -3151,7 +3163,7 @@ fn a_fixed_advisory_files_no_ticket_and_a_declined_one_files_its_legacy_ticket()
 fn without_optional_findings(shapes: &Value) -> Value {
     let mut shapes = shapes.clone();
     if let Some(scanned) = shapes["findings.json"]["scanned"].as_object_mut() {
-        for key in support::OPTIONAL_FINDINGS_KEYS {
+        for key in UNKNOWN_TO_THE_SWEEP {
             scanned.remove(key);
         }
     }
@@ -3255,10 +3267,12 @@ fn repaired_group(dispositions: &[(&str, bool)], verdict: &str) -> Vec<Answering
     .collect()
 }
 
+const UNKNOWN_TO_THE_SWEEP: [&str; 2] = ["checks_already_failing", "checks_already_passing"];
+
 fn without_optional_keys(case: &Value) -> Value {
     let mut case = case.clone();
     if let Some(scanned) = case["reports"]["findings.json"]["scanned"].as_object_mut() {
-        for key in support::OPTIONAL_FINDINGS_KEYS {
+        for key in UNKNOWN_TO_THE_SWEEP {
             scanned.remove(key);
         }
     }
@@ -3416,7 +3430,7 @@ fn without_the_filing_table(case: &Value) -> Value {
         reports.remove("filings.json");
     }
     if let Some(scanned) = case["reports"]["findings.json"]["scanned"].as_object_mut() {
-        for key in support::OPTIONAL_FINDINGS_KEYS {
+        for key in UNKNOWN_TO_THE_SWEEP {
             scanned.remove(key);
         }
     }
@@ -3693,6 +3707,18 @@ fn one_refused_advisory_in_two_packages_writes_two_rows_and_one_ticket_as_legacy
         1,
         "one ticket for the one advisory"
     );
+    let verdicts: Value =
+        serde_json::from_slice(&std::fs::read(world.reports().join("verdicts.json")).unwrap())
+            .unwrap();
+    let packages: Vec<Value> = verdicts
+        .as_array()
+        .map(|rows| rows.iter().map(|row| row["package"].clone()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        packages,
+        vec![json!(PACKAGE), json!(OTHER_PACKAGE)],
+        "a row for each package of the one advisory: {verdicts:#}"
+    );
     matches_legacy(&world, &run, "legacy-repeated-refused.json");
 }
 
@@ -3716,6 +3742,19 @@ fn a_group_that_stops_on_a_question_writes_no_row_and_exits_12_as_legacy() {
     assert!(
         world.tracker.created().is_empty(),
         "a question files nothing"
+    );
+    let findings: Value =
+        serde_json::from_slice(&std::fs::read(world.reports().join("findings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        findings["scanned"]["stopped_by_this_question"],
+        json!(QUESTION),
+        "{findings:#}"
+    );
+    assert_eq!(
+        findings["scanned"]["question_unposted"],
+        json!(["no open pull request holds this work, so the question is only in this report"]),
+        "{findings:#}"
     );
     matches_legacy(&world, &run, "legacy-question.json");
 }
@@ -3900,5 +3939,88 @@ fn a_rerun_in_another_order_or_with_one_more_advisory_files_no_second_ticket() {
         world.tracker.created().len(),
         3,
         "one more advisory files one more ticket and no second one for the others"
+    );
+}
+
+#[test]
+fn a_question_post_that_does_not_resolve_keeps_its_own_reason() {
+    let world = World::new(
+        asking_about(&[SELECTED, SECOND]),
+        Shared::Under,
+        Checks::Failing,
+    );
+    let answered = world.stub.join("script").join(format!(
+        "POST_repos_{}_issues_{SHARED_PR}_comments",
+        REPOSITORY.replace('/', "_")
+    ));
+    std::fs::write(&answered, "201 1 commit_then_die").unwrap();
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    println!("run = {:#}", run.summary());
+    assert_ne!(run.code, Some(0), "{:#}", run.summary());
+    assert_ne!(
+        run.code,
+        Some(12),
+        "a question whose post did not resolve is not read as a settled question: {:#}",
+        run.summary()
+    );
+}
+
+#[test]
+fn a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_file() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, false)], "satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.leased(SHORT_LEASE);
+    world.tracker.creates_only(Some(1));
+    let input = world.scan_file(&two_advisories_scan());
+    let broke = world.swept(&input);
+    let failed = swept_case(&world, &broke);
+    println!("failed = {failed:#}");
+    assert_eq!(
+        broke.code,
+        Some(11),
+        "the second filing failed: {:#}",
+        broke.summary()
+    );
+    assert_eq!(
+        world.remediation_branches().len(),
+        1,
+        "the push ran before the filings"
+    );
+    assert_eq!(
+        world.tracker.created().len(),
+        1,
+        "one ticket was filed before the failure"
+    );
+    let claimed: Vec<Value> = failed["tickets"]
+        .as_array()
+        .map(|tickets| {
+            tickets
+                .iter()
+                .filter(|ticket| ticket["state"] == json!("filed"))
+                .map(|ticket| ticket["finding"].clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        claimed.iter().all(|finding| finding == &json!(0)),
+        "the failing run claims no ticket it did not file: {failed:#}"
+    );
+    world.tracker.creates_only(None);
+    let resumed = swept_again(&world, &input);
+    let observed = swept_case(&world, &resumed);
+    println!("observed = {observed:#}");
+    assert_eq!(resumed.code, Some(0), "{:#}", resumed.summary());
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "each ticket is filed once"
+    );
+    assert_eq!(
+        observed["tickets"],
+        json!([{"finding": 0, "state": "filed"}, {"finding": 1, "state": "filed"}]),
+        "{observed:#}"
     );
 }
