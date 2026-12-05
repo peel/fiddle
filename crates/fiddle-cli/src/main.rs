@@ -2016,7 +2016,10 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
                         eprintln!("{note}");
                     }
                     let ended = match &swept {
-                        Ok(report) => report.ran.clone(),
+                        Ok(report) => report
+                            .ran
+                            .clone()
+                            .filter(|_| !report.refused || spent(&log)),
                         Err(error) => spent_before(error, &log),
                     };
                     let export = match (&ended, log.capability()) {
@@ -2221,8 +2224,12 @@ async fn dispatch(cli: &cli::Cli) -> Result<RunOutcome, CliError> {
     }
 }
 
+fn spent(log: &factory::RunLog) -> bool {
+    !log.calls().is_empty() || log.charged().unwrap_or(0) != 0
+}
+
 fn spent_before(error: &factory::FactoryError, log: &factory::RunLog) -> Option<RunOutcome> {
-    if log.calls().is_empty() && log.charged().unwrap_or(0) == 0 {
+    if !spent(log) {
         return None;
     }
     let reason = fiddle_core::Published::of(error.to_string());

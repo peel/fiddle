@@ -61,8 +61,7 @@ pub fn registration(clients: &Arc<Clients>) -> Registration {
     })
 }
 
-fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, FactoryError> {
-    let reference = observation.reference.as_str();
+pub(super) fn worked_reference(reference: &str) -> Result<(), FactoryError> {
     if reference != LEGACY_REFERENCE {
         return Err(FactoryError::Ineligible {
             stated: format!(
@@ -73,6 +72,11 @@ fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, Fa
             remedy: REFERENCE_REMEDY.to_string(),
         });
     }
+    Ok(())
+}
+
+fn sources(observation: &Observation<'_>) -> Result<Vec<Box<dyn FactSource>>, FactoryError> {
+    worked_reference(&observation.reference.as_str())?;
     let clients = observation.clients;
     let deployment = clients.cve().map_err(FactoryError::ClientUnresolved)?;
     let request: CveRequest =

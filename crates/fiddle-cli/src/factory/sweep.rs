@@ -26,6 +26,7 @@ pub struct SweepReport {
     pub deferred: usize,
     pub terminal: Option<TerminalKind>,
     pub ran: Option<RunOutcome>,
+    pub refused: bool,
     pub written: Vec<PathBuf>,
 }
 
@@ -68,6 +69,7 @@ fn receipts(effects: &[Stage], output: Option<&serde_json::Value>) -> Vec<(Strin
 }
 
 struct Ran {
+    refused: bool,
     outcome: RunOutcome,
     terminal: Option<TerminalKind>,
     output: Option<serde_json::Value>,
@@ -78,6 +80,7 @@ struct Ran {
 
 fn reported(report: RunReport) -> Ran {
     Ran {
+        refused: false,
         outcome: report.outcome(),
         terminal: report.terminal,
         unadmitted: None,
@@ -119,6 +122,7 @@ fn refused(refusal: FactoryError) -> Ran {
         _ => (Vec::new(), None),
     };
     Ran {
+        refused: true,
         outcome,
         terminal: None,
         output,
@@ -137,6 +141,7 @@ pub async fn sweep(
     log: &RunLog,
     recording: Option<Transcripts>,
 ) -> Result<SweepReport, FactoryError> {
+    super::cve::worked_reference(&reference.as_str())?;
     let input = input.ok_or_else(|| FactoryError::InputUnreadable {
         reason: format!("{SWEEP} takes {{}} or {{\"scan\": <path>}}"),
     })?;
@@ -259,7 +264,13 @@ pub async fn sweep(
         outcome,
         filing,
     };
-    written(sweep, deferred, ran.terminal, Some(ran.outcome), config)
+    written(
+        sweep,
+        deferred,
+        ran.terminal,
+        Some((ran.outcome, ran.refused)),
+        config,
+    )
 }
 
 fn named(chosen: &[fiddle_core::ProjectedFinding]) -> Vec<&str> {
@@ -276,7 +287,7 @@ fn written(
     sweep: Sweep,
     deferred: usize,
     terminal: Option<TerminalKind>,
-    ran: Option<RunOutcome>,
+    ran: Option<(RunOutcome, bool)>,
     config: &Config,
 ) -> Result<SweepReport, FactoryError> {
     let written = sweep
@@ -288,7 +299,8 @@ fn written(
         sweep,
         deferred,
         terminal,
-        ran,
+        refused: ran.as_ref().is_some_and(|(_, refused)| *refused),
+        ran: ran.map(|(outcome, _)| outcome),
         written,
     })
 }

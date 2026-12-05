@@ -72,7 +72,7 @@ The `fiddle` binary links four observed capabilities. Each needs `--capability` 
 | `fiddle.cve_sweep` | `cve`, and no other | `{}` to run `[scanner]`, or `{"scan": "<path>"}` |
 | `fiddle.brief` | a reference for the work; the input names the issue and the pull request | `{"issue": "<key>", "pull_request": <number>}` |
 
-`fiddle.cve_sweep` is served by `run` alone. It runs one `fiddle.cve` run over the advisories the scan selects, up to `max_findings`, and that run repairs them in one attempt with the budget of `[factory.budget]`. It writes `verdicts.json`, `findings.json` and `filings.json` in `[report] dir`, and it exits with the outcome of that run, except where legacy exits otherwise (SYSTEM.md names each case).
+`fiddle.cve_sweep` is served by `run` alone, and like `fiddle.cve` it refuses every reference except `cve` with `fiddle::factory::ineligible` and exit 2, before it reads a scan. It runs one `fiddle.cve` run over the advisories the scan selects, up to `max_findings`, and that run repairs them in one attempt with the budget of `[factory.budget]`. It writes `verdicts.json`, `findings.json` and `filings.json` in `[report] dir`, and it exits with the outcome of that run, except where legacy exits otherwise (SYSTEM.md names each case).
 
 ```bash
 fiddle --config fiddle.toml inspect jira:ISP-1 --capability toil --input '{}' --json
@@ -150,7 +150,7 @@ refusal does not replace the decoded path.
 | `fiddle::factory::amendment_refused` | 2 | `budget raise` lowers a limit, raises none, names no operator or reason, or gives a deadline that does not parse |
 | `fiddle::factory::budget_unserved` | 2 | `budget raise` on a document without `[factory]` |
 | `fiddle::factory::ineligible` | 2 | the route does not take this work |
-| `fiddle::factory::sweep_unusable` | 2 | the CVE sweep cannot read or parse its scan file, or the document names no `[orchestration.cve]` table |
+| `fiddle::factory::sweep_unusable` | 2 | the CVE sweep cannot read or parse its scan file, the input names no scan file and the document no `[scanner]` table, or the document names no `[orchestration.cve]` table |
 | `fiddle::factory::unobservable` | 2 | the capability cannot observe this reference |
 | `fiddle::factory::record_refused` | 2 | the store refuses the record namespace, the remote or the repository: an invalid `record_prefix`; a remote form, URL rewrite or configured remote of the same name that the store does not accept; a repository that takes its git directory or objects from another repository; a shallow repository; a github.com remote of another repository than `[github]`, or with no `[github]` table |
 | `fiddle::factory::transcript_switch` | 2 | `FIDDLE_TRANSCRIPT` holds a value other than `1`, `0` or nothing, after surrounding spaces are trimmed; nothing was sent to the model |
