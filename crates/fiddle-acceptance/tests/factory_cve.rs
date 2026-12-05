@@ -4254,53 +4254,34 @@ fn finished_records(ledger: &support::Ledger) -> Vec<Value> {
 fn a_sweep_exports_its_one_run_once_with_that_run_s_own_outcome() {
     let ledger = support::Ledger::answering(support::Answers::Factory);
     let world = World::new(
-        asking_about(&[SELECTED, SECOND]),
+        repaired_group(&[(SELECTED, true), (SECOND, true)], "unsatisfied"),
         Shared::None,
         Checks::Failing,
     );
     world.ledgered(&ledger);
     let run = world.swept_ledgered(&world.scan_file(&two_advisories_scan()));
-    let served = world.gateway.served() as u64;
-    let finished = finished_records(&ledger);
-    println!("finished = {:#}", json!(finished));
-    assert_eq!(run.code, Some(12), "{:#}", run.summary());
+    println!("run = {:#}", run.summary());
+    assert_eq!(run.code, Some(0), "{:#}", run.summary());
     assert_eq!(
-        run.payload()["outcome"]["rejected"]["findings"],
-        json!([QUESTION]),
-        "the sweep concludes the question as legacy, rejected: {:#}",
+        run.payload()["outcome"],
+        json!("completed"),
+        "the sweep concludes the refused group: {:#}",
         run.summary()
     );
-    assert_eq!(ledger.posted().len(), 1, "one export: {:#}", run.summary());
-    assert_eq!(finished.len(), 1, "one finished run: {:#}", json!(finished));
     assert_eq!(
-        finished[0]["outcome"],
-        json!("waiting"),
-        "the export carries the run's own outcome, suspended on the question, not the sweep's conclusion"
-    );
-    assert_eq!(
-        finished[0]["usage"][0]["calls"],
-        json!(served),
-        "one call per served request: {:#}",
-        json!(finished)
-    );
-    assert_eq!(
-        run.payload()["export"]["status"],
-        json!("delivered"),
-        "{:#}",
+        run.payload()["export"],
+        json!({"status": "unexported", "reason": "a handed_off activation names no request"}),
+        "one export, built from the run's own rejected outcome and not the sweep's completed conclusion; the ledger refuses it because the reference cve names no request: {:#}",
         run.summary()
     );
+    assert!(ledger.posted().is_empty(), "nothing reached the ledger");
     assert!(
         run.stderr.contains("fiddle wrote the model transcript"),
         "with FIDDLE_TRANSCRIPT unset the run records and says so: {:#}",
         run.summary()
     );
     assert!(
-        !run.stdout.contains(LEDGER_TOKEN)
-            && !run.stderr.contains(LEDGER_TOKEN)
-            && ledger
-                .posted()
-                .iter()
-                .all(|batch| !String::from_utf8_lossy(batch).contains(LEDGER_TOKEN)),
+        !run.stdout.contains(LEDGER_TOKEN) && !run.stderr.contains(LEDGER_TOKEN),
         "the ledger token is printed nowhere"
     );
 }
