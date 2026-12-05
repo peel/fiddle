@@ -235,6 +235,21 @@ pub fn settled(chosen: &[ProjectedFinding], ended: &Ended<'_>) -> Vec<Advisory> 
         .collect()
 }
 
+pub fn concluded(outcome: &RunOutcome, advisories: &[Advisory], filing: bool) -> RunOutcome {
+    let recorded = |advisory: &Advisory| match &advisory.state {
+        Settled::Open { row, .. } => !filing || row.legacy_label().is_some(),
+        Settled::Fixed | Settled::InProgress | Settled::AtTheBound | Settled::Unclear => false,
+    };
+    match outcome {
+        RunOutcome::Rejected { .. }
+            if !advisories.is_empty() && advisories.iter().all(recorded) =>
+        {
+            RunOutcome::Completed
+        }
+        _ => outcome.clone(),
+    }
+}
+
 pub struct Sweep {
     pub findings: CompleteFindings,
     pub advisories: Vec<Advisory>,
@@ -627,5 +642,43 @@ mod tests {
             "2 rows of 2 advisories: each is in filings.json, and a missing receipt is refused"
         );
         assert_eq!(sweep.verdicts().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_refused_group_whose_every_advisory_has_its_row_and_ticket_concludes_as_legacy() {
+        let chosen = two();
+        let refused = RunOutcome::Rejected {
+            findings: vec![Published::of("the review refused the candidate")],
+        };
+        let both = finished(&chosen, [true, true]);
+        let ended = |receipts| Ended {
+            outcome: &refused,
+            output: Some(&both),
+            unadmitted: None,
+            receipts,
+        };
+        let recorded = settled(&chosen.chosen, &ended(vec![]));
+        let partly = {
+            let mut partly = recorded.clone();
+            partly[1].state = Settled::Unclear;
+            partly
+        };
+        assert_eq!(
+            [
+                concluded(&refused, &recorded, true),
+                concluded(&refused, &recorded, false),
+                concluded(&refused, &partly, true),
+                concluded(&refused, &[], true),
+                concluded(&RunOutcome::Completed, &partly, true),
+            ],
+            [
+                RunOutcome::Completed,
+                RunOutcome::Completed,
+                refused.clone(),
+                refused.clone(),
+                RunOutcome::Completed,
+            ],
+            "every advisory with its row and its ticket concludes the sweep; one without keeps the rejection"
+        );
     }
 }

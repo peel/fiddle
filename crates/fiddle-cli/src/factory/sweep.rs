@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use fiddle_core::{InvocationRef, Published, RunOutcome};
 use fiddle_runtime::cve::factory::{filed_advisory, Unadmission, MITIGATE};
-use fiddle_runtime::cve::sweep::{selected, settled, Ended, Sweep, SWEEP};
+use fiddle_runtime::cve::sweep::{concluded, selected, settled, Ended, Sweep, SWEEP};
 use fiddle_runtime::cve::verdict::CompleteFindings;
 use fiddle_runtime::factory::agent_profile::TerminalKind;
 use fiddle_runtime::factory::runner::Stage;
@@ -245,10 +245,11 @@ pub async fn sweep(
         },
         _ => chosen.findings,
     };
+    let outcome = concluded(&ran.outcome, &advisories, filing.is_some());
     let sweep = Sweep {
         findings,
         advisories,
-        outcome: ran.outcome,
+        outcome,
         filing,
     };
     written(sweep, deferred, ran.terminal, config)
