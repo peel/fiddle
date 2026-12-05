@@ -3980,8 +3980,8 @@ fn a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_f
     println!("failed = {failed:#}");
     assert_eq!(
         broke.code,
-        Some(11),
-        "the second filing failed: {:#}",
+        Some(10),
+        "the second create was refused, so its claim is unresolved and the run waits: {:#}",
         broke.summary()
     );
     assert_eq!(
