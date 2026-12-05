@@ -3378,15 +3378,22 @@ async fn serve(
         } => {
             let reference = reference(invocation_ref)?;
             let config = config::load(&cli.config)?;
-            let report = run(
+            let recording = transcripts(&config, &reference)?;
+            let ran = run_logged(
                 application,
                 &config,
                 &cli.config,
                 &reference,
                 capability.as_deref(),
                 input.as_deref(),
+                &RunLog::new(),
+                recording.clone(),
             )
-            .await?;
+            .await;
+            if let Some(note) = recording.as_ref().and_then(render::transcript_note) {
+                eprintln!("{note}");
+            }
+            let report = ran?;
             let answer = match json {
                 true => render::factory_run_json(&report, None),
                 false => render::factory_run_human(&report),

@@ -109,6 +109,10 @@ impl World {
     }
 
     fn launch(&self, binary: &Path, args: &[&str]) -> Launched {
+        self.launch_with(binary, args, &[])
+    }
+
+    fn launch_with(&self, binary: &Path, args: &[&str], extra: &[(&str, &str)]) -> Launched {
         let mut command = std::process::Command::new(binary);
         for name in CREDENTIAL_VARS {
             command.env_remove(name);
@@ -118,6 +122,7 @@ impl World {
             .args(args)
             .args(["--config", self.s.config_path().to_str().unwrap()])
             .env(CREDENTIAL, SENTINEL)
+            .envs(extra.iter().copied())
             .output()
             .unwrap();
         Launched {
@@ -671,4 +676,32 @@ fn a_document_that_does_not_parse_reports_its_parse_error_before_any_capability_
             launched.stderr
         );
     }
+}
+
+#[test]
+fn an_extension_run_reads_the_transcript_switch_before_any_request() {
+    let world = World::new(true, false);
+    let input = echo_input().to_string();
+    let launched = world.launch_with(
+        capability_extension_binary(),
+        &[
+            "run",
+            INVOCATION_REF,
+            "--capability",
+            EXTENSION,
+            "--input",
+            &input,
+            "--json",
+        ],
+        &[(support::TRANSCRIPT_SWITCH, "true")],
+    );
+    assert_eq!(launched.code, Some(2), "{}", launched.stderr);
+    assert!(
+        launched
+            .stderr
+            .contains("fiddle::factory::transcript_switch"),
+        "{}",
+        launched.stderr
+    );
+    assert_eq!(world.gateway.served(), 0, "{}", launched.stderr);
 }
