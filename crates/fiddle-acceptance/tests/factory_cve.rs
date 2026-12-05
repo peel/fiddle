@@ -4240,16 +4240,6 @@ impl World {
     }
 }
 
-fn finished_records(ledger: &support::Ledger) -> Vec<Value> {
-    ledger
-        .posted()
-        .iter()
-        .map(|batch| serde_json::from_slice::<Value>(batch).unwrap())
-        .flat_map(|batch| batch["records"].as_array().cloned().unwrap_or_default())
-        .filter(|record| record["type"] == json!("run.finished"))
-        .collect()
-}
-
 #[test]
 fn a_sweep_exports_its_one_run_once_with_that_run_s_own_outcome() {
     let ledger = support::Ledger::answering(support::Answers::Factory);
