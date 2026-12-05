@@ -4241,3 +4241,110 @@ fn the_legacy_sweep_over_one_group_of_two_advisories_keeps_its_rows_and_tickets(
         );
     }
 }
+
+const SCAN_ONE_ADVISORY_TWO_LIBRARIES: &str = "one-advisory-two-libraries";
+
+fn a_question_over_both() -> Vec<Reply> {
+    vec![accepted(reports(serde_json::json!({
+        "changed_files": [],
+        "summary": "the two advisories can be cleared two ways, and the request does not say which",
+        "claimed_complete": false,
+        "findings": [
+            {"cve": LIBRARY_CVE, "attempted": false, "note": "waiting on the question"},
+            {"cve": SECOND_LIBRARY_CVE, "attempted": false, "note": "waiting on the question"},
+        ],
+        "stopped_by_this_question": "should the bump cover the indirect requirement too?",
+    })))]
+}
+
+#[test]
+fn the_legacy_sweep_keeps_its_rows_for_a_repeated_advisory_a_question_a_declined_group_and_nothing()
+{
+    let both_files = || {
+        vec![
+            ("go.mod", two_libraries_manifest()),
+            ("go.sum", two_libraries_sums()),
+        ]
+    };
+    let site = support::StubJira::filing_as(FILED_ISSUE);
+    let filed = |sweep: Sweep| {
+        sweep.filing_into(
+            FILING_PROJECT,
+            FILING_ISSUE_TYPE,
+            FILING_LEDGER,
+            &site.base_url(),
+        );
+        sweep
+    };
+    let cases = [
+        (
+            "legacy-repeated-fixed.json",
+            filed(Sweep::world(
+                TWO_LIBRARIES,
+                SCAN_ONE_ADVISORY_TWO_LIBRARIES,
+                SCAN_CLEAN,
+                2,
+                an_attempt(&both_files(), &[LIBRARY_CVE], &[]),
+                PASSING_CHECK,
+            )),
+        ),
+        (
+            "legacy-repeated-refused.json",
+            filed(Sweep::world(
+                TWO_LIBRARIES,
+                SCAN_ONE_ADVISORY_TWO_LIBRARIES,
+                RESCAN_CLEAN,
+                2,
+                an_attempt(&both_files(), &[LIBRARY_CVE], &[]),
+                REFUSING_CHECK,
+            )),
+        ),
+        (
+            "legacy-question.json",
+            filed(Sweep::world(
+                TWO_LIBRARIES,
+                SCAN_TWO_LIBRARIES,
+                RESCAN_CLEAN,
+                2,
+                a_question_over_both(),
+                PASSING_CHECK,
+            )),
+        ),
+        (
+            "legacy-two-declined.json",
+            filed(Sweep::world(
+                TWO_LIBRARIES,
+                SCAN_TWO_LIBRARIES,
+                SCAN_TWO_LIBRARIES,
+                2,
+                an_attempt(&[], &[], &[LIBRARY_CVE, SECOND_LIBRARY_CVE]),
+                PASSING_CHECK,
+            )),
+        ),
+        (
+            "legacy-nothing-filed.json",
+            filed(Sweep::scanning(
+                FIXED,
+                SCAN_CLEAN,
+                2,
+                a_script_no_attempt_consumes(),
+            )),
+        ),
+    ];
+    let measured: Vec<(&str, serde_json::Value)> = cases
+        .iter()
+        .map(|(case, sweep)| {
+            let run = sweep.run_filing();
+            let measured = support::sweep_case(&sweep.scenario.report_dir(), run.status.code());
+            println!("{case} = {measured:#}");
+            (*case, measured)
+        })
+        .collect();
+    for (case, measured) in measured {
+        assert_eq!(
+            support::sweep_fixture(case),
+            measured,
+            "{case} drifted from the legacy route"
+        );
+    }
+}

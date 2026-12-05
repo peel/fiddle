@@ -147,6 +147,21 @@ fn main() {
                 .to_string(),
             );
         }
+        "one-advisory-two-libraries" => {
+            banner(&args);
+            write(
+                &report,
+                report_with(
+                    libraries_carrying(&[
+                        (0, DEFAULT_LIBRARY_CVES[0]),
+                        (1, DEFAULT_LIBRARY_CVES[0]),
+                    ]),
+                    os_packages(&[]),
+                )
+                .raw()
+                .to_string(),
+            );
+        }
         "exit-nonzero-with-file" => {
             banner(&args);
             write(&report, document());

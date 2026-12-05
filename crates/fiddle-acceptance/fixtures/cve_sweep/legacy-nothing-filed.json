@@ -1,0 +1,24 @@
+{
+  "exit": 0,
+  "filing": "attempted",
+  "reports": {
+    "filings.json": {
+      "filing": "string",
+      "tickets": []
+    },
+    "findings.json": {
+      "scanned": {
+        "checks_already_passing": [
+          "string"
+        ],
+        "findings": [],
+        "libraries": "string",
+        "os_packages": "string",
+        "projected": "number"
+      }
+    },
+    "verdicts.json": []
+  },
+  "rows": [],
+  "tickets": []
+}

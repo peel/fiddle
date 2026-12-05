@@ -1,0 +1,37 @@
+{
+  "exit": 12,
+  "filing": "attempted",
+  "reports": {
+    "filings.json": {
+      "filing": "string",
+      "tickets": []
+    },
+    "findings.json": {
+      "scanned": {
+        "checks_already_passing": [
+          "string"
+        ],
+        "findings": [
+          {
+            "current": "string",
+            "cve": "string",
+            "fixedVersion": "string",
+            "package": "string",
+            "packageType": "string",
+            "severity": "string"
+          }
+        ],
+        "libraries": "string",
+        "os_packages": "string",
+        "projected": "number",
+        "question_unposted": [
+          "string"
+        ],
+        "stopped_by_this_question": "string"
+      }
+    },
+    "verdicts.json": []
+  },
+  "rows": [],
+  "tickets": []
+}

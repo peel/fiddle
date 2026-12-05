@@ -3033,7 +3033,7 @@ impl World {
 }
 
 #[test]
-fn a_sweep_refuses_a_scan_it_cannot_read_before_any_unit() {
+fn a_sweep_refuses_a_scan_it_cannot_read_before_any_run() {
     let world = World::new(
         repaired_and_judged("satisfied"),
         Shared::Under,
@@ -3056,7 +3056,7 @@ fn a_sweep_refuses_a_scan_it_cannot_read_before_any_unit() {
 }
 
 #[test]
-fn a_sweep_over_one_selected_advisory_runs_one_unit_and_writes_no_row_for_its_fix() {
+fn a_sweep_over_one_selected_advisory_runs_once_and_writes_no_row_for_its_fix() {
     let world = World::new(
         repaired_and_judged("satisfied"),
         Shared::Under,
@@ -3364,6 +3364,10 @@ fn a_mixed_group_publishes_its_fix_and_files_every_advisory() {
         "the declined advisory's row names its real state: {body}"
     );
     assert!(
+        !row_of(SELECTED).is_empty() && !row_of(SECOND).is_empty(),
+        "the body holds a row for each advisory: {body}"
+    );
+    assert!(
         !row_of(SELECTED).contains("cleared by this change"),
         "as legacy, the whole group needs work, so no row says the change cleared it: {body}"
     );
@@ -3505,7 +3509,7 @@ fn a_sweep_over_an_unprojectable_scan_writes_what_the_legacy_sweep_writes() {
 }
 
 #[test]
-fn a_sweep_refuses_a_scan_file_that_is_not_json_before_any_unit() {
+fn a_sweep_refuses_a_scan_file_that_is_not_json_before_any_run() {
     let world = World::new(vec![], Shared::None, Checks::Failing);
     let at = world.dir.path().join("not-json-scan.json");
     std::fs::write(&at, "this is not a scan").unwrap();
@@ -3524,7 +3528,7 @@ fn a_sweep_refuses_a_scan_file_that_is_not_json_before_any_unit() {
 }
 
 #[test]
-fn a_sweep_runs_max_findings_units_and_counts_the_rest_deferred() {
+fn a_sweep_runs_max_findings_advisories_and_counts_the_rest_deferred() {
     let world = World::new(
         repaired_and_judged("satisfied"),
         Shared::None,
@@ -3592,4 +3596,309 @@ fn a_run_that_ends_in_an_error_leaves_every_advisory_unclear_and_named() {
             .unwrap();
     assert_eq!(verdicts, json!([]), "an unknown fix state writes no row");
     assert_ne!(run.code, Some(0), "{:#}", run.summary());
+}
+
+const OTHER_PACKAGE: &str = "example.com/other";
+
+fn repeated_scan() -> Value {
+    json!({
+        "status": {"state": "SUCCESS"},
+        "result": {
+            "libraries": [
+                {
+                    "name": PACKAGE,
+                    "version": CURRENT,
+                    "vulnerabilities": [{"name": SELECTED, "severity": "HIGH", "fixedVersion": FIXED, "hasExploit": false}],
+                },
+                {
+                    "name": OTHER_PACKAGE,
+                    "version": "v2.0.0",
+                    "vulnerabilities": [{"name": SELECTED, "severity": "HIGH", "fixedVersion": "v2.0.1", "hasExploit": false}],
+                },
+            ],
+            "osPackages": [],
+        },
+    })
+}
+
+fn asking_about(advisories: &[&str]) -> Vec<Answering> {
+    vec![Answering::Always(said(
+        &json!({
+            "changed_files": [],
+            "summary": "the advisories can be cleared two ways, and the request does not say which",
+            "claimed_complete": false,
+            "findings": advisories
+                .iter()
+                .map(|cve| json!({"cve": cve, "attempted": false, "note": "waiting on the question"}))
+                .collect::<Vec<_>>(),
+            "stopped_by_this_question": QUESTION,
+        })
+        .to_string(),
+    ))]
+}
+
+fn matches_legacy(world: &World, run: &Launched, fixture: &str) {
+    let observed = swept_case(world, run);
+    println!("observed = {observed:#}");
+    assert_eq!(
+        without_optional_keys(&observed),
+        without_optional_keys(&support::sweep_fixture(fixture)),
+        "the sweep writes the exit, rows, tickets and reports of {fixture}"
+    );
+}
+
+fn swept_again(world: &World, input: &str) -> Launched {
+    let started = std::time::Instant::now();
+    loop {
+        let run = world.swept(input);
+        let held =
+            run.code == Some(11) && run.stdout.contains("another worker holds this generation");
+        if !held || started.elapsed() > PATIENCE {
+            return run;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[test]
+fn one_advisory_in_two_packages_is_one_run_as_legacy() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true)], "satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&repeated_scan()));
+    assert_eq!(
+        advisories_settled(&run),
+        vec![
+            (json!(SELECTED), json!("fixed")),
+            (json!(SELECTED), json!("fixed")),
+        ],
+        "both findings of the one advisory are settled by the one run: {:#}",
+        run.summary()
+    );
+    matches_legacy(&world, &run, "legacy-repeated-fixed.json");
+}
+
+#[test]
+fn one_refused_advisory_in_two_packages_writes_two_rows_and_one_ticket_as_legacy() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true)], "unsatisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&repeated_scan()));
+    assert_eq!(
+        world.tracker.created().len(),
+        1,
+        "one ticket for the one advisory"
+    );
+    matches_legacy(&world, &run, "legacy-repeated-refused.json");
+}
+
+#[test]
+fn a_group_that_stops_on_a_question_writes_no_row_and_exits_12_as_legacy() {
+    let world = World::new(
+        asking_about(&[SELECTED, SECOND]),
+        Shared::None,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    assert_eq!(
+        advisories_settled(&run),
+        vec![
+            (json!(SELECTED), json!("asked")),
+            (json!(SECOND), json!("asked")),
+        ],
+        "{:#}",
+        run.summary()
+    );
+    assert!(
+        world.tracker.created().is_empty(),
+        "a question files nothing"
+    );
+    matches_legacy(&world, &run, "legacy-question.json");
+}
+
+#[test]
+fn a_group_that_declines_every_advisory_files_each_as_legacy() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, false), (SECOND, false)], "satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    let run = world.swept(&world.scan_file(&two_advisories_scan()));
+    assert!(
+        world.remediation_branches().is_empty(),
+        "a declined group publishes nothing"
+    );
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "one ticket for each advisory"
+    );
+    matches_legacy(&world, &run, "legacy-two-declined.json");
+}
+
+#[test]
+fn a_clean_scan_is_nothing_to_do_as_legacy() {
+    let world = World::new(vec![], Shared::None, Checks::Failing);
+    let run = world.swept(&world.scan_file(&json!({
+        "status": {"state": "SUCCESS"},
+        "result": {"libraries": [], "osPackages": []},
+    })));
+    assert_eq!(world.gateway.served(), 0, "nothing to do asks no model");
+    matches_legacy(&world, &run, "legacy-nothing-filed.json");
+}
+
+#[test]
+fn a_run_interrupted_after_its_filings_reports_them_filed_when_it_resumes() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, true)], "unsatisfied"),
+        Shared::Under,
+        Checks::Failing,
+    );
+    world.leased(SHORT_LEASE);
+    let describe = world.stub.join("script").join(format!(
+        "PATCH_repos_{}_pulls_{SHARED_PR}",
+        REPOSITORY.replace('/', "_")
+    ));
+    std::fs::write(&describe, "429 1 normal").unwrap();
+    let input = world.scan_file(&two_advisories_scan());
+    let broke = world.swept(&input);
+    assert_eq!(
+        broke.code,
+        Some(11),
+        "the count after the filings broke: {:#}",
+        broke.summary()
+    );
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "both tickets were filed before the break"
+    );
+    std::fs::remove_file(&describe).unwrap();
+    let resumed = swept_again(&world, &input);
+    let observed = swept_case(&world, &resumed);
+    println!("observed = {observed:#}");
+    assert_eq!(resumed.code, Some(0), "{:#}", resumed.summary());
+    assert_eq!(
+        observed["tickets"],
+        json!([{"finding": 0, "state": "filed"}, {"finding": 1, "state": "filed"}]),
+        "the resumed run reads the receipts of the filings it reused: {observed:#}"
+    );
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "and files no second ticket"
+    );
+}
+
+#[test]
+fn a_mixed_group_whose_push_fails_files_nothing_until_it_publishes() {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, false)], "satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.leased(SHORT_LEASE);
+    let refusing = world.remote().join("hooks").join("pre-receive");
+    std::fs::write(
+        &refusing,
+        "#!/bin/sh\nwhile read old new name; do\n  case \"$name\" in refs/heads/security/*) exit 1 ;; esac\ndone\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &refusing,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let input = world.scan_file(&two_advisories_scan());
+    let broke = world.swept(&input);
+    assert_eq!(
+        broke.code,
+        Some(11),
+        "the push failed: {:#}",
+        broke.summary()
+    );
+    assert!(
+        world.tracker.created().is_empty(),
+        "a group files after it publishes, so a failed push leaves no ticket the report cannot name"
+    );
+    std::fs::remove_file(&refusing).unwrap();
+    let resumed = swept_again(&world, &input);
+    let observed = swept_case(&world, &resumed);
+    println!("observed = {observed:#}");
+    assert_eq!(
+        world.remediation_branches().len(),
+        1,
+        "{:#}",
+        resumed.summary()
+    );
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "one ticket for each advisory"
+    );
+    assert_eq!(
+        observed["tickets"],
+        json!([{"finding": 0, "state": "filed"}, {"finding": 1, "state": "filed"}]),
+        "{observed:#}"
+    );
+}
+
+#[test]
+fn a_rerun_in_another_order_or_with_one_more_advisory_files_no_second_ticket() {
+    const THIRD: &str = "CVE-2026-4444";
+    let script = repaired_group(&[(SELECTED, true), (SECOND, true)], "unsatisfied")
+        .into_iter()
+        .chain(repaired_group(
+            &[(SECOND, true), (SELECTED, true)],
+            "unsatisfied",
+        ))
+        .chain(repaired_group(
+            &[(SELECTED, true), (SECOND, true), (THIRD, true)],
+            "unsatisfied",
+        ))
+        .collect();
+    let world = World::new(script, Shared::None, Checks::Failing);
+    let vulnerable = |names: &[&str]| {
+        json!({
+            "status": {"state": "SUCCESS"},
+            "result": {
+                "libraries": [{
+                    "name": PACKAGE,
+                    "version": CURRENT,
+                    "vulnerabilities": names
+                        .iter()
+                        .map(|name| json!({"name": name, "severity": "HIGH", "fixedVersion": FIXED, "hasExploit": false}))
+                        .collect::<Vec<_>>(),
+                }],
+                "osPackages": [],
+            },
+        })
+    };
+    let first = world.swept(&world.scan_file(&vulnerable(&[SELECTED, SECOND])));
+    assert_eq!(first.code, Some(0), "{:#}", first.summary());
+    assert_eq!(world.tracker.created().len(), 2);
+    let reversed = world.swept(&world.scan_file(&vulnerable(&[SECOND, SELECTED])));
+    let observed = swept_case(&world, &reversed);
+    assert_eq!(reversed.code, Some(0), "{:#}", reversed.summary());
+    assert_eq!(
+        world.tracker.created().len(),
+        2,
+        "the same two advisories in another order file no second ticket"
+    );
+    assert_eq!(
+        observed["tickets"],
+        json!([{"finding": 0, "state": "filed"}, {"finding": 1, "state": "filed"}]),
+        "{observed:#}"
+    );
+    let grown = world.swept(&world.scan_file(&vulnerable(&[SELECTED, SECOND, THIRD])));
+    assert_eq!(grown.code, Some(0), "{:#}", grown.summary());
+    assert_eq!(
+        world.tracker.created().len(),
+        3,
+        "one more advisory files one more ticket and no second one for the others"
+    );
 }
