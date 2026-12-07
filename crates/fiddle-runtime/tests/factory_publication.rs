@@ -872,6 +872,7 @@ impl World {
                         owner: "publication-test",
                         term_ms: TERM_MS,
                     },
+                    gate: None,
                 }),
                 budget: None,
                 context: None,

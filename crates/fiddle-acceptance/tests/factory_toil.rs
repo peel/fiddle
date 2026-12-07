@@ -33,6 +33,21 @@ const VERDICT_NEEDLE: &str = "\\\"satisfied\\\" or \\\"unsatisfied\\\"";
 const LINK_NEEDLE: &str = "pull request acme/icecube#";
 const QUESTION: &str = "Which name should the helper take?";
 const LINK_POLICY: &str = "[github.policy]\n\"jira.pull_request_linked\" = \"require_human\"\n";
+const DECIDER: &str = "70121:operator";
+const GATE_POLICY: &str = "[github.policy]\n\"ensure_branch_published\" = \"require_human\"\n\n\
+     [jira.decision]\nauthorized = [\"70121:operator\"]\n";
+const SELF_ENTITLED_POLICY: &str =
+    "[github.policy]\n\"ensure_branch_published\" = \"require_human\"\n\n\
+     [jira.decision]\nauthorized = [\"70121:operator\", \"70121:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\"]\n";
+const SELF_GATED_POLICY: &str =
+    "[github.policy]\n\"ensure_branch_published\" = \"require_human\"\n\
+     \"jira.comment_added\" = \"require_human\"\n\n\
+     [jira.decision]\nauthorized = [\"70121:operator\"]\n";
+const INTERPRETER_NEEDLE: &str = "QUESTION PUT TO THE PERSON:";
+const CLOSING_NEEDLE: &str = "fiddle will not make the effect it asked about";
+const APPROVED: &str = r#"{"decision":"approve","redirect":null,"evidence":"approve"}"#;
+const REFUSED: &str =
+    r#"{"decision":"reject","redirect":null,"evidence":"not before the release freeze"}"#;
 const LEASE: &str = "5m";
 const SHORT_LEASE: &str = "15s";
 const LEASE_LAPSE: std::time::Duration = std::time::Duration::from_secs(16);
@@ -75,6 +90,7 @@ fn allowed(case: &str) -> Value {
 struct Posted {
     body: String,
     at: String,
+    author: String,
 }
 
 struct Held {
@@ -93,6 +109,7 @@ struct Recorded {
     transition_answer_lost: bool,
     comments_keep_the_revision: bool,
     moves: u32,
+    myself_refused_with: Option<u16>,
 }
 
 impl Recorded {
@@ -123,6 +140,7 @@ impl Tracker {
             transition_answer_lost: false,
             comments_keep_the_revision: false,
             moves: 0,
+            myself_refused_with: None,
         }));
         let serving = Arc::clone(&state);
         std::thread::spawn(move || {
@@ -232,6 +250,39 @@ impl Tracker {
         self.held().lines.clone()
     }
 
+    fn replies(&self, author: &str, text: &str) {
+        let mut held = self.held();
+        held.moved();
+        let at = held
+            .ticket
+            .as_ref()
+            .map(|ticket| ticket.revision.clone())
+            .unwrap_or_default();
+        held.comments.push(Posted {
+            body: json!({"body": paragraph(text)}).to_string(),
+            at,
+            author: author.to_string(),
+        });
+    }
+
+    fn questions(&self) -> usize {
+        self.comments()
+            .iter()
+            .filter(|body| body.contains("fiddle:decision"))
+            .count()
+    }
+
+    fn closings(&self) -> usize {
+        self.comments()
+            .iter()
+            .filter(|body| body.contains(CLOSING_NEEDLE))
+            .count()
+    }
+
+    fn cannot_say_who_it_is(&self, status: u16) {
+        self.held().myself_refused_with = Some(status);
+    }
+
     fn writes(&self) -> usize {
         self.lines()
             .iter()
@@ -311,7 +362,10 @@ fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
     let write = format!("/rest/api/3/issue/{TICKET}/comment");
     let moves = format!("/rest/api/3/issue/{TICKET}/transitions");
     match (method, path) {
-        ("GET", "/rest/api/3/myself") => (200, json!({"accountId": FIDDLE_ACCOUNT}).to_string()),
+        ("GET", "/rest/api/3/myself") => match held.myself_refused_with {
+            Some(status) => refusal(status),
+            None => (200, json!({"accountId": FIDDLE_ACCOUNT}).to_string()),
+        },
         ("GET", path) if path == moves => (
             200,
             json!({"transitions": [{"id": "31", "name": "Move to In Review", "to": {
@@ -349,6 +403,7 @@ fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
             held.comments.push(Posted {
                 body: sent.to_string(),
                 at,
+                author: FIDDLE_ACCOUNT.to_string(),
             });
             match std::mem::take(&mut held.comment_answer_lost) {
                 true => refusal(502),
@@ -395,7 +450,7 @@ fn issue_of(ticket: &Held, comments: &[Posted], target: &str) -> String {
         .map(|(at, posted)| {
             json!({
                 "id": format!("40{:03}", at + 1),
-                "author": {"accountId": FIDDLE_ACCOUNT, "displayName": "fiddle"},
+                "author": {"accountId": posted.author, "displayName": "someone"},
                 "body": serde_json::from_str::<Value>(&posted.body)
                     .ok()
                     .and_then(|sent| sent.get("body").cloned())
@@ -537,6 +592,21 @@ fn observed_verdict(case: &str) -> String {
         _ => json!({"verdict": "satisfied", "uncertainty": "low", "rationale": "the helper is renamed"}),
     }
     .to_string()
+}
+
+fn gated_script(interpreted: &str) -> Vec<Answering> {
+    (0..24)
+        .map(|_| {
+            choosing(
+                vec![
+                    (INTERPRETER_NEEDLE, said(interpreted)),
+                    (AMBIGUITY_NEEDLE, said(&judgement("eligible").to_string())),
+                    (VERDICT_NEEDLE, said(&observed_verdict("eligible"))),
+                ],
+                said(&observed_answer("eligible")),
+            )
+        })
+        .collect()
 }
 
 fn observed_script(case: &str) -> Vec<Answering> {
@@ -2038,4 +2108,166 @@ fn a_charged_request_the_log_never_saw_refuses_the_export() {
     );
     assert!(run.stderr.contains(&unrecorded), "{:#}", run.summary());
     assert!(ledger.posted().is_empty(), "nothing is posted");
+}
+
+#[test]
+fn an_approval_on_the_ticket_releases_the_gated_effect_once() {
+    let world = World::built("eligible", gated_script(APPROVED), LEASE, GATE_POLICY);
+    let observe = |ran: &Launched| {
+        json!({
+            "exit": ran.code,
+            "questions": world.tracker.questions(),
+            "branch": world.published_branch().is_some(),
+            "pull_requests": world.pull_requests(),
+            "interpreted": world.requests(INTERPRETER_NEEDLE),
+        })
+    };
+    let asked = world.run(Route::Observed);
+    let footprint_asked = observe(&asked);
+    let writes_asked = world.tracker.writes();
+    let waited = world.run(Route::Observed);
+    let footprint_waited = observe(&waited);
+    let writes_waited = world.tracker.writes();
+    let edits_before_answer = world.requests(OBSERVED_EDIT_NEEDLE);
+    world.tracker.replies(DECIDER, "approve");
+    let approved = world.run(Route::Observed);
+    let footprint_approved = observe(&approved);
+    let edits_after_answer = world.requests(OBSERVED_EDIT_NEEDLE);
+    let writes = world.tracker.writes();
+    let again = world.run(Route::Observed);
+    assert_eq!(
+        json!([footprint_asked, footprint_waited, footprint_approved]),
+        json!([
+            {"exit": 10, "questions": 1, "branch": false, "pull_requests": 0, "interpreted": 0},
+            {"exit": 10, "questions": 1, "branch": false, "pull_requests": 0, "interpreted": 0},
+            {"exit": 0, "questions": 1, "branch": true, "pull_requests": 1, "interpreted": 1},
+        ]),
+        "asked once, waited without asking, and approved once: {}",
+        json!([asked.summary(), waited.summary(), approved.summary()])
+    );
+    assert_eq!(
+        (writes_waited, edits_after_answer),
+        (writes_asked, edits_before_answer),
+        "a rerun with no answer writes nothing on the ticket, and the answer does not edit again"
+    );
+    assert_eq!(again.code, Some(0), "{}", again.summary());
+    assert_eq!(
+        (world.tracker.writes(), world.pull_requests()),
+        (writes, 1),
+        "a rerun after the approval writes nothing on the ticket and opens no second pull request"
+    );
+    assert!(
+        !printed(&[asked, waited, approved, again]),
+        "no secret is printed"
+    );
+}
+
+#[test]
+fn an_approve_written_by_fiddles_own_account_approves_nothing() {
+    let world = World::built(
+        "eligible",
+        gated_script(APPROVED),
+        LEASE,
+        SELF_ENTITLED_POLICY,
+    );
+    let asked = world.run(Route::Observed);
+    world.tracker.replies(FIDDLE_ACCOUNT, "approve");
+    let echoed = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exits": [asked.code, echoed.code],
+            "branch": world.published_branch().is_some(),
+            "interpreted": world.requests(INTERPRETER_NEEDLE),
+        }),
+        json!({"exits": [10, 10], "branch": false, "interpreted": 0}),
+        "a reply from the account fiddle writes as is never an answer, even when that account \
+         is entitled: {}",
+        json!([asked.summary(), echoed.summary()])
+    );
+}
+
+#[test]
+fn a_rejection_on_the_ticket_ends_rejected_and_closes_the_question_once() {
+    let world = World::built("eligible", gated_script(REFUSED), LEASE, GATE_POLICY);
+    let asked = world.run(Route::Observed);
+    world
+        .tracker
+        .replies(DECIDER, "reject: not before the release freeze");
+    let rejected = world.run(Route::Observed);
+    let again = world.run(Route::Observed);
+    let still = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exits": [asked.code, rejected.code, again.code, still.code],
+            "questions": world.tracker.questions(),
+            "closings": world.tracker.closings(),
+            "branch": world.published_branch().is_some(),
+            "pull_requests": world.pull_requests(),
+            "interpreted": world.requests(INTERPRETER_NEEDLE),
+        }),
+        json!({
+            "exits": [10, 12, 12, 12],
+            "questions": 1,
+            "closings": 1,
+            "branch": false,
+            "pull_requests": 0,
+            "interpreted": 1,
+        }),
+        "an entitled rejection ends the run rejected, later runs end the same way from the \
+         record, and the question is closed once: {}",
+        json!([
+            asked.summary(),
+            rejected.summary(),
+            again.summary(),
+            still.summary()
+        ])
+    );
+}
+
+#[test]
+fn a_ticket_whose_writer_cannot_be_named_is_retried_and_written_to_by_nobody() {
+    let world = World::built("eligible", gated_script(APPROVED), LEASE, GATE_POLICY);
+    let asked = world.run(Route::Observed);
+    world.tracker.replies(DECIDER, "approve");
+    world.tracker.cannot_say_who_it_is(503);
+    let writes = world.tracker.writes();
+    let unnamed = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exits": [asked.code, unnamed.code],
+            "writes": world.tracker.writes() - writes,
+            "branch": world.published_branch().is_some(),
+            "interpreted": world.requests(INTERPRETER_NEEDLE),
+        }),
+        json!({"exits": [10, 11], "writes": 0, "branch": false, "interpreted": 0}),
+        "with the account fiddle writes as unreadable, the ticket is unavailable and the run \
+         ends retryable before it reads an answer: {}",
+        json!([asked.summary(), unnamed.summary()])
+    );
+    assert!(
+        unnamed.stderr.contains("`jira.issue` cannot be read now"),
+        "the ticket fact is the refusal, not the gate: {}",
+        unnamed.stderr
+    );
+}
+
+#[test]
+fn a_policy_that_gates_the_gate_question_is_refused_before_any_work() {
+    let world = World::built("eligible", gated_script(APPROVED), LEASE, SELF_GATED_POLICY);
+    let refused = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exit": refused.code,
+            "writes": world.tracker.writes(),
+            "edited": world.requests(OBSERVED_EDIT_NEEDLE),
+        }),
+        json!({"exit": 2, "writes": 0, "edited": 0}),
+        "{}",
+        refused.summary()
+    );
+    assert!(
+        refused.stderr.contains("jira.comment_added"),
+        "the refusal names the effect the gate asks with: {}",
+        refused.stderr
+    );
 }

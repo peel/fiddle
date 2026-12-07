@@ -31,11 +31,13 @@ use fiddle_runtime::factory::completion::Completion;
 use fiddle_runtime::factory::context::{
     ContextBound, ContextMeasure, ContextSettings, TokenEstimator,
 };
+use fiddle_runtime::factory::decision::ApprovalError;
 use fiddle_runtime::factory::docker_worker::HarvestBounds;
 use fiddle_runtime::factory::effect_delivery::DeliveryError;
 use fiddle_runtime::factory::evaluation::Drafter;
 use fiddle_runtime::factory::evaluation::{Oracle, SemanticReviewer, TrustedHost, Validator};
 use fiddle_runtime::factory::fan_out::FanOutError;
+use fiddle_runtime::factory::gate::{GateError, Gatekeeper};
 use fiddle_runtime::factory::git_record::{allowed_remote, StoreError};
 use fiddle_runtime::factory::lease::{Clock, LeaseError};
 use fiddle_runtime::factory::plan::{NodeDescriptor, Plan};
@@ -452,6 +454,24 @@ impl RecordSettings {
                 | FanOutError::Lost { .. },
             ) => FactoryError::Failed { reason },
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
+            RunError::Gate { source, .. } => match *source {
+                GateError::Approval(
+                    ApprovalError::Diverged { .. } | ApprovalError::AnsweredTwice { .. },
+                ) => FactoryError::RecordCorrupt { reason },
+                GateError::Approval(ApprovalError::Conflict { .. }) => {
+                    FactoryError::RecordUnavailable { reason }
+                }
+                GateError::Approval(_)
+                | GateError::Unasked(_)
+                | GateError::Unread(_)
+                | GateError::Unrecorded(_)
+                | GateError::Unclosed(_) => FactoryError::TailIncomplete { reason },
+            },
+            RunError::Declined { .. } => FactoryError::Rejected {
+                reason,
+                effects: Vec::new(),
+                output: None,
+            },
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
             RunError::Exhausted { .. } => FactoryError::BudgetExhausted { reason },
@@ -727,6 +747,7 @@ struct Gated {
     rejected: Vec<TailStep<'static>>,
     no_change: Vec<TailStep<'static>>,
     needs_input: Vec<TailStep<'static>>,
+    gate: Option<Box<dyn Gatekeeper>>,
     context: EffectContext,
     owner: String,
     term_ms: u64,
@@ -830,6 +851,7 @@ impl Gated {
                 owner: &self.owner,
                 term_ms: self.term_ms,
             },
+            gate: self.gate.as_deref(),
         })
     }
 }
@@ -1331,7 +1353,10 @@ pub struct Observing {
     pub no_change: Option<Tailing>,
     pub needs_input: Option<Tailing>,
     pub completion: Option<Completing>,
+    pub gate: Option<Asking>,
 }
+
+pub type Asking = fn(&Observation<'_>, &Facts) -> Result<Box<dyn Gatekeeper>, FactoryError>;
 
 pub const BUILT_IN: Application = Application {
     effects: &[],
@@ -2266,6 +2291,7 @@ fn gated(
         rejected: Vec::new(),
         no_change: Vec::new(),
         needs_input: Vec::new(),
+        gate: None,
         context,
         owner: format!("process-{}-{}", std::process::id(), WallClock.now_ms()),
         term_ms: u64::try_from(factory.lease.as_duration().as_millis()).unwrap_or(u64::MAX),
@@ -2708,6 +2734,9 @@ pub async fn run_logged(
         }
         if let Some(needs_input) = observing.needs_input {
             gated.needs_input = needs_input(&routed.facts)?;
+        }
+        if let Some(asking) = observing.gate {
+            gated.gate = Some(asking(&observation, &routed.facts)?);
         }
     }
     let steps: Vec<&TailStep<'_>> = gated

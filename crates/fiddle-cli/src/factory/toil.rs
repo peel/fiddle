@@ -27,7 +27,6 @@ use super::{FactoryError, Gate, Observation, Observing, Told};
 use crate::config;
 use crate::render::{opened_by_fiddle, refusal_note};
 
-#[expect(dead_code)]
 mod ticket_gate;
 
 const WORKFLOWS_DIR: &str = "workflows";
@@ -57,6 +56,7 @@ pub const OBSERVING: Observing = Observing {
     no_change: None,
     needs_input: None,
     completion: None,
+    gate: Some(ticket_gate::gate),
 };
 
 pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {

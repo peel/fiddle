@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fiddle_core::decision::{render_marker, DecisionBinding};
 use fiddle_core::{
@@ -14,17 +14,20 @@ use fiddle_runtime::factory::decision::{
     Recorder, Response,
 };
 use fiddle_runtime::factory::gate::Gatekeeper;
-use fiddle_runtime::factory::sources::{asked, responses};
+use fiddle_runtime::factory::sources::{asked, responses, Facts};
 use fiddle_runtime::gateway::GatewayModel;
 use fiddle_runtime::human::interpret::InterpretationBounds;
 use fiddle_runtime::human::validate::Decider;
-use fiddle_runtime::jira::{AddComment, JiraHttp, JiraWorkItemPort};
+use fiddle_runtime::jira::{AddComment, ConfiguredNames, JiraHttp, JiraWorkItemPort};
 use fiddle_runtime::ports::WorkItemPort;
 use fiddle_runtime::toil::factory::TICKET;
 use fiddle_runtime::AttemptTrace;
 use tokio_util::sync::CancellationToken;
 
+use super::{unobservable, FactoryError, Observation as Observing};
 use crate::config;
+
+const MAX_REPLY_BYTES: usize = 4_096;
 
 const GATE_QUESTION: &str = "May fiddle make the effect named below? Answer approve, reject with \
      a reason, or say what to do instead.";
@@ -50,6 +53,71 @@ fn asks_ungated(policy: &dyn DeploymentPolicy) -> Result<(), String> {
     }
 }
 
+pub(super) fn gate(
+    observation: &Observing<'_>,
+    facts: &Facts,
+) -> Result<Box<dyn Gatekeeper>, FactoryError> {
+    let config = observation.config;
+    let jira = config
+        .jira
+        .as_ref()
+        .ok_or_else(|| unobservable("the document names no [jira] table".to_string()))?;
+    let http = observation
+        .clients
+        .jira()
+        .map_err(FactoryError::ClientUnresolved)?;
+    let gateway = observation
+        .clients
+        .model()
+        .map_err(FactoryError::ClientUnresolved)?;
+    let agent = config
+        .agent
+        .as_ref()
+        .ok_or_else(|| unobservable("the document names no [agent] table".to_string()))?;
+    let names = ConfiguredNames::new(
+        jira.workflow.ready.clone(),
+        jira.workflow.in_progress.clone(),
+        jira.workflow.in_review.clone(),
+        jira.workflow.blocked.clone(),
+        jira.workflow.done.clone(),
+    );
+    let (policy, read_retry) = match config.github.as_ref() {
+        Some(github) => (github.policy.clone(), github.read_retry.as_read_retry()),
+        None => (
+            config::PolicyTable::default(),
+            config::ReadRetryTable::default().as_read_retry(),
+        ),
+    };
+    let gate = TicketGate {
+        port: JiraWorkItemPort::new(http.clone(), names, &jira.site),
+        jira: http,
+        key: observation.reference.value().to_string(),
+        project: config.project.name.clone(),
+        reference: observation.reference.clone(),
+        policy,
+        read_retry,
+        actors: config::deciders(config),
+        requirements: observation.input.to_string(),
+        directions: facts
+            .observations()
+            .iter()
+            .flat_map(|observed| observed.directions.iter().cloned())
+            .collect(),
+        model: gateway.model,
+        bounds: InterpretationBounds {
+            max_reply_bytes: MAX_REPLY_BYTES,
+            max_tokens: agent.max_tokens,
+            deadline: agent.deadline.as_duration(),
+        },
+        work: observation
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+    };
+    Ok(Box::new(gate.checked().map_err(unobservable)?))
+}
+
 pub struct TicketGate {
     jira: JiraHttp,
     port: JiraWorkItemPort,
@@ -73,7 +141,7 @@ struct Read {
 }
 
 impl TicketGate {
-    pub fn checked(self) -> Result<TicketGate, String> {
+    fn checked(self) -> Result<TicketGate, String> {
         asks_ungated(&self.policy)?;
         Ok(self)
     }

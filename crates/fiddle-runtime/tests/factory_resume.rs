@@ -2251,6 +2251,7 @@ fn go_noting(
                     owner: "resume",
                     term_ms: tail_term_ms,
                 },
+                gate: None,
             }),
             budget: budget.map(|budgeted| Budget {
                 owner: "resume",

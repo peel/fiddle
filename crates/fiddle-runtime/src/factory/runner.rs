@@ -3,9 +3,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fiddle_core::{
-    effect_id, AttemptId, BudgetLimits, DefinitionDigest, Digest, EffectName, FactBinding,
-    GenerationId, IdentityError, NodeId, NodeKey, ProducerDigest, ProducerProfile, RequestKey,
-    Spent,
+    combine, effect_id, AttemptId, BudgetLimits, DefinitionDigest, Digest, EffectName, FactBinding,
+    GenerationId, HumanDecisionRequirement, IdentityError, NodeId, NodeKey, PolicyDecision,
+    ProducerDigest, ProducerProfile, RequestKey, Spent,
 };
 use serde_json::Value;
 
@@ -17,7 +17,7 @@ use super::artifact::{
 use super::budget::{AccountingError, Reservation};
 use super::claim::{ClaimOutcome, ClaimPhase, Claimed, Delivery, Inspection, UNRESOLVED_EFFECT};
 use super::context::{AttemptContext, ContextMeasure, ContextSettings};
-use super::decision::Approval;
+use super::decision::{Approval, Recorder};
 use super::docker_worker::HarvestBounds;
 use super::effect_delivery::{
     Barrier, ByClaim, ClaimedAdapter, DeliveryDescriptor, DeliveryEffects, DeliveryError,
@@ -32,6 +32,7 @@ use super::evaluation::{
 use super::fan_out::{
     Attempt, Bounds, FanOutError, Joined, Parent, SharedEnvelope, SlotOutcome, SlotResult, Slots,
 };
+use super::gate::{self, GateError, Gated, Gatekeeper, Passed};
 use super::git_record::StoreError;
 use super::lease::{acquire, renew, AdmissionLease, Admitted, Clock, LeaseError};
 use super::legacy::{self, assess, carried, Adopted, Adoption, Legacy, Proposed, Refusal};
@@ -190,6 +191,7 @@ pub struct Tail<'a> {
     pub no_change: &'a [TailStep<'a>],
     pub needs_input: &'a [TailStep<'a>],
     pub admission: Admission<'a>,
+    pub gate: Option<&'a dyn Gatekeeper>,
 }
 
 impl<'a> Tail<'a> {
@@ -560,6 +562,16 @@ pub enum RunError {
 
     #[error("independent acceptance did not accept the candidate: {0}")]
     Rejected(String, Vec<Stage>, Value),
+
+    #[error("the tail step `{segment}` waits on an approval that could not be read: {source}")]
+    Gate {
+        segment: String,
+        #[source]
+        source: Box<GateError>,
+    },
+
+    #[error("the tail step `{segment}` was refused by an entitled person: {reason}")]
+    Declined { segment: String, reason: String },
 
     #[error("the tail step `{segment}` did not complete: {source}")]
     Effect {
@@ -3591,6 +3603,27 @@ async fn inherited(
     }
 }
 
+fn gated(
+    scope: &RecordScope<'_>,
+    described: HumanDecisionRequirement,
+    declared: &[EffectAuthority],
+    kind: &EffectName,
+) -> bool {
+    let minimum = declared
+        .iter()
+        .find(|entry| &entry.effect == kind)
+        .map_or(described, |entry| match (described, entry.minimum) {
+            (HumanDecisionRequirement::Automatic, HumanDecisionRequirement::Automatic) => {
+                HumanDecisionRequirement::Automatic
+            }
+            _ => HumanDecisionRequirement::Human,
+        });
+    matches!(
+        combine(minimum, scope.deployment.rule_for(kind)),
+        PolicyDecision::RequireHumanDecision { .. }
+    )
+}
+
 fn unclaimed(session: &Session<'_, '_>, kind: &EffectName, resource: &str) -> bool {
     session.head.as_ref().is_none_or(|head| {
         !head
@@ -3681,6 +3714,55 @@ async fn claimed(
             }
         }
         _ => None,
+    };
+    let decision = match (decision, tail.gate) {
+        (Some(decision), _) => Some(decision),
+        (None, Some(keeper)) if gated(session.scope, descriptor.minimum, declared, &step.kind) => {
+            let recorder = Recorder {
+                authority: session.authority,
+                scope: session.scope,
+                clock: admission.clock.as_ref(),
+                lease: &lease,
+                writer: &session.writer,
+                reader: &session.reader,
+            };
+            let passed = gate::pass(
+                keeper,
+                &recorder,
+                &Gated {
+                    candidate: &reached.candidate,
+                    kind: &step.kind,
+                    resource: &resource,
+                    payload: &payload,
+                    facts: &[],
+                },
+            )
+            .await
+            .map_err(|source| RunError::Gate {
+                segment: segment.clone(),
+                source: Box::new(source),
+            })?;
+            match passed {
+                Passed::Approved(approval) => Some(approval),
+                Passed::Awaiting(reason) => {
+                    return Err(RunError::Claim {
+                        segment,
+                        source: Box::new(DeliveryError::AwaitingDecision {
+                            effect: step.kind.clone(),
+                            reason,
+                            changed: vec![],
+                        }),
+                    })
+                }
+                Passed::Rejected(reason) => {
+                    return Err(RunError::Declined {
+                        segment,
+                        reason: reason.as_str().to_string(),
+                    })
+                }
+            }
+        }
+        (None, _) => None,
     };
     let proposal = DeliveryProposal {
         effect: step.kind.clone(),
