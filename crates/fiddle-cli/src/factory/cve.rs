@@ -49,11 +49,14 @@ const ADVISORY_SYSTEM: &str = "advisory";
 fn advisories(input: &serde_json::Value) -> Result<Vec<String>, String> {
     let request = serde_json::from_value::<CveRequest>(input.clone())
         .map_err(|error| format!("the input is not a CVE request: {error}"))?;
-    let named = request.named().map_err(|refused| refused.to_string())?;
-    Ok(named
-        .into_iter()
-        .map(|advisory| format!("{ADVISORY_SYSTEM}:{advisory}"))
-        .collect())
+    let mut requests: Vec<String> = Vec::new();
+    for advisory in request.named().map_err(|refused| refused.to_string())? {
+        let request = format!("{ADVISORY_SYSTEM}:{advisory}");
+        if !requests.contains(&request) {
+            requests.push(request);
+        }
+    }
+    Ok(requests)
 }
 
 const SELECTION_REMEDY: &str = "name an advisory that the scan reports at a grade \
@@ -221,6 +224,16 @@ mod tests {
                 "advisory:GHSA-2222-3333-4444".to_string(),
                 "advisory:CVE-2026-1111".to_string()
             ])
+        );
+        assert_eq!(
+            advisories(
+                &serde_json::json!({"scan": {}, "advisories": ["CVE-2026-1111", "GHSA-2222-3333-4444", "CVE-2026-1111"]})
+            ),
+            Ok(vec![
+                "advisory:CVE-2026-1111".to_string(),
+                "advisory:GHSA-2222-3333-4444".to_string()
+            ]),
+            "a repeated advisory is one request"
         );
         let unread = advisories(&serde_json::json!({"advisory": "CVE-2026-1111"})).unwrap_err();
         assert!(
