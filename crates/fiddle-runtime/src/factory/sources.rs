@@ -158,6 +158,48 @@ pub fn split_at_question<'c>(
     }
 }
 
+pub struct Asked {
+    pub question: crate::factory::decision::Question,
+    pub binding: fiddle_core::decision::DecisionBinding,
+}
+
+pub fn asked(fact: &str, comments: &[WorkItemComment], fiddle: Option<&str>) -> Option<Asked> {
+    let (asked, _) = split_at_question(comments, fiddle);
+    let question = asked.last()?;
+    let binding = fiddle_core::decision::parse_marker(&question.text).ok()?;
+    Some(Asked {
+        question: crate::factory::decision::Question {
+            reference: reference(fact, "comment", &question.author, question.text.trim()),
+            ordinal: asked.len() as u64,
+        },
+        binding,
+    })
+}
+
+pub fn responses(
+    fact: &str,
+    key: &str,
+    comments: &[WorkItemComment],
+    fiddle: Option<&str>,
+) -> Vec<crate::factory::decision::Response> {
+    let (asked, replies) = split_at_question(comments, fiddle);
+    let source = crate::factory::decision::InteractionSource {
+        channel: fact.to_string(),
+        conversation: key.to_string(),
+    };
+    replies
+        .iter()
+        .enumerate()
+        .map(|(at, comment)| crate::factory::decision::Response {
+            source: source.clone(),
+            ordinal: (asked.len() + at + 1) as u64,
+            reference: reference(fact, "comment", &comment.author, comment.text.trim()),
+            author: Decider::JiraAccount(comment.author.clone()),
+            body: comment.text.clone(),
+        })
+        .collect()
+}
+
 fn jira_directions(
     fact: &str,
     comments: &[WorkItemComment],
@@ -702,6 +744,57 @@ mod tests {
             split_at_question(&unknown, None).1,
             &[] as &[WorkItemComment],
             "with no account known to be fiddle's, no comment opens a question"
+        );
+    }
+
+    #[test]
+    fn the_responses_are_every_reply_after_the_open_question_in_order() {
+        let stranger = by("70121:stranger", "approve");
+        let held = [
+            comment("Keep the old name as an alias."),
+            by(FIDDLE, &asking()),
+            stranger,
+            comment("approve"),
+        ];
+        let read = responses(JIRA_ISSUE, "ISP-42", &held, Some(FIDDLE));
+        let named: Vec<(u64, String, String)> = read
+            .iter()
+            .map(|response| {
+                (
+                    response.ordinal,
+                    response.author.to_string(),
+                    response.body.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                (
+                    3,
+                    Decider::JiraAccount("70121:stranger".to_string()).to_string(),
+                    "approve".to_string()
+                ),
+                (
+                    4,
+                    Decider::JiraAccount("70121:operator".to_string()).to_string(),
+                    "approve".to_string()
+                ),
+            ],
+            "every reply after the question is read, numbered by its position, and nothing \
+             before or at the question is"
+        );
+        let open = asked(JIRA_ISSUE, &held, Some(FIDDLE)).unwrap();
+        assert_eq!(
+            (open.question.ordinal, open.binding),
+            (2, binding()),
+            "the open question is read back at its position with the binding it asked about"
+        );
+        let closed = [held.to_vec(), vec![by(FIDDLE, &linking())]].concat();
+        assert!(
+            asked(JIRA_ISSUE, &closed, Some(FIDDLE)).is_none()
+                && responses(JIRA_ISSUE, "ISP-42", &closed, Some(FIDDLE)).is_empty(),
+            "a question fiddle wrote past is no longer open and has no responses"
         );
     }
 

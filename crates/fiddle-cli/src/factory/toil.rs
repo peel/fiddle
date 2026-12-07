@@ -27,6 +27,9 @@ use super::{FactoryError, Gate, Observation, Observing, Told};
 use crate::config;
 use crate::render::{opened_by_fiddle, refusal_note};
 
+#[expect(dead_code)]
+mod ticket_gate;
+
 const WORKFLOWS_DIR: &str = "workflows";
 
 const TOIL_DOCUMENT: &str = "toil.toml";
