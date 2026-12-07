@@ -573,13 +573,18 @@ mod tests {
             ),
             (500, "the site could not be reached: HTTP 500"),
             (503, "the site could not be reached: HTTP 503"),
+            (408, "the site could not be reached: HTTP 408"),
             (
                 400,
-                "the site answered with something that is not an issue: HTTP 400",
+                "the site refused the request, so it wrote nothing: HTTP 400",
             ),
             (
                 404,
-                "the site answered with something that is not an issue: HTTP 404",
+                "the site refused the request, so it wrote nothing: HTTP 404",
+            ),
+            (
+                302,
+                "the site answered with something that is not an issue: HTTP 302",
             ),
         ];
         for (status, expected) in cases {
