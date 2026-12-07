@@ -160,7 +160,7 @@ impl Gatekeeper for TicketGate {
         &self.directions
     }
 
-    async fn ask(
+    async fn ask_or_reuse(
         &self,
         binding: &DecisionBinding,
         cancel: &CancellationToken,

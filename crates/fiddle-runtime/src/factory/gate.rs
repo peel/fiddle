@@ -1,15 +1,20 @@
-use fiddle_core::decision::{decision_request_id, DecisionBinding};
+use fiddle_core::decision::{DecisionBinding, DecisionRequestId};
 use fiddle_core::{
-    effect_id, payload_hash, Direction, EffectName, FactBinding, Published, RequestKey,
+    effect_id, payload_hash, Digest, Direction, EffectName, FactBinding, Published, RequestKey,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::artifact::ArtifactRef;
 use super::decision::{
-    held, persist, refuse, refused, Approval, ApprovalError, Current, Decision, InteractionSource,
-    Outcome, Pending, Question, Recorder, Response, Stale, Suspension,
+    approve, approved, held, persist, refuse, refused, Approval, ApprovalError, Current, Decision,
+    InteractionSource, Outcome, Pending, Proposal, Question, Recorder, Response, Stale, Suspension,
 };
 use crate::human::validate::Decider;
+
+const GATE_REQUEST: &str = "gate.request";
+
+const REDIRECTED: &str =
+    "the answer redirects the work; the redirect is recorded and the next run reads it";
 
 #[async_trait::async_trait(?Send)]
 pub trait Gatekeeper: Send + Sync {
@@ -21,7 +26,7 @@ pub trait Gatekeeper: Send + Sync {
 
     fn directions(&self) -> &[Direction];
 
-    async fn ask(
+    async fn ask_or_reuse(
         &self,
         binding: &DecisionBinding,
         cancel: &CancellationToken,
@@ -71,6 +76,9 @@ pub enum GateError {
     #[error("the answers to the question could not be read: {0}")]
     Unread(String),
 
+    #[error("the question is asked, and the record could not be read to keep it: {0}")]
+    Unrecorded(String),
+
     #[error("the rejection is recorded, and the question could not be closed: {0}")]
     Unclosed(String),
 
@@ -86,15 +94,26 @@ fn selected(directions: &[Direction]) -> Vec<&str> {
         .collect()
 }
 
-fn stale(stale: &[Stale]) -> String {
-    let named: Vec<String> = stale
+fn named(stale: &[Stale]) -> String {
+    stale
         .iter()
         .map(|it| serde_json::to_string(it).unwrap_or_default())
-        .collect();
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
+fn asked_again(stale: &[Stale]) -> String {
     format!(
-        "the answer is to a proposal that has since changed ({}); a changed proposal is asked \
-         again when its candidate changes",
-        named.join(", ")
+        "the proposal the answer was given to has since changed ({}); the question is asked \
+         again about the proposal as it is now",
+        named(stale)
+    )
+}
+
+fn unanswerable(stale: &[Stale]) -> String {
+    format!(
+        "the answer is to a proposal this run cannot act on ({}), so nothing is acted on",
+        named(stale)
     )
 }
 
@@ -119,6 +138,54 @@ async fn closed(
         .await
         .map_err(GateError::Unclosed)?;
     Ok(Passed::Rejected(reason))
+}
+
+fn request_of(proposal: &Proposal) -> DecisionRequestId {
+    let mut fields: Vec<Vec<u8>> = vec![proposal.request.0 .0.to_vec()];
+    for fact in &proposal.facts {
+        fields.push(fact.source.as_bytes().to_vec());
+        fields.push(fact.revision.as_bytes().to_vec());
+        fields.push(fact.digest.0.to_vec());
+    }
+    let framed: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+    let digest = Digest::of_fields(GATE_REQUEST, &framed).to_string();
+    DecisionRequestId(digest[..16].to_string())
+}
+
+async fn asking(
+    keeper: &dyn Gatekeeper,
+    recorder: &Recorder<'_>,
+    proposed: Proposal,
+) -> Result<(), GateError> {
+    let cancel = recorder.scope.cancel;
+    let binding = DecisionBinding {
+        request: request_of(&proposed),
+        effect: proposed.effect.clone(),
+        payload: proposed.payload.clone(),
+        head_sha: proposed.candidate.object.as_str().to_string(),
+    };
+    let question = keeper
+        .ask_or_reuse(&binding, cancel)
+        .await
+        .map_err(GateError::Unasked)?;
+    let proposal = Proposal {
+        question,
+        ..proposed
+    };
+    let observed = match recorder.authority.read(cancel).await {
+        Ok(Some(observed)) => observed,
+        Ok(None) => {
+            return Err(GateError::Unrecorded(
+                "the record holds no head to retain the question under".to_string(),
+            ))
+        }
+        Err(_) if cancel.is_cancelled() => {
+            return Err(GateError::Approval(ApprovalError::Interrupted))
+        }
+        Err(error) => return Err(GateError::Unrecorded(error.to_string())),
+    };
+    persist(recorder, &observed, &proposal).await?;
+    Ok(())
 }
 
 pub async fn pass(
@@ -146,40 +213,27 @@ pub async fn pass(
     .await?;
     let directions = keeper.directions();
     let chosen = selected(directions);
+    let proposed = Proposal {
+        request: RequestKey::derive(
+            recorder.authority.work(),
+            keeper.requirements(),
+            directions,
+            &chosen,
+        )
+        .map_err(ApprovalError::from)?,
+        source: keeper.source(),
+        question: Question {
+            reference: String::new(),
+            ordinal: 0,
+        },
+        actors: keeper.actors(),
+        candidate: gated.candidate.clone(),
+        effect: effect.clone(),
+        payload: payload.clone(),
+        facts: gated.facts.to_vec(),
+    };
     let Some(pending) = found else {
-        let binding = DecisionBinding {
-            request: decision_request_id(scope.project, scope.invocation_ref, &effect),
-            effect: effect.clone(),
-            payload: payload.clone(),
-            head_sha: gated.candidate.object.as_str().to_string(),
-        };
-        let question = keeper
-            .ask(&binding, cancel)
-            .await
-            .map_err(GateError::Unasked)?;
-        let proposal = super::decision::Proposal {
-            request: RequestKey::derive(
-                recorder.authority.work(),
-                keeper.requirements(),
-                directions,
-                &chosen,
-            )
-            .map_err(ApprovalError::from)?,
-            source: keeper.source(),
-            question,
-            actors: keeper.actors(),
-            candidate: gated.candidate.clone(),
-            effect,
-            payload,
-            facts: gated.facts.to_vec(),
-        };
-        let observed = recorder
-            .authority
-            .read(cancel)
-            .await
-            .map_err(|_| GateError::Unread("the record could not be read".to_string()))?
-            .ok_or_else(|| GateError::Unread("the record holds no head".to_string()))?;
-        persist(recorder, &observed, &proposal).await?;
+        asking(keeper, recorder, proposed).await?;
         return Ok(Passed::Awaiting(
             "the question is asked and waits for an entitled answer".to_string(),
         ));
@@ -187,6 +241,9 @@ pub async fn pass(
     if let Some(reason) = refused(recorder.authority, recorder.reader, cancel, pending.id()).await?
     {
         return closed(keeper, &pending, reason, cancel).await;
+    }
+    if let Some(approval) = approved(recorder.authority, recorder.reader, cancel, &pending).await? {
+        return Ok(Passed::Approved(approval));
     }
     let responses = keeper
         .responses(&pending.proposal().question, cancel)
@@ -206,21 +263,29 @@ pub async fn pass(
     let decision = keeper
         .decide(&pending, &current, &responses, recorder)
         .await?;
+    let reference = decision
+        .answered_by
+        .as_ref()
+        .map_or(String::new(), |answered| answered.reference.clone());
     match decision.outcome {
-        Outcome::Approved(approval) => Ok(Passed::Approved(approval)),
+        Outcome::Approved(approval) => {
+            approve(recorder, &pending, &approval, &reference).await?;
+            Ok(Passed::Approved(approval))
+        }
         Outcome::Rejected { reason } => {
-            let reference = decision
-                .answered_by
-                .as_ref()
-                .map_or("", |answered| answered.reference.as_str());
-            refuse(recorder, &pending, reference, &reason).await?;
+            refuse(recorder, &pending, &reference, &reason).await?;
             closed(keeper, &pending, reason, cancel).await
         }
         Outcome::Suspended(suspension) => Ok(Passed::Awaiting(waiting(suspension))),
-        Outcome::Invalidated { stale: changed } => Ok(Passed::Awaiting(stale(&changed))),
-        Outcome::Redirected(_) => Ok(Passed::Awaiting(
-            "the answer redirects the work; the redirect is recorded and the next run reads it"
-                .to_string(),
-        )),
+        Outcome::Invalidated { stale }
+            if stale
+                .iter()
+                .all(|it| matches!(it, Stale::Request | Stale::Fact { .. })) =>
+        {
+            asking(keeper, recorder, proposed).await?;
+            Ok(Passed::Awaiting(asked_again(&stale)))
+        }
+        Outcome::Invalidated { stale } => Ok(Passed::Awaiting(unanswerable(&stale))),
+        Outcome::Redirected(_) => Ok(Passed::Awaiting(REDIRECTED.to_string())),
     }
 }

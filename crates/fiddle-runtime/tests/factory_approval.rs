@@ -1790,7 +1790,7 @@ fn state<T>(result: Result<T, ApprovalError>) -> String {
         Err(ApprovalError::Diverged { .. }) => "diverged".to_string(),
         Err(ApprovalError::Unrecorded) => "unrecorded".to_string(),
         Err(ApprovalError::Interrupted) => "interrupted".to_string(),
-        Err(ApprovalError::RejectedTwice { count, .. }) => format!("rejected_twice:{count}"),
+        Err(ApprovalError::AnsweredTwice { count, .. }) => format!("answered_twice:{count}"),
     }
 }
 
@@ -2160,8 +2160,16 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
     );
     assert_eq!(
         state(read(fifth.id())),
-        "rejected_twice:2",
+        "answered_twice:2",
         "a proposal rejected twice is refused, not read from the first rejection found"
+    );
+
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    assert_eq!(
+        state(block(refused(&authority, &reader, &stopped, first.id()))),
+        "interrupted",
+        "a cancelled read of a rejection is reported as cancelled"
     );
 
     let plain = world.clone.parent().unwrap().join("elsewhere");
@@ -2186,10 +2194,14 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
 
 struct Keeper {
     asked: Mutex<Vec<String>>,
+    open: Mutex<Option<(fiddle_runtime::core::decision::DecisionBinding, Question)>>,
+    written: Mutex<u64>,
     replies: Mutex<Vec<Response>>,
+    requirements: &'static str,
     answer: &'static str,
     interpreted: Mutex<usize>,
     closed: Mutex<Vec<String>>,
+    forged: Mutex<Option<Decision>>,
     fails: Option<&'static str>,
 }
 
@@ -2197,15 +2209,26 @@ impl Keeper {
     fn answering(answer: &'static str) -> Keeper {
         Keeper {
             asked: Mutex::new(vec![]),
+            open: Mutex::new(None),
+            written: Mutex::new(0),
             replies: Mutex::new(vec![]),
+            requirements: REQUIREMENTS,
             answer,
             interpreted: Mutex::new(0),
             closed: Mutex::new(vec![]),
+            forged: Mutex::new(None),
             fails: None,
         }
     }
 
-    fn reply(&self, ordinal: u64, author: Decider, body: &str) {
+    fn next(&self) -> u64 {
+        let mut written = self.written.lock().unwrap();
+        *written += 1;
+        *written
+    }
+
+    fn reply(&self, author: Decider, body: &str) {
+        let ordinal = self.next();
         self.replies.lock().unwrap().push(Response {
             source: self.source(),
             ordinal,
@@ -2213,6 +2236,17 @@ impl Keeper {
             author,
             body: body.to_string(),
         });
+    }
+
+    fn revised(&self, requirements: &'static str) -> Keeper {
+        Keeper {
+            asked: Mutex::new(vec![]),
+            open: Mutex::new(self.open.lock().unwrap().clone()),
+            written: Mutex::new(*self.written.lock().unwrap()),
+            replies: Mutex::new(self.replies.lock().unwrap().iter().map(copied).collect()),
+            requirements,
+            ..Keeper::answering(self.answer)
+        }
     }
 
     fn asked(&self) -> usize {
@@ -2242,14 +2276,14 @@ impl Gatekeeper for Keeper {
     }
 
     fn requirements(&self) -> &str {
-        REQUIREMENTS
+        self.requirements
     }
 
     fn directions(&self) -> &[Direction] {
         &[]
     }
 
-    async fn ask(
+    async fn ask_or_reuse(
         &self,
         binding: &fiddle_runtime::core::decision::DecisionBinding,
         _cancel: &CancellationToken,
@@ -2257,12 +2291,19 @@ impl Gatekeeper for Keeper {
         if self.fails == Some("ask") {
             return Err("the ticket refused the comment".to_string());
         }
-        let mut asked = self.asked.lock().unwrap();
-        asked.push(binding.effect.0.clone());
-        Ok(Question {
-            reference: format!("jira:ISP-A/comment/{}", asked.len()),
-            ordinal: asked.len() as u64,
-        })
+        if let Some((asked, question)) = self.open.lock().unwrap().as_ref() {
+            if asked == binding {
+                return Ok(question.clone());
+            }
+        }
+        let ordinal = self.next();
+        self.asked.lock().unwrap().push(binding.effect.0.clone());
+        let question = Question {
+            reference: format!("jira:ISP-A/comment/{ordinal}"),
+            ordinal,
+        };
+        *self.open.lock().unwrap() = Some((binding.clone(), question.clone()));
+        Ok(question)
     }
 
     async fn responses(
@@ -2283,6 +2324,9 @@ impl Gatekeeper for Keeper {
         responses: &[Response],
         recorder: &Recorder<'_>,
     ) -> Result<Decision, ApprovalError> {
+        if let Some(forged) = self.forged.lock().unwrap().take() {
+            return Ok(forged);
+        }
         let model = MockCompletionModel::new([MockTurn::text(self.answer)]);
         let spend = SpendHook::bounded_by(None);
         let bounds = InterpretationBounds {
@@ -2295,7 +2339,7 @@ impl Gatekeeper for Keeper {
             current,
             responses,
             Interpreter {
-                model,
+                model: model.clone(),
                 question: QUESTION,
                 bounds: &bounds,
                 spend: &spend,
@@ -2303,7 +2347,7 @@ impl Gatekeeper for Keeper {
             recorder,
         )
         .await;
-        *self.interpreted.lock().unwrap() += usize::from(!responses.is_empty());
+        *self.interpreted.lock().unwrap() += model.request_count();
         decided
     }
 
@@ -2377,6 +2421,7 @@ fn passed(result: Result<Passed, GateError>) -> String {
         Ok(Passed::Rejected(reason)) => format!("rejected: {}", reason.as_str()),
         Err(GateError::Unasked(_)) => "unasked".to_string(),
         Err(GateError::Unread(_)) => "unread".to_string(),
+        Err(GateError::Unrecorded(_)) => "unrecorded".to_string(),
         Err(GateError::Unclosed(_)) => "unclosed".to_string(),
         Err(GateError::Approval(error)) => format!("approval: {}", state::<()>(Err(error))),
     }
@@ -2413,7 +2458,7 @@ fn an_entitled_approval_passes_and_a_rejection_is_kept_and_closed() {
         let passes = gating(|recorder, candidate| {
             let gate = gated(candidate, &kind, "item-answered");
             let asked = passed(block(pass(&keeper, recorder, &gate)));
-            keeper.reply(2, Decider::GitHubAuthor(DECIDER), reply);
+            keeper.reply(Decider::GitHubAuthor(DECIDER), reply);
             let answered = passed(block(pass(&keeper, recorder, &gate)));
             let again = passed(block(pass(&keeper, recorder, &gate)));
             [asked, answered, again]
@@ -2430,10 +2475,11 @@ fn an_entitled_approval_passes_and_a_rejection_is_kept_and_closed() {
         json!({
             "passes": ["awaiting", "approved", "approved"],
             "asked": 1,
-            "interpreted": 2,
+            "interpreted": 1,
             "closed": [],
         }),
-        "an entitled approval passes the gate, asked once, and closes nothing"
+        "an entitled approval passes the gate, asked once, and a rerun reads it from the \
+         record without the model"
     );
     assert_eq!(
         outcome(REJECT, EARLY),
@@ -2462,7 +2508,7 @@ fn a_keeper_that_cannot_ask_read_or_close_refuses_and_never_waits() {
         gating(|recorder, candidate| {
             let gate = gated(candidate, &kind, "item-failing");
             let first = passed(block(pass(&keeper, recorder, &gate)));
-            keeper.reply(2, Decider::GitHubAuthor(DECIDER), EARLY);
+            keeper.reply(Decider::GitHubAuthor(DECIDER), EARLY);
             let second = passed(block(pass(&keeper, recorder, &gate)));
             [first, second]
         })
@@ -2479,5 +2525,135 @@ fn a_keeper_that_cannot_ask_read_or_close_refuses_and_never_waits() {
             "close": ["awaiting", "unclosed"],
         }),
         "a keeper that fails returns the failure, never a wait"
+    );
+}
+
+#[test]
+fn a_question_whose_proposal_was_not_kept_is_reused_not_asked_again() {
+    let keeper = Keeper::answering(APPROVE);
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let unwritable = ObjectWriter::new(elsewhere.path()).unwrap();
+    let passes = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-unkept");
+        let unkept = Recorder {
+            authority: recorder.authority,
+            scope: recorder.scope,
+            clock: recorder.clock,
+            lease: recorder.lease,
+            writer: &unwritable,
+            reader: recorder.reader,
+        };
+        let lost = passed(block(pass(&keeper, &unkept, &gate)));
+        let kept = passed(block(pass(&keeper, recorder, &gate)));
+        let waited = passed(block(pass(&keeper, recorder, &gate)));
+        [lost, kept, waited]
+    });
+    assert_eq!(
+        (passes, keeper.asked()),
+        (
+            [
+                "approval: unwritten".to_string(),
+                "awaiting".to_string(),
+                "awaiting".to_string()
+            ],
+            1
+        ),
+        "a question asked and then not kept is found again on the ticket, so it is asked once"
+    );
+}
+
+#[test]
+fn an_answer_for_another_proposal_is_refused_and_not_kept() {
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let foreign = gating(|recorder, candidate| {
+        let keeper = Keeper::answering(APPROVE);
+        let gate = gated(candidate, &kind, "item-foreign");
+        block(pass(&keeper, recorder, &gate)).unwrap();
+        keeper.reply(Decider::GitHubAuthor(DECIDER), "approve");
+        let pending = block(held(
+            recorder.authority,
+            recorder.reader,
+            recorder.scope.cancel,
+            candidate,
+            &effect_id(PROJECT, INVOCATION, EFFECT, "item-foreign"),
+            &payload_hash(PAYLOAD),
+        ))
+        .unwrap()
+        .unwrap();
+        let replies = keeper
+            .replies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(copied)
+            .collect::<Vec<_>>();
+        let effect = pending.proposal().effect.clone();
+        let payload = pending.proposal().payload.clone();
+        let actors = keeper.actors();
+        let current = Current {
+            requirements: REQUIREMENTS,
+            directions: &[],
+            selected: &[],
+            candidate,
+            effect: &effect,
+            payload: &payload,
+            facts: &[],
+            actors: &actors,
+        };
+        block(keeper.decide(&pending, &current, &replies, recorder)).unwrap()
+    });
+    let keeper = Keeper::answering(APPROVE);
+    *keeper.forged.lock().unwrap() = Some(foreign);
+    let passes = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-foreign");
+        let asked = passed(block(pass(&keeper, recorder, &gate)));
+        keeper.reply(Decider::GitHubAuthor(DECIDER), "approve");
+        let forged = passed(block(pass(&keeper, recorder, &gate)));
+        let honest = passed(block(pass(&keeper, recorder, &gate)));
+        [asked, forged, honest]
+    });
+    assert_eq!(
+        passes,
+        [
+            "awaiting".to_string(),
+            "approval: diverged".to_string(),
+            "approved".to_string()
+        ],
+        "an approval of another proposal is refused and kept nowhere, and the proposal's own \
+         answer still approves it"
+    );
+}
+
+#[test]
+fn a_proposal_whose_request_changed_is_asked_again() {
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let first = Keeper::answering(APPROVE);
+    let (passes, revised) = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-revised");
+        let asked = passed(block(pass(&first, recorder, &gate)));
+        first.reply(Decider::GitHubAuthor(DECIDER), "approve");
+        let revised = first.revised("answer the revised brief");
+        let changed = passed(block(pass(&revised, recorder, &gate)));
+        let waited = passed(block(pass(&revised, recorder, &gate)));
+        revised.reply(Decider::GitHubAuthor(DECIDER), "approve");
+        let approved = passed(block(pass(&revised, recorder, &gate)));
+        ([asked, changed, waited, approved], revised)
+    });
+    assert_eq!(
+        json!({
+            "passes": passes,
+            "asked_first": first.asked(),
+            "asked_again": revised.asked(),
+            "interpreted": revised.interpreted(),
+        }),
+        json!({
+            "passes": ["awaiting", "awaiting", "awaiting", "approved"],
+            "asked_first": 1,
+            "asked_again": 1,
+            "interpreted": 2,
+        }),
+        "an answer to a proposal whose request changed asks once more about the proposal as it \
+         is now, and that answer approves it"
     );
 }
