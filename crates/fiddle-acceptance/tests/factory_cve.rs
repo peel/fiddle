@@ -4205,6 +4205,49 @@ fn a_claim_past_the_bound_whose_issue_exists_settles_as_filed_and_files_nothing(
 }
 
 #[test]
+#[ignore = "the measurement for fiddle-bo7w; run with --ignored"]
+fn measure_a_second_generation_that_extends_the_pull_request_the_first_opened() {
+    let script: Vec<Answering> = repaired_and_judged("satisfied")
+        .into_iter()
+        .chain(repaired_and_judged("satisfied"))
+        .chain([Answering::Always(said("satisfied"))])
+        .collect();
+    let world = World::new(script, Shared::None, Checks::Failing);
+    world.leased(SHORT_LEASE);
+    let first = world.observed("run", CAPABILITY, &selected());
+    let held = generation(&first);
+    let claims_after_first = world.claims();
+    let branches_after_first = world.remediation_branches();
+    let paid_first = world.gateway.served();
+    let later = asked(SELECTED, "CRITICAL");
+    let (second, admission_held) = world.after_the_lease(&later);
+    let pulls: Vec<Value> = world
+        .forge_requests()
+        .into_iter()
+        .map(|request| request["argv"].to_string())
+        .filter(|argv| argv.contains("/pulls") && (argv.contains("POST") || argv.contains("PATCH")))
+        .map(Value::String)
+        .collect();
+    println!(
+        "{:#}",
+        json!({
+            "first": first.summary(),
+            "first_generation": held,
+            "claims_after_first": claims_after_first,
+            "branches_after_first": branches_after_first,
+            "paid_first": paid_first,
+            "second": second.summary(),
+            "second_generation": generation(&second),
+            "admission_held_retries": admission_held,
+            "claims_after_second": world.claims(),
+            "branches_after_second": world.remediation_branches(),
+            "paid": world.gateway.served(),
+            "pull_request_writes": pulls,
+        })
+    );
+}
+
+#[test]
 fn a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_file() {
     let world = World::new(
         repaired_group(&[(SELECTED, true), (SECOND, false)], "satisfied"),
