@@ -74,6 +74,7 @@ pub(crate) const RUN_ENVELOPE: &str = "run";
 pub(crate) const VERIFY_ENVELOPE: &str = "verify";
 const RELEASED_TERM_MS: u64 = 0;
 pub const NEEDS_INPUT: &str = "needs_input";
+pub const AWAITING_DECISION: &str = "awaiting_decision";
 const ATTEMPT: &str = "attempt";
 const FAILURE: &str = "failure";
 const REJECTED_LANE: &str = "factory.fan_out.rejected";
@@ -1438,7 +1439,10 @@ async fn run_with(
     match ran {
         Err(error)
             if error.exhausts_the_budget()
-                || matches!(error, RunError::Development(_) | RunError::Rejected(..)) =>
+                || matches!(
+                    error,
+                    RunError::Development(_) | RunError::Rejected(..) | RunError::Declined { .. }
+                ) =>
         {
             match session.release().await {
                 Ok(()) => Err(error),
@@ -3499,6 +3503,24 @@ async fn delivered(
                         Value::Null,
                     ))
                 }
+                Concluded::Awaiting(detail) => {
+                    return Ok((
+                        Stage {
+                            node: node.clone(),
+                            reused: false,
+                            claim: None,
+                            held: None,
+                        },
+                        Some(Suspension {
+                            node,
+                            reason: AWAITING_DECISION,
+                            detail,
+                            inspection: vec![],
+                            refusal: None,
+                        }),
+                        Value::Null,
+                    ))
+                }
                 Concluded::Refused(refusal, inspection) => {
                     return Ok((
                         Stage {
@@ -3544,6 +3566,7 @@ async fn delivered(
 type Suspended = (&'static str, String, Vec<String>);
 
 enum Concluded {
+    Awaiting(String),
     Delivered(ClaimStage),
     Adopted(ClaimStage, Box<Adopted>),
     Suspended(ClaimStage, Suspended),
@@ -3744,16 +3767,7 @@ async fn claimed(
             })?;
             match passed {
                 Passed::Approved(approval) => Some(approval),
-                Passed::Awaiting(reason) => {
-                    return Err(RunError::Claim {
-                        segment,
-                        source: Box::new(DeliveryError::AwaitingDecision {
-                            effect: step.kind.clone(),
-                            reason,
-                            changed: vec![],
-                        }),
-                    })
-                }
+                Passed::Awaiting(detail) => return Ok(Concluded::Awaiting(detail)),
                 Passed::Rejected(reason) => {
                     return Err(RunError::Declined {
                         segment,
