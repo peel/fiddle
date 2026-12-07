@@ -44,6 +44,8 @@ const SELF_GATED_POLICY: &str =
      \"jira.comment_added\" = \"require_human\"\n\n\
      [jira.decision]\nauthorized = [\"70121:operator\"]\n";
 const INTERPRETER_NEEDLE: &str = "QUESTION PUT TO THE PERSON:";
+const GATE_ASKED: &str = "May fiddle make the effect named below? Answer approve, reject with a \
+     reason, or say what to do instead.\n<!-- fiddle:decision -->";
 const CLOSING_NEEDLE: &str = "fiddle will not make the effect it asked about";
 const APPROVED: &str = r#"{"decision":"approve","redirect":null,"evidence":"approve"}"#;
 const REFUSED: &str =
@@ -82,7 +84,7 @@ fn allowed(case: &str) -> Value {
     match case {
         "ambiguous" => json!({"exit": [2, 12]}),
         "no-change" => json!({"exit": [20, 0]}),
-        "human-gate" => json!({"exit": [20, 10]}),
+        "human-gate" => json!({"exit": [20, 10], "notes": [[], [GATE_ASKED]]}),
         _ => json!({}),
     }
 }
@@ -236,10 +238,11 @@ impl Tracker {
                 serde_json::from_str::<Value>(body).ok().map_or_else(
                     || body.clone(),
                     |sent| {
-                        sent["body"]["content"][0]["content"][0]["text"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string()
+                        unbound(
+                            sent["body"]["content"][0]["content"][0]["text"]
+                                .as_str()
+                                .unwrap_or_default(),
+                        )
                     },
                 )
             })
@@ -288,6 +291,17 @@ impl Tracker {
             .iter()
             .filter(|line| !line.starts_with("GET "))
             .count()
+    }
+}
+
+fn unbound(text: &str) -> String {
+    let opening = "<!-- fiddle:decision";
+    match text.find(opening) {
+        Some(at) => match text[at..].find("-->") {
+            Some(end) => format!("{}{opening} -->{}", &text[..at], &text[at + end + 3..]),
+            None => text.to_string(),
+        },
+        None => text.to_string(),
     }
 }
 
