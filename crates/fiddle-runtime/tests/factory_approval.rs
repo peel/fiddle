@@ -17,7 +17,7 @@ use fiddle_runtime::core::{ProducerDigest, ProducerProfile};
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::artifact::{ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter};
 use fiddle_runtime::factory::decision::{
-    decide, pending, persist, redirects as redirects_of, ApprovalError, Current, Decision,
+    decide, held, pending, persist, redirects as redirects_of, ApprovalError, Current, Decision,
     InteractionSource, Interpreter, Outcome, Pending, Proposal, Question, Recorder, Response,
     Stale, Suspension, DECISION_NODE, REDIRECT_NODE,
 };
@@ -1787,5 +1787,96 @@ fn state<T>(result: Result<T, ApprovalError>) -> String {
         Err(ApprovalError::NotPending { count, .. }) => format!("not_pending:{count}"),
         Err(ApprovalError::Unread { .. }) => "unread".to_string(),
         Err(ApprovalError::Diverged { .. }) => "diverged".to_string(),
+        Err(ApprovalError::Unrecorded) => "unrecorded".to_string(),
     }
+}
+
+#[test]
+fn the_held_proposal_is_found_by_its_candidate_effect_and_payload() {
+    let world = World::new();
+    let authority = world.authority();
+    let clock = FixedClock(NOW_MS);
+    let cancel = CancellationToken::new();
+    let deployment = Rule;
+    let scope = scope(&deployment, &cancel);
+    let admitted = admit(&authority, &clock, &scope);
+    let writer = ObjectWriter::new(&world.clone).unwrap();
+    let reader = ObjectReader::new(&world.clone).unwrap();
+    let asked = world.candidate(&writer, "the retained answer");
+    let other = world.candidate(&writer, "a different answer");
+    let head = block(authority.read(&cancel)).unwrap().unwrap();
+    match block(retain_under(
+        &authority,
+        &scope,
+        &clock,
+        &admitted.lease,
+        &head,
+        &[candidate_output(&admitted, &writer, &asked)],
+    ))
+    .unwrap()
+    {
+        Retention::Retained(_) => {}
+        Retention::Conflict { .. } => panic!("the candidate races nothing"),
+    }
+    let effect = effect_id(PROJECT, INVOCATION, EFFECT, "item-held");
+    let payload = payload_hash(PAYLOAD);
+    let proposal = Proposal {
+        request: request_key(authority.work(), &[], &[]),
+        source: InteractionSource {
+            channel: "jira".to_string(),
+            conversation: "ISP-A".to_string(),
+        },
+        question: Question {
+            reference: "jira:ISP-A/comment/1".to_string(),
+            ordinal: 1,
+        },
+        actors: vec![Decider::GitHubAuthor(DECIDER)],
+        candidate: asked.clone(),
+        effect: effect.clone(),
+        payload: payload.clone(),
+        facts: vec![],
+    };
+    let recorder = Recorder {
+        authority: &authority,
+        scope: &scope,
+        clock: &clock,
+        lease: &admitted.lease,
+        writer: &writer,
+        reader: &reader,
+    };
+    let observed = block(authority.read(&cancel)).unwrap().unwrap();
+    let persisted = block(persist(&recorder, &observed, &proposal)).unwrap();
+    let found = |candidate: &ArtifactRef,
+                 effect: &fiddle_runtime::core::EffectId,
+                 payload: &fiddle_runtime::core::PayloadHash| {
+        block(held(
+            &authority, &reader, &cancel, candidate, effect, payload,
+        ))
+        .unwrap()
+        .map(|pending| pending.id())
+    };
+    assert_eq!(
+        found(&asked, &effect, &payload),
+        Some(persisted.id()),
+        "the proposal retained for this candidate, effect and payload is found again"
+    );
+    assert_eq!(
+        found(&other, &effect, &payload),
+        None,
+        "a proposal for another candidate does not answer for this one"
+    );
+    assert_eq!(
+        found(
+            &asked,
+            &effect_id(PROJECT, INVOCATION, EFFECT, "item-other"),
+            &payload
+        ),
+        None,
+        "a proposal for another effect does not answer for this one"
+    );
+    assert_eq!(
+        found(&asked, &effect, &payload_hash(REVISED)),
+        None,
+        "a proposal for another payload does not answer for this one"
+    );
 }

@@ -188,6 +188,9 @@ pub enum ApprovalError {
 
     #[error("the retained proposal {proposal} does not hold the bindings its identity names")]
     Diverged { proposal: Digest },
+
+    #[error("the record could not be read to find the proposal held for a candidate")]
+    Unrecorded,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -314,6 +317,40 @@ pub async fn pending(
         revision: head.revision().to_string(),
         proposal,
     })
+}
+
+pub async fn held(
+    authority: &RecordAuthority,
+    reader: &ObjectReader,
+    cancel: &CancellationToken,
+    candidate: &ArtifactRef,
+    effect: &EffectId,
+    payload: &PayloadHash,
+) -> Result<Option<Pending>, ApprovalError> {
+    let Some(head) = authority
+        .read(cancel)
+        .await
+        .map_err(|_| ApprovalError::Unrecorded)?
+    else {
+        return Ok(None);
+    };
+    let mut found: Vec<Pending> = Vec::new();
+    for output in head.record().outputs.iter().filter(|output| {
+        output.key.node.as_str() == DECISION_NODE && output.artifacts.contains(candidate)
+    }) {
+        let proposal = read_proposal(reader, output)?;
+        if &proposal.effect == effect && &proposal.payload == payload {
+            found.push(Pending {
+                work: authority.work().clone(),
+                id: output.key.input,
+                revision: head.revision().to_string(),
+                proposal,
+            });
+        }
+    }
+    Ok(found
+        .into_iter()
+        .max_by_key(|pending| pending.proposal.question.ordinal))
 }
 
 fn next_question(
