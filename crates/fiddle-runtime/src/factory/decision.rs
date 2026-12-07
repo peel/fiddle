@@ -330,6 +330,9 @@ pub async fn held(
     effect: &EffectId,
     payload: &PayloadHash,
 ) -> Result<Option<Pending>, ApprovalError> {
+    if candidate.kind != ArtifactKind::Candidate {
+        return Err(ApprovalError::NotACandidate);
+    }
     let Some(head) = authority
         .read(cancel)
         .await

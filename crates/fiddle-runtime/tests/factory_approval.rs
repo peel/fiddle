@@ -1879,6 +1879,101 @@ fn the_held_proposal_is_found_by_its_candidate_effect_and_payload() {
         None,
         "a proposal for another payload does not answer for this one"
     );
+    let document = block(authority.read(&cancel))
+        .unwrap()
+        .unwrap()
+        .record()
+        .outputs
+        .iter()
+        .find(|output| output.key.input == persisted.id())
+        .unwrap()
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.kind == ArtifactKind::Evidence)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        state(block(held(
+            &authority, &reader, &cancel, &document, &effect, &payload
+        ))),
+        "not_a_candidate",
+        "the proposal's own document is not a candidate and finds no proposal"
+    );
+}
+
+#[test]
+fn the_latest_question_held_for_one_binding_is_the_one_found() {
+    let world = World::new();
+    let authority = world.authority();
+    let clock = FixedClock(NOW_MS);
+    let cancel = CancellationToken::new();
+    let deployment = Rule;
+    let scope = scope(&deployment, &cancel);
+    let admitted = admit(&authority, &clock, &scope);
+    let writer = ObjectWriter::new(&world.clone).unwrap();
+    let reader = ObjectReader::new(&world.clone).unwrap();
+    let candidate = world.candidate(&writer, "the retained answer");
+    let head = || block(authority.read(&cancel)).unwrap().unwrap();
+    match block(retain_under(
+        &authority,
+        &scope,
+        &clock,
+        &admitted.lease,
+        &head(),
+        &[candidate_output(&admitted, &writer, &candidate)],
+    ))
+    .unwrap()
+    {
+        Retention::Retained(_) => {}
+        Retention::Conflict { .. } => panic!("the candidate races nothing"),
+    }
+    let effect = effect_id(PROJECT, INVOCATION, EFFECT, "item-asked-again");
+    let payload = payload_hash(PAYLOAD);
+    let recorder = Recorder {
+        authority: &authority,
+        scope: &scope,
+        clock: &clock,
+        lease: &admitted.lease,
+        writer: &writer,
+        reader: &reader,
+    };
+    let asking = |ordinal: u64| Proposal {
+        request: request_key(authority.work(), &[], &[]),
+        source: InteractionSource {
+            channel: "jira".to_string(),
+            conversation: "ISP-A".to_string(),
+        },
+        question: Question {
+            reference: format!("jira:ISP-A/comment/{ordinal}"),
+            ordinal,
+        },
+        actors: vec![Decider::GitHubAuthor(DECIDER)],
+        candidate: candidate.clone(),
+        effect: effect.clone(),
+        payload: payload.clone(),
+        facts: vec![],
+    };
+    let ids: BTreeMap<u64, Digest> = [7, 2, 9, 4]
+        .into_iter()
+        .map(|ordinal| {
+            let persisted = block(persist(&recorder, &head(), &asking(ordinal))).unwrap();
+            (ordinal, persisted.id())
+        })
+        .collect();
+    let found = block(held(
+        &authority, &reader, &cancel, &candidate, &effect, &payload,
+    ))
+    .unwrap()
+    .map(|pending| pending.id());
+    let named: Vec<(u64, String)> = ids
+        .iter()
+        .map(|(ordinal, id)| (*ordinal, id.to_string()))
+        .collect();
+    assert_eq!(
+        found,
+        Some(ids[&9]),
+        "of four questions asked for one binding, the latest is found: {named:?}"
+    );
 }
 
 #[test]
