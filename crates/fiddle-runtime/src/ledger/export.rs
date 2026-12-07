@@ -66,7 +66,10 @@ pub fn activation(activated: &Activated<'_>) -> Activation {
         trigger: activated.trigger,
         started_at: timestamp(activated.started),
         finished_at: timestamp(activated.finished),
-        request: Ref::parse(&activated.bundle.invocation_ref).ok(),
+        requests: Ref::parse(&activated.bundle.invocation_ref)
+            .ok()
+            .into_iter()
+            .collect(),
         outcome: activation_outcome(&activated.bundle.outcome),
         produced: Vec::new(),
         checks: Vec::new(),
@@ -78,6 +81,7 @@ pub fn activation(activated: &Activated<'_>) -> Activation {
 pub struct ObservedRun<'a> {
     pub attempt: AttemptId,
     pub reference: &'a str,
+    pub requests: Option<&'a [String]>,
     pub outcome: &'a RunOutcome,
     pub calls: &'a [ModelCall],
     pub trigger: Trigger,
@@ -85,20 +89,32 @@ pub struct ObservedRun<'a> {
     pub finished: SystemTime,
 }
 
-pub fn observed_activation(run: &ObservedRun<'_>) -> Activation {
-    Activation {
+pub fn observed_activation(run: &ObservedRun<'_>) -> Result<Activation, ProjectionError> {
+    let requests = match run.requests {
+        None => Ref::parse(run.reference).ok().into_iter().collect(),
+        Some(named) => named
+            .iter()
+            .map(|request| {
+                Ref::parse(request).map_err(|error| ProjectionError::RequestUnnamed {
+                    request: request.clone(),
+                    reason: error.to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(Activation {
         attempt: run.attempt.clone(),
         resumes: None,
         trigger: run.trigger,
         started_at: timestamp(run.started),
         finished_at: timestamp(run.finished),
-        request: Ref::parse(run.reference).ok(),
+        requests,
         outcome: activation_outcome(run.outcome),
         produced: Vec::new(),
         checks: Vec::new(),
         calls: run.calls.to_vec(),
         estimate: None,
-    }
+    })
 }
 
 pub fn usage_gap(

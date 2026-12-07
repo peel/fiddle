@@ -759,6 +759,10 @@ impl World {
     }
 
     fn ledgered(&self, ledger: &support::Ledger) {
+        self.ledgered_finishing(ledger, "{ outcome = \"done\" }");
+    }
+
+    fn ledgered_finishing(&self, ledger: &support::Ledger, finished: &str) {
         let spool = self
             .scenario
             .dir()
@@ -768,7 +772,7 @@ impl World {
         document.push_str(&format!(
             "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\n\
              actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
-             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n\
+             finished = {finished}\nbroken = {{ outcome = \"failed\" }}\n\
              waiting = {{ outcome = \"waiting\" }}\nhanded_off = {{ outcome = \"rejected\" }}\n",
             ledger.url,
             toml_string(&spool),
@@ -1838,7 +1842,7 @@ fn an_observed_toil_run_exports_one_run_with_one_usage_line_for_its_model() {
     let token = LEDGER_TOKEN;
     let ledger = support::Ledger::answering(support::Answers::Factory);
     let world = World::paired("eligible", Route::Observed);
-    world.ledgered(&ledger);
+    world.ledgered_finishing(&ledger, "{ outcome = \"done\", leaves = \"toil\" }");
     let run = world.run_ledgered(token);
     let served = world.gateway.served() as u64;
     let posted = ledger.posted();
@@ -1867,6 +1871,26 @@ fn an_observed_toil_run_exports_one_run_with_one_usage_line_for_its_model() {
         "one call per served request: {batch:#}"
     );
     assert_eq!(usage[0]["input_tokens"], json!(150 * served), "{batch:#}");
+    let kinds: Vec<(&Value, &Value)> = batch["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| (&record["type"], &record["kind"]))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            (&json!("run.started"), &Value::Null),
+            (&json!("state.changed"), &json!("left_queue")),
+            (&json!("run.finished"), &Value::Null),
+        ],
+        "{batch:#}"
+    );
+    assert_eq!(
+        batch["records"][1]["refs"],
+        json!({"derived_from": [REFERENCE]}),
+        "the toil run names its ticket as its one request: {batch:#}"
+    );
     assert_eq!(
         run.payload()["export"]["status"],
         json!("delivered"),

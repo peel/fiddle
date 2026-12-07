@@ -2252,15 +2252,25 @@ async fn observed_export(
 ) -> ExportReport {
     let calls = log.calls();
     let invocation = reference.as_str();
-    let activation = fiddle_runtime::ledger::observed_activation(&ObservedRun {
+    let requests = log.requests();
+    let activation = match fiddle_runtime::ledger::observed_activation(&ObservedRun {
         attempt: fiddle_runtime::evidence::mint_attempt_id(),
         reference: &invocation,
+        requests: requests.as_deref(),
         outcome,
         calls: &calls,
         trigger: trigger_of(config),
         started: log.started(),
         finished: std::time::SystemTime::now(),
-    });
+    }) {
+        Ok(activation) => activation,
+        Err(unnamed) => {
+            return match config.ledger {
+                None => ExportReport::unconfigured(),
+                Some(_) => ExportReport::unprojected(&unnamed),
+            }
+        }
+    };
     let charged = log.charged();
     let cancel = CancellationToken::new();
     let (_, export) = exported(

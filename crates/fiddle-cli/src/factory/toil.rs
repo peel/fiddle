@@ -54,6 +54,7 @@ pub const OBSERVING: Observing = Observing {
     no_change: None,
     needs_input: None,
     completion: None,
+    requests: None,
 };
 
 pub fn registrations(clients: &Arc<Clients>) -> Vec<Registration> {

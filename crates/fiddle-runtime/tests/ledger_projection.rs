@@ -1,9 +1,10 @@
 use fiddle_core::AttemptId;
 use fiddle_runtime::journal::{model_calls, FileJournal};
 use fiddle_runtime::ledger::{
-    project, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate, Coverage,
-    Declaration, DeclarationError, DeclaredCheck, DeclaredOutcome, ExportDiagnostic, Harness, Name,
-    OutcomeClass, Projection, Ref, Subject, Timestamp, Trigger, Verdict, WriteBatch,
+    observed_activation, project, Activation, ActivationOutcome, Artifact, CheckFact, CostEstimate,
+    Coverage, Declaration, DeclarationError, DeclaredCheck, DeclaredOutcome, ExportDiagnostic,
+    Harness, Name, ObservedRun, OutcomeClass, Projection, ProjectionError, Ref, Subject, Timestamp,
+    Trigger, Verdict, WriteBatch,
 };
 use fiddle_runtime::ledger::{Calls, ModelCall};
 use fiddle_runtime::AttemptJournal;
@@ -352,7 +353,7 @@ fn activation(case: &str, attempt: AttemptId, calls: Vec<ModelCall>, estimate: f
         trigger: Trigger::Schedule,
         started_at: at("2026-10-16T09:00:00Z"),
         finished_at: at("2026-10-16T09:20:00Z"),
-        request: Some(reference(REQUEST)),
+        requests: vec![reference(REQUEST)],
         outcome: ActivationOutcome::Finished,
         produced: Vec::new(),
         checks: Vec::new(),
@@ -369,7 +370,7 @@ fn activation(case: &str, attempt: AttemptId, calls: Vec<ModelCall>, estimate: f
             };
         }
         "empty-selection" => {
-            activation.request = None;
+            activation.requests = Vec::new();
             activation.outcome = ActivationOutcome::NothingSelected;
         }
         "pending-ci" => {
@@ -779,12 +780,12 @@ fn broken_declaration(leaving: bool) -> Declaration {
 #[test]
 fn a_broken_run_exports_failed_whether_or_not_it_selected_work() {
     for leaving in [false, true] {
-        for request in [Some(reference(REQUEST)), None] {
+        for request in [vec![reference(REQUEST)], Vec::new()] {
             let mut broken = activation_with("nonempty-no-change", Vec::new());
             broken.outcome = ActivationOutcome::Broken {
                 error: "the worker exited before it reported".to_string(),
             };
-            broken.request = request.clone();
+            broken.requests = request.clone();
             let projection =
                 project(&broken_declaration(leaving), &broken).unwrap_or_else(|error| {
                     panic!("a broken run with request {request:?} projects: {error}")
@@ -799,7 +800,7 @@ fn a_broken_run_exports_failed_whether_or_not_it_selected_work() {
             assert_eq!(finish[0]["outcome"], json!("failed"));
             assert_eq!(of_type(records, "run.started").count(), 1);
             let moved: Vec<&Value> = states(records, "left_queue").collect();
-            let expected = usize::from(leaving && request.is_some());
+            let expected = usize::from(leaving && !request.is_empty());
             assert_eq!(
                 moved.len(),
                 expected,
@@ -944,4 +945,90 @@ fn a_call_log_names_its_agent_and_its_model() {
     assert!(Calls::new("toil", "a-model").is_some());
     assert!(Calls::new("", "a-model").is_none());
     assert!(Calls::new("toil", "").is_none());
+}
+
+const ONE_REQUEST_BATCH: &str = "{\"records\":[{\"type\":\"run.started\",\"id\":\"1b341618-0182-8ac3-986d-4c2699d9707d\",\"actor\":\"identities-toil\",\"run_id\":\"e14cf731-b98d-89f8-879f-cc97e98fb108\",\"occurred_at\":\"2026-10-16T09:00:00Z\",\"harness\":\"fiddle\",\"queue\":\"toil\",\"trigger\":\"schedule\"},{\"type\":\"state.changed\",\"id\":\"08947a53-8514-8f41-9463-5e94fe244004\",\"run_id\":\"e14cf731-b98d-89f8-879f-cc97e98fb108\",\"occurred_at\":\"2026-10-16T09:20:00Z\",\"kind\":\"left_queue\",\"queue\":\"toil\",\"refs\":{\"derived_from\":[\"jira:ISP-263\"]}},{\"type\":\"state.changed\",\"id\":\"09ec99df-7e5a-86cc-98b8-5b0e82442335\",\"run_id\":\"e14cf731-b98d-89f8-879f-cc97e98fb108\",\"occurred_at\":\"2026-10-16T09:20:00Z\",\"kind\":\"entered_queue\",\"queue\":\"human\",\"refs\":{\"derived_from\":[\"jira:ISP-263\"]}},{\"type\":\"state.changed\",\"id\":\"d737147a-c6e6-8e20-9c7f-8fec4c44121e\",\"run_id\":\"e14cf731-b98d-89f8-879f-cc97e98fb108\",\"occurred_at\":\"2026-10-16T09:20:00Z\",\"kind\":\"check_failed\",\"queue\":\"validation\",\"rule\":\"github:snowplow-devops/fiddle:docs/toil-acceptance.md\",\"refs\":{\"derived_from\":[\"jira:ISP-263\"]}},{\"type\":\"run.finished\",\"id\":\"26e67189-7b3c-8618-89cb-b48524631936\",\"actor\":\"identities-toil\",\"run_id\":\"e14cf731-b98d-89f8-879f-cc97e98fb108\",\"occurred_at\":\"2026-10-16T09:20:00Z\",\"outcome\":\"escalated\",\"usage\":[]}]}";
+
+#[test]
+fn a_batch_that_names_one_request_keeps_its_bytes() {
+    let rejected = activation(
+        "human-rejection",
+        AttemptId("01JPINNED".to_string()),
+        Vec::new(),
+        0.1,
+    );
+    let projection = project(&declaration(true), &rejected).unwrap();
+    let encoded = String::from_utf8(projection.batch().unwrap().encode().unwrap()).unwrap();
+    assert_eq!(encoded, ONE_REQUEST_BATCH);
+}
+
+fn observed(requests: Option<&[String]>) -> Result<Activation, ProjectionError> {
+    observed_activation(&ObservedRun {
+        attempt: AttemptId("01JOBSERVED".to_string()),
+        reference: "cve",
+        requests,
+        outcome: &fiddle_core::RunOutcome::Completed,
+        calls: &[],
+        trigger: Trigger::Schedule,
+        started: std::time::UNIX_EPOCH,
+        finished: std::time::UNIX_EPOCH,
+    })
+}
+
+#[test]
+fn a_run_that_names_its_requests_derives_every_state_change_from_all_of_them() {
+    let named = [
+        "advisory:CVE-2026-1111".to_string(),
+        "advisory:GHSA-2222-3333-4444".to_string(),
+    ];
+    let mut finished = observed(Some(&named)).unwrap();
+    finished.checks = vec![CheckFact {
+        check: "acceptance".to_string(),
+        verdict: Verdict::Failed,
+        subject: Subject::Request,
+    }];
+    let projection = project(&declaration(true), &finished).unwrap();
+    let body = emitted(&projection, "named");
+    let records = body["records"].as_array().unwrap();
+    let left: Vec<&Value> = states(records, "left_queue").collect();
+    assert_eq!(left.len(), 1, "{body}");
+    assert_eq!(left[0]["refs"]["derived_from"], json!(named), "{body}");
+    let failed: Vec<&Value> = states(records, "check_failed").collect();
+    assert_eq!(
+        failed
+            .iter()
+            .map(|record| record["refs"]["derived_from"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!([named[0]]), json!([named[1]])],
+        "{body}"
+    );
+    let report = serde_json::to_value(&projection).unwrap();
+    assert_eq!(report["requests"], json!(named));
+
+    let unnamed = observed(None).unwrap();
+    assert!(
+        unnamed.requests.is_empty(),
+        "the reference cve is not a ref"
+    );
+    assert!(matches!(
+        project(&declaration(true), &unnamed),
+        Err(ProjectionError::RequestMissing { .. })
+    ));
+}
+
+#[test]
+fn a_request_that_is_not_a_ledger_ref_refuses_the_activation_and_names_it() {
+    let long = format!("advisory:{}", "X".repeat(300));
+    for bad in [
+        "advisory:CVE-2026\n1111".to_string(),
+        long,
+        "CVE-2026-1111".to_string(),
+    ] {
+        let named = ["advisory:CVE-2026-1111".to_string(), bad.clone()];
+        match observed(Some(&named)) {
+            Err(ProjectionError::RequestUnnamed { request, .. }) => assert_eq!(request, bad),
+            other => panic!("{bad:?} is refused by name, got {other:?}"),
+        }
+    }
+    assert!(observed(Some(&["advisory:CVE-2026-1111".to_string()])).is_ok());
 }

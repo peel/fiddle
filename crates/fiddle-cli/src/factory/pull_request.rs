@@ -32,6 +32,7 @@ pub const OBSERVING: Observing = Observing {
     no_change: None,
     needs_input: None,
     completion: Some(completing),
+    requests: None,
 };
 
 pub fn registration(clients: &Arc<Clients>) -> Registration {

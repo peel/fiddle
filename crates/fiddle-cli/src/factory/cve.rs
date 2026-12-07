@@ -41,7 +41,20 @@ pub const OBSERVING: Observing = Observing {
     no_change: Some(no_change),
     needs_input: Some(needs_input),
     completion: None,
+    requests: Some(advisories),
 };
+
+const ADVISORY_SYSTEM: &str = "advisory";
+
+fn advisories(input: &serde_json::Value) -> Vec<String> {
+    serde_json::from_value::<CveRequest>(input.clone())
+        .ok()
+        .and_then(|request| request.named().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|advisory| format!("{ADVISORY_SYSTEM}:{advisory}"))
+        .collect()
+}
 
 const SELECTION_REMEDY: &str = "name an advisory that the scan reports at a grade \
      [orchestration.cve] severities names, or one with a published exploit";

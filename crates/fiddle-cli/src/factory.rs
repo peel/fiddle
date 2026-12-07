@@ -1320,6 +1320,8 @@ pub type Telling = for<'a> fn(&'a Observation<'a>, &'a Facts) -> Told<'a>;
 
 pub type Tailing = fn(&Facts) -> Result<Vec<TailStep<'static>>, FactoryError>;
 
+pub type Naming = fn(&serde_json::Value) -> Vec<String>;
+
 pub struct Observing {
     pub capability: &'static str,
     pub sources: Sourcing,
@@ -1331,6 +1333,7 @@ pub struct Observing {
     pub no_change: Option<Tailing>,
     pub needs_input: Option<Tailing>,
     pub completion: Option<Completing>,
+    pub requests: Option<Naming>,
 }
 
 pub const BUILT_IN: Application = Application {
@@ -1855,6 +1858,7 @@ struct Logged {
     capability: Option<&'static str>,
     calls: Option<Calls>,
     charged: Option<u64>,
+    requests: Option<Vec<String>>,
 }
 
 impl RunLog {
@@ -1883,6 +1887,14 @@ impl RunLog {
 
     pub fn charged(&self) -> Option<u64> {
         self.locked().charged
+    }
+
+    pub fn requests(&self) -> Option<Vec<String>> {
+        self.locked().requests.clone()
+    }
+
+    fn named(&self, requests: Vec<String>) {
+        self.locked().requests = Some(requests);
     }
 
     fn opened(&self, capability: &'static str, calls: Option<Calls>) {
@@ -2619,6 +2631,9 @@ pub async fn run_logged(
         .observing
         .iter()
         .find(|observing| observing.capability == descriptor.id.0);
+    if let Some(naming) = observing.and_then(|observing| observing.requests) {
+        log.named(naming(&boundary));
+    }
     let routed = match observing {
         Some(observing) => Some(read_route(observing, &observation, &composed, &cancel).await?),
         None => None,

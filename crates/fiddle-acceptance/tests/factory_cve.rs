@@ -4215,12 +4215,30 @@ impl World {
         document.push_str(&format!(
             "\n[ledger]\nendpoint = \"{}\"\ntoken = {{ env = \"{LEDGER_TOKEN_VARIABLE}\" }}\n\
              actor = \"fiddle-lane-agent\"\nspool = {}\n\n[ledger.outcomes]\n\
-             finished = {{ outcome = \"done\" }}\nbroken = {{ outcome = \"failed\" }}\n\
-             waiting = {{ outcome = \"waiting\" }}\nhanded_off = {{ outcome = \"rejected\" }}\n",
+             finished = {{ outcome = \"done\", leaves = \"cve\" }}\n\
+             broken = {{ outcome = \"failed\" }}\n\
+             waiting = {{ outcome = \"waiting\", leaves = \"cve\" }}\n\
+             handed_off = {{ outcome = \"rejected\", leaves = \"cve\" }}\n",
             ledger.url,
             toml_string(&spool),
         ));
         std::fs::write(&self.config, document).unwrap();
+    }
+
+    fn observed_ledgered(&self) -> Launched {
+        self.launch_with(
+            &[
+                "run",
+                REFERENCE,
+                "--capability",
+                CAPABILITY,
+                "--input",
+                &selected(),
+                "--json",
+            ],
+            None,
+            &[(LEDGER_TOKEN_VARIABLE, LEDGER_TOKEN)],
+        )
     }
 
     fn swept_ledgered(&self, input: &str) -> Launched {
@@ -4259,12 +4277,38 @@ fn a_sweep_exports_its_one_run_once_with_that_run_s_own_outcome() {
         run.summary()
     );
     assert_eq!(
-        run.payload()["export"],
-        json!({"status": "unexported", "reason": "a handed_off activation names no request"}),
-        "one export, built from the run's own rejected outcome and not the sweep's completed conclusion; the ledger refuses it because the reference cve names no request: {:#}",
+        run.payload()["export"]["status"],
+        json!("delivered"),
+        "{:#}",
         run.summary()
     );
-    assert!(ledger.posted().is_empty(), "nothing reached the ledger");
+    let posted = ledger.posted();
+    assert_eq!(posted.len(), 1, "one batch for the sweep's one run");
+    let batch: Value = serde_json::from_slice(&posted[0]).unwrap();
+    let records = batch["records"].as_array().unwrap();
+    let finished: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["type"] == "run.finished")
+        .collect();
+    assert_eq!(finished.len(), 1, "{batch:#}");
+    assert_eq!(
+        finished[0]["outcome"],
+        json!("rejected"),
+        "built from the run's own rejected outcome and not the sweep's completed conclusion: {batch:#}"
+    );
+    let served = world.gateway.served() as u64;
+    assert!(served > 0);
+    assert_eq!(finished[0]["usage"][0]["calls"], json!(served), "{batch:#}");
+    let left: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["type"] == "state.changed" && record["kind"] == "left_queue")
+        .collect();
+    assert_eq!(left.len(), 1, "{batch:#}");
+    assert_eq!(
+        left[0]["refs"]["derived_from"],
+        json!([format!("advisory:{SELECTED}"), format!("advisory:{SECOND}")]),
+        "the run names every advisory of its group: {batch:#}"
+    );
     assert!(
         run.stderr.contains("fiddle wrote the model transcript"),
         "with FIDDLE_TRANSCRIPT unset the run records and says so: {:#}",
@@ -4274,6 +4318,55 @@ fn a_sweep_exports_its_one_run_once_with_that_run_s_own_outcome() {
         !run.stdout.contains(LEDGER_TOKEN) && !run.stderr.contains(LEDGER_TOKEN),
         "the ledger token is printed nowhere"
     );
+}
+
+#[test]
+fn a_plain_cve_run_exports_one_batch_that_names_its_advisory() {
+    let ledger = support::Ledger::answering(support::Answers::Factory);
+    let world = World::new(
+        repaired_and_judged("unsatisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.ledgered(&ledger);
+    let run = world.observed_ledgered();
+    println!("run = {:#}", run.summary());
+    assert_eq!(
+        run.payload()["export"]["status"],
+        json!("delivered"),
+        "{:#}",
+        run.summary()
+    );
+    assert_eq!(run.code, Some(12), "{:#}", run.summary());
+    let posted = ledger.posted();
+    assert_eq!(posted.len(), 1, "one batch at the activation boundary");
+    let batch: Value = serde_json::from_slice(&posted[0]).unwrap();
+    let records = batch["records"].as_array().unwrap();
+    let finished: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["type"] == "run.finished")
+        .collect();
+    assert_eq!(finished.len(), 1, "{batch:#}");
+    assert_eq!(finished[0]["outcome"], json!("rejected"), "{batch:#}");
+    let served = world.gateway.served() as u64;
+    assert!(served > 0);
+    assert_eq!(
+        finished[0]["usage"][0]["calls"],
+        json!(served),
+        "one call per served request: {batch:#}"
+    );
+    let left: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["type"] == "state.changed" && record["kind"] == "left_queue")
+        .collect();
+    assert_eq!(left.len(), 1, "{batch:#}");
+    assert_eq!(
+        left[0]["refs"]["derived_from"],
+        json!([format!("advisory:{SELECTED}")]),
+        "{batch:#}"
+    );
+    assert!(!String::from_utf8_lossy(&posted[0]).contains(LEDGER_TOKEN));
+    assert!(!run.stdout.contains(LEDGER_TOKEN) && !run.stderr.contains(LEDGER_TOKEN));
 }
 
 #[test]

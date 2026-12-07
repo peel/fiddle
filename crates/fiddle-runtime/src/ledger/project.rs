@@ -271,7 +271,7 @@ pub struct Activation {
     pub trigger: Trigger,
     pub started_at: Timestamp,
     pub finished_at: Timestamp,
-    pub request: Option<Ref>,
+    pub requests: Vec<Ref>,
     pub outcome: ActivationOutcome,
     pub produced: Vec<Artifact>,
     pub checks: Vec<CheckFact>,
@@ -286,6 +286,9 @@ pub enum ProjectionError {
 
     #[error("a run that selected no work cannot name request {request}")]
     EmptyRunNamesRequest { request: String },
+
+    #[error("request {request} is not a ledger ref: {reason}")]
+    RequestUnnamed { request: String, reason: String },
 
     #[error("a run that selected no work cannot produce artifacts or report checks")]
     EmptyRunWorked,
@@ -426,7 +429,7 @@ pub struct Projection {
     #[serde(skip_serializing_if = "Option::is_none")]
     resumes: Option<Resumed>,
     outcome: ProjectedOutcome,
-    request: Option<Ref>,
+    requests: Vec<Ref>,
     produced: Vec<ProducedArtifact>,
     checks: Vec<ProjectedCheck>,
     usage: Vec<ModelUsage>,
@@ -474,7 +477,7 @@ impl Projection {
                 class: self.outcome.class,
                 reason: self.outcome.reason.as_deref(),
             },
-            request: self.request.as_ref(),
+            requests: &self.requests,
             produced: &self.produced,
             checks: self
                 .checks
@@ -500,7 +503,7 @@ pub struct ActivationReport<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     resumes: Option<&'a Resumed>,
     outcome: ReportedOutcome<'a>,
-    request: Option<&'a Ref>,
+    requests: &'a [Ref],
     produced: &'a [ProducedArtifact],
     checks: Vec<ReportedCheck<'a>>,
     usage: &'a [ModelUsage],
@@ -543,7 +546,7 @@ fn projected(
 ) -> Result<Projection, ProjectionError> {
     let class = activation.outcome.class();
     let empty = class == OutcomeClass::NothingSelected;
-    match (&activation.request, empty) {
+    match (activation.requests.first(), empty) {
         (Some(request), true) => {
             return Err(ProjectionError::EmptyRunNamesRequest {
                 request: request.as_str().to_string(),
@@ -584,54 +587,55 @@ fn projected(
 
     let mut checks: Vec<ProjectedCheck> = Vec::new();
     for fact in &activation.checks {
-        let (subject, artifact) = match &fact.subject {
-            Subject::Request => (
-                Some(
-                    activation
-                        .request
-                        .clone()
-                        .ok_or(ProjectionError::RequestMissing { class })?,
-                ),
-                None,
-            ),
-            Subject::Artifact(artifact) => (
+        let subjects = match &fact.subject {
+            Subject::Request if activation.requests.is_empty() => {
+                return Err(ProjectionError::RequestMissing { class })
+            }
+            Subject::Request => activation
+                .requests
+                .iter()
+                .map(|request| (Some(request.clone()), None))
+                .collect(),
+            Subject::Artifact(artifact) => vec![(
                 artifact
                     .reference()
                     .map_err(|refused| diagnostics.push(refused))
                     .ok(),
                 Some(artifact.clone()),
-            ),
+            )],
         };
-        let earlier = checks.iter().find(|seen| {
-            seen.check == fact.check && seen.subject == subject && seen.artifact == artifact
-        });
-        match earlier {
-            Some(seen) if seen.verdict == fact.verdict => continue,
-            Some(seen) => diagnostics.push(ExportDiagnostic::ConflictingCheck {
-                check: fact.check.clone(),
-                subject: subject
-                    .as_ref()
-                    .map(|subject| subject.as_str().to_string())
-                    .unwrap_or_else(|| format!("{artifact:?}")),
-                first: seen.verdict,
-                second: fact.verdict,
-            }),
-            None => {}
-        }
         let mapped = declaration.and_then(|declaration| declaration.checks.get(&fact.check));
         if declaration.is_some() && mapped.is_none() && fact.verdict != Verdict::Pending {
             diagnostics.push(ExportDiagnostic::UnmappedCheck {
                 check: fact.check.clone(),
             });
         }
-        checks.push(ProjectedCheck {
-            check: fact.check.clone(),
-            verdict: fact.verdict,
-            subject,
-            artifact,
-            queue: mapped.map(|declared| declared.queue.clone()),
-            rule: mapped.map(|declared| declared.rule.clone()),
-        });
+        for (subject, artifact) in subjects {
+            let earlier = checks.iter().find(|seen| {
+                seen.check == fact.check && seen.subject == subject && seen.artifact == artifact
+            });
+            match earlier {
+                Some(seen) if seen.verdict == fact.verdict => continue,
+                Some(seen) => diagnostics.push(ExportDiagnostic::ConflictingCheck {
+                    check: fact.check.clone(),
+                    subject: subject
+                        .as_ref()
+                        .map(|subject| subject.as_str().to_string())
+                        .unwrap_or_else(|| format!("{artifact:?}")),
+                    first: seen.verdict,
+                    second: fact.verdict,
+                }),
+                None => {}
+            }
+            checks.push(ProjectedCheck {
+                check: fact.check.clone(),
+                verdict: fact.verdict,
+                subject,
+                artifact,
+                queue: mapped.map(|declared| declared.queue.clone()),
+                rule: mapped.map(|declared| declared.rule.clone()),
+            });
+        }
     }
     let produced_refs: Vec<Ref> = produced
         .iter()
@@ -687,7 +691,7 @@ fn projected(
             reason: activation.outcome.reason().map(str::to_string),
             ledger_outcome: declared.map(|declared| declared.outcome.clone()),
         },
-        request: activation.request.clone(),
+        requests: activation.requests.clone(),
         produced,
         checks,
         usage,
@@ -734,9 +738,14 @@ impl Projected<'_> {
                 .clone()
                 .map(|queue| ("entered_queue", StateChange::EnteredQueue { queue })),
         ];
-        if let Some(request) = &activation.request {
+        if !activation.requests.is_empty() {
             for (kind, change) in moved.into_iter().flatten() {
-                records.push(self.state(&[kind], change, vec![request.clone()], self.produced)?);
+                records.push(self.state(
+                    &[kind],
+                    change,
+                    activation.requests.clone(),
+                    self.produced,
+                )?);
             }
         }
 
