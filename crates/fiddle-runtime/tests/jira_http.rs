@@ -237,7 +237,8 @@ async fn a_read_cancelled_before_it_starts_sends_nothing() {
 
     assert_eq!(
         format!("{error}"),
-        "the site could not be reached: cancelled"
+        "the site could not be reached, so nothing was sent: cancelled before the request was \
+         sent"
     );
     assert!(
         server.request_lines().await.is_empty(),
