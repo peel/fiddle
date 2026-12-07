@@ -36,7 +36,7 @@ pub trait Gatekeeper: Send + Sync {
         &self,
         question: &Question,
         cancel: &CancellationToken,
-    ) -> Result<Vec<Response>, String>;
+    ) -> Result<Option<Vec<Response>>, String>;
 
     async fn decide(
         &self,
@@ -136,7 +136,7 @@ async fn closed(
     keeper
         .close(&pending.proposal().question, &reason, cancel)
         .await
-        .map_err(GateError::Unclosed)?;
+        .map_err(|why| failed(cancel, GateError::Unclosed(why)))?;
     Ok(Passed::Rejected(reason))
 }
 
@@ -152,10 +152,18 @@ fn request_of(proposal: &Proposal) -> DecisionRequestId {
     DecisionRequestId(digest[..16].to_string())
 }
 
+fn failed(cancel: &CancellationToken, failure: GateError) -> GateError {
+    match cancel.is_cancelled() {
+        true => GateError::Approval(ApprovalError::Interrupted),
+        false => failure,
+    }
+}
+
 async fn asking(
     keeper: &dyn Gatekeeper,
     recorder: &Recorder<'_>,
     proposed: Proposal,
+    answered: Option<&Question>,
 ) -> Result<(), GateError> {
     let cancel = recorder.scope.cancel;
     let binding = DecisionBinding {
@@ -164,10 +172,20 @@ async fn asking(
         payload: proposed.payload.clone(),
         head_sha: proposed.candidate.object.as_str().to_string(),
     };
-    let question = keeper
+    let mut question = keeper
         .ask_or_reuse(&binding, cancel)
         .await
-        .map_err(GateError::Unasked)?;
+        .map_err(|reason| failed(cancel, GateError::Unasked(reason)))?;
+    if let Some(answered) = answered {
+        if question.reference == answered.reference {
+            return Err(GateError::Unasked(format!(
+                "the question asked again is {}, which was already asked about the proposal \
+                 before it changed",
+                answered.reference
+            )));
+        }
+        question.ordinal = question.ordinal.max(answered.ordinal + 1);
+    }
     let proposal = Proposal {
         question,
         ..proposed
@@ -233,7 +251,7 @@ pub async fn pass(
         facts: gated.facts.to_vec(),
     };
     let Some(pending) = found else {
-        asking(keeper, recorder, proposed).await?;
+        asking(keeper, recorder, proposed, None).await?;
         return Ok(Passed::Awaiting(
             "the question is asked and waits for an entitled answer".to_string(),
         ));
@@ -245,10 +263,17 @@ pub async fn pass(
     if let Some(approval) = approved(recorder.authority, recorder.reader, cancel, &pending).await? {
         return Ok(Passed::Approved(approval));
     }
-    let responses = keeper
-        .responses(&pending.proposal().question, cancel)
+    let asked = &pending.proposal().question;
+    let Some(responses) = keeper
+        .responses(asked, cancel)
         .await
-        .map_err(GateError::Unread)?;
+        .map_err(|reason| failed(cancel, GateError::Unread(reason)))?
+    else {
+        asking(keeper, recorder, proposed, Some(asked)).await?;
+        return Ok(Passed::Awaiting(
+            "the question is no longer open where it was asked, so it is asked again".to_string(),
+        ));
+    };
     let actors = keeper.actors();
     let current = Current {
         requirements: keeper.requirements(),
@@ -272,7 +297,12 @@ pub async fn pass(
             approve(recorder, &pending, &approval, &reference).await?;
             Ok(Passed::Approved(approval))
         }
-        Outcome::Rejected { reason } => {
+        Outcome::Rejected { reason, proposal } => {
+            if proposal != pending.id() {
+                return Err(GateError::Approval(ApprovalError::Diverged {
+                    proposal: pending.id(),
+                }));
+            }
             refuse(recorder, &pending, &reference, &reason).await?;
             closed(keeper, &pending, reason, cancel).await
         }
@@ -282,7 +312,13 @@ pub async fn pass(
                 .iter()
                 .all(|it| matches!(it, Stale::Request | Stale::Fact { .. })) =>
         {
-            asking(keeper, recorder, proposed).await?;
+            asking(
+                keeper,
+                recorder,
+                proposed,
+                Some(&pending.proposal().question),
+            )
+            .await?;
             Ok(Passed::Awaiting(asked_again(&stale)))
         }
         Outcome::Invalidated { stale } => Ok(Passed::Awaiting(unanswerable(&stale))),

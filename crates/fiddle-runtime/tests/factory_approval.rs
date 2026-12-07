@@ -2203,6 +2203,9 @@ struct Keeper {
     closed: Mutex<Vec<String>>,
     forged: Mutex<Option<Decision>>,
     fails: Option<&'static str>,
+    calls: Mutex<usize>,
+    reuses_any: bool,
+    gone: Mutex<bool>,
 }
 
 impl Keeper {
@@ -2218,7 +2221,14 @@ impl Keeper {
             closed: Mutex::new(vec![]),
             forged: Mutex::new(None),
             fails: None,
+            calls: Mutex::new(0),
+            reuses_any: false,
+            gone: Mutex::new(false),
         }
+    }
+
+    fn calls(&self) -> usize {
+        *self.calls.lock().unwrap()
     }
 
     fn next(&self) -> u64 {
@@ -2288,11 +2298,12 @@ impl Gatekeeper for Keeper {
         binding: &fiddle_runtime::core::decision::DecisionBinding,
         _cancel: &CancellationToken,
     ) -> Result<Question, String> {
+        *self.calls.lock().unwrap() += 1;
         if self.fails == Some("ask") {
             return Err("the ticket refused the comment".to_string());
         }
         if let Some((asked, question)) = self.open.lock().unwrap().as_ref() {
-            if asked == binding {
+            if asked == binding || self.reuses_any {
                 return Ok(question.clone());
             }
         }
@@ -2310,11 +2321,17 @@ impl Gatekeeper for Keeper {
         &self,
         _question: &Question,
         _cancel: &CancellationToken,
-    ) -> Result<Vec<Response>, String> {
+    ) -> Result<Option<Vec<Response>>, String> {
         if self.fails == Some("read") {
             return Err("the ticket could not be read".to_string());
         }
-        Ok(self.replies.lock().unwrap().iter().map(copied).collect())
+        if std::mem::take(&mut *self.gone.lock().unwrap()) {
+            *self.open.lock().unwrap() = None;
+            return Ok(None);
+        }
+        Ok(Some(
+            self.replies.lock().unwrap().iter().map(copied).collect(),
+        ))
     }
 
     async fn decide(
@@ -2444,9 +2461,10 @@ fn the_gate_asks_once_and_waits_without_asking_again() {
         ]
     });
     assert_eq!(
-        (passes, keeper.asked(), keeper.interpreted()),
-        (["awaiting".to_string(), "awaiting".to_string()], 1, 0),
-        "the first pass asks and waits, the second waits, and the question is asked once"
+        (passes, keeper.calls(), keeper.asked(), keeper.interpreted()),
+        (["awaiting".to_string(), "awaiting".to_string()], 1, 1, 0),
+        "the first pass asks and waits, the second finds the kept proposal and waits without \
+         asking, and the question is asked once"
     );
 }
 
@@ -2655,5 +2673,150 @@ fn a_proposal_whose_request_changed_is_asked_again() {
         }),
         "an answer to a proposal whose request changed is not read by the model, asks once more \
          about the proposal as it is now, and that answer approves it"
+    );
+}
+
+#[test]
+fn an_approval_kept_for_a_proposal_survives_a_later_change_of_its_request() {
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let first = Keeper::answering(APPROVE);
+    let (passes, revised) = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-kept");
+        let asked = passed(block(pass(&first, recorder, &gate)));
+        first.reply(Decider::GitHubAuthor(DECIDER), "approve");
+        let approved = passed(block(pass(&first, recorder, &gate)));
+        let revised = first.revised("answer the revised brief");
+        let kept = passed(block(pass(&revised, recorder, &gate)));
+        ([asked, approved, kept], revised)
+    });
+    assert_eq!(
+        json!({
+            "passes": passes,
+            "asked": first.asked() + revised.asked(),
+            "interpreted": first.interpreted() + revised.interpreted(),
+        }),
+        json!({
+            "passes": ["awaiting", "approved", "approved"],
+            "asked": 1,
+            "interpreted": 1,
+        }),
+        "a kept approval binds the candidate, effect and payload it approved, so a request \
+         change after the approval still approves without asking or reading again"
+    );
+}
+
+#[test]
+fn a_rejection_decided_for_another_proposal_is_refused_and_not_kept() {
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let foreign = gating(|recorder, candidate| {
+        let keeper = Keeper::answering(REJECT);
+        let gate = gated(candidate, &kind, "item-elsewhere");
+        block(pass(&keeper, recorder, &gate)).unwrap();
+        keeper.reply(Decider::GitHubAuthor(DECIDER), EARLY);
+        let pending = block(held(
+            recorder.authority,
+            recorder.reader,
+            recorder.scope.cancel,
+            candidate,
+            &effect_id(PROJECT, INVOCATION, EFFECT, "item-elsewhere"),
+            &payload_hash(PAYLOAD),
+        ))
+        .unwrap()
+        .unwrap();
+        let replies = keeper
+            .replies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(copied)
+            .collect::<Vec<_>>();
+        let effect = pending.proposal().effect.clone();
+        let payload = pending.proposal().payload.clone();
+        let actors = keeper.actors();
+        let current = Current {
+            requirements: REQUIREMENTS,
+            directions: &[],
+            selected: &[],
+            candidate,
+            effect: &effect,
+            payload: &payload,
+            facts: &[],
+            actors: &actors,
+        };
+        block(keeper.decide(&pending, &current, &replies, recorder)).unwrap()
+    });
+    let keeper = Keeper::answering(REJECT);
+    *keeper.forged.lock().unwrap() = Some(foreign);
+    let passes = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-foreign");
+        let asked = passed(block(pass(&keeper, recorder, &gate)));
+        keeper.reply(Decider::GitHubAuthor(DECIDER), EARLY);
+        let forged = passed(block(pass(&keeper, recorder, &gate)));
+        let honest = passed(block(pass(&keeper, recorder, &gate)));
+        [asked, forged, honest]
+    });
+    assert_eq!(
+        (passes, keeper.closed().len()),
+        (
+            [
+                "awaiting".to_string(),
+                "approval: diverged".to_string(),
+                format!("rejected: {EARLY}")
+            ],
+            1
+        ),
+        "a rejection of another proposal is refused and kept nowhere, and the proposal's own \
+         answer still rejects it and closes its question once"
+    );
+}
+
+#[test]
+fn a_changed_proposal_asked_again_with_its_old_question_is_refused() {
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let first = Keeper::answering(APPROVE);
+    let passes = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-reused");
+        let asked = passed(block(pass(&first, recorder, &gate)));
+        first.reply(Decider::GitHubAuthor(DECIDER), "approve");
+        let careless = Keeper {
+            reuses_any: true,
+            ..first.revised("answer the revised brief")
+        };
+        let changed = passed(block(pass(&careless, recorder, &gate)));
+        [asked, changed]
+    });
+    assert_eq!(
+        passes,
+        ["awaiting".to_string(), "unasked".to_string()],
+        "a keeper that hands back the question already answered for the old proposal is refused, \
+         so an old answer never reads as an answer to the changed proposal"
+    );
+}
+
+#[test]
+fn a_question_that_is_no_longer_open_is_asked_again() {
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let keeper = Keeper::answering(APPROVE);
+    let passes = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-gone");
+        let asked = passed(block(pass(&keeper, recorder, &gate)));
+        *keeper.gone.lock().unwrap() = true;
+        let gone = passed(block(pass(&keeper, recorder, &gate)));
+        keeper.reply(Decider::GitHubAuthor(DECIDER), "approve");
+        let approved = passed(block(pass(&keeper, recorder, &gate)));
+        [asked, gone, approved]
+    });
+    assert_eq!(
+        (passes, keeper.asked()),
+        (
+            [
+                "awaiting".to_string(),
+                "awaiting".to_string(),
+                "approved".to_string()
+            ],
+            2
+        ),
+        "a question that is closed or gone before it is answered is asked again, and the answer \
+         to the new question approves"
     );
 }

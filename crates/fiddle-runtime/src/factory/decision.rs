@@ -764,7 +764,7 @@ pub struct Redirect {
 
 pub enum Outcome {
     Approved(Approval),
-    Rejected { reason: Published },
+    Rejected { reason: Published, proposal: Digest },
     Redirected(Redirect),
     Suspended(Suspension),
     Invalidated { stale: Vec<Stale> },
@@ -887,7 +887,10 @@ where
             }),
             None => Outcome::Suspended(Suspension::Unclear),
         },
-        InterpretedHumanDecision::Reject { reason } => Outcome::Rejected { reason },
+        InterpretedHumanDecision::Reject { reason } => Outcome::Rejected {
+            reason,
+            proposal: pending.id,
+        },
         InterpretedHumanDecision::Redirect { instruction } => Outcome::Redirected(
             redirected(pending, current, &acted_on.reference, instruction, recorder).await?,
         ),

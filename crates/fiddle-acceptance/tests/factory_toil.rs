@@ -2131,7 +2131,8 @@ fn an_approval_on_the_ticket_releases_the_gated_effect_once() {
     let edits_before_answer = world.requests(OBSERVED_EDIT_NEEDLE);
     world.tracker.replies(DECIDER, "approve");
     let approved = world.run(Route::Observed);
-    let footprint_approved = observe(&approved);
+    let mut footprint_approved = observe(&approved);
+    footprint_approved["links"] = json!(world.tracker.links());
     let edits_after_answer = world.requests(OBSERVED_EDIT_NEEDLE);
     let writes = world.tracker.writes();
     let again = world.run(Route::Observed);
@@ -2140,7 +2141,7 @@ fn an_approval_on_the_ticket_releases_the_gated_effect_once() {
         json!([
             {"exit": 10, "questions": 1, "branch": false, "pull_requests": 0, "interpreted": 0},
             {"exit": 10, "questions": 1, "branch": false, "pull_requests": 0, "interpreted": 0},
-            {"exit": 0, "questions": 1, "branch": true, "pull_requests": 1, "interpreted": 1},
+            {"exit": 0, "questions": 1, "branch": true, "pull_requests": 1, "interpreted": 1, "links": 1},
         ]),
         "asked once, waited without asking, and approved once: {}",
         json!([asked.summary(), waited.summary(), approved.summary()])

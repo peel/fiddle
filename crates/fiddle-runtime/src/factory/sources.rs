@@ -176,33 +176,86 @@ pub fn asked(fact: &str, comments: &[WorkItemComment], fiddle: Option<&str>) -> 
     })
 }
 
-pub fn responses(
+fn written_by(comment: &WorkItemComment, fiddle: &str) -> bool {
+    comment.author == fiddle && crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text)
+}
+
+fn asks(comment: &WorkItemComment, fiddle: &str) -> bool {
+    written_by(comment, fiddle) && fiddle_core::decision::parse_marker(&comment.text).is_ok()
+}
+
+pub fn directed<'c>(
+    comments: &'c [WorkItemComment],
+    fiddle: Option<&str>,
+) -> Vec<&'c WorkItemComment> {
+    let mut answering = false;
+    let mut directed = Vec::new();
+    for comment in comments {
+        match fiddle {
+            Some(fiddle) if written_by(comment, fiddle) => answering = asks(comment, fiddle),
+            _ if answering => {}
+            _ => directed.push(comment),
+        }
+    }
+    directed
+}
+
+pub fn answers(
     fact: &str,
     key: &str,
     comments: &[WorkItemComment],
-    fiddle: Option<&str>,
+    fiddle: &str,
     authorized: &[Decider],
-) -> Vec<crate::factory::decision::Response> {
-    let (asked, replies) = split_at_question(comments, fiddle);
+    question: &crate::factory::decision::Question,
+) -> Option<Vec<crate::factory::decision::Response>> {
+    let at = comments.iter().position(|comment| {
+        asks(comment, fiddle)
+            && reference(fact, "comment", &comment.author, comment.text.trim())
+                == question.reference
+    })?;
+    let after = &comments[at + 1..];
+    if after.iter().any(|comment| written_by(comment, fiddle)) {
+        return None;
+    }
     let source = crate::factory::decision::InteractionSource {
         channel: fact.to_string(),
         conversation: key.to_string(),
     };
-    replies
-        .iter()
-        .enumerate()
-        .filter(|(_, comment)| {
-            Some(comment.author.as_str()) != fiddle
-                && authorized.contains(&Decider::JiraAccount(comment.author.clone()))
-        })
-        .map(|(at, comment)| crate::factory::decision::Response {
-            source: source.clone(),
-            ordinal: (asked.len() + at + 1) as u64,
-            reference: reference(fact, "comment", &comment.author, comment.text.trim()),
-            author: Decider::JiraAccount(comment.author.clone()),
-            body: comment.text.clone(),
-        })
-        .collect()
+    Some(
+        after
+            .iter()
+            .enumerate()
+            .filter(|(_, comment)| {
+                comment.author != fiddle
+                    && authorized.contains(&Decider::JiraAccount(comment.author.clone()))
+            })
+            .map(|(offset, comment)| crate::factory::decision::Response {
+                source: source.clone(),
+                ordinal: question.ordinal + offset as u64 + 1,
+                reference: reference(fact, "comment", &comment.author, comment.text.trim()),
+                author: Decider::JiraAccount(comment.author.clone()),
+                body: comment.text.clone(),
+            })
+            .collect(),
+    )
+}
+
+pub fn closed(
+    fact: &str,
+    comments: &[WorkItemComment],
+    fiddle: &str,
+    question: &crate::factory::decision::Question,
+) -> Option<bool> {
+    let at = comments.iter().position(|comment| {
+        asks(comment, fiddle)
+            && reference(fact, "comment", &comment.author, comment.text.trim())
+                == question.reference
+    })?;
+    Some(
+        comments[at + 1..]
+            .iter()
+            .any(|comment| written_by(comment, fiddle)),
+    )
 }
 
 fn jira_directions(
@@ -211,9 +264,8 @@ fn jira_directions(
     fiddle: Option<&str>,
     authorized: &[Decider],
 ) -> Vec<Direction> {
-    let mut directions: Vec<Direction> = split_at_question(comments, fiddle)
-        .0
-        .iter()
+    let mut directions: Vec<Direction> = directed(comments, fiddle)
+        .into_iter()
         .filter(|comment| !crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
         .filter(|comment| !comment.text.trim().is_empty())
         .map(|comment| Direction {
@@ -232,9 +284,8 @@ fn jira_directions(
 
 fn issue_content(state: WorkItemState, fiddle: Option<&str>) -> Value {
     let held = state.comments.unwrap_or_default();
-    let comments: Vec<Value> = split_at_question(&held, fiddle)
-        .0
-        .iter()
+    let comments: Vec<Value> = directed(&held, fiddle)
+        .into_iter()
         .filter(|comment| !crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
         .map(|comment| json!({"author": comment.author, "text": comment.text}))
         .collect();
@@ -752,8 +803,24 @@ mod tests {
         );
     }
 
+    fn asking_about(effect: &str) -> String {
+        format!(
+            "May fiddle publish the change?\n{}",
+            fiddle_core::decision::render_marker(&fiddle_core::decision::DecisionBinding {
+                effect: fiddle_core::EffectId(effect.to_string()),
+                ..binding()
+            })
+        )
+    }
+
+    fn named(read: &[crate::factory::decision::Response]) -> Vec<(u64, String)> {
+        read.iter()
+            .map(|response| (response.ordinal, response.body.clone()))
+            .collect()
+    }
+
     #[test]
-    fn the_responses_are_the_entitled_replies_after_the_open_question_in_order() {
+    fn the_answers_are_the_entitled_replies_after_the_question_numbered_from_it() {
         let operator = Decider::JiraAccount("70121:operator".to_string());
         let authorized = [operator.clone(), Decider::JiraAccount(FIDDLE.to_string())];
         let held = [
@@ -763,35 +830,93 @@ mod tests {
             by(FIDDLE, "approve"),
             comment("approve"),
         ];
-        let read = responses(JIRA_ISSUE, "ISP-42", &held, Some(FIDDLE), &authorized);
-        let named: Vec<(u64, String, String)> = read
-            .iter()
-            .map(|response| {
-                (
-                    response.ordinal,
-                    response.author.to_string(),
-                    response.body.clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            named,
-            vec![(5, operator.to_string(), "approve".to_string())],
-            "only an entitled reply after the question is read, numbered by its position; a \
-             stranger is not read, and fiddle's own comment is never read as an answer, even \
-             when its account is entitled"
-        );
         let open = asked(JIRA_ISSUE, &held, Some(FIDDLE)).unwrap();
         assert_eq!(
-            (open.question.ordinal, open.binding),
+            (open.question.ordinal, open.binding.clone()),
             (2, binding()),
             "the open question is read back at its position with the binding it asked about"
         );
+        let read = |comments: &[WorkItemComment]| {
+            answers(
+                JIRA_ISSUE,
+                "ISP-42",
+                comments,
+                FIDDLE,
+                &authorized,
+                &open.question,
+            )
+            .map(|read| named(&read))
+        };
+        assert_eq!(
+            read(&held),
+            Some(vec![(5, "approve".to_string())]),
+            "only an entitled reply after the question is read; a stranger is not read, and \
+             fiddle's own comment is never read as an answer, even when its account is entitled"
+        );
+        assert_eq!(
+            read(&held[1..]),
+            Some(vec![(5, "approve".to_string())]),
+            "a deleted earlier comment moves no answer: the question is found by its reference \
+             and its replies are numbered from it"
+        );
         let closed = [held.to_vec(), vec![by(FIDDLE, &linking())]].concat();
-        assert!(
-            asked(JIRA_ISSUE, &closed, Some(FIDDLE)).is_none()
-                && responses(JIRA_ISSUE, "ISP-42", &closed, Some(FIDDLE), &authorized).is_empty(),
-            "a question fiddle wrote past is no longer open and has no responses"
+        assert_eq!(
+            (
+                asked(JIRA_ISSUE, &closed, Some(FIDDLE)).is_none(),
+                read(&closed)
+            ),
+            (true, None),
+            "a question fiddle wrote past is no longer open and has no answers"
+        );
+        assert_eq!(
+            read(&[held[0].clone(), held[4].clone()]),
+            None,
+            "a question that is gone has no answers"
+        );
+    }
+
+    #[test]
+    fn an_answer_to_a_superseded_question_never_directs() {
+        let before = comment("Keep the old name as an alias.");
+        let first = comment("approve");
+        let second = comment("approve the new one");
+        let after = comment("Rename the module too.");
+        let held = [
+            before.clone(),
+            by(FIDDLE, &asking_about("1111111111111111")),
+            first,
+            by(FIDDLE, &asking_about("2222222222222222")),
+            second.clone(),
+        ];
+        assert_eq!(
+            (ids(&held), content(&held)),
+            (
+                ids(std::slice::from_ref(&before)),
+                content(std::slice::from_ref(&before))
+            ),
+            "the answer to an earlier question is neither a direction nor content once a later \
+             question supersedes it"
+        );
+        let open = asked(JIRA_ISSUE, &held, Some(FIDDLE)).unwrap();
+        let authorized = [Decider::JiraAccount("70121:operator".to_string())];
+        assert_eq!(
+            answers(
+                JIRA_ISSUE,
+                "ISP-42",
+                &held,
+                FIDDLE,
+                &authorized,
+                &open.question
+            )
+            .map(|read| named(&read)),
+            Some(vec![(5, "approve the new one".to_string())]),
+            "the open question reads only the answers after it"
+        );
+        let closed = [held.to_vec(), vec![by(FIDDLE, &linking()), after.clone()]].concat();
+        assert_eq!(
+            ids(&closed),
+            ids(&[before, after]),
+            "once fiddle writes past the questions, a later comment directs again"
         );
     }
 
