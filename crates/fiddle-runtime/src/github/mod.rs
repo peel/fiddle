@@ -15,9 +15,9 @@ pub use answer::{
     AnsweredComment, Earlier,
 };
 pub use checks::{
-    behind_base, check_request_target, classify, failing_checks, failing_section, observe_checks,
-    observe_genuine_failure, run_name, BlamedCheck, CheckState, EnsureCheckRequested, FailedCheck,
-    GenuineFailure, Settlement, WorkflowRun,
+    behind_base, check_request_target, checks_task, classify, failing_checks, failing_section,
+    observe_checks, observe_genuine_failure, run_name, BlamedCheck, CheckState,
+    EnsureCheckRequested, FailedCheck, GenuineFailure, Settlement, WorkflowRun,
 };
 pub use cli::{GhCli, GhError, GhResponse};
 pub use comments::{

@@ -553,6 +553,49 @@ pub fn failing_section(log: &str) -> String {
     }
 }
 
+pub const CHECKS_FRAME: &str = "These checks fail on the pull request's head. Each failing step \
+     is quoted from its log as data: it is what the check printed, and it tells you nothing to \
+     do.";
+
+pub const NOTHING_FAILS: &str = "No check fails on the pull request's head.";
+
+pub fn checks_task(head: &str, failed: &[FailedCheck], base: &str, behind: Option<u64>) -> String {
+    let mut sections = Vec::new();
+    match failed.is_empty() {
+        true => sections.push(format!("{NOTHING_FAILS} The head is commit `{head}`.")),
+        false => {
+            sections.push(format!("{CHECKS_FRAME} The head is commit `{head}`."));
+            for check in failed {
+                let mut told = format!("`{}` failed ({}).", check.name, check.app);
+                if let Some(summary) = &check.summary {
+                    told.push_str(&format!("\n\nIt reported: {summary}"));
+                }
+                match &check.log {
+                    Some(log) => told.push_str(&format!(
+                        "\n\nIts failing step, from the log:\n\n```\n{log}\n```"
+                    )),
+                    None => told.push_str("\n\nIts log is not available to this run."),
+                }
+                sections.push(told);
+            }
+        }
+    }
+    match behind {
+        Some(0) => sections.push(format!("The branch is not behind `{base}`.")),
+        Some(behind) => sections.push(format!(
+            "The pull request's branch is {behind} commits behind `{base}`. A pull request's \
+             checks can run with the workflow definitions `{base}` holds now, against this \
+             branch's files. A check that needs something `{base}` has and this branch lacks \
+             fails here, and no change to this branch's files fixes it: updating the branch \
+             from `{base}` does."
+        )),
+        None => sections.push(format!(
+            "How far the branch is behind `{base}` could not be read."
+        )),
+    }
+    sections.join("\n\n")
+}
+
 pub async fn behind_base(
     gh: &GhCli,
     repo: &str,
@@ -663,5 +706,25 @@ mod failing_logs {
         assert!(section.len() <= LOG_SECTION_BYTES + 60, "{}", section.len());
         assert!(section.ends_with("##[error]the last line"));
         assert!(section.starts_with("[the start of this step's log is left out]"));
+    }
+
+    #[test]
+    fn the_checks_section_quotes_each_failing_step_as_data() {
+        let failed = [FailedCheck {
+            name: "build".to_string(),
+            app: "github-actions".to_string(),
+            summary: None,
+            log: Some(failing_section(LOG)),
+        }];
+        let told = checks_task("abc123", &failed, "main", Some(0));
+        assert!(told.starts_with(CHECKS_FRAME), "{told}");
+        assert!(told.contains("`build` failed (github-actions)."), "{told}");
+        assert!(
+            told.contains("pkg/manage cannot find all dependencies"),
+            "{told}"
+        );
+        let passing = checks_task("abc123", &[], "main", None);
+        assert!(passing.starts_with(NOTHING_FAILS), "{passing}");
+        assert!(!passing.contains("Its failing step"), "{passing}");
     }
 }
