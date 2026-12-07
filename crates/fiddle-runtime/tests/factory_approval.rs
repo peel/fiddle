@@ -2165,37 +2165,31 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
     );
 
     let sixth = block(persist(&recorder, &head(), &asking(11))).unwrap();
-    let document = writer
-        .blob(
-            ArtifactKind::Evidence,
-            json!({
-                "schema": current,
-                "proposal": sixth.id(),
-                "reference": "jira:ISP-A/comment/12",
-                "reason": EARLY,
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
+    let misnamed = ArtifactRef {
+        kind: ArtifactKind::Evidence,
+        ..candidate.clone()
+    };
     let undocumented = OutputBinding {
         key: NodeKey {
             node: NodeId::parse(&format!("{REJECTED_NODE}/{}", sixth.id())).unwrap(),
             input: keyed(sixth.id()),
             ..template.key.clone()
         },
-        artifacts: vec![document],
+        artifacts: vec![candidate.clone(), misnamed],
         ..template.clone()
     };
     retain_forged(&authority, &scope, &clock, &admitted, &head(), undocumented);
     match read(sixth.id()) {
-        Err(ApprovalError::Diverged { proposal }) => assert_eq!(
-            proposal,
-            sixth.id(),
-            "a rejection that binds no candidate names the proposal it rejects, not its own key"
-        ),
+        Err(ApprovalError::Diverged { proposal }) | Err(ApprovalError::Unread { proposal, .. }) => {
+            assert_eq!(
+                proposal,
+                sixth.id(),
+                "a rejection whose document is not a document names the proposal it rejects, \
+                 not its own key"
+            )
+        }
         other => panic!(
-            "a rejection that binds no candidate is refused: {}",
+            "a rejection whose document is not a document is refused: {}",
             state(other)
         ),
     }
