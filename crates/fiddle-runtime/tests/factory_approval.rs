@@ -26,6 +26,7 @@ use fiddle_runtime::factory::effect_delivery::{
     DeliveryError, DeliveryExecutor, DeliveryProposal, DeliveryRequest, DestinationError, Fault,
     Grant, StepAuthority,
 };
+use fiddle_runtime::factory::gate::{pass, GateError, Gated, Gatekeeper, Passed};
 use fiddle_runtime::factory::lease::{acquire, Admitted, Clock};
 use fiddle_runtime::factory::record::{OutputBinding, WorkRecord};
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
@@ -2182,4 +2183,302 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
         ),
         other => panic!("a rejection with no document is refused: {}", state(other)),
     }
+}
+
+struct Keeper {
+    asked: Mutex<Vec<String>>,
+    replies: Mutex<Vec<Response>>,
+    answer: &'static str,
+    interpreted: Mutex<usize>,
+    closed: Mutex<Vec<String>>,
+    fails: Option<&'static str>,
+}
+
+impl Keeper {
+    fn answering(answer: &'static str) -> Keeper {
+        Keeper {
+            asked: Mutex::new(vec![]),
+            replies: Mutex::new(vec![]),
+            answer,
+            interpreted: Mutex::new(0),
+            closed: Mutex::new(vec![]),
+            fails: None,
+        }
+    }
+
+    fn reply(&self, ordinal: u64, author: Decider, body: &str) {
+        self.replies.lock().unwrap().push(Response {
+            source: self.source(),
+            ordinal,
+            reference: format!("jira:ISP-A/comment/{ordinal}"),
+            author,
+            body: body.to_string(),
+        });
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+
+    fn interpreted(&self) -> usize {
+        *self.interpreted.lock().unwrap()
+    }
+
+    fn closed(&self) -> Vec<String> {
+        self.closed.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl Gatekeeper for Keeper {
+    fn source(&self) -> InteractionSource {
+        InteractionSource {
+            channel: "jira".to_string(),
+            conversation: "ISP-A".to_string(),
+        }
+    }
+
+    fn actors(&self) -> Vec<Decider> {
+        vec![Decider::GitHubAuthor(DECIDER)]
+    }
+
+    fn requirements(&self) -> &str {
+        REQUIREMENTS
+    }
+
+    fn directions(&self) -> &[Direction] {
+        &[]
+    }
+
+    async fn ask(
+        &self,
+        binding: &fiddle_runtime::core::decision::DecisionBinding,
+        _cancel: &CancellationToken,
+    ) -> Result<Question, String> {
+        if self.fails == Some("ask") {
+            return Err("the ticket refused the comment".to_string());
+        }
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(binding.effect.0.clone());
+        Ok(Question {
+            reference: format!("jira:ISP-A/comment/{}", asked.len()),
+            ordinal: asked.len() as u64,
+        })
+    }
+
+    async fn responses(
+        &self,
+        _question: &Question,
+        _cancel: &CancellationToken,
+    ) -> Result<Vec<Response>, String> {
+        if self.fails == Some("read") {
+            return Err("the ticket could not be read".to_string());
+        }
+        Ok(self.replies.lock().unwrap().iter().map(copied).collect())
+    }
+
+    async fn decide(
+        &self,
+        pending: &Pending,
+        current: &Current<'_>,
+        responses: &[Response],
+        recorder: &Recorder<'_>,
+    ) -> Result<Decision, ApprovalError> {
+        let model = MockCompletionModel::new([MockTurn::text(self.answer)]);
+        let spend = SpendHook::bounded_by(None);
+        let bounds = InterpretationBounds {
+            max_reply_bytes: 4_096,
+            max_tokens: 256,
+            deadline: Duration::from_secs(30),
+        };
+        let decided = decide(
+            pending,
+            current,
+            responses,
+            Interpreter {
+                model,
+                question: QUESTION,
+                bounds: &bounds,
+                spend: &spend,
+            },
+            recorder,
+        )
+        .await;
+        *self.interpreted.lock().unwrap() += usize::from(!responses.is_empty());
+        decided
+    }
+
+    async fn close(
+        &self,
+        question: &Question,
+        reason: &fiddle_runtime::core::Published,
+        _cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        if self.fails == Some("close") {
+            return Err("the ticket refused the closing note".to_string());
+        }
+        self.closed
+            .lock()
+            .unwrap()
+            .push(format!("{}: {}", question.reference, reason.as_str()));
+        Ok(())
+    }
+}
+
+fn gating<T>(run: impl FnOnce(&Recorder<'_>, &ArtifactRef) -> T) -> T {
+    let world = World::new();
+    let authority = world.authority();
+    let clock = FixedClock(NOW_MS);
+    let cancel = CancellationToken::new();
+    let deployment = Rule;
+    let scope = scope(&deployment, &cancel);
+    let admitted = admit(&authority, &clock, &scope);
+    let writer = ObjectWriter::new(&world.clone).unwrap();
+    let reader = ObjectReader::new(&world.clone).unwrap();
+    let candidate = world.candidate(&writer, "the retained answer");
+    let head = block(authority.read(&cancel)).unwrap().unwrap();
+    match block(retain_under(
+        &authority,
+        &scope,
+        &clock,
+        &admitted.lease,
+        &head,
+        &[candidate_output(&admitted, &writer, &candidate)],
+    ))
+    .unwrap()
+    {
+        Retention::Retained(_) => {}
+        Retention::Conflict { .. } => panic!("the candidate races nothing"),
+    }
+    let recorder = Recorder {
+        authority: &authority,
+        scope: &scope,
+        clock: &clock,
+        lease: &admitted.lease,
+        writer: &writer,
+        reader: &reader,
+    };
+    run(&recorder, &candidate)
+}
+
+fn gated<'g>(candidate: &'g ArtifactRef, kind: &'g EffectName, resource: &'g str) -> Gated<'g> {
+    Gated {
+        candidate,
+        kind,
+        resource,
+        payload: PAYLOAD,
+        facts: &[],
+    }
+}
+
+fn passed(result: Result<Passed, GateError>) -> String {
+    match result {
+        Ok(Passed::Approved(_)) => "approved".to_string(),
+        Ok(Passed::Awaiting(_)) => "awaiting".to_string(),
+        Ok(Passed::Rejected(reason)) => format!("rejected: {}", reason.as_str()),
+        Err(GateError::Unasked(_)) => "unasked".to_string(),
+        Err(GateError::Unread(_)) => "unread".to_string(),
+        Err(GateError::Unclosed(_)) => "unclosed".to_string(),
+        Err(GateError::Approval(error)) => format!("approval: {}", state::<()>(Err(error))),
+    }
+}
+
+const APPROVE: &str = r#"{"decision":"approve","redirect":null,"evidence":"approve"}"#;
+
+const REJECT: &str =
+    r#"{"decision":"reject","redirect":null,"evidence":"not before the release freeze"}"#;
+
+#[test]
+fn the_gate_asks_once_and_waits_without_asking_again() {
+    let keeper = Keeper::answering(APPROVE);
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let passes = gating(|recorder, candidate| {
+        let gate = gated(candidate, &kind, "item-gated");
+        [
+            passed(block(pass(&keeper, recorder, &gate))),
+            passed(block(pass(&keeper, recorder, &gate))),
+        ]
+    });
+    assert_eq!(
+        (passes, keeper.asked(), keeper.interpreted()),
+        (["awaiting".to_string(), "awaiting".to_string()], 1, 0),
+        "the first pass asks and waits, the second waits, and the question is asked once"
+    );
+}
+
+#[test]
+fn an_entitled_approval_passes_and_a_rejection_is_kept_and_closed() {
+    let outcome = |answer: &'static str, reply: &str| {
+        let keeper = Keeper::answering(answer);
+        let kind = EffectName::parse(EFFECT).unwrap();
+        let passes = gating(|recorder, candidate| {
+            let gate = gated(candidate, &kind, "item-answered");
+            let asked = passed(block(pass(&keeper, recorder, &gate)));
+            keeper.reply(2, Decider::GitHubAuthor(DECIDER), reply);
+            let answered = passed(block(pass(&keeper, recorder, &gate)));
+            let again = passed(block(pass(&keeper, recorder, &gate)));
+            [asked, answered, again]
+        });
+        json!({
+            "passes": passes,
+            "asked": keeper.asked(),
+            "interpreted": keeper.interpreted(),
+            "closed": keeper.closed(),
+        })
+    };
+    assert_eq!(
+        outcome(APPROVE, "approve"),
+        json!({
+            "passes": ["awaiting", "approved", "approved"],
+            "asked": 1,
+            "interpreted": 2,
+            "closed": [],
+        }),
+        "an entitled approval passes the gate, asked once, and closes nothing"
+    );
+    assert_eq!(
+        outcome(REJECT, EARLY),
+        json!({
+            "passes": ["awaiting", format!("rejected: {EARLY}"), format!("rejected: {EARLY}")],
+            "asked": 1,
+            "interpreted": 1,
+            "closed": [
+                format!("jira:ISP-A/comment/1: {EARLY}"),
+                format!("jira:ISP-A/comment/1: {EARLY}"),
+            ],
+        }),
+        "a rejection is kept, so the next pass is rejected from the record without the model, \
+         and each rejected pass closes the question"
+    );
+}
+
+#[test]
+fn a_keeper_that_cannot_ask_read_or_close_refuses_and_never_waits() {
+    let kind = EffectName::parse(EFFECT).unwrap();
+    let failing = |fails: &'static str, answer: &'static str| {
+        let keeper = Keeper {
+            fails: Some(fails),
+            ..Keeper::answering(answer)
+        };
+        gating(|recorder, candidate| {
+            let gate = gated(candidate, &kind, "item-failing");
+            let first = passed(block(pass(&keeper, recorder, &gate)));
+            keeper.reply(2, Decider::GitHubAuthor(DECIDER), "reject");
+            let second = passed(block(pass(&keeper, recorder, &gate)));
+            [first, second]
+        })
+    };
+    assert_eq!(
+        json!({
+            "ask": failing("ask", APPROVE),
+            "read": failing("read", APPROVE),
+            "close": failing("close", REJECT),
+        }),
+        json!({
+            "ask": ["unasked", "unasked"],
+            "read": ["awaiting", "unread"],
+            "close": ["awaiting", "unclosed"],
+        }),
+        "a keeper that fails returns the failure, never a wait"
+    );
 }

@@ -10,6 +10,7 @@ pub mod docker_worker;
 pub mod effect_delivery;
 pub mod evaluation;
 pub mod fan_out;
+pub mod gate;
 pub mod git_record;
 pub mod lease;
 pub mod legacy;
