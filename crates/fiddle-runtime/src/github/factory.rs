@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use fiddle_core::{
     CapabilityId, Digest, EffectName, HumanDecisionRequirement, Observation, ProducerProfile,
-    SourceRef, PULL_REQUEST_ANSWERED,
+    SourceRef, ENSURE_BRANCH_PUBLISHED, PULL_REQUEST_ANSWERED,
 };
 use rig_core::completion::message::AssistantContent;
 use rig_core::completion::CompletionModel;
@@ -24,6 +24,7 @@ use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView}
 use crate::factory::evaluation::{EvaluationBinding, SemanticReview, Validator, Verdict};
 use crate::factory::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use crate::factory::plan::{step, Given, Plan, PlanError, PureStep, StepFailure};
+use crate::factory::publication::{Publication as Branch, Publishes};
 use crate::factory::registry::{
     CapabilityDefinition, CapabilityDescriptor, ContractRequirements, EffectAuthority,
 };
@@ -75,6 +76,15 @@ pub struct Addressed {
     pub reviews: Vec<u64>,
     pub comments: Vec<u64>,
     pub summary: String,
+    #[serde(default)]
+    pub committed: Option<Committed>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct Committed {
+    pub branch: String,
+    pub head_sha: String,
+    pub base: String,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -83,10 +93,17 @@ pub struct Undirected {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum Unchanged {
+    Explained(Addressed),
+    Undirected(Undirected),
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "terminal", content = "payload", rename_all = "snake_case")]
 pub enum Assessment {
     Finished(Addressed),
-    NoChange(Undirected),
+    NoChange(Unchanged),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -116,12 +133,50 @@ impl PullRequestWork {
 fn requirements() -> ContractRequirements {
     ContractRequirements {
         facts: vec![CONVERSATION.to_string()],
-        authority: vec![EffectAuthority {
-            effect: EffectName::shipped(PULL_REQUEST_ANSWERED),
-            minimum: HumanDecisionRequirement::Automatic,
-        }],
+        authority: [ENSURE_BRANCH_PUBLISHED, PULL_REQUEST_ANSWERED]
+            .iter()
+            .map(|effect| EffectAuthority {
+                effect: EffectName::shipped(effect),
+                minimum: HumanDecisionRequirement::Automatic,
+            })
+            .collect(),
         resources: vec![],
         acceptance: ACCEPTANCE.to_string(),
+    }
+}
+
+pub struct Committing;
+
+impl Committing {
+    pub(crate) fn publication_of(output: &serde_json::Value) -> Result<Branch, String> {
+        let addressed = match serde_json::from_value::<Assessment>(output.clone()) {
+            Ok(Assessment::Finished(addressed)) => addressed,
+            Ok(Assessment::NoChange(_)) => {
+                return Err("an assessment with no direction commits nothing".to_string())
+            }
+            Err(_) => return Err("the accepted output is not an assessment".to_string()),
+        };
+        let committed = addressed
+            .committed
+            .ok_or_else(|| "the answer committed nothing, so no branch is published".to_string())?;
+        Ok(Branch {
+            repo: addressed.repo,
+            head_owner: String::new(),
+            branch: committed.branch,
+            base: committed.base,
+            title: String::new(),
+            body: String::new(),
+            draft: false,
+            labels: vec![],
+            extends: Some(committed.head_sha),
+            ticket: None,
+        })
+    }
+}
+
+impl Publishes for Committing {
+    fn publication(delivered: &Delivered<'_>) -> Result<Branch, String> {
+        Committing::publication_of(delivered.output)
     }
 }
 
@@ -243,9 +298,9 @@ impl Assess {
         account: &RequestAccount,
     ) -> Result<Assessment, StepFailure> {
         if conversation.directions.is_empty() {
-            return Ok(Assessment::NoChange(Undirected {
+            return Ok(Assessment::NoChange(Unchanged::Undirected(Undirected {
                 pull_request: input.pull_request,
-            }));
+            })));
         }
         let directions: Vec<String> = conversation
             .directions
@@ -286,6 +341,7 @@ impl Assess {
             reviews: marked.reviews.into_iter().collect(),
             comments: marked.comments.into_iter().collect(),
             summary,
+            committed: None,
         }))
     }
 }
@@ -349,13 +405,19 @@ pub fn conversation<'a>(
     }
 }
 
-pub fn tail() -> Vec<TailStep<'static>> {
+pub fn answer_tail() -> Vec<TailStep<'static>> {
     vec![TailStep {
         segment: ANSWER_SEGMENT,
         kind: EffectName::shipped(PULL_REQUEST_ANSWERED),
         delivery: DeliveryClass::Claimed,
         effect: TailEffect::Claimed(&answering),
     }]
+}
+
+pub fn tail() -> Vec<TailStep<'static>> {
+    let mut steps = crate::factory::publication::branch_tail::<Committing>();
+    steps.extend(answer_tail());
+    steps
 }
 
 fn unbuildable(reason: &str) -> EffectError {
@@ -367,8 +429,9 @@ fn unbuildable(reason: &str) -> EffectError {
 
 fn answering(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
     let addressed = match serde_json::from_value::<Assessment>(delivered.output.clone()) {
-        Ok(Assessment::Finished(addressed)) => addressed,
-        Ok(Assessment::NoChange(_)) => {
+        Ok(Assessment::Finished(addressed))
+        | Ok(Assessment::NoChange(Unchanged::Explained(addressed))) => addressed,
+        Ok(Assessment::NoChange(Unchanged::Undirected(_))) => {
             return Err(unbuildable(
                 "the assessment found no direction, so there is nothing to answer",
             ))
@@ -723,6 +786,75 @@ pub async fn completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fiddle_core::ENSURE_BRANCH_PUBLISHED;
+
+    fn addressed(committed: Option<Committed>) -> serde_json::Value {
+        serde_json::to_value(Assessment::Finished(Addressed {
+            repo: "acme/icecube".to_string(),
+            pull_request: 7,
+            handle: MENTION.to_string(),
+            account: None,
+            directions: vec!["github.conversation:comment/4401/abc".to_string()],
+            reviews: vec![],
+            comments: vec![4401],
+            summary: "renamed the helper".to_string(),
+            committed,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_committed_answer_publishes_its_head_branch_extending_the_head() {
+        let committed = Committed {
+            branch: "feature/rename".to_string(),
+            head_sha: "1111111111111111111111111111111111111111".to_string(),
+            base: "main".to_string(),
+        };
+        let output = addressed(Some(committed));
+        let publication = Committing::publication_of(&output).unwrap();
+        assert_eq!(publication.branch, "feature/rename");
+        assert_eq!(
+            publication.extends.as_deref(),
+            Some("1111111111111111111111111111111111111111"),
+            "the push is a child of the pull request's head, never a new branch"
+        );
+        assert_eq!(publication.ticket, None);
+        assert!(Committing::publication_of(&addressed(None)).is_err());
+        let steps = tail();
+        let kinds: Vec<&str> = steps.iter().map(|step| step.kind.as_str()).collect();
+        assert_eq!(kinds, vec![ENSURE_BRANCH_PUBLISHED, PULL_REQUEST_ANSWERED]);
+        assert!(
+            requirements()
+                .authority
+                .iter()
+                .any(|entry| entry.effect.as_str() == ENSURE_BRANCH_PUBLISHED),
+            "the capability declares the push it makes"
+        );
+        let explained = serde_json::to_value(Assessment::NoChange(Unchanged::Explained(
+            serde_json::from_value::<Assessment>(addressed(None))
+                .map(|assessed| match assessed {
+                    Assessment::Finished(addressed) => addressed,
+                    Assessment::NoChange(_) => unreachable!(),
+                })
+                .unwrap(),
+        )))
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_value::<Assessment>(explained.clone()).unwrap(),
+            Assessment::NoChange(Unchanged::Explained(_))
+        ));
+        assert!(
+            Committing::publication_of(&explained).is_err(),
+            "an unchanged answer pushes nothing"
+        );
+        let undirected =
+            serde_json::json!({"terminal": "no_change", "payload": {"pull_request": 7}});
+        assert!(matches!(
+            serde_json::from_value::<Assessment>(undirected).unwrap(),
+            Assessment::NoChange(Unchanged::Undirected(_))
+        ));
+        assert_eq!(answer_tail().len(), 1);
+    }
 
     #[test]
     fn a_direction_reference_names_its_kind_and_number_and_nothing_else() {

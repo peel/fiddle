@@ -103,6 +103,14 @@ pub fn forge_tail<P: Publishes>() -> Vec<TailStep<'static>> {
     ]
 }
 
+pub fn branch_tail<P: Publishes>() -> Vec<TailStep<'static>> {
+    vec![claimed(
+        BRANCH_SEGMENT,
+        ENSURE_BRANCH_PUBLISHED,
+        &branch::<P>,
+    )]
+}
+
 type Built = Result<Box<dyn ClaimedDestination>, EffectError>;
 
 fn claimed(
