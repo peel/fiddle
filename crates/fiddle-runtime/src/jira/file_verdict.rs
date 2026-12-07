@@ -11,6 +11,7 @@ const CREATE: &str = "/rest/api/3/issue";
 const ISSUE: &str = "/rest/api/3/issue/";
 const KEY_FIELD: &str = "key";
 const FILED: &str = "filed";
+const CLAIMED_AT: &str = "claimed_at_ms";
 const PAGE_WALK_BOUND: usize = 1000;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -118,6 +119,10 @@ impl FileVerdict {
             None => json!({"marker": self.marker}),
             Some(key) => json!({"marker": self.marker, FILED: key}),
         }
+    }
+
+    fn claiming(&self, at_ms: u64) -> Value {
+        json!({"marker": self.marker, CLAIMED_AT: at_ms})
     }
 
     fn jql(&self) -> String {
@@ -250,6 +255,7 @@ impl FileVerdict {
             None => Err(JiraError::Claimed {
                 anchor: self.anchor.clone(),
                 marker: self.marker.clone(),
+                claimed_at_ms: claim[CLAIMED_AT].as_u64(),
             }),
         }
     }
@@ -264,7 +270,7 @@ impl FileVerdict {
             .api(
                 "PUT",
                 &self.claim_path(),
-                Some(&self.claim(None)),
+                Some(&self.claiming(now_ms())),
                 &ctx.cancel,
             )
             .await
@@ -335,6 +341,13 @@ impl FileVerdict {
             status => refused(status, quoted),
         }
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn search_path(jql: &str, token: Option<&str>) -> String {

@@ -32,7 +32,7 @@ use crate::factory::agent_profile::{
     AgentProfile, AgentProfileId, Approval, DevelopmentFeedback, Sensor,
 };
 use crate::factory::artifact::{ArtifactKind, ObjectId};
-use crate::factory::claim::{Delivery, Inspection};
+use crate::factory::claim::{ArrivalBarred, Delivery, Inspection};
 use crate::factory::effect_delivery::{Barrier, ByClaim, Fault, Grant, GrantView};
 use crate::factory::evaluation::{SemanticReview, Validator};
 use crate::factory::git_record::CheckedOutput;
@@ -54,6 +54,7 @@ use crate::github::{
     BlamedCheck, Earlier, GenuineFailure, GhCli,
 };
 use crate::jira::file_verdict::{FileVerdict, FiledIssue};
+use crate::jira::JiraError;
 use crate::scanner::ScanReport;
 use crate::workspace::{Content, DeclaredCommand, Workspace, WorkspaceCommand, WorkspacePath};
 
@@ -66,6 +67,8 @@ pub const ORACLE_ROOT: &str = "fiddle/acceptance";
 pub const ORACLE_CHECK: &str = "fiddle/acceptance/cve.sh";
 
 pub const GROUP_LIMIT: usize = 16;
+
+pub const UNINDEXED_BOUND_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub const REPAIR: &str = "repair";
 
@@ -1954,7 +1957,14 @@ where
     O: IntegrationOperation,
     R: Fn(O::State) -> String,
 {
-    match operation.inspect(context).await {
+    read(operation.inspect(context).await, receipt)
+}
+
+fn read<S, E: std::fmt::Display>(
+    inspected: Result<Option<S>, E>,
+    receipt: impl Fn(S) -> String,
+) -> Inspection {
+    match inspected {
         Ok(Some(state)) => Inspection::Committed {
             receipt: receipt(state),
         },
@@ -2023,7 +2033,23 @@ impl ClaimedDestination for Filing {
     }
 
     async fn inspect(&self, _grant: &GrantView<'_>) -> Inspection {
-        inspected(self.proposal.operation(), &self.context, issue_key).await
+        match self.proposal.operation().inspect(&self.context).await {
+            Err(JiraError::Claimed {
+                anchor,
+                marker,
+                claimed_at_ms: Some(claimed_at_ms),
+            }) => Inspection::NotSent {
+                barred: ArrivalBarred::Unindexed {
+                    claimed_at_ms,
+                    bound_ms: UNINDEXED_BOUND_MS,
+                },
+                proof: format!(
+                    "the ledger issue `{anchor}` holds a claim for `{marker}`, and no issue \
+                     carrying that marker can be read"
+                ),
+            },
+            other => read(other, issue_key),
+        }
     }
 
     fn legacy(&self) -> Option<Legacy<'_>> {

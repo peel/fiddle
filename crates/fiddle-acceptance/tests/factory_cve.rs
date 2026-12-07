@@ -289,6 +289,16 @@ impl Tracker {
         self.state().refusing = None;
     }
 
+    fn age_claims(&self, by_ms: u64) {
+        for value in self.state().properties.values_mut() {
+            let mut claim: Value = serde_json::from_str(value).unwrap_or(Value::Null);
+            if let Some(at) = claim["claimed_at_ms"].as_u64() {
+                claim["claimed_at_ms"] = json!(at.saturating_sub(by_ms));
+                *value = claim.to_string();
+            }
+        }
+    }
+
     fn holding(&self, key: &str, label: &str, rationale: &str) {
         self.state().issues.push(Issue {
             key: key.to_string(),
@@ -4124,6 +4134,74 @@ fn a_create_answered_503_after_it_was_sent_stays_unknown_and_says_why() {
     );
     assert_eq!(single["created"], json!(0), "{measured:#}");
     assert_eq!(group["created"], json!(1), "{measured:#}");
+}
+
+const PAST_THE_BOUND_MS: u64 = 25 * 60 * 60 * 1000;
+
+#[test]
+fn a_create_answered_503_settles_by_absence_only_once_its_claim_is_past_the_bound() {
+    let world = World::new(declining(), Shared::None, Checks::Failing);
+    world.leased(SHORT_LEASE);
+    world.tracker.refuse(Write::Create, 503, 0);
+    let broke = world.observed("run", CAPABILITY, &selected());
+    world.tracker.heal();
+    let (younger, _) = world.after_the_lease(&selected());
+    let younger_phases = phases(&world);
+    world.tracker.age_claims(PAST_THE_BOUND_MS);
+    let (aged, _) = world.after_the_lease(&selected());
+    let measured = json!({
+        "broke": broke.summary(),
+        "younger": younger.summary(),
+        "younger_phases": younger_phases,
+        "aged": aged.summary(),
+        "aged_phases": phases(&world),
+        "created": world.tracker.created().len(),
+        "tracker": world.tracker.lines(),
+    });
+    println!("{measured:#}");
+    assert_eq!(broke.code, Some(10), "{measured:#}");
+    assert_eq!(younger.code, Some(10), "{measured:#}");
+    assert_eq!(younger_phases, vec![json!("unknown")], "{measured:#}");
+    assert!(
+        younger
+            .stdout
+            .contains("and its absence settles it as not sent from "),
+        "a claim younger than the bound names when it becomes settleable: {measured:#}"
+    );
+    assert_eq!(aged.code, Some(0), "{measured:#}");
+    assert_eq!(phases(&world), vec![json!("committed")], "{measured:#}");
+    assert_eq!(
+        world.tracker.created().len(),
+        1,
+        "a claim past the bound with no issue is filed once: {measured:#}"
+    );
+}
+
+#[test]
+fn a_claim_past_the_bound_whose_issue_exists_settles_as_filed_and_files_nothing() {
+    let world = World::new(declining(), Shared::None, Checks::Failing);
+    world.leased(SHORT_LEASE);
+    world.tracker.lose_create_answer();
+    let broke = world.observed("run", CAPABILITY, &selected());
+    let broke_phases = phases(&world);
+    world.tracker.age_claims(PAST_THE_BOUND_MS);
+    let (aged, _) = world.after_the_lease(&selected());
+    let measured = json!({
+        "broke": broke.summary(),
+        "broke_phases": broke_phases,
+        "aged": aged.summary(),
+        "aged_phases": phases(&world),
+        "created": world.tracker.created().len(),
+    });
+    println!("{measured:#}");
+    assert_eq!(broke_phases, vec![json!("unknown")], "{measured:#}");
+    assert_eq!(aged.code, Some(0), "{measured:#}");
+    assert_eq!(phases(&world), vec![json!("committed")], "{measured:#}");
+    assert_eq!(
+        world.tracker.created().len(),
+        1,
+        "the issue the lost answer created is the one filing: {measured:#}"
+    );
 }
 
 #[test]

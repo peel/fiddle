@@ -1787,3 +1787,107 @@ fn git(dir: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
+
+const UNINDEXED_BOUND: u64 = 5_000;
+
+struct Unindexed {
+    inner: HttpEffect,
+    claimed_at_ms: u64,
+}
+
+impl ClaimedEffect for Unindexed {
+    fn bar(&self) -> Option<DispatchBar> {
+        None
+    }
+
+    fn dispatch(&self) -> impl Future<Output = Delivery> {
+        self.inner.dispatch()
+    }
+
+    async fn inspect(&self) -> Inspection {
+        match self.inner.inspect().await {
+            Inspection::NotSent { proof, .. } => Inspection::NotSent {
+                barred: ArrivalBarred::Unindexed {
+                    claimed_at_ms: self.claimed_at_ms,
+                    bound_ms: UNINDEXED_BOUND,
+                },
+                proof,
+            },
+            inspected => inspected,
+        }
+    }
+}
+
+#[test]
+fn an_unindexed_claim_settles_by_absence_only_once_its_bound_has_passed() {
+    let recover = |now_ms: u64, held: bool| {
+        let world = World::new("jira:ISP-B");
+        let authority = world.authority("a");
+        let clock = TestClock::at(ACQUIRED_AT);
+        let admitted = admit(&authority, &clock, "worker");
+        let sink = Sink::start(Answer::Receipt, Some(world.probe()));
+        let effect = Unindexed {
+            inner: HttpEffect::new(sink.address, PAYLOAD),
+            claimed_at_ms: ACQUIRED_AT,
+        };
+        if held {
+            block(effect.inner.dispatch());
+        }
+        let applying = write_applying(
+            &authority,
+            &admitted.head,
+            &request(&world.work, "effect", PAYLOAD, None),
+            admitted.lease.epoch(),
+            None,
+        );
+        clock.set(now_ms);
+        let recovered = settle(block(run(
+            &authority,
+            &scope(&CancellationToken::new()),
+            &clock,
+            &applying,
+            &admitted.lease,
+            &request(&world.work, "effect", PAYLOAD, None),
+            &effect,
+        )));
+        json!({
+            "recovered": recovered["outcome"],
+            "receipt": recovered["receipt"],
+            "detail": recovered["detail"],
+            "sink_dispatches": sink.dispatches(),
+            "history": world.claim_history(),
+        })
+    };
+    assert_eq!(
+        json!({
+            "younger_than_its_bound": recover(ACQUIRED_AT + UNINDEXED_BOUND - 1, false),
+            "at_its_bound_and_absent": recover(ACQUIRED_AT + UNINDEXED_BOUND, false),
+            "at_its_bound_and_present": recover(ACQUIRED_AT + UNINDEXED_BOUND, true),
+        }),
+        json!({
+            "younger_than_its_bound": {
+                "recovered": "suspended",
+                "receipt": null,
+                "detail": "the sink holds no request for the payload; the claim was taken at \
+                           1970-01-01T00:00:01Z, and its absence settles it as not sent from \
+                           1970-01-01T00:00:06Z",
+                "sink_dispatches": 0,
+                "history": [[], ["applying"], ["unknown"]],
+            },
+            "at_its_bound_and_absent": {
+                "recovered": "dispatched",
+                "receipt": "receipt-1",
+                "detail": null,
+                "sink_dispatches": 1,
+                "history": [[], ["applying"], ["proven_not_sent"], ["applying"], ["committed"]],
+            },
+            "at_its_bound_and_present": {
+                "recovered": "observed",
+                "receipt": "receipt-1",
+                "detail": null,
+                "sink_dispatches": 1,
+                "history": [[], ["applying"], ["committed"]],
+            },
+        })
+    );
+}

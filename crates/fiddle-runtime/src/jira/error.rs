@@ -49,7 +49,11 @@ pub enum JiraError {
          marker can be read yet, so a create may have committed and the index may not have \
          admitted it"
     )]
-    Claimed { anchor: String, marker: String },
+    Claimed {
+        anchor: String,
+        marker: String,
+        claimed_at_ms: Option<u64>,
+    },
 
     #[error("no request was sent: {0}")]
     NotSent(String),
@@ -194,6 +198,7 @@ mod tests {
             JiraError::Claimed {
                 anchor: "IDENT-1".into(),
                 marker: "fx-abc123".into(),
+                claimed_at_ms: None,
             },
         ];
         assert_eq!(
@@ -236,6 +241,7 @@ mod tests {
             JiraError::Claimed {
                 anchor: planted.into(),
                 marker: planted.into(),
+                claimed_at_ms: None,
             },
         ]
     }
@@ -323,6 +329,7 @@ mod tests {
                 JiraError::Claimed {
                     anchor: "IDENT-1".into(),
                     marker: "fx-abc123".into(),
+                    claimed_at_ms: None,
                 },
                 "the ledger issue `IDENT-1` holds a claim for `fx-abc123` and no issue carrying \
                  that marker can be read yet, so a create may have committed and the \
@@ -467,6 +474,7 @@ mod tests {
                 JiraError::Claimed {
                     anchor: "IDENT-1".into(),
                     marker: "fx-abc123".into(),
+                    claimed_at_ms: None,
                 },
                 EffectOutcome::Unknown,
             ),
@@ -608,6 +616,7 @@ mod tests {
                 JiraError::Claimed {
                     anchor: "IDENT-1".into(),
                     marker: "fx-abc123".into(),
+                    claimed_at_ms: None,
                 },
                 true,
             ),
@@ -722,6 +731,7 @@ mod tests {
                 JiraError::Claimed {
                     anchor: "IDENT-1".into(),
                     marker: "fx-abc123".into(),
+                    claimed_at_ms: None,
                 },
                 None,
             ),

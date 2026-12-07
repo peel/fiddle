@@ -59,6 +59,7 @@ pub enum ArrivalBarred {
     DispatchDeadline,
     FailedPrecondition { current: String },
     DestinationFence { token: u64 },
+    Unindexed { claimed_at_ms: u64, bound_ms: u64 },
 }
 
 impl ArrivalBarred {
@@ -67,11 +68,19 @@ impl ArrivalBarred {
             ArrivalBarred::DispatchDeadline => "deadline",
             ArrivalBarred::FailedPrecondition { .. } => "precondition",
             ArrivalBarred::DestinationFence { .. } => "fence",
+            ArrivalBarred::Unindexed { .. } => "absence",
         }
     }
 
     fn holds(&self, carried: Option<&DispatchBar>, now_ms: u64) -> bool {
         match (carried, self) {
+            (
+                _,
+                ArrivalBarred::Unindexed {
+                    claimed_at_ms,
+                    bound_ms,
+                },
+            ) => now_ms >= claimed_at_ms.saturating_add(*bound_ms),
             (Some(DispatchBar::Deadline { at_ms }), ArrivalBarred::DispatchDeadline) => {
                 now_ms > *at_ms
             }
@@ -401,6 +410,23 @@ async fn recover_without_redispatch(
         Inspection::NotSent { barred, .. } if barred.holds(carried.as_ref(), clock.now_ms()) => {
             (ClaimPhase::ProvenNotSent, None, None)
         }
+        Inspection::NotSent {
+            barred:
+                ArrivalBarred::Unindexed {
+                    claimed_at_ms,
+                    bound_ms,
+                },
+            proof,
+        } => (
+            ClaimPhase::Unknown,
+            None,
+            Some(Outcome::Suspended(format!(
+                "{proof}; the claim was taken at {}, and its absence settles it as not sent \
+                 from {}",
+                instant(claimed_at_ms),
+                instant(claimed_at_ms.saturating_add(bound_ms))
+            ))),
+        ),
         Inspection::NotSent { barred, .. } => (
             ClaimPhase::Unknown,
             None,
@@ -422,6 +448,17 @@ async fn recover_without_redispatch(
         None => dispatch_once(authority, scope, clock, head, lease, id, effect, renewer).await,
         Some(outcome) => Ok(Proceeded::Ran(outcome.claimed(authority, id, head))),
     }
+}
+
+fn instant(at_ms: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(at_ms) * 1_000_000)
+        .ok()
+        .and_then(|moment| {
+            moment
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| format!("{at_ms} ms after the epoch"))
 }
 
 enum Outcome {
