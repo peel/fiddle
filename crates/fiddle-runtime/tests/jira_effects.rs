@@ -1875,6 +1875,7 @@ async fn a_claim_write_whose_answer_was_lost_is_withdrawn_and_the_rerun_files_on
 async fn a_create_whose_answer_was_lost_says_it_was_sent_and_heard_no_answer() {
     let server = StubJira::start().await;
     server.holds_anchor_issue(ANCHOR).await;
+    server.withholds_new_issues_from_search().await;
     server
         .loses_the_answer_to_a_committed(WriteRoute::CreateIssue)
         .await;
