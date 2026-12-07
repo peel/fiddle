@@ -4219,6 +4219,11 @@ fn measure_a_second_generation_that_extends_the_pull_request_the_first_opened() 
     let claims_after_first = world.claims();
     let branches_after_first = world.remediation_branches();
     let paid_first = world.gateway.served();
+    for read in ["reviews", "issue-comments"] {
+        let at = world.stub.join(read).join("pr-7");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("page-1.json"), "[]").unwrap();
+    }
     let later = asked(SELECTED, "CRITICAL");
     let (second, admission_held) = world.after_the_lease(&later);
     let pulls: Vec<Value> = world
