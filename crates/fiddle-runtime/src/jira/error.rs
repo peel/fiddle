@@ -23,6 +23,18 @@ pub enum JiraError {
     #[error("the site answered with something that is not an issue: {0}")]
     Malformed(String),
 
+    #[error("the site refused the request, so it wrote nothing: {0}")]
+    Refused(String),
+
+    #[error("the claim on `{anchor}` was not written, so no create was sent: {cause}")]
+    Unclaimed { anchor: String, cause: String },
+
+    #[error(
+        "the create was sent and the site answered {said}, so whether an issue carries \
+         `{marker}` is unknown until one can be read"
+    )]
+    SentUnsettled { marker: String, said: String },
+
     #[error("the site could not be reached: {0}")]
     Unreachable(String),
 
@@ -55,10 +67,13 @@ impl AdapterError for JiraError {
                 | JiraError::RateLimited(_)
                 | JiraError::Unconfigured
                 | JiraError::Ambiguous { .. }
+                | JiraError::Refused(_)
+                | JiraError::Unclaimed { .. }
                 | JiraError::NotSent(_) => EffectOutcome::NotCommitted,
-                JiraError::Claimed { .. } | JiraError::Malformed(_) | JiraError::Unreachable(_) => {
-                    EffectOutcome::Unknown
-                }
+                JiraError::Claimed { .. }
+                | JiraError::Malformed(_)
+                | JiraError::SentUnsettled { .. }
+                | JiraError::Unreachable(_) => EffectOutcome::Unknown,
             },
         }
     }
@@ -75,6 +90,9 @@ impl AdapterError for JiraError {
             | JiraError::Unconfigured
             | JiraError::Ambiguous { .. }
             | JiraError::Claimed { .. }
+            | JiraError::Refused(_)
+            | JiraError::Unclaimed { .. }
+            | JiraError::SentUnsettled { .. }
             | JiraError::NotSent(_) => RetryAdvice::default(),
         }
     }
@@ -84,11 +102,14 @@ impl AdapterError for JiraError {
             JiraError::AbsentOrRefused { .. }
             | JiraError::RateLimited(_)
             | JiraError::Claimed { .. }
+            | JiraError::SentUnsettled { .. }
             | JiraError::Unreachable(_) => true,
             JiraError::Unauthorized { .. }
             | JiraError::Forbidden { .. }
             | JiraError::Absent { .. }
             | JiraError::Malformed(_)
+            | JiraError::Refused(_)
+            | JiraError::Unclaimed { .. }
             | JiraError::Unconfigured
             | JiraError::Ambiguous { .. }
             | JiraError::NotSent(_) => false,
@@ -104,6 +125,9 @@ impl AdapterError for JiraError {
             | JiraError::AbsentOrRefused { .. }
             | JiraError::RateLimited(_)
             | JiraError::Malformed(_)
+            | JiraError::Refused(_)
+            | JiraError::Unclaimed { .. }
+            | JiraError::SentUnsettled { .. }
             | JiraError::Unreachable(_)
             | JiraError::Unconfigured
             | JiraError::Claimed { .. }
@@ -127,6 +151,9 @@ mod tests {
             JiraError::AbsentOrRefused { .. } => "absent or refused",
             JiraError::RateLimited(_) => "rate limited",
             JiraError::Malformed(_) => "malformed",
+            JiraError::Refused(_) => "refused",
+            JiraError::Unclaimed { .. } => "unclaimed",
+            JiraError::SentUnsettled { .. } => "sent unsettled",
             JiraError::Unreachable(_) => "unreachable",
             JiraError::Unconfigured => "unconfigured",
             JiraError::Ambiguous { .. } => "ambiguous",
@@ -148,6 +175,15 @@ mod tests {
             },
             JiraError::RateLimited("HTTP 429".into()),
             JiraError::Malformed("the body is not an issue".into()),
+            JiraError::Refused("HTTP 400".into()),
+            JiraError::Unclaimed {
+                anchor: "IDENT-1".into(),
+                cause: "HTTP 503".into(),
+            },
+            JiraError::SentUnsettled {
+                marker: "fx-abc123".into(),
+                said: "HTTP 503".into(),
+            },
             JiraError::Unreachable("connection refused".into()),
             JiraError::Unconfigured,
             JiraError::Ambiguous {
@@ -182,6 +218,15 @@ mod tests {
             },
             JiraError::RateLimited(planted.into()),
             JiraError::Malformed(planted.into()),
+            JiraError::Refused(planted.into()),
+            JiraError::Unclaimed {
+                anchor: planted.into(),
+                cause: planted.into(),
+            },
+            JiraError::SentUnsettled {
+                marker: planted.into(),
+                said: planted.into(),
+            },
             JiraError::Unreachable(planted.into()),
             JiraError::Ambiguous {
                 marker: planted.into(),
@@ -235,6 +280,25 @@ mod tests {
             (
                 JiraError::Malformed("the body is not an issue".into()),
                 "the site answered with something that is not an issue: the body is not an issue",
+            ),
+            (
+                JiraError::Refused("HTTP 400".into()),
+                "the site refused the request, so it wrote nothing: HTTP 400",
+            ),
+            (
+                JiraError::Unclaimed {
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
+                },
+                "the claim on `IDENT-1` was not written, so no create was sent: HTTP 503",
+            ),
+            (
+                JiraError::SentUnsettled {
+                    marker: "fx-abc123".into(),
+                    said: "HTTP 503".into(),
+                },
+                "the create was sent and the site answered HTTP 503, so whether an issue carries \
+                 `fx-abc123` is unknown until one can be read",
             ),
             (
                 JiraError::Unreachable("connection refused".into()),
@@ -302,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn the_eleven_jira_failures_read_as_eleven_failures() {
+    fn the_fourteen_jira_failures_read_as_fourteen_failures() {
         let cases = cases();
         let mut named: Vec<&str> = cases.iter().map(variant).collect();
         named.sort_unstable();
@@ -317,7 +381,10 @@ mod tests {
                 "malformed",
                 "not sent",
                 "rate limited",
+                "refused",
+                "sent unsettled",
                 "unauthorized",
+                "unclaimed",
                 "unconfigured",
                 "unreachable"
             ],
@@ -360,6 +427,24 @@ mod tests {
             ),
             (
                 JiraError::Malformed("the body is not an issue".into()),
+                EffectOutcome::Unknown,
+            ),
+            (
+                JiraError::Refused("HTTP 400".into()),
+                EffectOutcome::NotCommitted,
+            ),
+            (
+                JiraError::Unclaimed {
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
+                },
+                EffectOutcome::NotCommitted,
+            ),
+            (
+                JiraError::SentUnsettled {
+                    marker: "fx-abc123".into(),
+                    said: "HTTP 503".into(),
+                },
                 EffectOutcome::Unknown,
             ),
             (
@@ -408,7 +493,7 @@ mod tests {
             .collect();
         assert_eq!(
             lost,
-            ["malformed", "unreachable", "claimed"],
+            ["malformed", "sent unsettled", "unreachable", "claimed"],
             "the site may have written and could not say so in exactly these failures"
         );
     }
@@ -428,6 +513,8 @@ mod tests {
                 "absent",
                 "absent or refused",
                 "rate limited",
+                "refused",
+                "unclaimed",
                 "unconfigured",
                 "ambiguous",
                 "not sent"
@@ -489,6 +576,21 @@ mod tests {
                 JiraError::Malformed("the body is not an issue".into()),
                 false,
             ),
+            (JiraError::Refused("HTTP 400".into()), false),
+            (
+                JiraError::Unclaimed {
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
+                },
+                false,
+            ),
+            (
+                JiraError::SentUnsettled {
+                    marker: "fx-abc123".into(),
+                    said: "HTTP 503".into(),
+                },
+                true,
+            ),
             (JiraError::Unreachable("connection refused".into()), true),
             (JiraError::Unconfigured, false),
             (
@@ -540,6 +642,7 @@ mod tests {
             [
                 "absent or refused",
                 "rate limited",
+                "sent unsettled",
                 "unreachable",
                 "claimed"
             ],
@@ -553,6 +656,8 @@ mod tests {
                 "forbidden",
                 "absent",
                 "malformed",
+                "refused",
+                "unclaimed",
                 "unconfigured",
                 "ambiguous",
                 "not sent"
@@ -583,6 +688,21 @@ mod tests {
             (JiraError::RateLimited("HTTP 429".into()), None),
             (
                 JiraError::Malformed("the body is not an issue".into()),
+                None,
+            ),
+            (JiraError::Refused("HTTP 400".into()), None),
+            (
+                JiraError::Unclaimed {
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
+                },
+                None,
+            ),
+            (
+                JiraError::SentUnsettled {
+                    marker: "fx-abc123".into(),
+                    said: "HTTP 503".into(),
+                },
                 None,
             ),
             (JiraError::Unreachable("connection refused".into()), None),

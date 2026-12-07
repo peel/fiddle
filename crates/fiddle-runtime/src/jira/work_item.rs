@@ -109,7 +109,8 @@ pub(crate) fn failure_for(status: u16, work_id: &str, quoted: Option<&str>) -> J
             key: work_id.to_string(),
         },
         429 => JiraError::RateLimited(explained(status, quoted)),
-        500..=599 => JiraError::Unreachable(explained(status, quoted)),
+        408 | 500..=599 => JiraError::Unreachable(explained(status, quoted)),
+        400..=499 => JiraError::Refused(explained(status, quoted)),
         _ => JiraError::Malformed(explained(status, quoted)),
     }
 }
@@ -278,6 +279,31 @@ pub(crate) fn named(held: &serde_json::Value, path: &str) -> Result<String, Jira
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effect::{AdapterError, EffectOutcome, EffectPhase};
+
+    #[test]
+    fn a_write_the_site_refuses_is_not_sent_and_an_answer_that_can_follow_a_commit_is_unknown() {
+        let table = [
+            (400, EffectOutcome::NotCommitted),
+            (404, EffectOutcome::NotCommitted),
+            (409, EffectOutcome::NotCommitted),
+            (422, EffectOutcome::NotCommitted),
+            (408, EffectOutcome::Unknown),
+            (500, EffectOutcome::Unknown),
+            (503, EffectOutcome::Unknown),
+        ];
+        for (status, expected) in table {
+            assert_eq!(
+                failure_for(status, "ISP-1", None).outcome(EffectPhase::Apply),
+                expected,
+                "HTTP {status}"
+            );
+        }
+        assert!(matches!(
+            failure_for(404, "ISP-1", None),
+            JiraError::Absent { .. }
+        ));
+    }
 
     fn variant(error: &JiraError) -> &'static str {
         match error {
@@ -287,6 +313,9 @@ mod tests {
             JiraError::AbsentOrRefused { .. } => "absent or refused",
             JiraError::RateLimited(_) => "rate limited",
             JiraError::Malformed(_) => "malformed",
+            JiraError::Refused(_) => "refused",
+            JiraError::Unclaimed { .. } => "unclaimed",
+            JiraError::SentUnsettled { .. } => "sent unsettled",
             JiraError::Unreachable(_) => "unreachable",
             JiraError::Unconfigured => "unconfigured",
             JiraError::Ambiguous { .. } => "ambiguous",
@@ -335,24 +364,29 @@ mod tests {
                 "the site could not be reached: HTTP 599",
             ),
             (
+                408,
+                "unreachable",
+                "the site could not be reached: HTTP 408",
+            ),
+            (
                 400,
-                "malformed",
-                "the site answered with something that is not an issue: HTTP 400",
+                "refused",
+                "the site refused the request, so it wrote nothing: HTTP 400",
             ),
             (
                 405,
-                "malformed",
-                "the site answered with something that is not an issue: HTTP 405",
+                "refused",
+                "the site refused the request, so it wrote nothing: HTTP 405",
             ),
             (
                 428,
-                "malformed",
-                "the site answered with something that is not an issue: HTTP 428",
+                "refused",
+                "the site refused the request, so it wrote nothing: HTTP 428",
             ),
             (
                 499,
-                "malformed",
-                "the site answered with something that is not an issue: HTTP 499",
+                "refused",
+                "the site refused the request, so it wrote nothing: HTTP 499",
             ),
             (
                 600,

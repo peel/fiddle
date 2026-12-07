@@ -267,22 +267,33 @@ impl FileVerdict {
                 Some(&self.claim(None)),
                 &ctx.cancel,
             )
-            .await?;
+            .await
+            .map_err(|failed| self.unclaimed(failed))?;
         if !(200..300).contains(&claimed.status) {
-            return Err(self.unclaimable(claimed.status, client.quoted(&claimed.body).as_deref()));
+            return Err(self.unclaimed(
+                self.unclaimable(claimed.status, client.quoted(&claimed.body).as_deref()),
+            ));
         }
 
         let answered = client
             .api("POST", CREATE, Some(&self.body()), &ctx.cancel)
             .await?;
         if answered.status != 201 {
-            let refusal = refused(answered.status, client.quoted(&answered.body).as_deref());
+            let quoted = client.quoted(&answered.body);
+            let refusal = refused(answered.status, quoted.as_deref());
             if refusal.outcome(EffectPhase::Apply) == EffectOutcome::NotCommitted {
                 let _ = client
                     .api("DELETE", &self.claim_path(), None, &ctx.cancel)
                     .await;
+                return Err(refusal);
             }
-            return Err(refusal);
+            return Err(JiraError::SentUnsettled {
+                marker: self.marker.clone(),
+                said: match quoted {
+                    Some(spoken) => format!("HTTP {}: {spoken}", answered.status),
+                    None => format!("HTTP {}", answered.status),
+                },
+            });
         }
 
         let Some(key) = answered.body[KEY_FIELD].as_str().map(String::from) else {
@@ -306,6 +317,13 @@ impl FileVerdict {
                  HTTP {}",
                 self.anchor, recorded.status
             ))),
+        }
+    }
+
+    fn unclaimed(&self, cause: JiraError) -> JiraError {
+        JiraError::Unclaimed {
+            anchor: self.anchor.clone(),
+            cause: cause.to_string(),
         }
     }
 
@@ -359,7 +377,8 @@ fn refused(status: u16, quoted: Option<&str>) -> JiraError {
         401 => JiraError::Unauthorized { status },
         403 => JiraError::Forbidden { status },
         429 => JiraError::RateLimited(said),
-        500..=599 => JiraError::Unreachable(said),
+        408 | 500..=599 => JiraError::Unreachable(said),
+        400..=499 => JiraError::Refused(said),
         _ => JiraError::Malformed(said),
     }
 }
@@ -368,6 +387,59 @@ fn refused(status: u16, quoted: Option<&str>) -> JiraError {
 mod tests {
     use super::*;
     use crate::effect::IntegrationOperation;
+
+    const STATUSES: [(u16, EffectOutcome); 16] = [
+        (400, EffectOutcome::NotCommitted),
+        (401, EffectOutcome::NotCommitted),
+        (403, EffectOutcome::NotCommitted),
+        (404, EffectOutcome::NotCommitted),
+        (405, EffectOutcome::NotCommitted),
+        (408, EffectOutcome::Unknown),
+        (409, EffectOutcome::NotCommitted),
+        (413, EffectOutcome::NotCommitted),
+        (415, EffectOutcome::NotCommitted),
+        (422, EffectOutcome::NotCommitted),
+        (429, EffectOutcome::NotCommitted),
+        (500, EffectOutcome::Unknown),
+        (502, EffectOutcome::Unknown),
+        (503, EffectOutcome::Unknown),
+        (504, EffectOutcome::Unknown),
+        (302, EffectOutcome::Unknown),
+    ];
+
+    #[test]
+    fn a_create_the_site_refuses_is_not_sent_and_an_answer_that_can_follow_a_commit_is_unknown() {
+        for (status, expected) in STATUSES {
+            assert_eq!(
+                refused(status, None).outcome(EffectPhase::Apply),
+                expected,
+                "HTTP {status}"
+            );
+        }
+        for outcome in [EffectOutcome::NotCommitted, EffectOutcome::Unknown] {
+            assert!(
+                STATUSES.iter().any(|(_, expected)| *expected == outcome),
+                "the table holds {outcome:?}, so it cannot pass with every status mapped alike"
+            );
+        }
+    }
+
+    #[test]
+    fn a_claim_that_was_not_written_sent_no_create_whatever_the_site_answered() {
+        for cause in [
+            refused(503, Some("the site is down")),
+            refused(400, None),
+            JiraError::Unreachable("connection reset".to_string()),
+        ] {
+            let unclaimed = verdict().unclaimed(cause);
+            assert_eq!(
+                unclaimed.outcome(EffectPhase::Apply),
+                EffectOutcome::NotCommitted,
+                "{unclaimed}"
+            );
+            assert!(unclaimed.to_string().contains("IDENT-1"), "{unclaimed}");
+        }
+    }
 
     fn verdict() -> FileVerdict {
         FileVerdict::new(

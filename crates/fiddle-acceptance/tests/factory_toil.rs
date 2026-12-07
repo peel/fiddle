@@ -92,6 +92,7 @@ struct Recorded {
     transitions_refused_with: Option<u16>,
     transition_answer_lost: bool,
     comments_keep_the_revision: bool,
+    comments_refused_with: Option<u16>,
     moves: u32,
 }
 
@@ -122,6 +123,7 @@ impl Tracker {
             transitions_refused_with: None,
             transition_answer_lost: false,
             comments_keep_the_revision: false,
+            comments_refused_with: None,
             moves: 0,
         }));
         let serving = Arc::clone(&state);
@@ -193,6 +195,10 @@ impl Tracker {
 
     fn refuses_transitions_with(&self, status: Option<u16>) {
         self.held().transitions_refused_with = status;
+    }
+
+    fn refuses_comments_with(&self, status: Option<u16>) {
+        self.held().comments_refused_with = status;
     }
 
     fn comments(&self) -> Vec<String> {
@@ -338,6 +344,9 @@ fn routed(line: &str, sent: &str, held: &mut Recorded) -> (u16, String) {
             Some(ticket) => (200, issue_of(ticket, &held.comments, target)),
         },
         ("POST", path) if path == write => {
+            if let Some(status) = held.comments_refused_with {
+                return refusal(status);
+            }
             if !held.comments_keep_the_revision {
                 held.moved();
             }
@@ -2062,4 +2071,35 @@ fn a_charged_request_the_log_never_saw_refuses_the_export() {
     );
     assert!(run.stderr.contains(&unrecorded), "{:#}", run.summary());
     assert!(ledger.posted().is_empty(), "nothing is posted");
+}
+
+#[test]
+fn a_link_the_tracker_refuses_with_400_is_not_sent_and_the_rerun_writes_it_once() {
+    let world = World::leasing("eligible");
+    world.tracker.refuses_comments_with(Some(400));
+    let failed = world.run(Route::Observed);
+    let links_before = world.tracker.links();
+    world.tracker.refuses_comments_with(None);
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let retried = world.run(Route::Observed);
+    let measured = json!({
+        "failed": failed.summary(),
+        "retried": retried.summary(),
+        "links_before": links_before,
+        "links": world.tracker.links(),
+        "tracker": world.tracker.lines(),
+    });
+    println!("{measured:#}");
+    assert!(
+        failed.code.is_some_and(|code| code != 0 && code != 10),
+        "a refused link is not sent, so the run does not suspend on it: {measured:#}"
+    );
+    assert_eq!(links_before, 0, "{measured:#}");
+    assert_eq!(retried.code, Some(0), "{measured:#}");
+    assert_eq!(
+        world.tracker.links(),
+        1,
+        "the rerun writes the link once: {measured:#}"
+    );
 }

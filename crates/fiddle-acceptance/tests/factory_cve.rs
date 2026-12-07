@@ -4006,77 +4006,124 @@ fn a_question_post_that_does_not_resolve_keeps_its_own_reason() {
     );
 }
 
+fn phases(world: &World) -> Vec<Value> {
+    world
+        .claims()
+        .iter()
+        .map(|claim| claim["phase"].clone())
+        .collect()
+}
+
+fn refused_single(write: Write, status: u16) -> (Value, World) {
+    let world = World::new(declining(), Shared::None, Checks::Failing);
+    world.leased(SHORT_LEASE);
+    world.tracker.refuse(write, status, 0);
+    let broke = world.observed("run", CAPABILITY, &selected());
+    let after_break = phases(&world);
+    world.tracker.heal();
+    let (resumed, held) = world.after_the_lease(&selected());
+    let measured = json!({
+        "broke": broke.summary(),
+        "phases_after_break": after_break,
+        "resumed": resumed.summary(),
+        "admission_held_retries": held,
+        "phases_after_resume": phases(&world),
+        "created": world.tracker.created().len(),
+        "tracker": world.tracker.lines(),
+    });
+    (measured, world)
+}
+
+fn refused_group(status: u16) -> Value {
+    let world = World::new(
+        repaired_group(&[(SELECTED, true), (SECOND, false)], "satisfied"),
+        Shared::None,
+        Checks::Failing,
+    );
+    world.leased(SHORT_LEASE);
+    world.tracker.refuse(Write::Create, status, 1);
+    let input = world.scan_file(&two_advisories_scan());
+    let broke = world.swept(&input);
+    let after_break = phases(&world);
+    let created_at_break = world.tracker.created().len();
+    world.tracker.heal();
+    for read in ["reviews", "issue-comments"] {
+        let at = world.stub.join(read).join("pr-7");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("page-1.json"), "[]").unwrap();
+    }
+    let resumed = swept_again(&world, &input);
+    json!({
+        "broke": broke.summary(),
+        "phases_after_break": after_break,
+        "created_at_break": created_at_break,
+        "resumed": resumed.summary(),
+        "phases_after_resume": phases(&world),
+        "created": world.tracker.created().len(),
+        "tracker": world.tracker.lines(),
+    })
+}
+
 #[test]
-fn measure_a_refused_tracker_write_and_its_rerun() {
+fn a_tracker_write_refused_before_any_issue_exists_is_not_sent_and_the_rerun_files_once() {
     let mut measured = serde_json::Map::new();
-    let phases = |world: &World| -> Vec<Value> {
-        world
-            .claims()
-            .iter()
-            .map(|claim| claim["phase"].clone())
-            .collect()
-    };
+    let mut settled = Vec::new();
     for (write, status) in [
-        (Write::Create, 503),
-        (Write::Create, 400),
         (Write::Claim, 503),
         (Write::Claim, 400),
+        (Write::Create, 400),
     ] {
-        let world = World::new(declining(), Shared::None, Checks::Failing);
-        world.leased(SHORT_LEASE);
-        world.tracker.refuse(write, status, 0);
-        let broke = world.observed("run", CAPABILITY, &selected());
-        let after_break = phases(&world);
-        let lines = world.tracker.lines();
-        world.tracker.heal();
-        let (resumed, held) = world.after_the_lease(&selected());
-        measured.insert(
-            format!("single_{write:?}_{status}"),
-            json!({
-                "broke": [broke.code, broke.stderr],
-                "phases_after_break": after_break,
-                "tracker_lines": lines,
-                "resumed": [resumed.code, resumed.stderr],
-                "admission_held_retries": held,
-                "phases_after_resume": phases(&world),
-                "created": world.tracker.created().len(),
-            }),
+        let (case, _) = refused_single(write, status);
+        settled.push(
+            case["broke"]["exit"] != json!(10)
+                && case["phases_after_break"] == json!(["proven_not_sent"])
+                && case["resumed"]["exit"] == json!(0)
+                && case["phases_after_resume"] == json!(["committed"])
+                && case["created"] == json!(1),
+        );
+        measured.insert(format!("{write:?}_{status}"), case);
+    }
+    let group = refused_group(400);
+    settled.push(
+        group["broke"]["exit"] != json!(10)
+            && group["created_at_break"] == json!(1)
+            && group["phases_after_break"]
+                .as_array()
+                .is_some_and(|held| held.last() == Some(&json!("proven_not_sent")))
+            && group["resumed"]["exit"] == json!(0)
+            && group["created"] == json!(2),
+    );
+    measured.insert("group_second_create_400".to_string(), group);
+    let measured = Value::Object(measured);
+    println!("{measured:#}");
+    assert_eq!(settled, vec![true, true, true, true], "{measured:#}");
+}
+
+#[test]
+fn a_create_answered_503_after_it_was_sent_stays_unknown_and_says_why() {
+    let (single, _) = refused_single(Write::Create, 503);
+    let group = refused_group(503);
+    let measured = json!({"single": single, "group": group});
+    println!("{measured:#}");
+    for case in [&single, &group] {
+        assert_eq!(case["broke"]["exit"], json!(10), "{measured:#}");
+        assert_eq!(case["resumed"]["exit"], json!(10), "{measured:#}");
+        assert_eq!(
+            case["phases_after_resume"]
+                .as_array()
+                .and_then(|held| held.last()),
+            Some(&json!("unknown")),
+            "{measured:#}"
         );
     }
-    for status in [503, 400] {
-        let world = World::new(
-            repaired_group(&[(SELECTED, true), (SECOND, false)], "satisfied"),
-            Shared::None,
-            Checks::Failing,
-        );
-        world.leased(SHORT_LEASE);
-        world.tracker.refuse(Write::Create, status, 1);
-        let input = world.scan_file(&two_advisories_scan());
-        let broke = world.swept(&input);
-        let after_break = phases(&world);
-        let created_at_break = world.tracker.created().len();
-        let lines = world.tracker.lines();
-        world.tracker.heal();
-        for read in ["reviews", "issue-comments"] {
-            let at = world.stub.join(read).join("pr-7");
-            std::fs::create_dir_all(&at).unwrap();
-            std::fs::write(at.join("page-1.json"), "[]").unwrap();
-        }
-        let resumed = swept_again(&world, &input);
-        measured.insert(
-            format!("group_second_create_{status}"),
-            json!({
-                "broke": [broke.code, broke.stderr],
-                "phases_after_break": after_break,
-                "created_at_break": created_at_break,
-                "tracker_lines": lines,
-                "resumed": [resumed.code, resumed.stderr],
-                "phases_after_resume": phases(&world),
-                "created": world.tracker.created().len(),
-            }),
-        );
-    }
-    println!("{:#}", Value::Object(measured));
+    assert!(
+        single["broke"]
+            .to_string()
+            .contains("the create was sent and the site answered HTTP 503"),
+        "the suspension names what is unknown and why: {measured:#}"
+    );
+    assert_eq!(single["created"], json!(0), "{measured:#}");
+    assert_eq!(group["created"], json!(1), "{measured:#}");
 }
 
 #[test]
