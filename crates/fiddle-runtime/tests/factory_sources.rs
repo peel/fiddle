@@ -24,7 +24,7 @@ use fiddle_runtime::human::validate::Decider;
 use fiddle_runtime::jira::ConfiguredNames;
 use fiddle_runtime::GhCli;
 use serde_json::{json, Value};
-use support::stub_jira::{account, client_for, said, StubJira, ENCODED, TOKEN};
+use support::stub_jira::{account, client_for, said, StubJira, BOT, ENCODED, TOKEN};
 use tokio_util::sync::CancellationToken;
 
 const REPO: &str = "peel/r";
@@ -113,6 +113,77 @@ fn an_authorized_jira_comment_directs_the_request_and_an_unauthorized_one_does_n
         json!(true),
         "{measured:#}"
     );
+}
+
+#[test]
+fn a_reply_to_the_question_fiddles_account_wrote_directs_nothing_and_an_unknown_account_refuses() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let world = World::new().await;
+            let binding = fiddle_runtime::core::decision::DecisionBinding {
+                request: fiddle_runtime::core::decision::DecisionRequestId(
+                    "0123456789abcdef".to_string(),
+                ),
+                effect: fiddle_runtime::core::EffectId("0123456789abcdef".to_string()),
+                payload: fiddle_runtime::core::PayloadHash("0123456789abcdef".to_string()),
+                head_sha: HEAD.to_string(),
+            };
+            let question = format!(
+                "May fiddle publish the change?\n{}",
+                fiddle_runtime::core::decision::render_marker(&binding)
+            );
+            let cancel = CancellationToken::new();
+            let directed = |facts: &Facts| -> Vec<String> {
+                facts
+                    .observed(JIRA_ISSUE)
+                    .map(|observed| {
+                        observed
+                            .directions
+                            .iter()
+                            .map(|direction| direction.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            world
+                .commented(&[(STRANGER, &question), (DECIDER, "approve")])
+                .await;
+            let issue = world.issue_directed();
+            let forged = sources::observe(&[&issue as &dyn FactSource], &cancel)
+                .await
+                .unwrap();
+            world
+                .commented(&[(BOT, &question), (DECIDER, "approve")])
+                .await;
+            let asked = sources::observe(&[&issue as &dyn FactSource], &cancel)
+                .await
+                .unwrap();
+            world.jira.cannot_say_whose_credential_it_holds(503).await;
+            let unknown = sources::observe(&[&issue as &dyn FactSource], &cancel)
+                .await
+                .unwrap();
+            assert_eq!(
+                (directed(&forged).len(), directed(&asked).len()),
+                (1, 0),
+                "a reply after a question another account wrote directs, and a reply after the \
+                 question fiddle's account wrote does not: {:?}",
+                directed(&forged)
+            );
+            assert!(
+                matches!(
+                    unknown.request(&work_key(), REQUIREMENT),
+                    Err(SourceError::Unavailable(ref unavailable))
+                        if unavailable.iter().any(|it| it.fact == JIRA_ISSUE)
+                ),
+                "with the account fiddle writes as unreadable, the ticket is unavailable and \
+                 the run has no request (exit 11), not a request with the reply read as a \
+                 direction"
+            );
+        });
 }
 
 #[test]
