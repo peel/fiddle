@@ -2568,7 +2568,7 @@ fn an_answer_for_another_proposal_is_refused_and_not_kept() {
     let kind = EffectName::parse(EFFECT).unwrap();
     let foreign = gating(|recorder, candidate| {
         let keeper = Keeper::answering(APPROVE);
-        let gate = gated(candidate, &kind, "item-foreign");
+        let gate = gated(candidate, &kind, "item-elsewhere");
         block(pass(&keeper, recorder, &gate)).unwrap();
         keeper.reply(Decider::GitHubAuthor(DECIDER), "approve");
         let pending = block(held(
@@ -2576,7 +2576,7 @@ fn an_answer_for_another_proposal_is_refused_and_not_kept() {
             recorder.reader,
             recorder.scope.cancel,
             candidate,
-            &effect_id(PROJECT, INVOCATION, EFFECT, "item-foreign"),
+            &effect_id(PROJECT, INVOCATION, EFFECT, "item-elsewhere"),
             &payload_hash(PAYLOAD),
         ))
         .unwrap()
@@ -2651,9 +2651,9 @@ fn a_proposal_whose_request_changed_is_asked_again() {
             "passes": ["awaiting", "awaiting", "awaiting", "approved"],
             "asked_first": 1,
             "asked_again": 1,
-            "interpreted": 2,
+            "interpreted": 1,
         }),
-        "an answer to a proposal whose request changed asks once more about the proposal as it \
-         is now, and that answer approves it"
+        "an answer to a proposal whose request changed is not read by the model, asks once more \
+         about the proposal as it is now, and that answer approves it"
     );
 }
