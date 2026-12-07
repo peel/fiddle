@@ -1946,8 +1946,10 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
         "a rejected proposal reads back its reason"
     );
     assert_eq!(
-        read(second.id()).unwrap(),
-        None,
+        read(second.id())
+            .map(|reason| reason.map(|reason| reason.as_str().to_string()))
+            .map_err(|error| error.to_string()),
+        Ok(None),
         "a rejection of one proposal says nothing about another"
     );
 
