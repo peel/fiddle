@@ -1893,7 +1893,7 @@ impl RunLog {
         self.locked().requests.clone()
     }
 
-    fn named(&self, requests: Vec<String>) {
+    pub fn named(&self, requests: Vec<String>) {
         self.locked().requests = Some(requests);
     }
 

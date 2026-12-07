@@ -2896,6 +2896,67 @@ mod tests {
     }
 
     #[test]
+    fn an_observed_request_that_is_not_a_ledger_ref_leaves_the_run_unexported_and_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = "[project]\nname=\"icecube\"\n[stub]\nroot=\"s\"\n[report]\ndir=\"r\"\n\
+             [agent]\nmodel=\"m\"\n\
+             [workspace]\nfixture=\"/nonexistent\"\n\
+             check={program=\"true\",args=[]}\n";
+        let unconfigured = dir.path().join("unconfigured.toml");
+        std::fs::write(&unconfigured, document).unwrap();
+        let ledgered = dir.path().join("ledgered.toml");
+        std::fs::write(
+            &ledgered,
+            format!(
+                "{document}[ledger]\nendpoint=\"http://127.0.0.1:9\"\n\
+                 token={{env=\"FIDDLE_A_VARIABLE_NOTHING_EXPORTS\"}}\n\
+                 actor=\"fiddle-lane-agent\"\nspool={:?}\n\
+                 [ledger.outcomes]\nfinished={{outcome=\"done\"}}\n",
+                dir.path().join("spool").join("fiddle.ndjson"),
+            ),
+        )
+        .unwrap();
+        let unnamed = "advisory:CVE-2026\n1111".to_string();
+        let log = factory::RunLog::new();
+        log.named(vec!["advisory:CVE-2026-2222".to_string(), unnamed.clone()]);
+        let reference: InvocationRef = "cve".parse().unwrap();
+        let exported = |path: &Path| {
+            let config = config::load(path).unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(observed_export(
+                    &config,
+                    "fiddle.cve",
+                    &reference,
+                    &RunOutcome::Completed,
+                    &log,
+                ))
+        };
+        let refused = exported(&ledgered);
+        assert_eq!(
+            refused.status,
+            fiddle_runtime::ledger::ExportStatus::Unexported,
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.reason,
+            Some(format!(
+                "request {unnamed} is not a ledger ref: {}",
+                fiddle_runtime::ledger::Ref::parse(&unnamed).unwrap_err()
+            )),
+            "{refused:?}"
+        );
+        let quiet = exported(&unconfigured);
+        assert_eq!(
+            quiet.status,
+            fiddle_runtime::ledger::ExportStatus::Unconfigured,
+            "{quiet:?}"
+        );
+    }
+
+    #[test]
     fn the_sweep_takes_the_model_s_check_from_the_list_it_already_requires() {
         let sweep = "[project]\nname=\"icecube\"\n[stub]\nroot=\"s\"\n[report]\ndir=\"r\"\n\
              [github]\nrepo=\"peel/fiddle\"\nbase=\"main\"\n\
