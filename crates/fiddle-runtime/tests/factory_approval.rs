@@ -17,9 +17,9 @@ use fiddle_runtime::core::{ProducerDigest, ProducerProfile};
 use fiddle_runtime::effect::DeploymentPolicy;
 use fiddle_runtime::factory::artifact::{ArtifactKind, ArtifactRef, ObjectReader, ObjectWriter};
 use fiddle_runtime::factory::decision::{
-    decide, held, pending, persist, redirects as redirects_of, ApprovalError, Current, Decision,
-    InteractionSource, Interpreter, Outcome, Pending, Proposal, Question, Recorder, Response,
-    Stale, Suspension, DECISION_NODE, REDIRECT_NODE,
+    decide, held, pending, persist, redirects as redirects_of, refuse, refused, ApprovalError,
+    Current, Decision, InteractionSource, Interpreter, Outcome, Pending, Proposal, Question,
+    Recorder, Response, Stale, Suspension, DECISION_NODE, REDIRECT_NODE, REJECTED_NODE,
 };
 use fiddle_runtime::factory::effect_delivery::{
     ByValue, Converged, ConvergentAdapter, DeliveryClass, DeliveryDescriptor, DeliveryEffects,
@@ -1878,5 +1878,128 @@ fn the_held_proposal_is_found_by_its_candidate_effect_and_payload() {
         found(&asked, &effect, &payload_hash(REVISED)),
         None,
         "a proposal for another payload does not answer for this one"
+    );
+}
+
+#[test]
+fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
+    let world = World::new();
+    let authority = world.authority();
+    let clock = FixedClock(NOW_MS);
+    let cancel = CancellationToken::new();
+    let deployment = Rule;
+    let scope = scope(&deployment, &cancel);
+    let admitted = admit(&authority, &clock, &scope);
+    let writer = ObjectWriter::new(&world.clone).unwrap();
+    let reader = ObjectReader::new(&world.clone).unwrap();
+    let candidate = world.candidate(&writer, "the retained answer");
+    let head = block(authority.read(&cancel)).unwrap().unwrap();
+    match block(retain_under(
+        &authority,
+        &scope,
+        &clock,
+        &admitted.lease,
+        &head,
+        &[candidate_output(&admitted, &writer, &candidate)],
+    ))
+    .unwrap()
+    {
+        Retention::Retained(_) => {}
+        Retention::Conflict { .. } => panic!("the candidate races nothing"),
+    }
+    let recorder = Recorder {
+        authority: &authority,
+        scope: &scope,
+        clock: &clock,
+        lease: &admitted.lease,
+        writer: &writer,
+        reader: &reader,
+    };
+    let asking = |ordinal: u64| Proposal {
+        request: request_key(authority.work(), &[], &[]),
+        source: InteractionSource {
+            channel: "jira".to_string(),
+            conversation: "ISP-A".to_string(),
+        },
+        question: Question {
+            reference: format!("jira:ISP-A/comment/{ordinal}"),
+            ordinal,
+        },
+        actors: vec![Decider::GitHubAuthor(DECIDER)],
+        candidate: candidate.clone(),
+        effect: effect_id(PROJECT, INVOCATION, EFFECT, "item-rejected"),
+        payload: payload_hash(PAYLOAD),
+        facts: vec![],
+    };
+    let head = || block(authority.read(&cancel)).unwrap().unwrap();
+    let first = block(persist(&recorder, &head(), &asking(1))).unwrap();
+    let second = block(persist(&recorder, &head(), &asking(3))).unwrap();
+    let third = block(persist(&recorder, &head(), &asking(5))).unwrap();
+    let reason = fiddle_runtime::core::Published::of(EARLY);
+    block(refuse(&recorder, &first, "jira:ISP-A/comment/2", &reason)).unwrap();
+    let read = |id| block(refused(&authority, &reader, &cancel, id));
+    assert_eq!(
+        read(first.id())
+            .unwrap()
+            .map(|reason| reason.as_str().to_string()),
+        Some(EARLY.to_string()),
+        "a rejected proposal reads back its reason"
+    );
+    assert_eq!(
+        read(second.id()).unwrap(),
+        None,
+        "a rejection of one proposal says nothing about another"
+    );
+
+    let record = head();
+    let rejected = record
+        .record()
+        .outputs
+        .iter()
+        .find(|output| output.key.node.as_str() == format!("{REJECTED_NODE}/{}", first.id()))
+        .unwrap()
+        .clone();
+    let moved = OutputBinding {
+        key: NodeKey {
+            node: NodeId::parse(&format!("{REJECTED_NODE}/{}", second.id())).unwrap(),
+            ..rejected.key.clone()
+        },
+        ..rejected.clone()
+    };
+    retain_forged(&authority, &scope, &clock, &admitted, &record, moved);
+    assert_eq!(
+        state(read(second.id())),
+        "diverged",
+        "a rejection that names another proposal is refused, not read as this one's"
+    );
+
+    let foreign = writer
+        .blob(
+            ArtifactKind::Evidence,
+            json!({
+                "schema": "fiddle.decision.rejected.v0",
+                "proposal": third.id(),
+                "reference": "jira:ISP-A/comment/6",
+                "reason": EARLY,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let record = head();
+    let unschemed = OutputBinding {
+        key: NodeKey {
+            node: NodeId::parse(&format!("{REJECTED_NODE}/{}", third.id())).unwrap(),
+            input: Digest::of_fields("test.rejected", &[&third.id().0]),
+            ..rejected.key.clone()
+        },
+        artifacts: vec![candidate.clone(), foreign],
+        ..rejected.clone()
+    };
+    retain_forged(&authority, &scope, &clock, &admitted, &record, unschemed);
+    assert_eq!(
+        state(read(third.id())),
+        "diverged",
+        "a rejection in another schema is refused, not read"
     );
 }
