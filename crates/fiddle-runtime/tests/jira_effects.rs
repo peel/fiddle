@@ -1839,3 +1839,76 @@ async fn a_ledger_issue_the_site_does_not_hold_is_named_and_no_create_is_sent() 
         "and it refuses before it writes, so a misconfigured ledger costs no ticket"
     );
 }
+
+#[tokio::test]
+async fn a_claim_write_whose_answer_was_lost_is_withdrawn_and_the_rerun_files_once() {
+    let server = StubJira::start().await;
+    server.holds_anchor_issue(ANCHOR).await;
+    server
+        .loses_the_answer_to_a_committed(WriteRoute::SetIssueProperty)
+        .await;
+
+    let unclaimed = file_verdict(&server)
+        .await
+        .expect_err("a claim write with no answer is not a receipt");
+    assert_eq!(
+        server.create_requests().await,
+        0,
+        "no create follows a claim the run did not hear land: {unclaimed:?}"
+    );
+
+    server.answers_every_committed_write().await;
+    let filed = file_verdict(&server)
+        .await
+        .expect("the claim was withdrawn, so the rerun reads no claim and files");
+
+    assert_eq!(filed.outcome, EffectOutcome::Committed);
+    assert_eq!(
+        server.create_requests().await,
+        1,
+        "the rerun files once: {:?}",
+        server.writes().await
+    );
+}
+
+#[tokio::test]
+async fn a_create_whose_answer_was_lost_says_it_was_sent_and_heard_no_answer() {
+    let server = StubJira::start().await;
+    server.holds_anchor_issue(ANCHOR).await;
+    server
+        .loses_the_answer_to_a_committed(WriteRoute::CreateIssue)
+        .await;
+
+    let lost = file_verdict(&server)
+        .await
+        .expect_err("a lost answer is not a receipt");
+
+    let said = format!("{lost:?}");
+    assert!(matches!(lost, EffectError::Unresolved { .. }), "{said}");
+    assert!(
+        said.contains("the create was sent and no answer arrived"),
+        "the failure names that the create was sent and what was missing: {said}"
+    );
+}
+
+#[tokio::test]
+async fn a_create_the_site_timed_out_with_408_is_unknown_and_names_the_timeout() {
+    let server = StubJira::start().await;
+    server.holds_anchor_issue(ANCHOR).await;
+    server.refuses_the_create_with(408).await;
+
+    let timed = file_verdict(&server)
+        .await
+        .expect_err("a 408 is not a receipt");
+
+    let said = format!("{timed:?}");
+    assert!(
+        matches!(timed, EffectError::Unresolved { .. }),
+        "a 408 can follow a commit, so it is never refused: {said}"
+    );
+    assert!(
+        said.contains("the create was sent and the site timed it out with HTTP 408"),
+        "{said}"
+    );
+    assert_eq!(server.create_requests().await, 1);
+}

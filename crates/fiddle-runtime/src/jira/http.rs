@@ -48,7 +48,9 @@ impl JiraHttp {
         cancel: &CancellationToken,
     ) -> Result<JiraResponse, JiraError> {
         if cancel.is_cancelled() {
-            return Err(JiraError::Unreachable("cancelled".to_string()));
+            return Err(JiraError::Unconnected(
+                "cancelled before the request was sent".to_string(),
+            ));
         }
         let sending = method.parse::<reqwest::Method>().map_err(|_| {
             JiraError::Malformed(format!("`{method}` is not a method this client sends"))
@@ -64,7 +66,10 @@ impl JiraHttp {
             None => request,
         };
         let round_trip = async {
-            let answered = request.send().await.map_err(|e| self.unreachable(&e))?;
+            let answered = request.send().await.map_err(|e| match e.is_connect() {
+                true => JiraError::Unconnected(self.quotable(&e.to_string())),
+                false => self.unreachable(&e),
+            })?;
             let status = answered.status().as_u16();
             let text = answered.text().await.map_err(|e| self.unreachable(&e))?;
             Ok::<(u16, String), JiraError>((status, text))

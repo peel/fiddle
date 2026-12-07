@@ -424,3 +424,32 @@ async fn a_token_a_json_body_must_escape_is_replaced_in_the_value_the_caller_rea
         answered.body
     );
 }
+
+#[tokio::test]
+async fn a_request_that_never_left_the_client_says_nothing_was_sent() {
+    let server = StubJira::start().await;
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let before = client_for(&server)
+        .api("POST", ISSUE, None, &cancelled)
+        .await
+        .expect_err("a cancelled token sends nothing");
+    assert!(
+        matches!(before, JiraError::Unconnected(_)),
+        "cancelled before the send: {before}"
+    );
+    assert!(server.request_lines().await.is_empty());
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let refused = JiraHttp::new(&format!("http://{address}"), USER, TOKEN, PATIENT)
+        .unwrap()
+        .api("POST", ISSUE, None, &CancellationToken::new())
+        .await
+        .expect_err("nothing listens on this port");
+    assert!(
+        matches!(refused, JiraError::Unconnected(_)),
+        "a refused connection sent no byte of the request: {refused}"
+    );
+}

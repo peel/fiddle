@@ -23,6 +23,7 @@ The user decided this on 2026-12-07 (fiddle-4izo fix RULINGS item 5).
 
 - Worst case: one duplicate ticket. If the create landed and the issue still cannot be found by its marker 24 hours later, the run files a second ticket that carries the same marker. That can happen if the index lags longer than the bound, or if a person removed the marker label. The claim then records the second ticket's key, and nothing in the run reports the duplicate. This is argued from the code; no test drives it.
 - A Jira claim from before this change has no `claimed_at_ms`, so it keeps ADR 096 and stays `Unknown`.
+- A claim write that fails is `JiraError::Unclaimed`, and the run deletes the claim property, best effort (ADR 079). If that delete also fails, the property stays, and it carries `claimed_at_ms`, because the failed write sent the same body as every claim write. On the observed route the claim is proven not sent, so the next run dispatches it again without an inspection: it writes the claim again and files once. The leftover property is overwritten and never read. If an inspection does read it, the bound applies as to any other claim with no issue behind it. On the legacy route, the executor reads the destination before it applies and does not read the bound, so a leftover property wedges that filing until U8 deletes the route. This is argued from the code; no test drives a failed delete.
 
 Measured, by the tests in Cites:
 

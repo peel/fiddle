@@ -109,7 +109,8 @@ pub(crate) fn failure_for(status: u16, work_id: &str, quoted: Option<&str>) -> J
             key: work_id.to_string(),
         },
         429 => JiraError::RateLimited(explained(status, quoted)),
-        408 | 500..=599 => JiraError::Unreachable(explained(status, quoted)),
+        408 => JiraError::TimedOut(explained(status, quoted)),
+        500..=599 => JiraError::Unreachable(explained(status, quoted)),
         400..=499 => JiraError::Refused(explained(status, quoted)),
         _ => JiraError::Malformed(explained(status, quoted)),
     }
@@ -317,6 +318,8 @@ mod tests {
             JiraError::Unclaimed { .. } => "unclaimed",
             JiraError::SentUnsettled { .. } => "sent unsettled",
             JiraError::Unreachable(_) => "unreachable",
+            JiraError::Unconnected(_) => "unconnected",
+            JiraError::TimedOut(_) => "timed out",
             JiraError::Unconfigured => "unconfigured",
             JiraError::Ambiguous { .. } => "ambiguous",
             JiraError::Claimed { .. } => "claimed",
@@ -365,8 +368,9 @@ mod tests {
             ),
             (
                 408,
-                "unreachable",
-                "the site could not be reached: HTTP 408",
+                "timed out",
+                "the site timed the request out, so it cannot say whether the write landed: \
+                 HTTP 408",
             ),
             (
                 400,

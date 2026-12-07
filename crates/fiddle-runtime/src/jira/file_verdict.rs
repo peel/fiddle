@@ -266,7 +266,7 @@ impl FileVerdict {
         _authorized: &AuthorizedEffect<Self>,
     ) -> Result<(), JiraError> {
         let client = ctx.jira_client()?;
-        let claimed = client
+        let unclaimed = match client
             .api(
                 "PUT",
                 &self.claim_path(),
@@ -274,30 +274,46 @@ impl FileVerdict {
                 &ctx.cancel,
             )
             .await
-            .map_err(|failed| self.unclaimed(failed))?;
-        if !(200..300).contains(&claimed.status) {
-            return Err(self.unclaimed(
-                self.unclaimable(claimed.status, client.quoted(&claimed.body).as_deref()),
-            ));
+        {
+            Ok(claimed) if (200..300).contains(&claimed.status) => None,
+            Ok(claimed) => {
+                Some(self.unclaimable(claimed.status, client.quoted(&claimed.body).as_deref()))
+            }
+            Err(failed) => Some(failed),
+        };
+        if let Some(cause) = unclaimed {
+            self.withdrawn(ctx).await;
+            return Err(self.unclaimed(cause));
         }
 
-        let answered = client
+        let answered = match client
             .api("POST", CREATE, Some(&self.body()), &ctx.cancel)
-            .await?;
+            .await
+        {
+            Ok(answered) => answered,
+            Err(failed) => {
+                let sent = self.sent(failed);
+                if sent.outcome(EffectPhase::Apply) == EffectOutcome::NotCommitted {
+                    self.withdrawn(ctx).await;
+                }
+                return Err(sent);
+            }
+        };
         if answered.status != 201 {
             let quoted = client.quoted(&answered.body);
             let refusal = refused(answered.status, quoted.as_deref());
             if refusal.outcome(EffectPhase::Apply) == EffectOutcome::NotCommitted {
-                let _ = client
-                    .api("DELETE", &self.claim_path(), None, &ctx.cancel)
-                    .await;
+                self.withdrawn(ctx).await;
                 return Err(refusal);
             }
+            let spoken = quoted
+                .map(|spoken| format!(": {spoken}"))
+                .unwrap_or_default();
             return Err(JiraError::SentUnsettled {
                 marker: self.marker.clone(),
-                said: match quoted {
-                    Some(spoken) => format!("HTTP {}: {spoken}", answered.status),
-                    None => format!("HTTP {}", answered.status),
+                said: match answered.status {
+                    408 => format!("the site timed it out with HTTP 408{spoken}"),
+                    status => format!("the site answered HTTP {status}{spoken}"),
                 },
             });
         }
@@ -323,6 +339,24 @@ impl FileVerdict {
                  HTTP {}",
                 self.anchor, recorded.status
             ))),
+        }
+    }
+
+    async fn withdrawn(&self, ctx: &EffectContext) {
+        if let Ok(client) = ctx.jira_client() {
+            let _ = client
+                .api("DELETE", &self.claim_path(), None, &ctx.cancel)
+                .await;
+        }
+    }
+
+    fn sent(&self, failed: JiraError) -> JiraError {
+        match failed {
+            JiraError::Unconnected(_) => failed,
+            lost => JiraError::SentUnsettled {
+                marker: self.marker.clone(),
+                said: format!("no answer arrived: {lost}"),
+            },
         }
     }
 
@@ -390,7 +424,8 @@ fn refused(status: u16, quoted: Option<&str>) -> JiraError {
         401 => JiraError::Unauthorized { status },
         403 => JiraError::Forbidden { status },
         429 => JiraError::RateLimited(said),
-        408 | 500..=599 => JiraError::Unreachable(said),
+        408 => JiraError::TimedOut(said),
+        500..=599 => JiraError::Unreachable(said),
         400..=499 => JiraError::Refused(said),
         _ => JiraError::Malformed(said),
     }
@@ -435,6 +470,28 @@ mod tests {
                 "the table holds {outcome:?}, so it cannot pass with every status mapped alike"
             );
         }
+    }
+
+    #[test]
+    fn a_create_that_never_connected_is_not_sent_and_any_other_lost_answer_is_unsettled() {
+        let unconnected = verdict().sent(JiraError::Unconnected("connection refused".into()));
+        assert_eq!(
+            unconnected.outcome(EffectPhase::Apply),
+            EffectOutcome::NotCommitted,
+            "{unconnected}"
+        );
+        let lost = verdict().sent(JiraError::Unreachable("connection reset".into()));
+        assert_eq!(
+            lost.outcome(EffectPhase::Apply),
+            EffectOutcome::Unknown,
+            "{lost}"
+        );
+        assert_eq!(
+            lost.to_string(),
+            "the create was sent and no answer arrived: the site could not be reached: \
+             connection reset, so whether an issue carries `fx-abc123` is unknown until one \
+             can be read"
+        );
     }
 
     #[test]
@@ -586,7 +643,11 @@ mod tests {
             ),
             (500, "the site could not be reached: HTTP 500"),
             (503, "the site could not be reached: HTTP 503"),
-            (408, "the site could not be reached: HTTP 408"),
+            (
+                408,
+                "the site timed the request out, so it cannot say whether the write landed: \
+                 HTTP 408",
+            ),
             (
                 400,
                 "the site refused the request, so it wrote nothing: HTTP 400",

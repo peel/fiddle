@@ -30,13 +30,19 @@ pub enum JiraError {
     Unclaimed { anchor: String, cause: String },
 
     #[error(
-        "the create was sent and the site answered {said}, so whether an issue carries \
-         `{marker}` is unknown until one can be read"
+        "the create was sent and {said}, so whether an issue carries `{marker}` is unknown \
+         until one can be read"
     )]
     SentUnsettled { marker: String, said: String },
 
     #[error("the site could not be reached: {0}")]
     Unreachable(String),
+
+    #[error("the site could not be reached, so nothing was sent: {0}")]
+    Unconnected(String),
+
+    #[error("the site timed the request out, so it cannot say whether the write landed: {0}")]
+    TimedOut(String),
 
     #[error("no jira client is attached to this run's effect context, so no request was sent")]
     Unconfigured,
@@ -73,10 +79,12 @@ impl AdapterError for JiraError {
                 | JiraError::Ambiguous { .. }
                 | JiraError::Refused(_)
                 | JiraError::Unclaimed { .. }
+                | JiraError::Unconnected(_)
                 | JiraError::NotSent(_) => EffectOutcome::NotCommitted,
                 JiraError::Claimed { .. }
                 | JiraError::Malformed(_)
                 | JiraError::SentUnsettled { .. }
+                | JiraError::TimedOut(_)
                 | JiraError::Unreachable(_) => EffectOutcome::Unknown,
             },
         }
@@ -97,6 +105,8 @@ impl AdapterError for JiraError {
             | JiraError::Refused(_)
             | JiraError::Unclaimed { .. }
             | JiraError::SentUnsettled { .. }
+            | JiraError::Unconnected(_)
+            | JiraError::TimedOut(_)
             | JiraError::NotSent(_) => RetryAdvice::default(),
         }
     }
@@ -107,6 +117,8 @@ impl AdapterError for JiraError {
             | JiraError::RateLimited(_)
             | JiraError::Claimed { .. }
             | JiraError::SentUnsettled { .. }
+            | JiraError::Unconnected(_)
+            | JiraError::TimedOut(_)
             | JiraError::Unreachable(_) => true,
             JiraError::Unauthorized { .. }
             | JiraError::Forbidden { .. }
@@ -133,6 +145,8 @@ impl AdapterError for JiraError {
             | JiraError::Unclaimed { .. }
             | JiraError::SentUnsettled { .. }
             | JiraError::Unreachable(_)
+            | JiraError::Unconnected(_)
+            | JiraError::TimedOut(_)
             | JiraError::Unconfigured
             | JiraError::Claimed { .. }
             | JiraError::NotSent(_) => None,
@@ -159,6 +173,8 @@ mod tests {
             JiraError::Unclaimed { .. } => "unclaimed",
             JiraError::SentUnsettled { .. } => "sent unsettled",
             JiraError::Unreachable(_) => "unreachable",
+            JiraError::Unconnected(_) => "unconnected",
+            JiraError::TimedOut(_) => "timed out",
             JiraError::Unconfigured => "unconfigured",
             JiraError::Ambiguous { .. } => "ambiguous",
             JiraError::NotSent(_) => "not sent",
@@ -186,9 +202,11 @@ mod tests {
             },
             JiraError::SentUnsettled {
                 marker: "fx-abc123".into(),
-                said: "HTTP 503".into(),
+                said: "the site answered HTTP 503".into(),
             },
             JiraError::Unreachable("connection refused".into()),
+            JiraError::Unconnected("connection refused".into()),
+            JiraError::TimedOut("HTTP 408".into()),
             JiraError::Unconfigured,
             JiraError::Ambiguous {
                 marker: "fx-abc123".into(),
@@ -233,6 +251,8 @@ mod tests {
                 said: planted.into(),
             },
             JiraError::Unreachable(planted.into()),
+            JiraError::Unconnected(planted.into()),
+            JiraError::TimedOut(planted.into()),
             JiraError::Ambiguous {
                 marker: planted.into(),
                 count: 2,
@@ -301,7 +321,7 @@ mod tests {
             (
                 JiraError::SentUnsettled {
                     marker: "fx-abc123".into(),
-                    said: "HTTP 503".into(),
+                    said: "the site answered HTTP 503".into(),
                 },
                 "the create was sent and the site answered HTTP 503, so whether an issue carries \
                  `fx-abc123` is unknown until one can be read",
@@ -309,6 +329,15 @@ mod tests {
             (
                 JiraError::Unreachable("connection refused".into()),
                 "the site could not be reached: connection refused",
+            ),
+            (
+                JiraError::Unconnected("connection refused".into()),
+                "the site could not be reached, so nothing was sent: connection refused",
+            ),
+            (
+                JiraError::TimedOut("HTTP 408".into()),
+                "the site timed the request out, so it cannot say whether the write landed: \
+                 HTTP 408",
             ),
             (
                 JiraError::Unconfigured,
@@ -373,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fourteen_jira_failures_read_as_fourteen_failures() {
+    fn the_sixteen_jira_failures_read_as_sixteen_failures() {
         let cases = cases();
         let mut named: Vec<&str> = cases.iter().map(variant).collect();
         named.sort_unstable();
@@ -390,9 +419,11 @@ mod tests {
                 "rate limited",
                 "refused",
                 "sent unsettled",
+                "timed out",
                 "unauthorized",
                 "unclaimed",
                 "unconfigured",
+                "unconnected",
                 "unreachable"
             ],
             "every variant of JiraError has a case here"
@@ -450,12 +481,20 @@ mod tests {
             (
                 JiraError::SentUnsettled {
                     marker: "fx-abc123".into(),
-                    said: "HTTP 503".into(),
+                    said: "the site answered HTTP 503".into(),
                 },
                 EffectOutcome::Unknown,
             ),
             (
                 JiraError::Unreachable("connection refused".into()),
+                EffectOutcome::Unknown,
+            ),
+            (
+                JiraError::Unconnected("connection refused".into()),
+                EffectOutcome::NotCommitted,
+            ),
+            (
+                JiraError::TimedOut("HTTP 408".into()),
                 EffectOutcome::Unknown,
             ),
             (JiraError::Unconfigured, EffectOutcome::NotCommitted),
@@ -501,7 +540,13 @@ mod tests {
             .collect();
         assert_eq!(
             lost,
-            ["malformed", "sent unsettled", "unreachable", "claimed"],
+            [
+                "malformed",
+                "sent unsettled",
+                "unreachable",
+                "timed out",
+                "claimed"
+            ],
             "the site may have written and could not say so in exactly these failures"
         );
     }
@@ -523,6 +568,7 @@ mod tests {
                 "rate limited",
                 "refused",
                 "unclaimed",
+                "unconnected",
                 "unconfigured",
                 "ambiguous",
                 "not sent"
@@ -595,11 +641,13 @@ mod tests {
             (
                 JiraError::SentUnsettled {
                     marker: "fx-abc123".into(),
-                    said: "HTTP 503".into(),
+                    said: "the site answered HTTP 503".into(),
                 },
                 true,
             ),
             (JiraError::Unreachable("connection refused".into()), true),
+            (JiraError::Unconnected("connection refused".into()), true),
+            (JiraError::TimedOut("HTTP 408".into()), true),
             (JiraError::Unconfigured, false),
             (
                 JiraError::Ambiguous {
@@ -653,6 +701,8 @@ mod tests {
                 "rate limited",
                 "sent unsettled",
                 "unreachable",
+                "unconnected",
+                "timed out",
                 "claimed"
             ],
             "a later read settles exactly these, so an adapter that reads every failure \
@@ -710,11 +760,13 @@ mod tests {
             (
                 JiraError::SentUnsettled {
                     marker: "fx-abc123".into(),
-                    said: "HTTP 503".into(),
+                    said: "the site answered HTTP 503".into(),
                 },
                 None,
             ),
             (JiraError::Unreachable("connection refused".into()), None),
+            (JiraError::Unconnected("connection refused".into()), None),
+            (JiraError::TimedOut("HTTP 408".into()), None),
             (JiraError::Unconfigured, None),
             (
                 JiraError::Ambiguous {

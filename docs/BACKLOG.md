@@ -3617,3 +3617,16 @@ rerun lane, recut the three fixtures with filing configured.
 Origin: evaluation (fiddle-4izo U2, evaluations 1-5)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory #cve
+
+### 2026-12-07 — A GitHub answer refused before it was written is read as unknown
+`Answer::dispatch` in `crates/fiddle-runtime/src/github/factory.rs` (line 517 at f90dea2) maps every
+`gh` error from the comment POST to `Delivery::Unknown`, so its claim stays `Unknown`. A 4xx that
+GitHub answers before it writes the comment proves that nothing was sent, and it is read as unknown
+too. ADR 096 governs; same shape as ga86 P2, which fixed the Jira writes (ADR 079, 2026-12-07
+section). No code changed.
+
+Action: classify the `gh` error with `GhError::outcome` on `Apply` in `Answer::dispatch`, as the Jira
+filing does, and add a lane where the answer POST is refused with a 4xx and the rerun answers once.
+
+Origin: implementation (fiddle-ga86, fiddle-4izo fix RULINGS item 6)
+Tags: #debt #effects #github
