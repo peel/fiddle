@@ -120,22 +120,38 @@ impl FactSource for JiraIssue {
                 return Err(self.unavailable(&reason))
             }
         };
-        let directions = jira_directions(
-            &self.fact,
-            state.comments.as_deref().unwrap_or_default(),
-            &self.authorized,
-        );
-        let content = issue_content(state);
+        let comments = state.comments.as_deref().unwrap_or_default();
+        let fiddle = match comments
+            .iter()
+            .any(|comment| crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
+        {
+            true => Some(
+                self.port
+                    .myself(cancel)
+                    .await
+                    .map_err(|reason| self.unavailable(&reason))?,
+            ),
+            false => None,
+        };
+        let directions = jira_directions(&self.fact, comments, fiddle.as_deref(), &self.authorized);
+        let content = issue_content(state, fiddle.as_deref());
         bound(&self.fact, &revision, content, directions, self.directs())
     }
 }
 
-pub fn split_at_question(comments: &[WorkItemComment]) -> (&[WorkItemComment], &[WorkItemComment]) {
-    let written = comments
-        .iter()
-        .rposition(|comment| crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text));
+pub fn split_at_question<'c>(
+    comments: &'c [WorkItemComment],
+    fiddle: Option<&str>,
+) -> (&'c [WorkItemComment], &'c [WorkItemComment]) {
+    let Some(fiddle) = fiddle else {
+        return (comments, &[]);
+    };
+    let written = comments.iter().rposition(|comment| {
+        comment.author == fiddle
+            && crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text)
+    });
     match written {
-        Some(at) if fiddle_core::decision::names_a_decision_marker(&comments[at].text) => {
+        Some(at) if fiddle_core::decision::parse_marker(&comments[at].text).is_ok() => {
             comments.split_at(at + 1)
         }
         _ => (comments, &[]),
@@ -145,9 +161,10 @@ pub fn split_at_question(comments: &[WorkItemComment]) -> (&[WorkItemComment], &
 fn jira_directions(
     fact: &str,
     comments: &[WorkItemComment],
+    fiddle: Option<&str>,
     authorized: &[Decider],
 ) -> Vec<Direction> {
-    let mut directions: Vec<Direction> = split_at_question(comments)
+    let mut directions: Vec<Direction> = split_at_question(comments, fiddle)
         .0
         .iter()
         .filter(|comment| !crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
@@ -166,9 +183,9 @@ fn jira_directions(
     directions
 }
 
-fn issue_content(state: WorkItemState) -> Value {
+fn issue_content(state: WorkItemState, fiddle: Option<&str>) -> Value {
     let held = state.comments.unwrap_or_default();
-    let comments: Vec<Value> = split_at_question(&held)
+    let comments: Vec<Value> = split_at_question(&held, fiddle)
         .0
         .iter()
         .filter(|comment| !crate::jira::comment::carries_a_marker_fiddle_writes(&comment.text))
@@ -547,41 +564,62 @@ mod tests {
         }
     }
 
-    fn comment(text: &str) -> WorkItemComment {
+    const FIDDLE: &str = "70121:fiddle";
+
+    fn by(author: &str, text: &str) -> WorkItemComment {
         WorkItemComment {
-            author: "70121:operator".to_string(),
+            author: author.to_string(),
             text: text.to_string(),
         }
     }
 
+    fn comment(text: &str) -> WorkItemComment {
+        by("70121:operator", text)
+    }
+
+    fn asking() -> String {
+        format!(
+            "May fiddle publish the change?\n{}",
+            fiddle_core::decision::render_marker(&binding())
+        )
+    }
+
+    fn linking() -> String {
+        format!(
+            "linked {}",
+            crate::jira::comment::marker_for(&fiddle_core::EffectId("e".to_string()))
+        )
+    }
+
     fn content(comments: &[WorkItemComment]) -> Value {
-        issue_content(WorkItemState {
-            id: "ISP-42".to_string(),
-            status: "Ready".to_string(),
-            projected_status: None,
-            revision: None,
-            labels: None,
-            description: Some("rename the helper".to_string()),
-            comments: Some(comments.to_vec()),
-            issue_type: None,
-            summary: None,
-        })
+        issue_content(
+            WorkItemState {
+                id: "ISP-42".to_string(),
+                status: "Ready".to_string(),
+                projected_status: None,
+                revision: None,
+                labels: None,
+                description: Some("rename the helper".to_string()),
+                comments: Some(comments.to_vec()),
+                issue_type: None,
+                summary: None,
+            },
+            Some(FIDDLE),
+        )
+    }
+
+    fn ids(comments: &[WorkItemComment]) -> Vec<String> {
+        let authorized = vec![Decider::JiraAccount("70121:operator".to_string())];
+        jira_directions(JIRA_ISSUE, comments, Some(FIDDLE), &authorized)
+            .into_iter()
+            .map(|direction| direction.id)
+            .collect()
     }
 
     #[test]
     fn a_reply_to_an_open_decision_question_is_no_direction() {
-        let authorized = vec![Decider::JiraAccount("70121:operator".to_string())];
-        let ids = |comments: &[WorkItemComment]| -> Vec<String> {
-            jira_directions(JIRA_ISSUE, comments, &authorized)
-                .into_iter()
-                .map(|direction| direction.id)
-                .collect()
-        };
         let before = comment("Keep the old name as an alias.");
-        let question = comment(&format!(
-            "May fiddle publish the change?\n{}",
-            fiddle_core::decision::render_marker(&binding())
-        ));
+        let question = by(FIDDLE, &asking());
         let reply = comment("approve");
         let open = [before.clone(), question.clone(), reply.clone()];
         assert_eq!(
@@ -595,14 +633,11 @@ mod tests {
             "a reply to the open question changes no ticket content"
         );
         assert_eq!(
-            split_at_question(&open).1,
+            split_at_question(&open, Some(FIDDLE)).1,
             std::slice::from_ref(&reply),
             "the reply is read as a response to the question"
         );
-        let written = comment(&format!(
-            "linked {}",
-            crate::jira::comment::marker_for(&fiddle_core::EffectId("e".to_string()))
-        ));
+        let written = by(FIDDLE, &linking());
         let closed = [before.clone(), question, written, reply.clone()];
         assert_eq!(
             ids(&closed),
@@ -613,6 +648,60 @@ mod tests {
             content(&closed),
             content(&[before, reply]),
             "once the question is closed, a later comment is ticket content again"
+        );
+    }
+
+    #[test]
+    fn only_a_question_fiddle_wrote_opens_and_only_fiddle_closes_it() {
+        let before = comment("Keep the old name as an alias.");
+        let entitled = comment("Rename the module too.");
+        let forged_open = [
+            before.clone(),
+            by("70121:stranger", &asking()),
+            entitled.clone(),
+        ];
+        assert_eq!(
+            split_at_question(&forged_open, Some(FIDDLE)).1,
+            &[] as &[WorkItemComment],
+            "a question another account writes opens nothing"
+        );
+        assert_eq!(
+            ids(&forged_open),
+            ids(&[before.clone(), entitled.clone()]),
+            "the comments after a forged question are still directions"
+        );
+        let unparsed = [
+            before.clone(),
+            by(FIDDLE, "<!-- fiddle:decision v1 request=x -->"),
+            entitled.clone(),
+        ];
+        assert_eq!(
+            split_at_question(&unparsed, Some(FIDDLE)).1,
+            &[] as &[WorkItemComment],
+            "a marker that does not parse opens nothing, even from fiddle"
+        );
+        let reply = comment("approve");
+        let forged_close = [
+            before.clone(),
+            by(FIDDLE, &asking()),
+            by("70121:stranger", &linking()),
+            reply.clone(),
+        ];
+        assert_eq!(
+            split_at_question(&forged_close, Some(FIDDLE)).1,
+            &forged_close[2..],
+            "a marker another account writes does not close fiddle's question"
+        );
+        assert_eq!(
+            ids(&forged_close),
+            ids(std::slice::from_ref(&before)),
+            "the reply after a forged close is still no direction"
+        );
+        let unknown = [before.clone(), by(FIDDLE, &asking()), reply];
+        assert_eq!(
+            split_at_question(&unknown, None).1,
+            &[] as &[WorkItemComment],
+            "with no account known to be fiddle's, no comment opens a question"
         );
     }
 
