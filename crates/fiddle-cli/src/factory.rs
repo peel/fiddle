@@ -1320,7 +1320,7 @@ pub type Telling = for<'a> fn(&'a Observation<'a>, &'a Facts) -> Told<'a>;
 
 pub type Tailing = fn(&Facts) -> Result<Vec<TailStep<'static>>, FactoryError>;
 
-pub type Naming = fn(&serde_json::Value) -> Vec<String>;
+pub type Naming = fn(&serde_json::Value) -> Result<Vec<String>, String>;
 
 pub struct Observing {
     pub capability: &'static str,
@@ -1858,7 +1858,7 @@ struct Logged {
     capability: Option<&'static str>,
     calls: Option<Calls>,
     charged: Option<u64>,
-    requests: Option<Vec<String>>,
+    requests: Option<Result<Vec<String>, String>>,
 }
 
 impl RunLog {
@@ -1889,11 +1889,11 @@ impl RunLog {
         self.locked().charged
     }
 
-    pub fn requests(&self) -> Option<Vec<String>> {
+    pub fn requests(&self) -> Option<Result<Vec<String>, String>> {
         self.locked().requests.clone()
     }
 
-    pub fn named(&self, requests: Vec<String>) {
+    pub fn named(&self, requests: Result<Vec<String>, String>) {
         self.locked().requests = Some(requests);
     }
 

@@ -473,7 +473,7 @@ fn an_unmapped_outcome_diagnoses_export_and_keeps_the_report() {
     assert_eq!(report["outcome"]["class"], json!("waiting"));
     assert_eq!(report["outcome"]["ledger_outcome"], Value::Null);
     assert_eq!(report["export"]["status"], json!("refused"));
-    assert_eq!(report["schema"], json!("fiddle.activation.v1"));
+    assert_eq!(report["schema"], json!("fiddle.activation.v2"));
 
     let mapped = project(&declaration(true), &activation_with("pending-ci", calls)).unwrap();
     assert!(mapped.batch().is_ok(), "{:?}", mapped.batch().err());
@@ -1031,4 +1031,40 @@ fn a_request_that_is_not_a_ledger_ref_refuses_the_activation_and_names_it() {
         }
     }
     assert!(observed(Some(&["advisory:CVE-2026-1111".to_string()])).is_ok());
+}
+
+#[test]
+fn an_undeclared_check_is_diagnosed_once_for_each_fact_it_is_not_already_reported_for() {
+    let undeclared = |subject: Subject| CheckFact {
+        check: "lint".to_string(),
+        verdict: Verdict::Failed,
+        subject,
+    };
+    let count = |activation: &Activation| {
+        let projection = project(&declaration(true), activation).unwrap();
+        projection
+            .batch()
+            .unwrap_err()
+            .iter()
+            .filter(|diagnostic| matches!(diagnostic, ExportDiagnostic::UnmappedCheck { check } if check == "lint"))
+            .count()
+    };
+    let mut repeated = activation_with("nonempty-no-change", Vec::new());
+    repeated.checks = vec![undeclared(Subject::Request), undeclared(Subject::Request)];
+    assert_eq!(count(&repeated), 1, "a repeated fact is one fact");
+
+    let named = [
+        "advisory:CVE-2026-1111".to_string(),
+        "advisory:GHSA-2222-3333-4444".to_string(),
+    ];
+    let mut grouped = observed(Some(&named)).unwrap();
+    grouped.checks = vec![undeclared(Subject::Request)];
+    assert_eq!(count(&grouped), 1, "one fact over two requests is one fact");
+
+    let mut two = activation_with("nonempty-no-change", Vec::new());
+    two.checks = vec![
+        undeclared(Subject::Request),
+        undeclared(Subject::Artifact(pull_request())),
+    ];
+    assert_eq!(count(&two), 2, "two facts on two subjects are two");
 }

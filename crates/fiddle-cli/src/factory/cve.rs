@@ -46,14 +46,14 @@ pub const OBSERVING: Observing = Observing {
 
 const ADVISORY_SYSTEM: &str = "advisory";
 
-fn advisories(input: &serde_json::Value) -> Vec<String> {
-    serde_json::from_value::<CveRequest>(input.clone())
-        .ok()
-        .and_then(|request| request.named().ok())
-        .unwrap_or_default()
+fn advisories(input: &serde_json::Value) -> Result<Vec<String>, String> {
+    let request = serde_json::from_value::<CveRequest>(input.clone())
+        .map_err(|error| format!("the input is not a CVE request: {error}"))?;
+    let named = request.named().map_err(|refused| refused.to_string())?;
+    Ok(named
         .into_iter()
         .map(|advisory| format!("{ADVISORY_SYSTEM}:{advisory}"))
-        .collect()
+        .collect())
 }
 
 const SELECTION_REMEDY: &str = "name an advisory that the scan reports at a grade \
@@ -200,4 +200,36 @@ fn editor(
         .map(|editor| editor.recording(clients.transcripts().cloned()))
         .map(|editor| Box::new(editor) as Box<dyn Editor + Send>)
         .map_err(|reason| FactoryError::Unobservable { reason })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cve_run_names_each_advisory_it_was_asked_and_refuses_an_input_it_cannot_name_by_its_cause()
+    {
+        assert_eq!(
+            advisories(&serde_json::json!({"scan": {}, "advisory": "CVE-2026-1111"})),
+            Ok(vec!["advisory:CVE-2026-1111".to_string()])
+        );
+        assert_eq!(
+            advisories(
+                &serde_json::json!({"scan": {}, "advisories": ["GHSA-2222-3333-4444", "CVE-2026-1111"]})
+            ),
+            Ok(vec![
+                "advisory:GHSA-2222-3333-4444".to_string(),
+                "advisory:CVE-2026-1111".to_string()
+            ])
+        );
+        let unread = advisories(&serde_json::json!({"advisory": "CVE-2026-1111"})).unwrap_err();
+        assert!(
+            unread.starts_with("the input is not a CVE request: ") && unread.contains("scan"),
+            "{unread}"
+        );
+        assert_eq!(
+            advisories(&serde_json::json!({"scan": {}})),
+            Err("the input names `advisory` or `advisories`, exactly one of the two".to_string())
+        );
+    }
 }

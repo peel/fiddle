@@ -2252,7 +2252,15 @@ async fn observed_export(
 ) -> ExportReport {
     let calls = log.calls();
     let invocation = reference.as_str();
-    let requests = log.requests();
+    let requests = match log.requests().transpose() {
+        Ok(requests) => requests,
+        Err(reason) => {
+            return match config.ledger {
+                None => ExportReport::unconfigured(),
+                Some(_) => ExportReport::unprojected(&ProjectionError::RequestsUnnamed { reason }),
+            }
+        }
+    };
     let activation = match fiddle_runtime::ledger::observed_activation(&ObservedRun {
         attempt: fiddle_runtime::evidence::mint_attempt_id(),
         reference: &invocation,
@@ -2919,7 +2927,10 @@ mod tests {
         .unwrap();
         let unnamed = "advisory:CVE-2026\n1111".to_string();
         let log = factory::RunLog::new();
-        log.named(vec!["advisory:CVE-2026-2222".to_string(), unnamed.clone()]);
+        log.named(Ok(vec![
+            "advisory:CVE-2026-2222".to_string(),
+            unnamed.clone(),
+        ]));
         let reference: InvocationRef = "cve".parse().unwrap();
         let exported = |path: &Path| {
             let config = config::load(path).unwrap();
@@ -2947,6 +2958,30 @@ mod tests {
                 "request {unnamed} is not a ledger ref: {}",
                 fiddle_runtime::ledger::Ref::parse(&unnamed).unwrap_err()
             )),
+            "{refused:?}"
+        );
+        let unread = factory::RunLog::new();
+        unread.named(Err(
+            "the input is not a CVE request: missing field `scan`".to_string()
+        ));
+        let config = config::load(&ledgered).unwrap();
+        let refused = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(observed_export(
+                &config,
+                "fiddle.cve",
+                &reference,
+                &RunOutcome::Completed,
+                &unread,
+            ));
+        assert_eq!(
+            refused.reason.as_deref(),
+            Some(
+                "the run's requests could not be named: the input is not a CVE request: \
+                 missing field `scan`"
+            ),
             "{refused:?}"
         );
         let quiet = exported(&unconfigured);

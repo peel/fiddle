@@ -8,7 +8,7 @@ use fiddle_core::AttemptId;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-pub const PROJECTION_SCHEMA: &str = "fiddle.activation.v1";
+pub const PROJECTION_SCHEMA: &str = "fiddle.activation.v2";
 pub const RUN_REF_SYSTEM: &str = "fiddle-run";
 pub const NOTHING_TO_DO: &str = "nothing-to-do";
 const ID_DOMAIN: &str = "fiddle.ledger.record.v1";
@@ -289,6 +289,9 @@ pub enum ProjectionError {
 
     #[error("request {request} is not a ledger ref: {reason}")]
     RequestUnnamed { request: String, reason: String },
+
+    #[error("the run's requests could not be named: {reason}")]
+    RequestsUnnamed { reason: String },
 
     #[error("a run that selected no work cannot produce artifacts or report checks")]
     EmptyRunWorked,
@@ -605,11 +608,8 @@ fn projected(
             )],
         };
         let mapped = declaration.and_then(|declaration| declaration.checks.get(&fact.check));
-        if declaration.is_some() && mapped.is_none() && fact.verdict != Verdict::Pending {
-            diagnostics.push(ExportDiagnostic::UnmappedCheck {
-                check: fact.check.clone(),
-            });
-        }
+        let mut unmapped =
+            declaration.is_some() && mapped.is_none() && fact.verdict != Verdict::Pending;
         for (subject, artifact) in subjects {
             let earlier = checks.iter().find(|seen| {
                 seen.check == fact.check && seen.subject == subject && seen.artifact == artifact
@@ -626,6 +626,11 @@ fn projected(
                     second: fact.verdict,
                 }),
                 None => {}
+            }
+            if std::mem::take(&mut unmapped) {
+                diagnostics.push(ExportDiagnostic::UnmappedCheck {
+                    check: fact.check.clone(),
+                });
             }
             checks.push(ProjectedCheck {
                 check: fact.check.clone(),
