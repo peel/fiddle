@@ -2039,3 +2039,84 @@ fn a_charged_request_the_log_never_saw_refuses_the_export() {
     assert!(run.stderr.contains(&unrecorded), "{:#}", run.summary());
     assert!(ledger.posted().is_empty(), "nothing is posted");
 }
+
+fn repair_footprint(
+    exit: Option<i32>,
+    repaired: Option<String>,
+    files: usize,
+    source: String,
+) -> Value {
+    json!({
+        "exit": exit,
+        "result_passes_the_check": repaired.as_deref().is_some_and(|text| text.contains("len - 1")),
+        "files_changed": files,
+        "source_untouched": source == support::BROKEN_FIXTURE,
+    })
+}
+
+#[test]
+fn the_observed_editor_does_the_fixture_repair_job() {
+    let gateway = StubGateway::serving(support::a_real_repair());
+    let scenario = Scenario::new();
+    scenario.write_work_item("fiddle-m1-demo", "open");
+    let fixture = scenario.write_fixture_repo();
+    scenario.append_config(&format!(
+        "[agent]\nmodel = \"a-model\"\nbase_url = \"{}\"\napi_key = {{ env = \"{MODEL_CREDENTIAL}\" }}\n\
+         max_turns = 4\nmax_tokens = 512\nmax_changed_files = 4\ndeadline = \"300s\"\n\
+         tool_timeout = \"300s\"\n\n[workspace]\nroot = {}\nfixture = {}\n\
+         check = {{ program = \"grep\", args = [\"-q\", \"len - 1\", \"src/lib.rs\"] }}\n\
+         command_timeout = \"300s\"\n",
+        gateway.base_url(),
+        toml_string(&scenario.dir().join("workspaces")),
+        toml_string(&fixture),
+    ));
+    let legacy = scenario
+        .run_command("beans:fiddle-m1-demo")
+        .args(["--capability", "fixture_repair", "--json"])
+        .env(MODEL_CREDENTIAL, MODEL_SENTINEL)
+        .output()
+        .unwrap();
+    let payload: Value = serde_json::from_slice(&legacy.stdout).unwrap_or(Value::Null);
+    let repaired_files = payload["capability_executions"][0]["evidence"][0]
+        .as_str()
+        .and_then(|evidence| evidence.strip_prefix("repair:"))
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0);
+    let legacy_footprint = repair_footprint(
+        legacy.status.code(),
+        (payload["outcome"] == json!("completed")).then(|| support::REPAIRED_FIXTURE.to_string()),
+        repaired_files,
+        std::fs::read_to_string(fixture.join("src/lib.rs")).unwrap(),
+    );
+
+    let world = World::paired("eligible", Route::Observed);
+    let base = support::git_says(&world.record_remote, &["rev-parse", "refs/heads/main"]);
+    let ran = world.run(Route::Observed);
+    let forge = world.forge.join("remote.git");
+    let head = world.published_branch();
+    let repaired = head
+        .as_ref()
+        .map(|sha| support::git_says(&forge, &["show", &format!("{sha}:src/lib.rs")]));
+    let files = head.as_ref().map_or(0, |sha| {
+        support::git_says(&forge, &["diff", "--name-only", base.trim(), sha])
+            .lines()
+            .count()
+    });
+    let observed_footprint = repair_footprint(
+        ran.code,
+        repaired,
+        files,
+        support::git_says(
+            &world.record_remote,
+            &["show", "refs/heads/main:src/lib.rs"],
+        ),
+    );
+    assert_eq!(
+        observed_footprint,
+        legacy_footprint,
+        "the observed editor does fixture_repair's job: {}",
+        json!({"legacy": String::from_utf8_lossy(&legacy.stderr), "observed": ran.summary()})
+    );
+    assert_eq!(legacy_footprint["result_passes_the_check"], json!(true));
+}
