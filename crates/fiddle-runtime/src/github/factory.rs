@@ -88,6 +88,7 @@ pub struct Committed {
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Undirected {
     pub pull_request: u64,
 }
@@ -151,8 +152,11 @@ impl Committing {
     pub(crate) fn publication_of(output: &serde_json::Value) -> Result<Branch, String> {
         let addressed = match serde_json::from_value::<Assessment>(output.clone()) {
             Ok(Assessment::Finished(addressed)) => *addressed,
-            Ok(Assessment::NoChange(_)) => {
+            Ok(Assessment::NoChange(Unchanged::Undirected(_))) => {
                 return Err("an assessment with no direction commits nothing".to_string())
+            }
+            Ok(Assessment::NoChange(Unchanged::Explained(_))) => {
+                return Err("the answer changed no file, so no branch is published".to_string())
             }
             Err(_) => return Err("the accepted output is not an assessment".to_string()),
         };
@@ -854,6 +858,44 @@ mod tests {
             Assessment::NoChange(Unchanged::Undirected(_))
         ));
         assert_eq!(answer_tail().len(), 1);
+    }
+
+    fn explained() -> serde_json::Value {
+        let Ok(Assessment::Finished(addressed)) =
+            serde_json::from_value::<Assessment>(addressed(None))
+        else {
+            unreachable!()
+        };
+        serde_json::to_value(Assessment::NoChange(Unchanged::Explained(addressed))).unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_assessment_is_refused_for_its_own_reason() {
+        let explained = Committing::publication_of(&explained()).unwrap_err();
+        assert!(explained.contains("changed no file"), "{explained}");
+        assert!(!explained.contains("no direction"), "{explained}");
+        let undirected = Committing::publication_of(
+            &serde_json::json!({"terminal": "no_change", "payload": {"pull_request": 7}}),
+        )
+        .unwrap_err();
+        assert!(undirected.contains("no direction"), "{undirected}");
+    }
+
+    #[test]
+    fn an_explained_answer_missing_a_field_is_not_an_assessment() {
+        let mut malformed = explained();
+        malformed["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("handle");
+        assert!(
+            serde_json::from_value::<Assessment>(malformed.clone()).is_err(),
+            "{malformed}"
+        );
+        assert_eq!(
+            Committing::publication_of(&malformed).unwrap_err(),
+            "the accepted output is not an assessment"
+        );
     }
 
     #[test]
