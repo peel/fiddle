@@ -175,6 +175,7 @@ impl Committing {
             labels: vec![],
             extends: Some(committed.head_sha),
             ticket: None,
+            check_workflow: None,
         })
     }
 }

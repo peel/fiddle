@@ -1,6 +1,6 @@
 use fiddle_core::{
-    EffectName, ENSURE_BRANCH_PUBLISHED, ENSURE_PULL_REQUEST, JIRA_COMMENT_ADDED,
-    JIRA_ISSUE_TRANSITIONED, JIRA_PULL_REQUEST_LINKED,
+    EffectName, ENSURE_BRANCH_PUBLISHED, ENSURE_CHECK_REQUESTED, ENSURE_PULL_REQUEST,
+    JIRA_COMMENT_ADDED, JIRA_ISSUE_TRANSITIONED, JIRA_PULL_REQUEST_LINKED,
 };
 use serde_json::Value;
 
@@ -12,6 +12,7 @@ use crate::effect::{
     AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, IntegrationOperation,
     ObservedState,
 };
+use crate::github::checks::EnsureCheckRequested;
 use crate::github::pulls::EnsurePullRequest;
 use crate::github::refs::EnsureBranchPublished;
 use crate::github::{encode, GhError};
@@ -22,6 +23,8 @@ use crate::jira::{AddComment, JiraHttp, LinkPullRequest, TransitionIssue};
 pub const BRANCH_SEGMENT: &str = "branch";
 
 pub const PULL_REQUEST_SEGMENT: &str = "pull-request";
+
+pub const CHECK_SEGMENT: &str = "check";
 
 pub const LINK_SEGMENT: &str = "tracker-link";
 
@@ -40,6 +43,10 @@ const UNMOVED: &str = "new";
 const PULL_PREFIX: &str = "pull/";
 
 const COMMENT_PREFIX: &str = "comment/";
+
+const RUN_PREFIX: &str = "run/";
+
+const REQUESTED: &str = "requested";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TicketTarget {
@@ -60,6 +67,7 @@ pub struct Publication {
     pub labels: Vec<String>,
     pub extends: Option<String>,
     pub ticket: Option<TicketTarget>,
+    pub check_workflow: Option<String>,
 }
 
 pub trait Publishes: Send + Sync + 'static {
@@ -83,6 +91,18 @@ pub fn note_tail<N: Notes>() -> Vec<TailStep<'static>> {
 
 pub fn tail<P: Publishes>() -> Vec<TailStep<'static>> {
     let mut steps = forge_tail::<P>();
+    steps.push(claimed(LINK_SEGMENT, JIRA_PULL_REQUEST_LINKED, &link::<P>));
+    steps.push(claimed(
+        TRANSITION_SEGMENT,
+        JIRA_ISSUE_TRANSITIONED,
+        &transition::<P>,
+    ));
+    steps
+}
+
+pub fn checked_tail<P: Publishes>() -> Vec<TailStep<'static>> {
+    let mut steps = forge_tail::<P>();
+    steps.push(claimed(CHECK_SEGMENT, ENSURE_CHECK_REQUESTED, &check::<P>));
     steps.push(claimed(LINK_SEGMENT, JIRA_PULL_REQUEST_LINKED, &link::<P>));
     steps.push(claimed(
         TRANSITION_SEGMENT,
@@ -231,6 +251,37 @@ fn earned_pull_request(delivered: &Delivered<'_>) -> Result<u64, EffectError> {
         })
 }
 
+fn check<P: Publishes>(delivered: &Delivered<'_>) -> Built {
+    let publication = planned::<P>(delivered, ENSURE_CHECK_REQUESTED)?;
+    let workflow = publication.check_workflow.clone().ok_or_else(|| {
+        unbuilt(
+            ENSURE_CHECK_REQUESTED,
+            "the publication names no workflow, so no check run is requested".to_string(),
+        )
+    })?;
+    let operation = EnsureCheckRequested::new(
+        publication.repo.clone(),
+        workflow.clone(),
+        publication.branch.clone(),
+        delivered.project,
+        delivered.invocation_ref,
+    );
+    Ok(Box::new(Destination::new(
+        operation,
+        delivered.context.clone(),
+        delivered,
+        REQUESTED,
+        Holding::Check {
+            repo: publication.repo,
+            workflow,
+            branch: publication.branch,
+            project: delivered.project.to_string(),
+            invocation_ref: delivered.invocation_ref.to_string(),
+        },
+        RUN_PREFIX,
+    )))
+}
+
 fn link<P: Publishes>(delivered: &Delivered<'_>) -> Built {
     let publication = planned::<P>(delivered, JIRA_PULL_REQUEST_LINKED)?;
     let ticket = ticket_of(&publication, JIRA_PULL_REQUEST_LINKED)?;
@@ -313,6 +364,13 @@ enum Holding {
         repo: String,
         branch: String,
         extends: Option<String>,
+    },
+    Check {
+        repo: String,
+        workflow: String,
+        branch: String,
+        project: String,
+        invocation_ref: String,
     },
     PullRequest {
         repo: String,
@@ -598,6 +656,30 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                         held(payload, &state, &format!("{PULL_PREFIX}{number}"))
                     })
                     .collect()
+            }
+            Holding::Check {
+                repo,
+                workflow,
+                branch,
+                project,
+                invocation_ref,
+            } => {
+                let requested = EnsureCheckRequested::new(
+                    repo.clone(),
+                    workflow.clone(),
+                    branch.clone(),
+                    project,
+                    invocation_ref,
+                );
+                match requested.inspect(context).await {
+                    Ok(Some(run)) => Ok(vec![held(
+                        requested.payload(),
+                        REQUESTED,
+                        &format!("{RUN_PREFIX}{}", run.id),
+                    )?]),
+                    Ok(None) => Ok(vec![]),
+                    Err(error) => Err(unread(&error)),
+                }
             }
             Holding::Link {
                 repo,

@@ -1716,6 +1716,7 @@ impl Publishes for Published {
             labels: vec![CVE_LABEL.to_string()],
             extends: publishing.extends,
             ticket: None,
+            check_workflow: None,
         })
     }
 }

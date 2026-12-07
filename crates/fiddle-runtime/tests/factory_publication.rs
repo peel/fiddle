@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use fiddle_runtime::core::{
     effect_id, CapabilityId, DeploymentRule, EffectName, FactBinding, HumanDecisionRequirement,
     InvocationRef, ProducerProfile, RequestKey, WorkKey, ENSURE_BRANCH_PUBLISHED,
-    ENSURE_PULL_REQUEST, JIRA_ISSUE_TRANSITIONED, JIRA_PULL_REQUEST_LINKED,
+    ENSURE_CHECK_REQUESTED, ENSURE_PULL_REQUEST, JIRA_ISSUE_TRANSITIONED, JIRA_PULL_REQUEST_LINKED,
 };
 use fiddle_runtime::effect::{DeploymentPolicy, EffectContext, EffectTrace, ExecutionStep};
 use fiddle_runtime::evaluate::{Check, Success};
@@ -159,6 +159,49 @@ fn an_unreadable_head_branch_is_not_sent_and_a_later_run_may_send_it() {
         "nothing was pushed"
     );
     assert_eq!(world.forge_ref(GONE_BRANCH), None, "no branch was created");
+}
+
+#[test]
+fn a_checked_tail_requests_one_check_run_and_adopts_one_already_requested() {
+    let world = World::new();
+    let facts = world.issue_at("r1", b"the ticket");
+    let first = world.run_tail(&facts, &publication::checked_tail::<Checked>());
+    let second = world.run_tail(&facts, &publication::checked_tail::<Checked>());
+    assert_eq!(outcome(&first), "ran");
+    assert_eq!(outcome(&second), "ran");
+    assert_eq!(world.dispatches(), 1, "a rerun dispatches no second run");
+    let receipt = first.as_ref().ok().and_then(|ran| {
+        ran.effects
+            .iter()
+            .find(|stage| stage.node.as_str().ends_with(publication::CHECK_SEGMENT))
+            .and_then(|stage| stage.claim.as_ref())
+            .and_then(|claim| claim.receipt.clone())
+    });
+    assert_eq!(receipt.as_deref(), Some("run/4200"));
+
+    let requested = World::new();
+    let target = fiddle_runtime::check_request_target(REPO, WORKFLOW, BRANCH);
+    let effect = effect_id(PROJECT, INVOCATION, ENSURE_CHECK_REQUESTED, &target);
+    std::fs::write(
+        requested.stub.join("runs_seed"),
+        json!([{
+            "name": fiddle_runtime::github::run_name(&effect),
+            "status": "queued",
+            "head_branch": BRANCH,
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let adopted = requested.run_tail(
+        &requested.issue_at("r1", b"the ticket"),
+        &publication::checked_tail::<Checked>(),
+    );
+    assert_eq!(outcome(&adopted), "ran");
+    assert_eq!(
+        requested.dispatches(),
+        0,
+        "a run the legacy route already requested is adopted, not requested again"
+    );
 }
 
 fn exercise(input: Value) -> Value {
@@ -552,26 +595,41 @@ fn candidate_of(ran: &Result<Ran, EditError>) -> Option<String> {
         .map(|artifact| artifact.object.as_str().to_string())
 }
 
+fn publishing(check_workflow: Option<&str>) -> Publication {
+    Publication {
+        repo: REPO.to_string(),
+        head_owner: OWNER.to_string(),
+        branch: BRANCH.to_string(),
+        base: BASE_BRANCH.to_string(),
+        title: TITLE.to_string(),
+        body: BODY.to_string(),
+        draft: false,
+        labels: vec![],
+        extends: None,
+        ticket: Some(TicketTarget {
+            key: ISSUE.to_string(),
+            updated: UPDATED.to_string(),
+            reaching: REACHING.to_string(),
+        }),
+        check_workflow: check_workflow.map(str::to_string),
+    }
+}
+
 struct Publishing;
 
 impl Publishes for Publishing {
     fn publication(_delivered: &Delivered<'_>) -> Result<Publication, String> {
-        Ok(Publication {
-            repo: REPO.to_string(),
-            head_owner: OWNER.to_string(),
-            branch: BRANCH.to_string(),
-            base: BASE_BRANCH.to_string(),
-            title: TITLE.to_string(),
-            body: BODY.to_string(),
-            draft: false,
-            labels: vec![],
-            extends: None,
-            ticket: Some(TicketTarget {
-                key: ISSUE.to_string(),
-                updated: UPDATED.to_string(),
-                reaching: REACHING.to_string(),
-            }),
-        })
+        Ok(publishing(None))
+    }
+}
+
+const WORKFLOW: &str = "verify.yml";
+
+struct Checked;
+
+impl Publishes for Checked {
+    fn publication(_delivered: &Delivered<'_>) -> Result<Publication, String> {
+        Ok(publishing(Some(WORKFLOW)))
     }
 }
 
@@ -592,6 +650,7 @@ impl Publishes for GoneHead {
             labels: vec![],
             extends: Some("1111111111111111111111111111111111111111".to_string()),
             ticket: None,
+            check_workflow: None,
         })
     }
 }
@@ -679,6 +738,7 @@ fn descriptor() -> CapabilityDescriptor {
             authority: vec![
                 automatic(ENSURE_BRANCH_PUBLISHED),
                 automatic(ENSURE_PULL_REQUEST),
+                automatic(ENSURE_CHECK_REQUESTED),
                 automatic(JIRA_PULL_REQUEST_LINKED),
                 automatic(JIRA_ISSUE_TRANSITIONED),
             ],
@@ -1012,6 +1072,17 @@ impl World {
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    fn dispatches(&self) -> usize {
+        self.landed()
+            .iter()
+            .filter(|landed| {
+                landed["key"]
+                    .as_str()
+                    .is_some_and(|key| key.starts_with("POST") && key.contains("dispatches"))
+            })
+            .count()
     }
 
     fn landed(&self) -> Vec<Value> {

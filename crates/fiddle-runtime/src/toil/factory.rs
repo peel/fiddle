@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fiddle_core::{
     EffectName, HumanDecisionRequirement, ProducerProfile, Published, WorkItemComment,
-    ENSURE_BRANCH_PUBLISHED, ENSURE_PULL_REQUEST, JIRA_COMMENT_ADDED, JIRA_ISSUE_TRANSITIONED,
-    JIRA_PULL_REQUEST_LINKED,
+    ENSURE_BRANCH_PUBLISHED, ENSURE_CHECK_REQUESTED, ENSURE_PULL_REQUEST, JIRA_COMMENT_ADDED,
+    JIRA_ISSUE_TRANSITIONED, JIRA_PULL_REQUEST_LINKED,
 };
 use rig_core::completion::message::AssistantContent;
 use rig_core::completion::CompletionModel;
@@ -58,6 +58,8 @@ pub const PUBLISHED_EFFECTS: [&str; 4] = [
 
 pub const NOTED_EFFECTS: [&str; 1] = [JIRA_COMMENT_ADDED];
 
+pub const CHECKED_EFFECTS: [&str; 1] = [ENSURE_CHECK_REQUESTED];
+
 const ACCEPTANCE: &str = "the change does what the ticket asks and nothing more";
 
 const IMPLEMENT: &str = "implement";
@@ -93,6 +95,8 @@ pub struct Planned {
     pub body: String,
     pub draft: bool,
     pub reaching: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_workflow: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -200,6 +204,7 @@ fn requirements() -> ContractRequirements {
         authority: PUBLISHED_EFFECTS
             .iter()
             .chain(&NOTED_EFFECTS)
+            .chain(&CHECKED_EFFECTS)
             .map(|effect| EffectAuthority {
                 effect: EffectName::shipped(effect),
                 minimum: HumanDecisionRequirement::Automatic,
@@ -730,8 +735,13 @@ impl Publishes for Publishing {
                 updated: revision,
                 reaching: planned.reaching,
             }),
+            check_workflow: planned.check_workflow,
         })
     }
+}
+
+pub fn checked_tail() -> Vec<TailStep<'static>> {
+    publication::checked_tail::<Publishing>()
 }
 
 pub fn tail() -> Vec<TailStep<'static>> {
@@ -885,6 +895,7 @@ mod tests {
             body: "Opened by fiddle for jira:ISP-42 in project icecube.".to_string(),
             draft: true,
             reaching: "In Review".to_string(),
+            check_workflow: None,
         }
     }
 
@@ -999,6 +1010,41 @@ mod tests {
         let unchanged = json!({"terminal": "no_change", "payload": {"reason": "done"}});
         assert!(published(&unchanged).is_err());
         assert!(published(&json!({"terminal": "finished", "payload": {}})).is_err());
+    }
+
+    #[test]
+    fn the_checked_tail_requests_the_check_after_the_pull_request() {
+        let kinds: Vec<String> = checked_tail()
+            .iter()
+            .map(|step| step.kind.as_str().to_string())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ENSURE_BRANCH_PUBLISHED,
+                ENSURE_PULL_REQUEST,
+                ENSURE_CHECK_REQUESTED,
+                JIRA_PULL_REQUEST_LINKED,
+                JIRA_ISSUE_TRANSITIONED,
+            ]
+        );
+        assert!(
+            requirements()
+                .authority
+                .iter()
+                .any(|entry| entry.effect.as_str() == ENSURE_CHECK_REQUESTED),
+            "toil declares the check request it makes"
+        );
+        let mut planned_with = planned();
+        planned_with.check_workflow = Some("verify.yml".to_string());
+        let output = json!({"terminal": "finished", "payload": {
+            "issue": "ISP-42", "revision": "2026-08-30T10:00:00Z",
+            "summary": "corrected it", "files": ["src/lib.rs"], "publication": planned_with}});
+        assert_eq!(
+            published(&output).unwrap().check_workflow.as_deref(),
+            Some("verify.yml")
+        );
+        assert_eq!(published(&finished()).unwrap().check_workflow, None);
     }
 
     #[test]

@@ -235,6 +235,7 @@ impl ObservedState for WorkflowRun {
     }
 }
 
+#[derive(Clone)]
 pub struct EnsureCheckRequested {
     repo: String,
     workflow: String,

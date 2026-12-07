@@ -158,6 +158,7 @@ fn planned(observation: &Observation<'_>, ticket: &Ticket) -> Result<Planned, Fa
         body: opened_by_fiddle(observation.reference, &config.project.name, &document),
         draft: true,
         reaching,
+        check_workflow: None,
     })
 }
 
