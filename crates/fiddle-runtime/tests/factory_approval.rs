@@ -2165,13 +2165,26 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
     );
 
     let sixth = block(persist(&recorder, &head(), &asking(11))).unwrap();
+    let document = writer
+        .blob(
+            ArtifactKind::Evidence,
+            json!({
+                "schema": current,
+                "proposal": sixth.id(),
+                "reference": "jira:ISP-A/comment/12",
+                "reason": EARLY,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
     let undocumented = OutputBinding {
         key: NodeKey {
             node: NodeId::parse(&format!("{REJECTED_NODE}/{}", sixth.id())).unwrap(),
             input: keyed(sixth.id()),
             ..template.key.clone()
         },
-        artifacts: vec![candidate.clone()],
+        artifacts: vec![document],
         ..template.clone()
     };
     retain_forged(&authority, &scope, &clock, &admitted, &head(), undocumented);
@@ -2179,9 +2192,12 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
         Err(ApprovalError::Diverged { proposal }) => assert_eq!(
             proposal,
             sixth.id(),
-            "a rejection with no document names the proposal it rejects, not its own key"
+            "a rejection that binds no candidate names the proposal it rejects, not its own key"
         ),
-        other => panic!("a rejection with no document is refused: {}", state(other)),
+        other => panic!(
+            "a rejection that binds no candidate is refused: {}",
+            state(other)
+        ),
     }
 }
 
@@ -2463,7 +2479,7 @@ fn a_keeper_that_cannot_ask_read_or_close_refuses_and_never_waits() {
         gating(|recorder, candidate| {
             let gate = gated(candidate, &kind, "item-failing");
             let first = passed(block(pass(&keeper, recorder, &gate)));
-            keeper.reply(2, Decider::GitHubAuthor(DECIDER), "reject");
+            keeper.reply(2, Decider::GitHubAuthor(DECIDER), EARLY);
             let second = passed(block(pass(&keeper, recorder, &gate)));
             [first, second]
         })
