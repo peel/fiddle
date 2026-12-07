@@ -457,18 +457,29 @@ pub async fn refused(
         }
     };
     let node = rejected_node(proposal);
-    let Some(output) = head
+    let held: Vec<&OutputBinding> = head
         .record()
         .outputs
         .iter()
-        .find(|output| output.key.node.as_str() == node)
-    else {
-        return Ok(None);
+        .filter(|output| output.key.node.as_str() == node)
+        .collect();
+    let output = match held.as_slice() {
+        [] => return Ok(None),
+        [output] => output,
+        _ => {
+            return Err(ApprovalError::NotPending {
+                proposal,
+                count: held.len(),
+            })
+        }
     };
     let (_, document) = documented(reader, output)?;
     let document: RejectedDocument =
         serde_json::from_slice(&document).map_err(|_| ApprovalError::Diverged { proposal })?;
-    match document.schema == REJECTED_SCHEMA && document.proposal == proposal {
+    let holds = document.schema == REJECTED_SCHEMA
+        && document.proposal == proposal
+        && output.key.input == Digest::of_fields(REJECTED, &[&proposal.0]);
+    match holds {
         true => Ok(Some(Published::of(document.reason))),
         false => Err(ApprovalError::Diverged { proposal }),
     }

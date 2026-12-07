@@ -2030,6 +2030,8 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
     let first = block(persist(&recorder, &head(), &asking(1))).unwrap();
     let second = block(persist(&recorder, &head(), &asking(3))).unwrap();
     let third = block(persist(&recorder, &head(), &asking(5))).unwrap();
+    let fourth = block(persist(&recorder, &head(), &asking(7))).unwrap();
+    let fifth = block(persist(&recorder, &head(), &asking(9))).unwrap();
     let reason = fiddle_runtime::core::Published::of(EARLY);
     block(refuse(&recorder, &first, "jira:ISP-A/comment/2", &reason)).unwrap();
     let read = |id| block(refused(&authority, &reader, &cancel, id));
@@ -2048,55 +2050,82 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
         "a rejection of one proposal says nothing about another"
     );
 
-    let record = head();
-    let rejected = record
+    let template = head()
         .record()
         .outputs
         .iter()
         .find(|output| output.key.node.as_str() == format!("{REJECTED_NODE}/{}", first.id()))
         .unwrap()
         .clone();
-    let moved = OutputBinding {
-        key: NodeKey {
-            node: NodeId::parse(&format!("{REJECTED_NODE}/{}", second.id())).unwrap(),
-            ..rejected.key.clone()
-        },
-        ..rejected.clone()
+    let keyed = |proposal: Digest| Digest::of_fields("decision.rejected", &[&proposal.0]);
+    let forge = |at: Digest, input: Digest, schema: &str, names: Digest| {
+        let document = writer
+            .blob(
+                ArtifactKind::Evidence,
+                json!({
+                    "schema": schema,
+                    "proposal": names,
+                    "reference": "jira:ISP-A/comment/10",
+                    "reason": EARLY,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let forged = OutputBinding {
+            key: NodeKey {
+                node: NodeId::parse(&format!("{REJECTED_NODE}/{at}")).unwrap(),
+                input,
+                ..template.key.clone()
+            },
+            artifacts: vec![candidate.clone(), document],
+            ..template.clone()
+        };
+        retain_forged(&authority, &scope, &clock, &admitted, &head(), forged);
     };
-    retain_forged(&authority, &scope, &clock, &admitted, &record, moved);
+    let current = "fiddle.decision.rejected.v1";
+
+    forge(second.id(), keyed(second.id()), current, first.id());
     assert_eq!(
         state(read(second.id())),
         "diverged",
         "a rejection that names another proposal is refused, not read as this one's"
     );
 
-    let foreign = writer
-        .blob(
-            ArtifactKind::Evidence,
-            json!({
-                "schema": "fiddle.decision.rejected.v0",
-                "proposal": third.id(),
-                "reference": "jira:ISP-A/comment/6",
-                "reason": EARLY,
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
-    let record = head();
-    let unschemed = OutputBinding {
-        key: NodeKey {
-            node: NodeId::parse(&format!("{REJECTED_NODE}/{}", third.id())).unwrap(),
-            input: Digest::of_fields("test.rejected", &[&third.id().0]),
-            ..rejected.key.clone()
-        },
-        artifacts: vec![candidate.clone(), foreign],
-        ..rejected.clone()
-    };
-    retain_forged(&authority, &scope, &clock, &admitted, &record, unschemed);
+    forge(
+        third.id(),
+        keyed(third.id()),
+        "fiddle.decision.rejected.v0",
+        third.id(),
+    );
     assert_eq!(
         state(read(third.id())),
         "diverged",
         "a rejection in another schema is refused, not read"
+    );
+
+    forge(
+        fourth.id(),
+        Digest::of_fields("test.rejected", &[&fourth.id().0]),
+        current,
+        fourth.id(),
+    );
+    assert_eq!(
+        state(read(fourth.id())),
+        "diverged",
+        "a rejection retained under another key is refused, not read"
+    );
+
+    block(refuse(&recorder, &fifth, "jira:ISP-A/comment/10", &reason)).unwrap();
+    forge(
+        fifth.id(),
+        Digest::of_fields("test.rejected", &[&fifth.id().0]),
+        current,
+        fifth.id(),
+    );
+    assert_eq!(
+        state(read(fifth.id())),
+        "not_pending:2",
+        "a proposal rejected twice is refused, not read from the first rejection found"
     );
 }
