@@ -102,7 +102,7 @@ pub enum Unchanged {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "terminal", content = "payload", rename_all = "snake_case")]
 pub enum Assessment {
-    Finished(Addressed),
+    Finished(Box<Addressed>),
     NoChange(Unchanged),
 }
 
@@ -150,7 +150,7 @@ pub struct Committing;
 impl Committing {
     pub(crate) fn publication_of(output: &serde_json::Value) -> Result<Branch, String> {
         let addressed = match serde_json::from_value::<Assessment>(output.clone()) {
-            Ok(Assessment::Finished(addressed)) => addressed,
+            Ok(Assessment::Finished(addressed)) => *addressed,
             Ok(Assessment::NoChange(_)) => {
                 return Err("an assessment with no direction commits nothing".to_string())
             }
@@ -332,7 +332,7 @@ impl Assess {
                 .unwrap_or_else(|_| Err("the assessment did not finish".to_string()))
         })
         .map_err(StepFailure)?;
-        Ok(Assessment::Finished(Addressed {
+        Ok(Assessment::Finished(Box::new(Addressed {
             repo: self.forge.repo.clone(),
             pull_request: input.pull_request,
             handle: self.forge.handle.clone(),
@@ -342,7 +342,7 @@ impl Assess {
             comments: marked.comments.into_iter().collect(),
             summary,
             committed: None,
-        }))
+        })))
     }
 }
 
@@ -429,8 +429,8 @@ fn unbuildable(reason: &str) -> EffectError {
 
 fn answering(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
     let addressed = match serde_json::from_value::<Assessment>(delivered.output.clone()) {
-        Ok(Assessment::Finished(addressed)) => addressed,
-        Ok(Assessment::NoChange(Unchanged::Explained(addressed))) => *addressed,
+        Ok(Assessment::Finished(addressed))
+        | Ok(Assessment::NoChange(Unchanged::Explained(addressed))) => *addressed,
         Ok(Assessment::NoChange(Unchanged::Undirected(_))) => {
             return Err(unbuildable(
                 "the assessment found no direction, so there is nothing to answer",
@@ -789,7 +789,7 @@ mod tests {
     use fiddle_core::ENSURE_BRANCH_PUBLISHED;
 
     fn addressed(committed: Option<Committed>) -> serde_json::Value {
-        serde_json::to_value(Assessment::Finished(Addressed {
+        serde_json::to_value(Assessment::Finished(Box::new(Addressed {
             repo: "acme/icecube".to_string(),
             pull_request: 7,
             handle: MENTION.to_string(),
@@ -799,7 +799,7 @@ mod tests {
             comments: vec![4401],
             summary: "renamed the helper".to_string(),
             committed,
-        }))
+        })))
         .unwrap()
     }
 
@@ -833,7 +833,7 @@ mod tests {
         let explained = serde_json::to_value(Assessment::NoChange(Unchanged::Explained(
             serde_json::from_value::<Assessment>(addressed(None))
                 .map(|assessed| match assessed {
-                    Assessment::Finished(addressed) => Box::new(addressed),
+                    Assessment::Finished(addressed) => addressed,
                     Assessment::NoChange(_) => unreachable!(),
                 })
                 .unwrap(),
