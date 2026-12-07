@@ -1,3 +1,4 @@
+pub mod committer;
 pub mod publish;
 
 use std::ffi::OsString;

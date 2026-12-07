@@ -1,28 +1,8 @@
 use super::CapabilityError;
 use crate::effect::CommitAuthor;
+use crate::git::committer::committer;
 use crate::workspace::{Workspace, WorkspaceCommand, WorkspaceError, WorkspacePath};
 use std::time::Duration;
-
-const FIDDLE_NAME: &str = "fiddle";
-
-const FIDDLE_EMAIL: &str = "fiddle@invalid";
-
-const HOOKS_DISABLED: &str = "core.hooksPath=/dev/null";
-
-pub(super) fn committer(author: Option<&CommitAuthor>) -> Vec<String> {
-    let (name, email) = match author {
-        Some(author) => (author.name.as_str(), author.email.as_str()),
-        None => (FIDDLE_NAME, FIDDLE_EMAIL),
-    };
-    [
-        format!("user.name={name}"),
-        format!("user.email={email}"),
-        HOOKS_DISABLED.to_string(),
-    ]
-    .into_iter()
-    .flat_map(|setting| ["-c".to_string(), setting])
-    .collect()
-}
 
 pub(super) fn message(project: &str, invocation_ref: &str) -> String {
     format!("{project}: {invocation_ref}")

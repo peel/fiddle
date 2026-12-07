@@ -1,4 +1,3 @@
-use super::commit::committer;
 use super::CapabilityError;
 use crate::agent::{
     attempt_briefed, unaccounted, AgentBudget, Brief, Declarations, FindingDisposition, Held,
@@ -9,6 +8,7 @@ use crate::cve::dedup::{Local, Spawn};
 use crate::effect::{CommitAuthor, Executor, IntegrationOperation};
 use crate::evaluate::{Evaluation, RescanVerdict};
 use crate::gateway::Redaction;
+use crate::git::committer::committer;
 use crate::git::{GitCli, GitError};
 use crate::github::{
     find_labelled_pull_request, BlamedCheck, EnsureBranchPublished, EnsurePullRequest,
