@@ -194,6 +194,12 @@ pub enum ApprovalError {
 
     #[error("the record could not be read to find the proposal held for a candidate")]
     Unrecorded,
+
+    #[error("the record was not read to find the proposal held for a candidate, because the attempt was cancelled")]
+    Interrupted,
+
+    #[error("the record holds {count} rejections of the proposal {proposal}, and a proposal is rejected once")]
+    RejectedTwice { proposal: Digest, count: usize },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -336,16 +342,25 @@ pub async fn held(
     let Some(head) = authority
         .read(cancel)
         .await
-        .map_err(|_| ApprovalError::Unrecorded)?
+        .map_err(|_| match cancel.is_cancelled() {
+            true => ApprovalError::Interrupted,
+            false => ApprovalError::Unrecorded,
+        })?
     else {
         return Ok(None);
     };
     let mut found: Vec<Pending> = Vec::new();
-    for output in head.record().outputs.iter().filter(|output| {
-        output.key.node.as_str() == DECISION_NODE && output.artifacts.contains(candidate)
-    }) {
+    for output in head
+        .record()
+        .outputs
+        .iter()
+        .filter(|output| output.key.node.as_str() == DECISION_NODE)
+    {
         let proposal = read_proposal(reader, output)?;
-        if &proposal.effect == effect && &proposal.payload == payload {
+        if &proposal.candidate == candidate
+            && &proposal.effect == effect
+            && &proposal.payload == payload
+        {
             found.push(Pending {
                 work: authority.work().clone(),
                 id: output.key.input,
@@ -467,13 +482,13 @@ pub async fn refused(
         [] => return Ok(None),
         [output] => output,
         _ => {
-            return Err(ApprovalError::NotPending {
+            return Err(ApprovalError::RejectedTwice {
                 proposal,
                 count: held.len(),
             })
         }
     };
-    let (_, document) = documented(reader, output)?;
+    let (_, document) = documented(reader, output, proposal)?;
     let document: RejectedDocument =
         serde_json::from_slice(&document).map_err(|_| ApprovalError::Diverged { proposal })?;
     let holds = document.schema == REJECTED_SCHEMA
@@ -514,7 +529,7 @@ fn next_question(
 
 fn read_proposal(reader: &ObjectReader, output: &OutputBinding) -> Result<Proposal, ApprovalError> {
     let id = output.key.input;
-    let (candidate, document) = documented(reader, output)?;
+    let (candidate, document) = documented(reader, output, id)?;
     let proposal = serde_json::from_slice::<Document>(&document)
         .ok()
         .and_then(Document::into_proposal)
@@ -532,8 +547,8 @@ fn read_proposal(reader: &ObjectReader, output: &OutputBinding) -> Result<Propos
 fn documented(
     reader: &ObjectReader,
     output: &OutputBinding,
+    id: Digest,
 ) -> Result<(ArtifactRef, Vec<u8>), ApprovalError> {
-    let id = output.key.input;
     let of_kind = |kind| {
         output
             .artifacts
@@ -978,7 +993,7 @@ fn redirects_in(
         if output.key.node.as_str() != node {
             continue;
         }
-        let (_, document) = documented(reader, output)?;
+        let (_, document) = documented(reader, output, proposal)?;
         let Ok(document) = serde_json::from_slice::<RedirectDocument>(&document) else {
             return Err(ApprovalError::Diverged { proposal });
         };

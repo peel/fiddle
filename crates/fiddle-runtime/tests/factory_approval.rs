@@ -1788,6 +1788,8 @@ fn state<T>(result: Result<T, ApprovalError>) -> String {
         Err(ApprovalError::Unread { .. }) => "unread".to_string(),
         Err(ApprovalError::Diverged { .. }) => "diverged".to_string(),
         Err(ApprovalError::Unrecorded) => "unrecorded".to_string(),
+        Err(ApprovalError::Interrupted) => "interrupted".to_string(),
+        Err(ApprovalError::RejectedTwice { count, .. }) => format!("rejected_twice:{count}"),
     }
 }
 
@@ -1898,6 +1900,38 @@ fn the_held_proposal_is_found_by_its_candidate_effect_and_payload() {
         ))),
         "not_a_candidate",
         "the proposal's own document is not a candidate and finds no proposal"
+    );
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    assert_eq!(
+        state(block(held(
+            &authority, &reader, &stopped, &asked, &effect, &payload
+        ))),
+        "interrupted",
+        "a cancelled read is reported as cancelled, not as a record that cannot be read"
+    );
+    let record = block(authority.read(&cancel)).unwrap().unwrap();
+    let retained = record
+        .record()
+        .outputs
+        .iter()
+        .find(|output| output.key.input == persisted.id())
+        .unwrap()
+        .clone();
+    let forged = OutputBinding {
+        key: NodeKey {
+            input: Digest::of_fields("test.forged", &[b"another proposal"]),
+            ..retained.key.clone()
+        },
+        ..retained
+    };
+    retain_forged(&authority, &scope, &clock, &admitted, &record, forged);
+    assert_eq!(
+        state(block(held(
+            &authority, &reader, &cancel, &asked, &effect, &payload
+        ))),
+        "diverged",
+        "one retained proposal that does not hold its identity makes the search refuse"
     );
 }
 
@@ -2125,7 +2159,27 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
     );
     assert_eq!(
         state(read(fifth.id())),
-        "not_pending:2",
+        "rejected_twice:2",
         "a proposal rejected twice is refused, not read from the first rejection found"
     );
+
+    let sixth = block(persist(&recorder, &head(), &asking(11))).unwrap();
+    let undocumented = OutputBinding {
+        key: NodeKey {
+            node: NodeId::parse(&format!("{REJECTED_NODE}/{}", sixth.id())).unwrap(),
+            input: keyed(sixth.id()),
+            ..template.key.clone()
+        },
+        artifacts: vec![candidate.clone()],
+        ..template.clone()
+    };
+    retain_forged(&authority, &scope, &clock, &admitted, &head(), undocumented);
+    match read(sixth.id()) {
+        Err(ApprovalError::Diverged { proposal }) => assert_eq!(
+            proposal,
+            sixth.id(),
+            "a rejection with no document names the proposal it rejects, not its own key"
+        ),
+        other => panic!("a rejection with no document is refused: {}", state(other)),
+    }
 }
