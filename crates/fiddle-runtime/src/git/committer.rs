@@ -44,5 +44,6 @@ mod tests {
             ]
         );
         assert_eq!(committer(None)[1], "user.name=fiddle");
+        assert_eq!(committer(None)[3], "user.email=fiddle@invalid");
     }
 }

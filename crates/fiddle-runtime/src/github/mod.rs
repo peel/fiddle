@@ -2,6 +2,7 @@ pub mod answer;
 pub mod checks;
 pub mod cli;
 pub mod comments;
+pub mod editor;
 pub mod factory;
 pub mod mentions;
 pub mod pulls;

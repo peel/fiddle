@@ -291,7 +291,7 @@ pub fn validator() -> Validator {
     }
 }
 
-async fn answered(
+pub(crate) async fn answered(
     model: &GatewayModel,
     recorder: &Recorder,
     account: &RequestAccount,
@@ -399,39 +399,8 @@ impl ToilEditor {
         Ok(unclear)
     }
 
-    fn repository(&self, workspace: &Workspace) -> Result<String, String> {
-        let unlisted = |_| "the edit workspace could not be listed".to_string();
-        let mut shown = String::new();
-        for path in workspace.list().map_err(unlisted)? {
-            let entry = match workspace.read(&path) {
-                Ok(contents) => format!("=== {} ===\n{contents}\n", path.as_str()),
-                Err(_) => format!("=== {} === (not text, not shown)\n", path.as_str()),
-            };
-            match shown.len() + entry.len() > SHOWN_BYTES {
-                true => shown.push_str(&format!("=== {} === (not shown)\n", path.as_str())),
-                false => shown.push_str(&entry),
-            }
-        }
-        Ok(shown)
-    }
-
     fn written(&self, workspace: &Workspace, files: &Value) -> Result<Vec<String>, String> {
-        let files = files
-            .as_array()
-            .ok_or_else(|| "the finished answer names no files array".to_string())?;
-        let mut written = Vec::with_capacity(files.len());
-        for file in files {
-            let (Some(path), Some(contents)) = (file["path"].as_str(), file["contents"].as_str())
-            else {
-                return Err("a finished file names no path or no contents".to_string());
-            };
-            let path = WorkspacePath::parse(path)
-                .map_err(|_| "a finished file names a path outside the workspace".to_string())?;
-            workspace
-                .write(&path, contents)
-                .map_err(|_| format!("the file {} could not be written", path.as_str()))?;
-            written.push(path.as_str().to_string());
-        }
+        let written = wrote(workspace, files)?;
         let measured = Measured {
             files_changed: workspace
                 .changed_files()
@@ -491,13 +460,49 @@ impl ToilEditor {
     }
 }
 
-fn unfenced(answer: &str) -> &str {
+pub(crate) fn unfenced(answer: &str) -> &str {
     let trimmed = answer.trim();
     trimmed
         .strip_prefix("```json")
         .or_else(|| trimmed.strip_prefix("```"))
         .and_then(|inner| inner.strip_suffix("```"))
         .map_or(trimmed, str::trim)
+}
+
+pub(crate) fn shown(workspace: &Workspace) -> Result<String, String> {
+    let unlisted = |_| "the edit workspace could not be listed".to_string();
+    let mut shown = String::new();
+    for path in workspace.list().map_err(unlisted)? {
+        let entry = match workspace.read(&path) {
+            Ok(contents) => format!("=== {} ===\n{contents}\n", path.as_str()),
+            Err(_) => format!("=== {} === (not text, not shown)\n", path.as_str()),
+        };
+        match shown.len() + entry.len() > SHOWN_BYTES {
+            true => shown.push_str(&format!("=== {} === (not shown)\n", path.as_str())),
+            false => shown.push_str(&entry),
+        }
+    }
+    Ok(shown)
+}
+
+pub(crate) fn wrote(workspace: &Workspace, files: &Value) -> Result<Vec<String>, String> {
+    let files = files
+        .as_array()
+        .ok_or_else(|| "the finished answer names no files array".to_string())?;
+    let mut written = Vec::with_capacity(files.len());
+    for file in files {
+        let (Some(path), Some(contents)) = (file["path"].as_str(), file["contents"].as_str())
+        else {
+            return Err("a finished file names no path or no contents".to_string());
+        };
+        let path = WorkspacePath::parse(path)
+            .map_err(|_| "a finished file names a path outside the workspace".to_string())?;
+        workspace
+            .write(&path, contents)
+            .map_err(|_| format!("the file {} could not be written", path.as_str()))?;
+        written.push(path.as_str().to_string());
+    }
+    Ok(written)
 }
 
 #[async_trait::async_trait]
@@ -517,7 +522,7 @@ impl Editor for ToilEditor {
             "{PROMPT}\n\nTicket {}:\n{}\n\nRepository:\n{}\n{ANSWER}",
             self.ticket.facts.id,
             self.ticket.text,
-            self.repository(edit.workspace)?
+            shown(edit.workspace)?
         );
         let answer = answered(&self.model, &self.recorder, account, prompt).await?;
         let concluded: Value = serde_json::from_str(unfenced(&answer))

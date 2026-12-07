@@ -10,6 +10,7 @@ use rig_core::completion::CompletionModel;
 use tokio_util::sync::CancellationToken;
 
 use super::answer::{reply, trusted, Answered};
+use super::editor::Said;
 use super::{classify, read_conversation, read_pull_request, GhCli};
 use crate::agent::account::{Refused, RequestAccount};
 use crate::effect::EffectError;
@@ -216,12 +217,6 @@ struct Conversation {
     directions: Vec<Said>,
 }
 
-#[derive(serde::Deserialize)]
-struct Said {
-    id: String,
-    body: String,
-}
-
 struct Assess {
     forge: Arc<Forge>,
     connect: Connect,
@@ -249,7 +244,7 @@ fn direction(reference: &str) -> Option<(Kind, u64)> {
     }
 }
 
-fn answered(directions: &[String]) -> Result<Answered, String> {
+pub(crate) fn answered(directions: &[String]) -> Result<Answered, String> {
     let mut answered = Answered::default();
     for reference in directions {
         match direction(reference) {
