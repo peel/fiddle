@@ -3880,7 +3880,8 @@ fn a_mixed_group_whose_push_fails_files_nothing_until_it_publishes() {
     assert_eq!(
         world.tracker.created().len(),
         2,
-        "one ticket for each advisory"
+        "one ticket for each advisory: {:#}",
+        resumed.summary()
     );
     assert_eq!(
         observed["tickets"],
