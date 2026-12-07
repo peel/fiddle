@@ -95,7 +95,7 @@ pub struct Undirected {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Unchanged {
-    Explained(Addressed),
+    Explained(Box<Addressed>),
     Undirected(Undirected),
 }
 
@@ -429,8 +429,8 @@ fn unbuildable(reason: &str) -> EffectError {
 
 fn answering(delivered: &Delivered<'_>) -> Result<Box<dyn ClaimedDestination>, EffectError> {
     let addressed = match serde_json::from_value::<Assessment>(delivered.output.clone()) {
-        Ok(Assessment::Finished(addressed))
-        | Ok(Assessment::NoChange(Unchanged::Explained(addressed))) => addressed,
+        Ok(Assessment::Finished(addressed)) => addressed,
+        Ok(Assessment::NoChange(Unchanged::Explained(addressed))) => *addressed,
         Ok(Assessment::NoChange(Unchanged::Undirected(_))) => {
             return Err(unbuildable(
                 "the assessment found no direction, so there is nothing to answer",
@@ -833,7 +833,7 @@ mod tests {
         let explained = serde_json::to_value(Assessment::NoChange(Unchanged::Explained(
             serde_json::from_value::<Assessment>(addressed(None))
                 .map(|assessed| match assessed {
-                    Assessment::Finished(addressed) => addressed,
+                    Assessment::Finished(addressed) => Box::new(addressed),
                     Assessment::NoChange(_) => unreachable!(),
                 })
                 .unwrap(),
