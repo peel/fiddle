@@ -3640,6 +3640,15 @@ In one batch at 0dfa944, at a load of 54 on 10 cores, five `factory_cve` worlds 
 ran alone at the same commit. Two of them use a shared pull request (`Shared::Under`); three use
 none.
 
+The same holds for `publish_accepted_candidates_from_the_tail_with_legacy_identities` in
+`crates/fiddle-runtime/tests/factory_publication.rs:78`: at 8c8d8e5 its publish case failed with "the
+lease at epoch 1 … expired", 10 s past a 20 s term, and it passed at 0dfa944 and a24fc04. At a24fc04,
+under a load that reached 91 on 10 cores, two of the five factory_cve worlds failed again, both with
+no shared pull request: `a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_file`
+(exit 20, "the lease at epoch 4 … expired") and
+`a_mixed_group_whose_push_fails_files_nothing_until_it_publishes` (its resumed run exited 11 and filed
+no ticket; the world prints no reason).
+
 Action: make the lease in these worlds long enough for a loaded machine, or drive their clock, so
 that a pass or a failure does not depend on load.
 

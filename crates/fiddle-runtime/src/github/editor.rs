@@ -8,11 +8,13 @@ use crate::factory::artifact::ObjectId;
 use crate::factory::runner::{Edit, Editor};
 use crate::gateway::GatewayModel;
 use crate::toil::factory::{answered, shown, unfenced, wrote};
+use crate::workspace::Workspace;
 
-pub const PROMPT: &str = "Change the pull request's branch so it does what the directions below \
+pub(crate) const PROMPT: &str =
+    "Change the pull request's branch so it does what the directions below \
      ask. When checks fail, fix what their failing steps name.";
 
-pub const ANSWER: &str = "Answer with one JSON object and nothing else. When you changed files, \
+pub(crate) const ANSWER: &str = "Answer with one JSON object and nothing else. When you changed files, \
      answer {\"terminal\":\"finished\",\"payload\":{\"summary\":\"...\",\"files\":[{\"path\":\"...\",\
      \"contents\":\"...\"}]}} and give the whole new contents of each file you change. When no \
      change to the branch's files does what the directions ask, answer \
@@ -24,7 +26,7 @@ pub struct Said {
     pub body: String,
 }
 
-pub fn prompt(
+pub(crate) fn prompt(
     repo: &str,
     number: u64,
     directions: &[Said],
@@ -65,12 +67,15 @@ fn encoded(assessment: Assessment) -> Result<Value, String> {
     serde_json::to_value(assessment).map_err(|_| "the assessment does not encode".to_string())
 }
 
-pub fn committed_answer(
+pub(crate) fn committed_answer(
     forge: &Forge,
     head: &PullRequestFacts,
     directions: &[Said],
     summary: &str,
 ) -> Result<Value, String> {
+    if summary.trim().is_empty() {
+        return Err("the model changed files and said not what it changed".to_string());
+    }
     let committed = Committed {
         branch: head.head_ref.clone(),
         head_sha: head.head_sha.clone(),
@@ -80,7 +85,7 @@ pub fn committed_answer(
     encoded(Assessment::Finished(Box::new(addressed)))
 }
 
-pub fn unchanged_answer(
+pub(crate) fn unchanged_answer(
     forge: &Forge,
     head: &PullRequestFacts,
     directions: &[Said],
@@ -93,6 +98,60 @@ pub fn unchanged_answer(
     encoded(Assessment::NoChange(Unchanged::Explained(Box::new(
         addressed,
     ))))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Concluded {
+    Finished { summary: String, files: Value },
+    Unchanged { reason: String },
+}
+
+pub(crate) fn concluded(answer: &str) -> Result<Concluded, String> {
+    let concluded: Value = serde_json::from_str(unfenced(answer))
+        .map_err(|_| "the model answered no JSON terminal value".to_string())?;
+    let payload = &concluded["payload"];
+    let text = |field: &str| payload[field].as_str().unwrap_or_default().to_string();
+    match concluded["terminal"].as_str() {
+        Some("finished") => Ok(Concluded::Finished {
+            summary: text("summary"),
+            files: payload["files"].clone(),
+        }),
+        Some("no_change") => Ok(Concluded::Unchanged {
+            reason: text("reason"),
+        }),
+        _ => Err("the model answered no terminal value this step knows".to_string()),
+    }
+}
+
+pub(crate) fn settled(
+    forge: &Forge,
+    head: &PullRequestFacts,
+    directions: &[Said],
+    concluded: Concluded,
+    workspace: &Workspace,
+) -> Result<Value, String> {
+    match concluded {
+        Concluded::Finished { summary, files } => {
+            wrote(workspace, &files)?;
+            let changed = workspace
+                .changed_files()
+                .map_err(|_| "the changed files could not be counted".to_string())?;
+            match changed.is_empty() {
+                true => unchanged_answer(forge, head, directions, &summary),
+                false => committed_answer(forge, head, directions, &summary),
+            }
+        }
+        Concluded::Unchanged { reason } => unchanged_answer(forge, head, directions, &reason),
+    }
+}
+
+pub(crate) fn head_commit(head: &PullRequestFacts) -> Result<ObjectId, String> {
+    ObjectId::parse(&head.head_sha).map_err(|_| {
+        format!(
+            "the head of pull request #{} is not a commit name",
+            head.number
+        )
+    })
 }
 
 pub struct PullRequestEditor {
@@ -115,12 +174,7 @@ impl PullRequestEditor {
         directions: Vec<Said>,
         cancel: CancellationToken,
     ) -> Result<PullRequestEditor, String> {
-        let extends = ObjectId::parse(&head.head_sha).map_err(|_| {
-            format!(
-                "the head of pull request #{} is not a commit name",
-                head.number
-            )
-        })?;
+        let extends = head_commit(&head)?;
         Ok(PullRequestEditor {
             model,
             gh,
@@ -174,27 +228,13 @@ impl Editor for PullRequestEditor {
             &shown(edit.workspace)?,
         );
         let answer = answered(&self.model, &self.recorder, account, told).await?;
-        let concluded: Value = serde_json::from_str(unfenced(&answer))
-            .map_err(|_| "the model answered no JSON terminal value".to_string())?;
-        let payload = &concluded["payload"];
-        let (forge, head, directions) = (&self.forge, &self.head, &self.directions);
-        match concluded["terminal"].as_str() {
-            Some("finished") => {
-                let files = wrote(edit.workspace, &payload["files"])?;
-                let summary = payload["summary"].as_str().unwrap_or_default();
-                match files.is_empty() {
-                    true => unchanged_answer(forge, head, directions, summary),
-                    false => committed_answer(forge, head, directions, summary),
-                }
-            }
-            Some("no_change") => unchanged_answer(
-                forge,
-                head,
-                directions,
-                payload["reason"].as_str().unwrap_or_default(),
-            ),
-            _ => Err("the model answered no terminal value this step knows".to_string()),
-        }
+        settled(
+            &self.forge,
+            &self.head,
+            &self.directions,
+            concluded(&answer)?,
+            edit.workspace,
+        )
     }
 }
 
@@ -285,6 +325,142 @@ mod tests {
             Committing::publication_of(&unchanged).is_err(),
             "an unchanged answer pushes nothing"
         );
-        assert!(unchanged_answer(&forge(), &head(), &directions(), " ").is_err());
+        assert_eq!(
+            unchanged_answer(&forge(), &head(), &directions(), " ").unwrap_err(),
+            "the model changed nothing and said not why"
+        );
+    }
+
+    #[test]
+    fn a_terminal_this_step_does_not_know_or_no_json_is_refused() {
+        assert_eq!(
+            concluded("I fixed it").unwrap_err(),
+            "the model answered no JSON terminal value"
+        );
+        assert_eq!(
+            concluded(r#"{"terminal":"rejected","payload":{"reason":"no"}}"#).unwrap_err(),
+            "the model answered no terminal value this step knows"
+        );
+        assert_eq!(
+            concluded("```json\n{\"terminal\":\"finished\",\"payload\":{\"summary\":\"s\",\"files\":[]}}\n```")
+                .unwrap(),
+            Concluded::Finished {
+                summary: "s".to_string(),
+                files: serde_json::json!([]),
+            }
+        );
+    }
+
+    #[test]
+    fn a_head_that_is_not_a_commit_name_is_refused() {
+        let mut named = head();
+        named.head_sha = "feature/rename".to_string();
+        assert_eq!(
+            head_commit(&named).unwrap_err(),
+            "the head of pull request #7 is not a commit name"
+        );
+        assert_eq!(
+            head_commit(&head()).unwrap().as_str(),
+            "1111111111111111111111111111111111111111"
+        );
+    }
+
+    fn workspace() -> (Workspace, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("fixture");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        for args in [
+            &["init", "-q", "."][..],
+            &["add", "-A"][..],
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qm",
+                "fixture",
+            ][..],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        }
+        let workspace = Workspace::create(
+            &repo,
+            &dir.path().join("ws"),
+            &fiddle_core::AttemptId("01JQZX0000000000000000000".to_string()),
+            CancellationToken::new(),
+        )
+        .unwrap();
+        (workspace, dir)
+    }
+
+    fn finished(summary: &str, contents: &str) -> Concluded {
+        Concluded::Finished {
+            summary: summary.to_string(),
+            files: serde_json::json!([{"path": "src/lib.rs", "contents": contents}]),
+        }
+    }
+
+    #[test]
+    fn the_workspace_diff_decides_whether_an_answer_commits() {
+        let (same, _kept) = workspace();
+        let rewritten = settled(
+            &forge(),
+            &head(),
+            &directions(),
+            finished("rewrote it", "pub fn f() {}\n"),
+            &same,
+        )
+        .unwrap();
+        assert_eq!(rewritten["terminal"], "no_change", "{rewritten}");
+        assert_eq!(rewritten["payload"]["summary"], "rewrote it");
+
+        let (empty, _kept) = workspace();
+        let listed_nothing = settled(
+            &forge(),
+            &head(),
+            &directions(),
+            Concluded::Finished {
+                summary: "nothing to change".to_string(),
+                files: serde_json::json!([]),
+            },
+            &empty,
+        )
+        .unwrap();
+        assert_eq!(listed_nothing["terminal"], "no_change", "{listed_nothing}");
+
+        let (changed, _kept) = workspace();
+        let committed = settled(
+            &forge(),
+            &head(),
+            &directions(),
+            finished("renamed it", "pub fn g() {}\n"),
+            &changed,
+        )
+        .unwrap();
+        assert_eq!(committed["terminal"], "finished", "{committed}");
+        assert_eq!(
+            Committing::publication_of(&committed).unwrap().branch,
+            "feature/rename"
+        );
+
+        let (silent, _kept) = workspace();
+        assert_eq!(
+            settled(
+                &forge(),
+                &head(),
+                &directions(),
+                finished(" ", "pub fn g() {}\n"),
+                &silent,
+            )
+            .unwrap_err(),
+            "the model changed files and said not what it changed"
+        );
     }
 }
