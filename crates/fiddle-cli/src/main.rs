@@ -2899,7 +2899,8 @@ mod tests {
     fn an_observed_request_that_is_not_a_ledger_ref_leaves_the_run_unexported_and_names_it() {
         let dir = tempfile::tempdir().unwrap();
         let document = "[project]\nname=\"icecube\"\n[stub]\nroot=\"s\"\n[report]\ndir=\"r\"\n\
-             [agent]\nmodel=\"m\"\n\
+             [agent]\nmodel=\"m\"\nbase_url=\"http://127.0.0.1:9\"\n\
+             api_key={env=\"FIDDLE_A_VARIABLE_NOTHING_EXPORTS\"}\n\
              [workspace]\nfixture=\"/nonexistent\"\n\
              check={program=\"true\",args=[]}\n";
         let unconfigured = dir.path().join("unconfigured.toml");
