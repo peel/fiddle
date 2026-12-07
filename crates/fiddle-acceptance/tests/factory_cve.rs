@@ -4207,9 +4207,17 @@ fn a_claim_past_the_bound_whose_issue_exists_settles_as_filed_and_files_nothing(
 #[test]
 #[ignore = "the measurement for fiddle-bo7w; run with --ignored"]
 fn measure_a_second_generation_that_extends_the_pull_request_the_first_opened() {
+    let extended = [
+        usage(calls(
+            "write_file",
+            json!({"path": "SECURITY.md", "contents": "the second generation's change\n"}),
+        )),
+        reported(&["SECURITY.md"], true, FIXED_NOTE),
+        said("satisfied"),
+    ];
     let script: Vec<Answering> = repaired_and_judged("satisfied")
         .into_iter()
-        .chain(repaired_and_judged("satisfied"))
+        .chain(extended.into_iter().map(Answering::Always))
         .chain([Answering::Always(said("satisfied"))])
         .collect();
     let world = World::new(script, Shared::None, Checks::Failing);
