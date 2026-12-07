@@ -453,6 +453,11 @@ impl RecordSettings {
             ) => FactoryError::Failed { reason },
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
+            RunError::Refused { .. } => FactoryError::Rejected {
+                reason,
+                effects: Vec::new(),
+                output: None,
+            },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
             RunError::Exhausted { .. } => FactoryError::BudgetExhausted { reason },
             RunError::Cadence(_) => FactoryError::ProfileRefused { reason },
@@ -3602,6 +3607,7 @@ mod tests {
                 FactoryError::RecordUnavailable { .. } => "record_unavailable",
                 FactoryError::TailIncomplete { .. } => "tail_incomplete",
                 FactoryError::TailAwaiting { .. } => "tail_awaiting",
+                FactoryError::Rejected { .. } => "rejected",
                 FactoryError::Failed { .. } => "failed",
                 _ => "other",
             };
@@ -3634,6 +3640,10 @@ mod tests {
                     segment: "sink-publish".to_string(),
                     proof: "refused".to_string(),
                 }),
+                mapped(RunError::Refused {
+                    segment: "branch".to_string(),
+                    proof: "the head branch no longer exists".to_string(),
+                }),
                 mapped(RunError::Unsettled {
                     segment: "tracker-link".to_string(),
                     effect: kind(),
@@ -3665,6 +3675,7 @@ mod tests {
                 ("tail_incomplete", 11),
                 ("failed", 20),
                 ("tail_incomplete", 11),
+                ("rejected", 12),
                 ("failed", 20),
                 ("failed", 20),
                 ("record_unavailable", 11),

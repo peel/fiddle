@@ -25,7 +25,8 @@ use fiddle_runtime::factory::publication::{self, Publication, Publishes, TicketT
 use fiddle_runtime::factory::record_authority::{RecordAuthority, RecordScope};
 use fiddle_runtime::factory::registry::{CapabilityDescriptor, ContractRequirements};
 use fiddle_runtime::factory::runner::{
-    self, Acceptance, Admission, Delivered, Edit, EditError, Editing, Editor, Ran, Tail, Work,
+    self, Acceptance, Admission, Delivered, Edit, EditError, Editing, Editor, Ran, RunError, Tail,
+    TailStep, Work,
 };
 use fiddle_runtime::factory::scheduler::Pools;
 use fiddle_runtime::git::GitCli;
@@ -109,6 +110,30 @@ fn publish_accepted_candidates_from_the_tail_with_legacy_identities() {
         json!(true),
         "{measured:#}"
     );
+}
+
+#[test]
+fn a_pull_request_head_branch_that_is_gone_is_refused_and_never_created() {
+    let world = World::new();
+    let ran = world.run_tail(
+        &world.issue_at("r1", b"the ticket"),
+        &publication::branch_tail::<GoneHead>(),
+    );
+    let refused = match &ran {
+        Err(EditError::Run(RunError::Refused { segment, proof })) => {
+            segment.ends_with(publication::BRANCH_SEGMENT)
+                && proof.contains(GONE_BRANCH)
+                && proof.contains("no longer exists")
+        }
+        _ => false,
+    };
+    assert!(refused, "{}", outcome(&ran));
+    assert_eq!(
+        std::fs::read_to_string(world.stub.join("pushes.log")).unwrap_or_default(),
+        "",
+        "nothing was pushed"
+    );
+    assert_eq!(world.forge_ref(GONE_BRANCH), None, "no branch was created");
 }
 
 fn exercise(input: Value) -> Value {
@@ -525,6 +550,27 @@ impl Publishes for Publishing {
     }
 }
 
+const GONE_BRANCH: &str = "feature/gone";
+
+struct GoneHead;
+
+impl Publishes for GoneHead {
+    fn publication(_delivered: &Delivered<'_>) -> Result<Publication, String> {
+        Ok(Publication {
+            repo: REPO.to_string(),
+            head_owner: String::new(),
+            branch: GONE_BRANCH.to_string(),
+            base: BASE_BRANCH.to_string(),
+            title: String::new(),
+            body: String::new(),
+            draft: false,
+            labels: vec![],
+            extends: Some("1111111111111111111111111111111111111111".to_string()),
+            ticket: None,
+        })
+    }
+}
+
 struct Bumping {
     edits: Mutex<usize>,
 }
@@ -783,14 +829,22 @@ impl World {
     }
 
     fn run(&self, facts: &[FactBinding]) -> Result<Ran, EditError> {
+        self.run_tail(facts, &publication::tail::<Publishing>())
+    }
+
+    fn run_tail(&self, facts: &[FactBinding], steps: &[TailStep<'_>]) -> Result<Ran, EditError> {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(self.running(facts))
+            .block_on(self.running(facts, steps))
     }
 
-    async fn running(&self, facts: &[FactBinding]) -> Result<Ran, EditError> {
+    async fn running(
+        &self,
+        facts: &[FactBinding],
+        steps: &[TailStep<'_>],
+    ) -> Result<Ran, EditError> {
         let cancel = CancellationToken::new();
         let authority = RecordAuthority::open(
             &self.clone,
@@ -840,7 +894,6 @@ impl World {
         let input = json!(REQUIREMENT);
         let descriptor = descriptor();
         let context = self.context();
-        let steps = publication::tail::<Publishing>();
         runner::run_edited(
             &authority,
             &scope,
@@ -863,7 +916,7 @@ impl World {
                 tail: Some(Tail {
                     context: &context,
                     trace: &Untraced,
-                    steps: &steps,
+                    steps,
                     rejected: &[],
                     no_change: &[],
                     needs_input: &[],
@@ -917,13 +970,17 @@ impl World {
     }
 
     fn forge_branch(&self) -> Option<String> {
+        self.forge_ref(BRANCH)
+    }
+
+    fn forge_ref(&self, branch: &str) -> Option<String> {
         let out = Command::new("git")
             .current_dir(self.stub.join("remote.git"))
             .args([
                 "rev-parse",
                 "--verify",
                 "-q",
-                &format!("refs/heads/{BRANCH}"),
+                &format!("refs/heads/{branch}"),
             ])
             .output()
             .unwrap();

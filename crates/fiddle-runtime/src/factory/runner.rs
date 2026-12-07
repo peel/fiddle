@@ -453,6 +453,9 @@ pub enum RunError {
     #[error("the tail step `{segment}` was proven not sent, so a later run may send it: {proof}")]
     NotSent { segment: String, proof: String },
 
+    #[error("the tail step `{segment}` was refused and not sent, and a later run refuses it too: {proof}")]
+    Refused { segment: String, proof: String },
+
     #[error(
         "the record holds the open attempt envelope {id} of epoch {epoch}; its use is unknown \
          until that epoch settles it, or a successor settles it as unknown"
@@ -3740,6 +3743,7 @@ async fn claimed(
         }
         ClaimOutcome::Observed { receipt } => Ok(Concluded::Delivered(committed(receipt, false))),
         ClaimOutcome::NotSent { proof } => Err(RunError::NotSent { segment, proof }),
+        ClaimOutcome::Refused { proof } => Err(RunError::Refused { segment, proof }),
         ClaimOutcome::Suspended {
             reason,
             detail,

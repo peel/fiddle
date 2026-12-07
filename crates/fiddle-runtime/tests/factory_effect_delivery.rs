@@ -468,6 +468,7 @@ fn deliver(
                     json!({"outcome": "observed", "receipt": receipt})
                 }
                 ClaimOutcome::NotSent { .. } => json!({"outcome": "not_sent"}),
+                ClaimOutcome::Refused { .. } => json!({"outcome": "refused"}),
                 ClaimOutcome::Suspended { reason, .. } => {
                     json!({"outcome": "suspended", "reason": reason})
                 }
@@ -1202,6 +1203,7 @@ fn the_raw_claim_route_dispatches_only_behind_a_bar_that_binds_it() {
                 ClaimOutcome::Suspended { .. } => "suspended".to_string(),
                 ClaimOutcome::Observed { .. } => "observed".to_string(),
                 ClaimOutcome::NotSent { .. } => "not_sent".to_string(),
+                ClaimOutcome::Refused { .. } => "refused".to_string(),
             },
             Ok(Proceeded::Conflict { .. }) => "conflict".to_string(),
             Err(ClaimError::Unbound { bar, .. }) => format!("unbound:{bar}"),

@@ -1434,6 +1434,7 @@ fn settle(outcome: Result<Proceeded<Claimed>, ClaimError>) -> Value {
                 json!({"outcome": "observed", "receipt": receipt})
             }
             ClaimOutcome::NotSent { proof } => json!({"outcome": "not_sent", "proof": proof}),
+            ClaimOutcome::Refused { proof } => json!({"outcome": "refused", "proof": proof}),
             ClaimOutcome::Suspended {
                 reason,
                 detail,

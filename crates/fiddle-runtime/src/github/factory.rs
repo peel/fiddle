@@ -820,7 +820,7 @@ mod tests {
         assert_eq!(
             publication.extends.as_deref(),
             Some("1111111111111111111111111111111111111111"),
-            "the push is a child of the pull request's head, never a new branch"
+            "the push names the pull request's head as the commit it extends"
         );
         assert_eq!(publication.ticket, None);
         assert!(Committing::publication_of(&addressed(None)).is_err());

@@ -380,6 +380,41 @@ impl<O: IntegrationOperation + Clone + 'static> Destination<O> {
     fn receipt(&self, state: &O::State) -> String {
         format!("{}{}", self.prefix, state.reference().unwrap_or_default())
     }
+
+    async fn gone_head(&self) -> Option<Delivery> {
+        let Holding::Branch {
+            repo,
+            branch,
+            extends: Some(_),
+        } = &self.holding
+        else {
+            return None;
+        };
+        let Ok(gh) = self.context.gh_client() else {
+            return Some(Delivery::NotSent {
+                proof: "the deployment configures no [github] client, so the head branch was \
+                        not read and nothing was pushed"
+                    .to_string(),
+            });
+        };
+        let path = format!("/repos/{repo}/git/ref/heads/{branch}");
+        match gh.api("GET", &path, None, &self.context.cancel).await {
+            Ok(_) => None,
+            Err(GhError::Http { status: 404, .. }) => Some(Delivery::Refused {
+                proof: format!(
+                    "the pull request's head branch `{branch}` no longer exists, and a \
+                     pull-request run never creates a branch"
+                ),
+            }),
+            Err(error) => Some(Delivery::NotSent {
+                proof: format!(
+                    "the head branch `{branch}` could not be read before the push, so nothing \
+                     was pushed: {}",
+                    unread(&error)
+                ),
+            }),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -405,6 +440,9 @@ impl<O: IntegrationOperation + Clone + 'static> ClaimedDestination for Destinati
                 }
             }
         };
+        if let Some(gone) = self.gone_head().await {
+            return gone;
+        }
         if let Err(error) = self.operation.apply(&self.context, &authorized).await {
             return match error.outcome(EffectPhase::Apply) {
                 EffectOutcome::NotCommitted => Delivery::NotSent {

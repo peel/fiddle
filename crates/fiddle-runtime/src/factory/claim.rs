@@ -91,6 +91,7 @@ impl ArrivalBarred {
 pub enum Delivery {
     Delivered { receipt: String },
     NotSent { proof: String },
+    Refused { proof: String },
     Unknown { reason: String },
 }
 
@@ -124,6 +125,9 @@ pub enum ClaimOutcome {
         receipt: Option<String>,
     },
     NotSent {
+        proof: String,
+    },
+    Refused {
         proof: String,
     },
     Suspended {
@@ -344,6 +348,11 @@ async fn dispatch_once(
             ClaimPhase::ProvenNotSent,
             None,
             Outcome::Ready(ClaimOutcome::NotSent { proof }),
+        ),
+        Delivery::Refused { proof } => (
+            ClaimPhase::ProvenNotSent,
+            None,
+            Outcome::Ready(ClaimOutcome::Refused { proof }),
         ),
         Delivery::Unknown { reason } => (ClaimPhase::Unknown, None, Outcome::Suspended(reason)),
     };
