@@ -214,10 +214,17 @@ struct Issue {
     description: Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Write {
+    Claim,
+    Create,
+}
+
 #[derive(Default)]
 struct Held {
     lose_create_answer: bool,
     down: bool,
+    refusing: Option<(Write, u16, usize)>,
     issues: Vec<Issue>,
     properties: HashMap<String, String>,
     lines: Vec<String>,
@@ -272,6 +279,14 @@ impl Tracker {
 
     fn lose_create_answer(&self) {
         self.state().lose_create_answer = true;
+    }
+
+    fn refuse(&self, write: Write, status: u16, after: usize) {
+        self.state().refusing = Some((write, status, after));
+    }
+
+    fn heal(&self) {
+        self.state().refusing = None;
     }
 
     fn holding(&self, key: &str, label: &str, rationale: &str) {
@@ -411,6 +426,24 @@ fn answered(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
     );
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let property = path.starts_with("/rest/api/3/issue/") && path.contains("/properties/");
+    let write = match (method, path) {
+        ("PUT", _) if property => Some(Write::Claim),
+        ("POST", "/rest/api/3/issue") => Some(Write::Create),
+        _ => None,
+    };
+    if let (Some(write), Some((refused, status, after))) = (write, held.refusing) {
+        if write == refused {
+            match after {
+                0 => {
+                    return (
+                        status,
+                        json!({"errorMessages": [format!("refused with {status}")]}).to_string(),
+                    )
+                }
+                more => held.refusing = Some((refused, status, more - 1)),
+            }
+        }
+    }
     match (method, path) {
         ("GET", _) if property => match held.properties.get(path) {
             Some(value) => (200, format!(r#"{{"key":"{path}","value":{value}}}"#)),
@@ -3971,6 +4004,79 @@ fn a_question_post_that_does_not_resolve_keeps_its_own_reason() {
         "the sweep keeps the post step's own reason, not a settled question: {:#}",
         run.summary()
     );
+}
+
+#[test]
+fn measure_a_refused_tracker_write_and_its_rerun() {
+    let mut measured = serde_json::Map::new();
+    let phases = |world: &World| -> Vec<Value> {
+        world
+            .claims()
+            .iter()
+            .map(|claim| claim["phase"].clone())
+            .collect()
+    };
+    for (write, status) in [
+        (Write::Create, 503),
+        (Write::Create, 400),
+        (Write::Claim, 503),
+        (Write::Claim, 400),
+    ] {
+        let world = World::new(declining(), Shared::None, Checks::Failing);
+        world.leased(SHORT_LEASE);
+        world.tracker.refuse(write, status, 0);
+        let broke = world.observed("run", CAPABILITY, &selected());
+        let after_break = phases(&world);
+        let lines = world.tracker.lines();
+        world.tracker.heal();
+        let (resumed, held) = world.after_the_lease(&selected());
+        measured.insert(
+            format!("single_{write:?}_{status}"),
+            json!({
+                "broke": [broke.code, broke.stderr],
+                "phases_after_break": after_break,
+                "tracker_lines": lines,
+                "resumed": [resumed.code, resumed.stderr],
+                "admission_held_retries": held,
+                "phases_after_resume": phases(&world),
+                "created": world.tracker.created().len(),
+            }),
+        );
+    }
+    for status in [503, 400] {
+        let world = World::new(
+            repaired_group(&[(SELECTED, true), (SECOND, false)], "satisfied"),
+            Shared::None,
+            Checks::Failing,
+        );
+        world.leased(SHORT_LEASE);
+        world.tracker.refuse(Write::Create, status, 1);
+        let input = world.scan_file(&two_advisories_scan());
+        let broke = world.swept(&input);
+        let after_break = phases(&world);
+        let created_at_break = world.tracker.created().len();
+        let lines = world.tracker.lines();
+        world.tracker.heal();
+        for read in ["reviews", "issue-comments"] {
+            let at = world.stub.join(read).join("pr-7");
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("page-1.json"), "[]").unwrap();
+        }
+        let resumed = swept_again(&world, &input);
+        measured.insert(
+            format!("group_second_create_{status}"),
+            json!({
+                "broke": [broke.code, broke.stderr],
+                "phases_after_break": after_break,
+                "created_at_break": created_at_break,
+                "tracker_lines": lines,
+                "resumed": [resumed.code, resumed.stderr],
+                "phases_after_resume": phases(&world),
+                "created": world.tracker.created().len(),
+            }),
+        );
+    }
+    println!("{:#}", Value::Object(measured));
 }
 
 #[test]
