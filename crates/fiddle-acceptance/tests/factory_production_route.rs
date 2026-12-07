@@ -584,6 +584,56 @@ fn run_linked_observed_capabilities_from_fiddle_with_deployment_clients() {
     );
 }
 
+fn rerun_footprint(first: &Launched, second: &Launched, recorded: bool, changed: bool) -> Value {
+    json!({
+        "first": first.code,
+        "second": second.code,
+        "recorded": recorded,
+        "rerun_changed_anything": changed,
+    })
+}
+
+#[test]
+fn the_brief_does_the_mark_job_record_once_and_a_rerun_changes_nothing() {
+    let legacy = World::new(false);
+    let marker = legacy.state.join("changes").join(format!("{WORK_ID}.json"));
+    let marked = legacy.launch(&["run", REFERENCE, "--capability", "stub_mark", "--json"]);
+    let held = std::fs::read(&marker).ok();
+    let remarked = legacy.launch(&["run", REFERENCE, "--capability", "stub_mark", "--json"]);
+    let legacy_footprint = rerun_footprint(
+        &marked,
+        &remarked,
+        held.is_some(),
+        std::fs::read(&marker).ok() != held,
+    );
+
+    let observed = World::new(true);
+    let every_ref = ["for-each-ref", "--format=%(refname) %(objectname)"];
+    let briefed = observed.observed("run", CAPABILITY);
+    let refs = said_by_git(&observed.remote(), &every_ref);
+    let served = observed.requests();
+    let rebriefed = observed.observed("run", CAPABILITY);
+    let observed_footprint = rerun_footprint(
+        &briefed,
+        &rebriefed,
+        !observed.record_refs().is_empty(),
+        said_by_git(&observed.remote(), &every_ref) != refs || observed.requests() != served,
+    );
+
+    assert_eq!(
+        observed_footprint,
+        legacy_footprint,
+        "fiddle.brief does stub_mark's job: {}",
+        json!({"legacy": [marked.stderr, remarked.stderr], "observed": [briefed.stderr, rebriefed.stderr]})
+    );
+    assert_eq!(
+        legacy_footprint,
+        json!({"first": 0, "second": 0, "recorded": true, "rerun_changed_anything": false}),
+        "the legacy job itself is as stub.rs states it"
+    );
+    assert!(!printed(&[&marked, &remarked, &briefed, &rebriefed]));
+}
+
 fn refusals() -> Value {
     let mut measured = serde_json::Map::new();
     let mut launched: Vec<Launched> = Vec::new();
