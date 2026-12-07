@@ -2164,32 +2164,21 @@ fn a_rejection_is_read_back_for_its_proposal_and_no_other() {
         "a proposal rejected twice is refused, not read from the first rejection found"
     );
 
-    let sixth = block(persist(&recorder, &head(), &asking(11))).unwrap();
-    let misnamed = ArtifactRef {
-        kind: ArtifactKind::Evidence,
-        ..candidate.clone()
-    };
-    let undocumented = OutputBinding {
-        key: NodeKey {
-            node: NodeId::parse(&format!("{REJECTED_NODE}/{}", sixth.id())).unwrap(),
-            input: keyed(sixth.id()),
-            ..template.key.clone()
-        },
-        artifacts: vec![candidate.clone(), misnamed],
-        ..template.clone()
-    };
-    retain_forged(&authority, &scope, &clock, &admitted, &head(), undocumented);
-    match read(sixth.id()) {
-        Err(ApprovalError::Diverged { proposal }) | Err(ApprovalError::Unread { proposal, .. }) => {
-            assert_eq!(
-                proposal,
-                sixth.id(),
-                "a rejection whose document is not a document names the proposal it rejects, \
-                 not its own key"
-            )
-        }
+    let plain = world.clone.parent().unwrap().join("elsewhere");
+    git(
+        world.clone.parent().unwrap(),
+        &["init", "-q", "-b", "main", path(&plain)],
+    );
+    let elsewhere = ObjectReader::new(&plain).unwrap();
+    match block(refused(&authority, &elsewhere, &cancel, first.id())) {
+        Err(ApprovalError::Unread { proposal, .. }) => assert_eq!(
+            proposal,
+            first.id(),
+            "a rejection whose document cannot be read names the proposal it rejects, not its \
+             own key"
+        ),
         other => panic!(
-            "a rejection whose document is not a document is refused: {}",
+            "a rejection whose document cannot be read is refused: {}",
             state(other)
         ),
     }
