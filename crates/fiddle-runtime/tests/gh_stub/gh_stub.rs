@@ -446,6 +446,13 @@ fn world_answer(dir: &Path, key: &str, path: &str) -> (u16, String) {
             .nth(1)
             .unwrap_or_default()
             .replace('_', "/");
+        if let Some(status) = unreadable(dir, "refs_unreadable_after_a_read") {
+            let read = dir.join("refs_read");
+            if read.exists() {
+                return (status, format!(r#"{{"message":"scripted {status}"}}"#));
+            }
+            std::fs::write(&read, "").unwrap();
+        }
         return match bare_repository_ref(&dir.join("remote.git"), &branch) {
             Some(sha) => (200, format!(r#"{{"object":{{"sha":"{sha}"}}}}"#)),
             None => (404, r#"{"message":"Not Found"}"#.to_string()),

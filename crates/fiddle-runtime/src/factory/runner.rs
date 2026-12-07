@@ -453,7 +453,7 @@ pub enum RunError {
     #[error("the tail step `{segment}` was proven not sent, so a later run may send it: {proof}")]
     NotSent { segment: String, proof: String },
 
-    #[error("the tail step `{segment}` was refused and not sent, and a later run refuses it too: {proof}")]
+    #[error("the tail step `{segment}` was refused and not sent: {proof}")]
     Refused { segment: String, proof: String },
 
     #[error(

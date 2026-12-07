@@ -136,6 +136,31 @@ fn a_pull_request_head_branch_that_is_gone_is_refused_and_never_created() {
     assert_eq!(world.forge_ref(GONE_BRANCH), None, "no branch was created");
 }
 
+#[test]
+fn an_unreadable_head_branch_is_not_sent_and_a_later_run_may_send_it() {
+    let world = World::new();
+    std::fs::write(world.stub.join("refs_unreadable_after_a_read"), "502").unwrap();
+    let ran = world.run_tail(
+        &world.issue_at("r1", b"the ticket"),
+        &publication::branch_tail::<GoneHead>(),
+    );
+    let not_sent = match &ran {
+        Err(EditError::Run(RunError::NotSent { segment, proof })) => {
+            segment.ends_with(publication::BRANCH_SEGMENT)
+                && proof.contains(GONE_BRANCH)
+                && proof.contains("could not be read before the push")
+        }
+        _ => false,
+    };
+    assert!(not_sent, "{}", outcome(&ran));
+    assert_eq!(
+        std::fs::read_to_string(world.stub.join("pushes.log")).unwrap_or_default(),
+        "",
+        "nothing was pushed"
+    );
+    assert_eq!(world.forge_ref(GONE_BRANCH), None, "no branch was created");
+}
+
 fn exercise(input: Value) -> Value {
     let cases: Vec<String> = input["cases"]
         .as_array()

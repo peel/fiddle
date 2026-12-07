@@ -3617,3 +3617,32 @@ rerun lane, recut the three fixtures with filing configured.
 Origin: evaluation (fiddle-4izo U2, evaluations 1-5)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory #cve
+
+### 2026-12-07 — A pull request's head branch can be deleted between the read and the push
+U6 of fiddle-4izo refuses a push onto a pull request's head branch that no longer exists
+(`publication::Destination::gone_head`, exit 12). The step reads the branch and then pushes it with a
+plain push. If the branch is deleted between the read and the push, the push creates it again.
+
+Action: push with a lease on the head (`--force-with-lease=<branch>:<head sha>` or an equivalent
+expected-old-value) in `GitCli::publish`, so a push onto a gone or moved head fails.
+
+Origin: evaluation (fiddle-4izo U6, RULINGS item 4a)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory #github
+
+### 2026-12-07 — Five factory_cve worlds with a short lease fail under load
+In one batch at 0dfa944, at a load of 54 on 10 cores, five `factory_cve` worlds that use
+`SHORT_LEASE` failed: `a_count_lost_at_the_last_attempt_resolves_on_restart`,
+`a_declined_filing_resolves_its_lost_answer_from_a_fresh_checkout`,
+`a_mixed_group_whose_filing_fails_after_the_push_claims_no_ticket_it_did_not_file`,
+`a_mixed_group_whose_push_fails_files_nothing_until_it_publishes` and
+`a_run_interrupted_after_its_filings_reports_them_filed_when_it_resumes`. All five passed when they
+ran alone at the same commit. Two of them use a shared pull request (`Shared::Under`); three use
+none.
+
+Action: make the lease in these worlds long enough for a loaded machine, or drive their clock, so
+that a pass or a failure does not depend on load.
+
+Origin: evaluation (fiddle-4izo U6, RULINGS item 4b)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #test #cve

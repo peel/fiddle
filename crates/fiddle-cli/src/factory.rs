@@ -453,11 +453,7 @@ impl RecordSettings {
             ) => FactoryError::Failed { reason },
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
-            RunError::Refused { .. } => FactoryError::Rejected {
-                reason,
-                effects: Vec::new(),
-                output: None,
-            },
+            RunError::Refused { .. } => FactoryError::Refused { reason },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
             RunError::Exhausted { .. } => FactoryError::BudgetExhausted { reason },
             RunError::Cadence(_) => FactoryError::ProfileRefused { reason },
@@ -1582,6 +1578,10 @@ pub enum FactoryError {
         current: Option<String>,
     },
 
+    #[error("a tail step was refused before it sent anything: {reason}")]
+    #[diagnostic(code(fiddle::factory::refused))]
+    Refused { reason: String },
+
     #[error("independent acceptance rejected the candidate: {reason}")]
     #[diagnostic(code(fiddle::factory::rejected))]
     Rejected {
@@ -1743,7 +1743,7 @@ impl FactoryError {
             | FactoryError::AdmissionHeld { .. }
             | FactoryError::CandidateDisplaced { .. }
             | FactoryError::ScratchUnavailable { .. } => Exit::Retryable,
-            FactoryError::Rejected { .. } => Exit::Rejected,
+            FactoryError::Rejected { .. } | FactoryError::Refused { .. } => Exit::Rejected,
             FactoryError::RecordAwaiting { .. }
             | FactoryError::TailAwaiting { .. }
             | FactoryError::JoinWaiting { .. }
@@ -3607,12 +3607,20 @@ mod tests {
                 FactoryError::RecordUnavailable { .. } => "record_unavailable",
                 FactoryError::TailIncomplete { .. } => "tail_incomplete",
                 FactoryError::TailAwaiting { .. } => "tail_awaiting",
-                FactoryError::Rejected { .. } => "rejected",
+                FactoryError::Refused { .. } => "refused",
                 FactoryError::Failed { .. } => "failed",
                 _ => "other",
             };
             (named, crate::exit::code(error.exit()))
         };
+        let gone = store
+            .run_refusal(RunError::Refused {
+                segment: "branch".to_string(),
+                proof: "the pull request's head branch `feature/gone` no longer exists".to_string(),
+            })
+            .to_string();
+        assert!(gone.contains("feature/gone"), "{gone}");
+        assert!(!gone.contains("acceptance"), "{gone}");
         assert_eq!(
             [
                 mapped(RunError::Lease(held())),
@@ -3675,7 +3683,7 @@ mod tests {
                 ("tail_incomplete", 11),
                 ("failed", 20),
                 ("tail_incomplete", 11),
-                ("rejected", 12),
+                ("refused", 12),
                 ("failed", 20),
                 ("failed", 20),
                 ("record_unavailable", 11),
