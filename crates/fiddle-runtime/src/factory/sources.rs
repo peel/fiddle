@@ -181,6 +181,7 @@ pub fn responses(
     key: &str,
     comments: &[WorkItemComment],
     fiddle: Option<&str>,
+    authorized: &[Decider],
 ) -> Vec<crate::factory::decision::Response> {
     let (asked, replies) = split_at_question(comments, fiddle);
     let source = crate::factory::decision::InteractionSource {
@@ -190,6 +191,10 @@ pub fn responses(
     replies
         .iter()
         .enumerate()
+        .filter(|(_, comment)| {
+            Some(comment.author.as_str()) != fiddle
+                && authorized.contains(&Decider::JiraAccount(comment.author.clone()))
+        })
         .map(|(at, comment)| crate::factory::decision::Response {
             source: source.clone(),
             ordinal: (asked.len() + at + 1) as u64,
@@ -748,15 +753,17 @@ mod tests {
     }
 
     #[test]
-    fn the_responses_are_every_reply_after_the_open_question_in_order() {
-        let stranger = by("70121:stranger", "approve");
+    fn the_responses_are_the_entitled_replies_after_the_open_question_in_order() {
+        let operator = Decider::JiraAccount("70121:operator".to_string());
+        let authorized = [operator.clone(), Decider::JiraAccount(FIDDLE.to_string())];
         let held = [
             comment("Keep the old name as an alias."),
             by(FIDDLE, &asking()),
-            stranger,
+            by("70121:stranger", "approve"),
+            by(FIDDLE, "approve"),
             comment("approve"),
         ];
-        let read = responses(JIRA_ISSUE, "ISP-42", &held, Some(FIDDLE));
+        let read = responses(JIRA_ISSUE, "ISP-42", &held, Some(FIDDLE), &authorized);
         let named: Vec<(u64, String, String)> = read
             .iter()
             .map(|response| {
@@ -769,20 +776,10 @@ mod tests {
             .collect();
         assert_eq!(
             named,
-            vec![
-                (
-                    3,
-                    Decider::JiraAccount("70121:stranger".to_string()).to_string(),
-                    "approve".to_string()
-                ),
-                (
-                    4,
-                    Decider::JiraAccount("70121:operator".to_string()).to_string(),
-                    "approve".to_string()
-                ),
-            ],
-            "every reply after the question is read, numbered by its position, and nothing \
-             before or at the question is"
+            vec![(5, operator.to_string(), "approve".to_string())],
+            "only an entitled reply after the question is read, numbered by its position; a \
+             stranger is not read, and fiddle's own comment is never read as an answer, even \
+             when its account is entitled"
         );
         let open = asked(JIRA_ISSUE, &held, Some(FIDDLE)).unwrap();
         assert_eq!(
@@ -793,7 +790,7 @@ mod tests {
         let closed = [held.to_vec(), vec![by(FIDDLE, &linking())]].concat();
         assert!(
             asked(JIRA_ISSUE, &closed, Some(FIDDLE)).is_none()
-                && responses(JIRA_ISSUE, "ISP-42", &closed, Some(FIDDLE)).is_empty(),
+                && responses(JIRA_ISSUE, "ISP-42", &closed, Some(FIDDLE), &authorized).is_empty(),
             "a question fiddle wrote past is no longer open and has no responses"
         );
     }

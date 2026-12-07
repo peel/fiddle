@@ -196,6 +196,7 @@ impl Gatekeeper for TicketGate {
                 &self.key,
                 &read.comments,
                 Some(&read.fiddle),
+                &self.actors,
             )),
             _ => Err(format!(
                 "the question {} is no longer the open question on {}, so no reply on the \
