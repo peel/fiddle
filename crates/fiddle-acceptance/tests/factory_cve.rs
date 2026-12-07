@@ -4331,10 +4331,9 @@ fn a_plain_cve_run_exports_one_batch_that_names_its_advisory() {
     world.ledgered(&ledger);
     let run = world.observed_ledgered();
     println!("run = {:#}", run.summary());
-    assert_eq!(
-        run.payload()["export"]["status"],
-        json!("delivered"),
-        "{:#}",
+    assert!(
+        run.stderr.contains("export = delivered\n"),
+        "a rejected run reports its export on stderr: {:#}",
         run.summary()
     );
     assert_eq!(run.code, Some(12), "{:#}", run.summary());
