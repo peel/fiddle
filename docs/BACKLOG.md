@@ -3633,3 +3633,17 @@ Action: read the record before posting in `asking`, test its cancelled arm, and 
 Origin: evaluation (fiddle-4izo U5, 5.4 evaluation 2)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory
+
+### 2026-12-08 — The executor's own wait keeps the lease on the cve and pull-request routes
+U5 of fiddle-4izo (bean `fiddle-afsf`, evaluation 2 of 5.6) made the toil approval gate end a
+waiting run as a tail suspension, so the run releases its admission lease. A capability with no
+gatekeeper still reaches `DeliveryError::AwaitingDecision` from the delivery executor. The run
+ends with `tail_awaiting` as an error and keeps the lease, so the next run within the lease term
+ends `admission_held` (exit 11), not exit 10. Today this is the cve and pull_request routes.
+
+Action: end the executor's `AwaitingDecision` as a tail suspension too, or release the lease on
+that error, and test that a second run waits with exit 10.
+
+Origin: evaluation (fiddle-4izo U5, 5.6 evaluation 2)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory
