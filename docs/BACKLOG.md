@@ -3680,3 +3680,23 @@ requirement in the operator docs, and page the read if a full page is ever met i
 Origin: evaluation (fiddle-4izo U7, Task 7.4, RULINGS item 11c)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #github #toil
+
+### 2026-12-08 — A rerun that reuses every node still writes the record
+U7 of fiddle-4izo compares `fiddle.brief` with the legacy `stub_mark`
+(`the_brief_does_the_mark_job_record_once_and_a_rerun_changes_nothing` in
+`crates/fiddle-acceptance/tests/factory_production_route.rs`). A second observed run makes no model,
+tracker or forge request, executes no node (`executed: []`, `reused: ["brief"]`, the evaluation
+reused) and ends `retained`. It still moves the record ref. In one measured run the ref went from
+40d4216 to f9ea59a: the rerun took an admission lease at epoch 2, opened an `implementation`
+reservation at epoch 2 that settled with 0 calls charged, and released the lease, whose last commit
+changes only `leases[0].expires_at_ms`. The record's outputs, claims and generations did not change.
+The legacy rerun writes nothing. The test now counts outputs, claims, generations and requests, and
+treats leases and reservations as bookkeeping.
+
+Action: in the runner's publish and admit path (`crates/fiddle-runtime/src/factory/runner.rs`), let a
+run whose every node is reused and which has nothing to settle end without admitting, reserving or
+writing the record.
+
+Origin: evaluation (fiddle-4izo U7, Task 7.1, RULINGS item 12)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory

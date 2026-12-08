@@ -593,6 +593,25 @@ fn rerun_footprint(first: &Launched, second: &Launched, recorded: bool, changed:
     })
 }
 
+fn record_work(world: &World) -> Value {
+    world
+        .record_refs()
+        .iter()
+        .map(|reference| {
+            let record: Value = serde_json::from_str(&said_by_git(
+                &world.remote(),
+                &["show", &format!("{reference}:record.json")],
+            ))
+            .unwrap_or(Value::Null);
+            json!({
+                "outputs": record["outputs"],
+                "claims": record["claims"],
+                "generations": record["generations"],
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn the_brief_does_the_mark_job_record_once_and_a_rerun_changes_nothing() {
     let legacy = World::new(false);
@@ -608,16 +627,21 @@ fn the_brief_does_the_mark_job_record_once_and_a_rerun_changes_nothing() {
     );
 
     let observed = World::new(true);
-    let every_ref = ["for-each-ref", "--format=%(refname) %(objectname)"];
     let briefed = observed.observed("run", CAPABILITY);
-    let refs = said_by_git(&observed.remote(), &every_ref);
+    let work = record_work(&observed);
     let served = observed.requests();
     let rebriefed = observed.observed("run", CAPABILITY);
     let observed_footprint = rerun_footprint(
         &briefed,
         &rebriefed,
         !observed.record_refs().is_empty(),
-        said_by_git(&observed.remote(), &every_ref) != refs || observed.requests() != served,
+        record_work(&observed) != work || observed.requests() != served,
+    );
+    assert_eq!(
+        rebriefed.payload()["budget"]["actual"]["calls"],
+        briefed.payload()["budget"]["actual"]["calls"],
+        "the rerun charged no call: {}",
+        rebriefed.stdout
     );
 
     assert_eq!(
