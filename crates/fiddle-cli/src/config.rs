@@ -914,7 +914,7 @@ impl<'de> Deserialize<'de> for Repo {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(try_from = "PolicyDocument")]
 pub struct PolicyTable(HashMap<EffectName, DeploymentRule>);
 

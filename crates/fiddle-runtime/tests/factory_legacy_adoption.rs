@@ -680,6 +680,7 @@ impl World {
                         owner: "legacy",
                         term_ms: LEASE_TERM_MS,
                     },
+                    gate: None,
                 }),
                 budget: None,
                 context: None,

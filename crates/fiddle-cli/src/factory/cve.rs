@@ -41,6 +41,7 @@ pub const OBSERVING: Observing = Observing {
     no_change: Some(no_change),
     needs_input: Some(needs_input),
     completion: None,
+    gate: None,
 };
 
 const SELECTION_REMEDY: &str = "name an advisory that the scan reports at a grade \

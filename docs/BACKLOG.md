@@ -3700,3 +3700,19 @@ writing the record.
 Origin: evaluation (fiddle-4izo U7, Task 7.1, RULINGS item 12)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #factory
+
+### 2026-12-07 — Gaps left in the approval gate's record reads
+U5 of fiddle-4izo (bean `fiddle-ioxw`, evaluation 2 of 5.4) left these points open:
+
+- `gate::asking` posts the question first. Only after that does it find that the record has no
+  head, so a run on a headless record leaves a question that no proposal keeps.
+- The cancelled arm of `gate::asking` (a record read after asking) has no test.
+- `decide` reads the record head, and `decision::pending` reads the record. Both map a cancelled
+  read to `ApprovalError::Unread`, not to `ApprovalError::Interrupted`.
+
+Action: read the record before posting in `asking`, test its cancelled arm, and map cancellation to
+`Interrupted` in `decide` and `pending`, as `held` and the stored answers already do.
+
+Origin: evaluation (fiddle-4izo U5, 5.4 evaluation 2)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #factory

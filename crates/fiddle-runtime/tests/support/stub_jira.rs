@@ -505,6 +505,10 @@ impl StubJira {
         held.answer = Answer::Absent;
     }
 
+    pub async fn cannot_say_whose_credential_it_holds(&self, status: u16) {
+        self.state.lock().await.credential = Credential::Unreadable(status);
+    }
+
     pub async fn answer_with_body(&self, body: &str) {
         self.state.lock().await.answer = Answer::Body(body.to_string());
     }

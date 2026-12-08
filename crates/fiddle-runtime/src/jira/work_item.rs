@@ -43,6 +43,24 @@ impl JiraWorkItemPort {
         format!("{}: {}", self.site, self.http.quotable(reason))
     }
 
+    pub async fn myself(&self, cancel: &CancellationToken) -> Result<String, String> {
+        let answered = self
+            .http
+            .api("GET", MYSELF, None, cancel)
+            .await
+            .map_err(|failed| self.said(&failed.to_string()))?;
+        match answered.status {
+            status if (200..300).contains(&status) => answered.body["accountId"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| self.said(&format!("`{MYSELF}` answered no accountId"))),
+            status => Err(self.said(&explained(
+                status,
+                self.http.quoted(&answered.body).as_deref(),
+            ))),
+        }
+    }
+
     async fn read(
         &self,
         work_id: &str,
