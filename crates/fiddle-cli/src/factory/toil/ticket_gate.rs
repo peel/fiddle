@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 
 use fiddle_core::decision::{render_marker, DecisionBinding};
 use fiddle_core::{
-    combine, Direction, EffectName, InvocationRef, Observation, PolicyDecision, ProposedEffect,
-    Published, WorkItemComment, JIRA_COMMENT_ADDED,
+    combine, Direction, EffectName, HumanDecisionRequirement, InvocationRef, Observation,
+    PolicyDecision, ProposedEffect, Published, WorkItemComment, JIRA_COMMENT_ADDED,
 };
 use fiddle_runtime::agent::spend::SpendHook;
+use fiddle_runtime::effect::describe;
 use fiddle_runtime::effect::{
     DeploymentPolicy, EffectContext, Executor, IntegrationOperation, ReadRetry,
 };
@@ -13,7 +14,8 @@ use fiddle_runtime::factory::decision::{
     decide, ApprovalError, Current, Decision, InteractionSource, Interpreter, Pending, Question,
     Recorder, Response,
 };
-use fiddle_runtime::factory::gate::Gatekeeper;
+use fiddle_runtime::factory::gate::{Closing, Gatekeeper};
+use fiddle_runtime::factory::runner::TailStep;
 use fiddle_runtime::factory::sources::{answers, asked, closed, Facts};
 use fiddle_runtime::gateway::GatewayModel;
 use fiddle_runtime::human::interpret::InterpretationBounds;
@@ -34,7 +36,32 @@ const GATE_QUESTION: &str = "May fiddle make the effect named below? Answer appr
 
 const MARKERS: [&str; 3] = ["<!--", "fiddle:decision", "fiddle-effect:"];
 
-fn closing(reason: &Published) -> String {
+const APPROVED_NOTE: &str = "fiddle has the approval it asked for and makes the effect. Write a \
+     new comment to direct the work again.";
+
+fn closed_with(closing: &Closing) -> String {
+    match closing {
+        Closing::Approved => APPROVED_NOTE.to_string(),
+        Closing::Rejected(reason) => closing_note(reason),
+    }
+}
+
+fn answerable(asked_about: &[EffectName], actors: &[Decider]) -> Result<(), String> {
+    let named = actors
+        .iter()
+        .any(|actor| matches!(actor, Decider::JiraAccount(_)));
+    match (asked_about.first(), named) {
+        (Some(kind), false) => Err(format!(
+            "the deployment policy asks a person before `{kind}`, and `[jira.decision] \
+             authorized` names nobody who can answer on the ticket, so the question would \
+             wait for ever. Name the Jira accounts that may decide, or remove the \
+             `require_human` rule."
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn closing_note(reason: &Published) -> String {
     let unmarked = MARKERS
         .iter()
         .fold(reason.as_str().to_string(), |said, marker| {
@@ -62,6 +89,7 @@ fn asks_ungated(policy: &dyn DeploymentPolicy) -> Result<(), String> {
 pub(super) fn gate(
     observation: &Observing<'_>,
     facts: &Facts,
+    steps: &[&TailStep<'_>],
 ) -> Result<Box<dyn Gatekeeper>, FactoryError> {
     let config = observation.config;
     let jira = config
@@ -87,7 +115,19 @@ pub(super) fn gate(
             config::ReadRetryTable::default().as_read_retry(),
         ),
     };
+    let asked_about: Vec<EffectName> = steps
+        .iter()
+        .map(|step| step.kind.clone())
+        .filter(|kind| {
+            let minimum = describe(kind).map_or(HumanDecisionRequirement::Human, |it| it.minimum);
+            matches!(
+                combine(minimum, policy.rule_for(kind)),
+                PolicyDecision::RequireHumanDecision { .. }
+            )
+        })
+        .collect();
     let gate = TicketGate::new(Parts {
+        asked_about,
         jira: http,
         names: ConfiguredNames::new(
             jira.workflow.ready.clone(),
@@ -125,6 +165,7 @@ pub(super) fn gate(
 }
 
 pub(super) struct Parts {
+    pub(super) asked_about: Vec<EffectName>,
     pub(super) jira: JiraHttp,
     pub(super) names: ConfiguredNames,
     pub(super) site: String,
@@ -170,6 +211,7 @@ mod ticket {
     impl TicketGate {
         pub fn new(parts: Parts) -> Result<TicketGate, String> {
             asks_ungated(&parts.policy)?;
+            answerable(&parts.asked_about, &parts.actors)?;
             Ok(TicketGate {
                 port: JiraWorkItemPort::new(parts.jira.clone(), parts.names, &parts.site),
                 jira: parts.jira,
@@ -293,7 +335,19 @@ mod ticket {
                     return Ok(open.question);
                 }
             }
-            let text = format!("{GATE_QUESTION}\n{}", render_marker(binding));
+            let earlier = before
+                .comments
+                .iter()
+                .filter(|comment| {
+                    comment.author == before.fiddle
+                        && fiddle_core::decision::parse_marker(&comment.text).is_ok()
+                })
+                .count();
+            let text = format!(
+                "{GATE_QUESTION}\nQuestion {} on this ticket.\n{}",
+                earlier + 1,
+                render_marker(binding)
+            );
             self.post(&before.revision, text, cancel).await?;
             let after = self.read(cancel).await?;
             match asked(TICKET, &after.comments, Some(&after.fiddle)) {
@@ -348,12 +402,15 @@ mod ticket {
         async fn close(
             &self,
             question: &Question,
-            reason: &Published,
+            closing: &Closing,
             cancel: &CancellationToken,
         ) -> Result<(), String> {
             let read = self.read(cancel).await?;
             match closed(TICKET, &read.comments, &read.fiddle, question) {
-                Some(false) => self.post(&read.revision, closing(reason), cancel).await,
+                Some(false) => {
+                    self.post(&read.revision, closed_with(closing), cancel)
+                        .await
+                }
                 Some(true) => Ok(()),
                 None => Err(format!(
                     "the question {} is not on {}, so there is no question to close",
@@ -511,6 +568,7 @@ mod tests {
             )
             .unwrap();
             Parts {
+                asked_about: vec![EffectName::parse("ensure_branch_published").unwrap()],
                 jira,
                 names: ConfiguredNames::new(None, None, None, None, None),
                 site: "https://icecube.atlassian.net".to_string(),
@@ -557,8 +615,10 @@ mod tests {
                 let second = gate.ask_or_reuse(&binding(), &cancel).await.unwrap();
                 let posted_asking = site.posted().len();
                 let closes = [
-                    gate.close(&first, &reason, &cancel).await,
-                    gate.close(&first, &reason, &cancel).await,
+                    gate.close(&first, &Closing::Rejected(reason.clone()), &cancel)
+                        .await,
+                    gate.close(&first, &Closing::Rejected(reason.clone()), &cancel)
+                        .await,
                 ];
                 (first, second, posted_asking, closes)
             });
@@ -594,7 +654,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(gate.close(&missing, &Published::of("no"), &cancel));
+            .block_on(gate.close(&missing, &Closing::Approved, &cancel));
         assert!(
             closed
                 .as_ref()
@@ -641,6 +701,38 @@ mod tests {
             ],
             [Ok(()), Ok(()), Err(true), Err(true)],
             "only a policy that gates or denies the comment the gate asks with is refused"
+        );
+    }
+
+    #[test]
+    fn a_gate_nobody_on_the_ticket_can_answer_cannot_be_built() {
+        let site = Site::start();
+        let work = tempfile::tempdir().unwrap();
+        let built = |actors: Vec<Decider>, asked_about: Vec<EffectName>| {
+            TicketGate::new(Parts {
+                actors,
+                asked_about,
+                ..site.parts(work.path())
+            })
+            .err()
+        };
+        let branch = || vec![EffectName::parse("ensure_branch_published").unwrap()];
+        let github = vec![Decider::GitHubAuthor(4_201)];
+        assert_eq!(
+            [
+                built(github.clone(), branch()).is_some_and(|refused| {
+                    refused.contains("ensure_branch_published")
+                        && refused.contains("[jira.decision] authorized")
+                }),
+                built(github, vec![]).is_none(),
+                built(
+                    vec![Decider::JiraAccount("70121:operator".to_string())],
+                    branch()
+                )
+                .is_none(),
+            ],
+            [true, true, true],
+            "a gate is refused only when it would ask and no Jira account can answer"
         );
     }
 }

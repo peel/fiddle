@@ -49,9 +49,14 @@ pub trait Gatekeeper: Send + Sync {
     async fn close(
         &self,
         question: &Question,
-        reason: &Published,
+        closing: &Closing,
         cancel: &CancellationToken,
     ) -> Result<(), String>;
+}
+
+pub enum Closing {
+    Approved,
+    Rejected(Published),
 }
 
 pub struct Gated<'g> {
@@ -79,7 +84,7 @@ pub enum GateError {
     #[error("the question is asked, and the record could not be read to keep it: {0}")]
     Unrecorded(String),
 
-    #[error("the rejection is recorded, and the question could not be closed: {0}")]
+    #[error("the answer is recorded, and the question it answers could not be closed: {0}")]
     Unclosed(String),
 
     #[error(transparent)]
@@ -130,14 +135,13 @@ fn waiting(suspension: Suspension) -> String {
 async fn closed(
     keeper: &dyn Gatekeeper,
     pending: &Pending,
-    reason: Published,
+    closing: &Closing,
     cancel: &CancellationToken,
-) -> Result<Passed, GateError> {
+) -> Result<(), GateError> {
     keeper
-        .close(&pending.proposal().question, &reason, cancel)
+        .close(&pending.proposal().question, closing, cancel)
         .await
-        .map_err(|why| failed(cancel, GateError::Unclosed(why)))?;
-    Ok(Passed::Rejected(reason))
+        .map_err(|why| failed(cancel, GateError::Unclosed(why)))
 }
 
 fn request_of(proposal: &Proposal) -> DecisionRequestId {
@@ -258,9 +262,11 @@ pub async fn pass(
     };
     if let Some(reason) = refused(recorder.authority, recorder.reader, cancel, pending.id()).await?
     {
-        return closed(keeper, &pending, reason, cancel).await;
+        closed(keeper, &pending, &Closing::Rejected(reason.clone()), cancel).await?;
+        return Ok(Passed::Rejected(reason));
     }
     if let Some(approval) = approved(recorder.authority, recorder.reader, cancel, &pending).await? {
+        closed(keeper, &pending, &Closing::Approved, cancel).await?;
         return Ok(Passed::Approved(approval));
     }
     let asked = &pending.proposal().question;
@@ -295,6 +301,7 @@ pub async fn pass(
     match decision.outcome {
         Outcome::Approved(approval) => {
             approve(recorder, &pending, &approval, &reference).await?;
+            closed(keeper, &pending, &Closing::Approved, cancel).await?;
             Ok(Passed::Approved(approval))
         }
         Outcome::Rejected { reason, proposal } => {
@@ -304,7 +311,8 @@ pub async fn pass(
                 }));
             }
             refuse(recorder, &pending, &reference, &reason).await?;
-            closed(keeper, &pending, reason, cancel).await
+            closed(keeper, &pending, &Closing::Rejected(reason.clone()), cancel).await?;
+            Ok(Passed::Rejected(reason))
         }
         Outcome::Suspended(suspension) => Ok(Passed::Awaiting(waiting(suspension))),
         Outcome::Invalidated { stale }

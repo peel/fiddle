@@ -165,7 +165,9 @@ pub struct Asked {
 
 pub fn asked(fact: &str, comments: &[WorkItemComment], fiddle: Option<&str>) -> Option<Asked> {
     let (asked, _) = split_at_question(comments, fiddle);
-    let question = asked.last()?;
+    let question = asked
+        .last()
+        .filter(|question| Some(question.author.as_str()) == fiddle)?;
     let binding = fiddle_core::decision::parse_marker(&question.text).ok()?;
     Some(Asked {
         question: crate::factory::decision::Question {
@@ -208,7 +210,7 @@ pub fn answers(
     authorized: &[Decider],
     question: &crate::factory::decision::Question,
 ) -> Option<Vec<crate::factory::decision::Response>> {
-    let at = comments.iter().position(|comment| {
+    let at = comments.iter().rposition(|comment| {
         asks(comment, fiddle)
             && reference(fact, "comment", &comment.author, comment.text.trim())
                 == question.reference
@@ -246,7 +248,7 @@ pub fn closed(
     fiddle: &str,
     question: &crate::factory::decision::Question,
 ) -> Option<bool> {
-    let at = comments.iter().position(|comment| {
+    let at = comments.iter().rposition(|comment| {
         asks(comment, fiddle)
             && reference(fact, "comment", &comment.author, comment.text.trim())
                 == question.reference
@@ -872,6 +874,52 @@ mod tests {
             read(&[held[0].clone(), held[4].clone()]),
             None,
             "a question that is gone has no answers"
+        );
+    }
+
+    #[test]
+    fn a_question_asked_again_with_the_same_text_is_read_at_its_last_place() {
+        let authorized = [Decider::JiraAccount("70121:operator".to_string())];
+        let held = [
+            by(FIDDLE, &asking()),
+            by(FIDDLE, &linking()),
+            by(FIDDLE, &asking()),
+            comment("approve"),
+        ];
+        let open = asked(JIRA_ISSUE, &held, Some(FIDDLE)).unwrap();
+        assert_eq!(
+            (
+                open.question.ordinal,
+                answers(
+                    JIRA_ISSUE,
+                    "ISP-42",
+                    &held,
+                    FIDDLE,
+                    &authorized,
+                    &open.question
+                )
+                .map(|read| named(&read)),
+                closed(JIRA_ISSUE, &held, FIDDLE, &open.question),
+            ),
+            (3, Some(vec![(4, "approve".to_string())]), Some(false)),
+            "the open question is the last comment with its reference, not an earlier closed one"
+        );
+    }
+
+    #[test]
+    fn only_fiddles_own_comment_is_ever_read_as_a_question() {
+        let pasted = [
+            comment("Keep the old name."),
+            by("70121:stranger", &asking()),
+        ];
+        assert_eq!(
+            (
+                asked(JIRA_ISSUE, &pasted, Some(FIDDLE)).is_none(),
+                asked(JIRA_ISSUE, &pasted, None).is_none(),
+            ),
+            (true, true),
+            "a marker another account pastes is never a question, whether or not fiddle's \
+             account is known"
         );
     }
 

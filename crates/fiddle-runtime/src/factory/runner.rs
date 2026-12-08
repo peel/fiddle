@@ -564,7 +564,7 @@ pub enum RunError {
     #[error("independent acceptance did not accept the candidate: {0}")]
     Rejected(String, Vec<Stage>, Value),
 
-    #[error("the tail step `{segment}` waits on an approval that could not be read: {source}")]
+    #[error("the tail step `{segment}` could not pass its approval gate: {source}")]
     Gate {
         segment: String,
         #[source]
@@ -1441,7 +1441,10 @@ async fn run_with(
             if error.exhausts_the_budget()
                 || matches!(
                     error,
-                    RunError::Development(_) | RunError::Rejected(..) | RunError::Declined { .. }
+                    RunError::Development(_)
+                        | RunError::Rejected(..)
+                        | RunError::Declined { .. }
+                        | RunError::Gate { .. }
                 ) =>
         {
             match session.release().await {

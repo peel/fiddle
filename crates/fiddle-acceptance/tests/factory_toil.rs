@@ -32,7 +32,8 @@ const OBSERVED_EDIT_NEEDLE: &str = "Make the change the ticket below asks for";
 const VERDICT_NEEDLE: &str = "\\\"satisfied\\\" or \\\"unsatisfied\\\"";
 const LINK_NEEDLE: &str = "pull request acme/icecube#";
 const QUESTION: &str = "Which name should the helper take?";
-const LINK_POLICY: &str = "[github.policy]\n\"jira.pull_request_linked\" = \"require_human\"\n";
+const LINK_POLICY: &str = "[github.policy]\n\"jira.pull_request_linked\" = \"require_human\"\n\n\
+     [jira.decision]\nauthorized = [\"70121:operator\"]\n";
 const DECIDER: &str = "70121:operator";
 const GATE_POLICY: &str = "[github.policy]\n\"ensure_branch_published\" = \"require_human\"\n\n\
      [jira.decision]\nauthorized = [\"70121:operator\"]\n";
@@ -45,7 +46,13 @@ const SELF_GATED_POLICY: &str =
      [jira.decision]\nauthorized = [\"70121:operator\"]\n";
 const INTERPRETER_NEEDLE: &str = "QUESTION PUT TO THE PERSON:";
 const GATE_ASKED: &str = "May fiddle make the effect named below? Answer approve, reject with a \
-     reason, or say what to do instead.\n<!-- fiddle:decision -->";
+     reason, or say what to do instead.\nQuestion 1 on this ticket.\n<!-- fiddle:decision -->";
+const UNANSWERABLE_POLICY: &str =
+    "[github.policy]\n\"ensure_branch_published\" = \"require_human\"\n";
+const LAST_STEP_POLICY: &str =
+    "[github.policy]\n\"jira.issue_transitioned\" = \"require_human\"\n\n\
+     [jira.decision]\nauthorized = [\"70121:operator\"]\n";
+const APPROVED_NEEDLE: &str = "fiddle has the approval it asked for";
 const CLOSING_NEEDLE: &str = "fiddle will not make the effect it asked about";
 const APPROVED: &str = r#"{"decision":"approve","redirect":null,"evidence":"approve"}"#;
 const REFUSED: &str =
@@ -284,6 +291,32 @@ impl Tracker {
 
     fn cannot_say_who_it_is(&self, status: u16) {
         self.held().myself_refused_with = Some(status);
+    }
+
+    fn says_who_it_is(&self) {
+        self.held().myself_refused_with = None;
+    }
+
+    fn notes_as_fiddle(&self, text: &str) {
+        let mut held = self.held();
+        held.moved();
+        let at = held
+            .ticket
+            .as_ref()
+            .map(|ticket| ticket.revision.clone())
+            .unwrap_or_default();
+        held.comments.push(Posted {
+            body: json!({"body": paragraph(text)}).to_string(),
+            at,
+            author: FIDDLE_ACCOUNT.to_string(),
+        });
+    }
+
+    fn approvals_closed(&self) -> usize {
+        self.comments()
+            .iter()
+            .filter(|body| body.contains(APPROVED_NEEDLE))
+            .count()
     }
 
     fn writes(&self) -> usize {
@@ -2341,5 +2374,128 @@ fn a_rejection_on_the_ticket_ends_the_run_rejected_and_acts_nothing() {
         "after the closed question, an entitled comment directs the work again, so the new \
          candidate is asked about once more: {}",
         directed.summary()
+    );
+}
+
+#[test]
+fn a_question_another_fiddle_note_closed_is_asked_again_and_then_approved_once() {
+    let world = World::built("eligible", gated_script(APPROVED), LEASE, GATE_POLICY);
+    let asked = world.run(Route::Observed);
+    world
+        .tracker
+        .notes_as_fiddle("fiddle noted the ticket. fiddle-effect:0123456789abcdef");
+    let again = world.run(Route::Observed);
+    world.tracker.replies(DECIDER, "approve");
+    let approved = world.run(Route::Observed);
+    let writes = world.tracker.writes();
+    let rerun = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exits": [asked.code, again.code, approved.code, rerun.code],
+            "questions": world.tracker.questions(),
+            "branch": world.published_branch().is_some(),
+            "pull_requests": world.pull_requests(),
+            "interpreted": world.requests(INTERPRETER_NEEDLE),
+            "rerun_writes": world.tracker.writes() - writes,
+        }),
+        json!({
+            "exits": [10, 10, 0, 0],
+            "questions": 2,
+            "branch": true,
+            "pull_requests": 1,
+            "interpreted": 1,
+            "rerun_writes": 0,
+        }),
+        "a question that another fiddle note closed is asked again under its own number, and \
+         the answer to the new question releases the effect once: {}",
+        json!([
+            asked.summary(),
+            again.summary(),
+            approved.summary(),
+            rerun.summary()
+        ])
+    );
+}
+
+#[test]
+fn a_gate_nobody_can_answer_is_refused_before_any_work() {
+    let world = World::built(
+        "eligible",
+        gated_script(APPROVED),
+        LEASE,
+        UNANSWERABLE_POLICY,
+    );
+    let refused = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exit": refused.code,
+            "writes": world.tracker.writes(),
+            "edited": world.requests(OBSERVED_EDIT_NEEDLE),
+        }),
+        json!({"exit": 2, "writes": 0, "edited": 0}),
+        "{}",
+        refused.summary()
+    );
+    assert!(
+        refused.stderr.contains("[jira.decision] authorized"),
+        "the refusal names the missing deciders: {}",
+        refused.stderr
+    );
+}
+
+#[test]
+fn a_gate_that_could_not_ask_leaves_the_work_free_for_the_next_run() {
+    let world = World::built("eligible", gated_script(APPROVED), LEASE, GATE_POLICY);
+    world.tracker.cannot_say_who_it_is(503);
+    let failed = world.run(Route::Observed);
+    world.tracker.says_who_it_is();
+    let asked = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exits": [failed.code, asked.code],
+            "questions": world.tracker.questions(),
+        }),
+        json!({"exits": [11, 10], "questions": 1}),
+        "a gate that fails releases the admission lease, so the next run asks and is not held: \
+         {}",
+        json!([failed.summary(), asked.summary()])
+    );
+    assert!(
+        !asked
+            .stderr
+            .contains("another worker holds this generation"),
+        "{}",
+        asked.stderr
+    );
+}
+
+#[test]
+fn an_approval_of_the_last_step_closes_the_question_so_a_later_comment_directs() {
+    let world = World::built("eligible", gated_script(APPROVED), LEASE, LAST_STEP_POLICY);
+    let asked = world.run(Route::Observed);
+    world.tracker.replies(DECIDER, "approve");
+    let approved = world.run(Route::Observed);
+    let request = |inspected: &Launched| inspected.payload()["identities"]["request"].clone();
+    let before = request(&world.inspect_observed());
+    world.tracker.replies(DECIDER, "Rename the module too.");
+    let after = request(&world.inspect_observed());
+    assert_eq!(
+        json!({
+            "exits": [asked.code, approved.code],
+            "status": world.tracker.status(),
+            "closed": world.tracker.approvals_closed(),
+            "inspected": before.is_string() && after.is_string(),
+            "directed": before != after,
+        }),
+        json!({
+            "exits": [10, 0],
+            "status": "In Review",
+            "closed": 1,
+            "inspected": true,
+            "directed": true,
+        }),
+        "an approval of the last step closes its question, so a later entitled comment is a \
+         direction and changes the request: {}",
+        json!([asked.summary(), approved.summary()])
     );
 }

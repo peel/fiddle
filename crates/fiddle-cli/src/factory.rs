@@ -456,7 +456,10 @@ impl RecordSettings {
             RunError::Claim { source, .. } => self.claim_refusal(*source, reason),
             RunError::Gate { source, .. } => match *source {
                 GateError::Approval(
-                    ApprovalError::Diverged { .. } | ApprovalError::AnsweredTwice { .. },
+                    ApprovalError::Diverged { .. }
+                    | ApprovalError::AnsweredTwice { .. }
+                    | ApprovalError::NotPending { .. }
+                    | ApprovalError::Identity(_),
                 ) => FactoryError::RecordCorrupt { reason },
                 GateError::Approval(ApprovalError::Conflict { .. }) => {
                     FactoryError::RecordUnavailable { reason }
@@ -1352,7 +1355,8 @@ pub struct Observing {
     pub gate: Option<Asking>,
 }
 
-pub type Asking = fn(&Observation<'_>, &Facts) -> Result<Box<dyn Gatekeeper>, FactoryError>;
+pub type Asking =
+    fn(&Observation<'_>, &Facts, &[&TailStep<'_>]) -> Result<Box<dyn Gatekeeper>, FactoryError>;
 
 pub const BUILT_IN: Application = Application {
     effects: &[],
@@ -2739,7 +2743,15 @@ pub async fn run_logged(
             gated.needs_input = needs_input(&routed.facts)?;
         }
         if let Some(asking) = observing.gate {
-            gated.gate = Some(asking(&observation, &routed.facts)?);
+            let steps: Vec<&TailStep<'_>> = gated
+                .steps
+                .iter()
+                .chain(&gated.rejected)
+                .chain(&gated.no_change)
+                .chain(&gated.needs_input)
+                .collect();
+            let gate = asking(&observation, &routed.facts, &steps)?;
+            gated.gate = Some(gate);
         }
     }
     let steps: Vec<&TailStep<'_>> = gated
@@ -3702,6 +3714,87 @@ mod tests {
                 ("record_unavailable", 11),
             ]
         );
+    }
+
+    #[test]
+    fn each_gate_failure_maps_to_its_own_error_and_exit() {
+        use fiddle_runtime::core::{Digest, NodeId};
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let proposal = Digest::of_fields("fixture.proposal", &[]);
+        let mapped = |failure: GateError| {
+            let said = failure.to_string();
+            let error = store.run_refusal(RunError::Gate {
+                segment: "branch".to_string(),
+                source: Box::new(failure),
+            });
+            let named = match &error {
+                FactoryError::RecordCorrupt { .. } => "record_corrupt",
+                FactoryError::RecordUnavailable { .. } => "record_unavailable",
+                FactoryError::TailIncomplete { .. } => "tail_incomplete",
+                _ => "other",
+            };
+            (named, crate::exit::code(error.exit()), said)
+        };
+        let approval = |error: ApprovalError| mapped(GateError::Approval(error));
+        let table = [
+            mapped(GateError::Unasked("the ticket refused".to_string())),
+            mapped(GateError::Unread("the ticket refused".to_string())),
+            mapped(GateError::Unrecorded("the record refused".to_string())),
+            mapped(GateError::Unclosed("the ticket refused".to_string())),
+            approval(ApprovalError::NotACandidate),
+            approval(ApprovalError::Cancelled { proposal }),
+            approval(ApprovalError::Identity(NodeId::parse("").unwrap_err())),
+            approval(ApprovalError::Unwritten {
+                proposal,
+                cause: "x",
+            }),
+            approval(ApprovalError::Unretained {
+                proposal,
+                cause: "x",
+            }),
+            approval(ApprovalError::Conflict { proposal }),
+            approval(ApprovalError::NotPending { proposal, count: 2 }),
+            approval(ApprovalError::Unread {
+                proposal,
+                cause: "x",
+            }),
+            approval(ApprovalError::Diverged { proposal }),
+            approval(ApprovalError::Unrecorded),
+            approval(ApprovalError::Interrupted),
+            approval(ApprovalError::AnsweredTwice { proposal, count: 2 }),
+        ];
+        let named: Vec<(&str, u8)> = table.iter().map(|(name, code, _)| (*name, *code)).collect();
+        assert_eq!(
+            named,
+            vec![
+                ("tail_incomplete", 11),
+                ("tail_incomplete", 11),
+                ("tail_incomplete", 11),
+                ("tail_incomplete", 11),
+                ("tail_incomplete", 11),
+                ("tail_incomplete", 11),
+                ("record_corrupt", 20),
+                ("tail_incomplete", 11),
+                ("tail_incomplete", 11),
+                ("record_unavailable", 11),
+                ("record_corrupt", 20),
+                ("tail_incomplete", 11),
+                ("record_corrupt", 20),
+                ("tail_incomplete", 11),
+                ("tail_incomplete", 11),
+                ("record_corrupt", 20),
+            ],
+            "{table:?}"
+        );
+        let texts: std::collections::BTreeSet<&str> = table[..4]
+            .iter()
+            .map(|(_, _, said)| said.split(':').next().unwrap_or_default())
+            .collect();
+        assert_eq!(texts.len(), 4, "each gate step has its own text: {table:?}");
     }
 
     #[test]

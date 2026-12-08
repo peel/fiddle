@@ -26,7 +26,7 @@ use fiddle_runtime::factory::effect_delivery::{
     DeliveryError, DeliveryExecutor, DeliveryProposal, DeliveryRequest, DestinationError, Fault,
     Grant, StepAuthority,
 };
-use fiddle_runtime::factory::gate::{pass, GateError, Gated, Gatekeeper, Passed};
+use fiddle_runtime::factory::gate::{pass, Closing, GateError, Gated, Gatekeeper, Passed};
 use fiddle_runtime::factory::lease::{acquire, Admitted, Clock};
 use fiddle_runtime::factory::record::{OutputBinding, WorkRecord};
 use fiddle_runtime::factory::record_authority::{Proceeded, RecordAuthority, RecordScope};
@@ -2371,16 +2371,20 @@ impl Gatekeeper for Keeper {
     async fn close(
         &self,
         question: &Question,
-        reason: &fiddle_runtime::core::Published,
+        closing: &Closing,
         _cancel: &CancellationToken,
     ) -> Result<(), String> {
         if self.fails == Some("close") {
             return Err("the ticket refused the closing note".to_string());
         }
+        let said = match closing {
+            Closing::Approved => "approved".to_string(),
+            Closing::Rejected(reason) => reason.as_str().to_string(),
+        };
         self.closed
             .lock()
             .unwrap()
-            .push(format!("{}: {}", question.reference, reason.as_str()));
+            .push(format!("{}: {said}", question.reference));
         Ok(())
     }
 }
@@ -2494,10 +2498,10 @@ fn an_entitled_approval_passes_and_a_rejection_is_kept_and_closed() {
             "passes": ["awaiting", "approved", "approved"],
             "asked": 1,
             "interpreted": 1,
-            "closed": [],
+            "closed": ["jira:ISP-A/comment/1: approved", "jira:ISP-A/comment/1: approved"],
         }),
-        "an entitled approval passes the gate, asked once, and a rerun reads it from the \
-         record without the model"
+        "an entitled approval passes the gate, asked once, a rerun reads it from the record \
+         without the model, and each approved pass closes the question"
     );
     assert_eq!(
         outcome(REJECT, EARLY),
