@@ -229,6 +229,18 @@ fn a_check_run_listed_late_within_the_read_bound_is_delivered_with_one_dispatch(
 }
 
 #[test]
+fn the_planned_read_bound_is_the_one_the_check_step_reads_with() {
+    let world = World::new();
+    std::fs::write(world.stub.join("runs_listed_from_read"), "3").unwrap();
+    let ran = world.run_tail(
+        &world.issue_at("r1", b"the ticket"),
+        &publication::checked_tail::<CheckedOnce>(),
+    );
+    assert_eq!(outcome(&ran), "suspended unresolved_effect");
+    assert_eq!(world.dispatches(), 1);
+}
+
+#[test]
 fn a_check_run_listed_after_the_read_bound_is_unknown_and_its_resume_dispatches_nothing() {
     let world = World::new();
     let facts = world.issue_at("r1", b"the ticket");
@@ -684,6 +696,7 @@ fn publishing(check_workflow: Option<&str>) -> Publication {
             reaching: REACHING.to_string(),
         }),
         check_workflow: check_workflow.map(str::to_string),
+        check_reads: None,
     }
 }
 
@@ -705,6 +718,21 @@ impl Publishes for Checked {
     }
 }
 
+struct CheckedOnce;
+
+impl Publishes for CheckedOnce {
+    fn publication(_delivered: &Delivered<'_>) -> Result<Publication, String> {
+        Ok(Publication {
+            check_reads: Some(publication::CheckReads {
+                attempts: 1,
+                initial_ms: 0,
+                max_ms: 0,
+            }),
+            ..publishing(Some(WORKFLOW))
+        })
+    }
+}
+
 const GONE_BRANCH: &str = "feature/gone";
 
 struct GoneHead;
@@ -723,6 +751,7 @@ impl Publishes for GoneHead {
             extends: Some("1111111111111111111111111111111111111111".to_string()),
             ticket: None,
             check_workflow: None,
+            check_reads: None,
         })
     }
 }

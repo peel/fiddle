@@ -49,12 +49,6 @@ const RUN_PREFIX: &str = "run/";
 
 const REQUESTED: &str = "requested";
 
-const RUN_READS: u32 = 4;
-
-const RUN_READ_INITIAL: Duration = Duration::from_secs(1);
-
-const RUN_READ_MAX: Duration = Duration::from_secs(4);
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TicketTarget {
     pub key: String,
@@ -75,10 +69,40 @@ pub struct Publication {
     pub extends: Option<String>,
     pub ticket: Option<TicketTarget>,
     pub check_workflow: Option<String>,
+    pub check_reads: Option<CheckReads>,
+}
+
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct CheckReads {
+    pub attempts: u32,
+    pub initial_ms: u64,
+    pub max_ms: u64,
+}
+
+impl CheckReads {
+    pub const DOCUMENTED: CheckReads = CheckReads {
+        attempts: 4,
+        initial_ms: 1_000,
+        max_ms: 4_000,
+    };
+
+    fn read_retry(&self) -> ReadRetry {
+        ReadRetry::bounded(
+            self.attempts,
+            Duration::from_millis(self.initial_ms),
+            Duration::from_millis(self.max_ms),
+        )
+    }
 }
 
 pub trait Publishes: Send + Sync + 'static {
     fn publication(delivered: &Delivered<'_>) -> Result<Publication, String>;
+
+    fn requests_a_check(_output: &Value) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,7 +133,15 @@ pub fn tail<P: Publishes>() -> Vec<TailStep<'static>> {
 
 pub fn checked_tail<P: Publishes>() -> Vec<TailStep<'static>> {
     let mut steps = forge_tail::<P>();
-    steps.push(claimed(CHECK_SEGMENT, ENSURE_CHECK_REQUESTED, &check::<P>));
+    steps.push(TailStep {
+        segment: CHECK_SEGMENT,
+        kind: EffectName::shipped(ENSURE_CHECK_REQUESTED),
+        delivery: DeliveryClass::Claimed,
+        effect: TailEffect::Guarded {
+            when: &P::requests_a_check,
+            build: &check::<P>,
+        },
+    });
     steps.push(claimed(LINK_SEGMENT, JIRA_PULL_REQUEST_LINKED, &link::<P>));
     steps.push(claimed(
         TRANSITION_SEGMENT,
@@ -284,6 +316,7 @@ fn check<P: Publishes>(delivered: &Delivered<'_>) -> Built {
             branch: publication.branch,
             project: delivered.project.to_string(),
             invocation_ref: delivered.invocation_ref.to_string(),
+            reads: publication.check_reads.unwrap_or(CheckReads::DOCUMENTED),
         },
         RUN_PREFIX,
     )))
@@ -378,6 +411,7 @@ enum Holding {
         branch: String,
         project: String,
         invocation_ref: String,
+        reads: CheckReads,
     },
     PullRequest {
         repo: String,
@@ -448,7 +482,7 @@ impl<O: IntegrationOperation + Clone + 'static> Destination<O> {
 
     fn read_retry(&self) -> ReadRetry {
         match self.holding {
-            Holding::Check { .. } => ReadRetry::bounded(RUN_READS, RUN_READ_INITIAL, RUN_READ_MAX),
+            Holding::Check { reads, .. } => reads.read_retry(),
             _ => ReadRetry::none(),
         }
     }
@@ -710,6 +744,7 @@ impl<O: IntegrationOperation + Clone + 'static> DestinationFacts for Destination
                 branch,
                 project,
                 invocation_ref,
+                ..
             } => {
                 let requested = EnsureCheckRequested::new(
                     repo.clone(),

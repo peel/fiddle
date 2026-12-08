@@ -176,6 +176,7 @@ impl Committing {
             extends: Some(committed.head_sha),
             ticket: None,
             check_workflow: None,
+            check_reads: None,
         })
     }
 }

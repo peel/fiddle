@@ -9,14 +9,14 @@ use fiddle_runtime::effect::{
 use fiddle_runtime::factory::evaluation::{
     Judgment, ReviewRequest, ReviewUnavailable, SemanticReviewer,
 };
-use fiddle_runtime::factory::publication::{noted_already, Noting, TrackerNote};
+use fiddle_runtime::factory::publication::{noted_already, CheckReads, Noting, TrackerNote};
 use fiddle_runtime::factory::registry::Registration;
 use fiddle_runtime::factory::runner::Editor;
 use fiddle_runtime::factory::sources::{FactSource, Facts, JiraIssue};
 use fiddle_runtime::gateway::Gateway;
 use fiddle_runtime::jira::{AddComment, ConfiguredNames, JiraError, JiraHttp, MarkedComment};
 use fiddle_runtime::toil::factory::{
-    refused, rejected, tail, validator, AmbiguityGate, Planned, Ticket, Toil, ToilEditor,
+    checked_tail, refused, rejected, validator, AmbiguityGate, Planned, Ticket, Toil, ToilEditor,
     ToilReviewer, ORACLE_ROOT, TICKET, TOIL,
 };
 use fiddle_runtime::toil::{branch, pull_request_title, Refusal, ReviewBounds};
@@ -39,7 +39,7 @@ pub const GATE: Gate = Gate {
     root: ORACLE_ROOT,
     validator,
     reviewer: unrouted,
-    tail,
+    tail: checked_tail,
     transport: Clients::protocol,
     profiles: None,
     developer: None,
@@ -161,8 +161,19 @@ fn planned(observation: &Observation<'_>, ticket: &Ticket) -> Result<Planned, Fa
         body: opened_by_fiddle(observation.reference, &config.project.name, &document),
         draft: true,
         reaching,
-        check_workflow: None,
+        check_workflow: github.workflow.clone(),
+        check_reads: Some(check_reads(&github.read_retry)),
     })
+}
+
+fn check_reads(retry: &config::ReadRetryTable) -> CheckReads {
+    let millis =
+        |duration: std::time::Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    CheckReads {
+        attempts: retry.attempts,
+        initial_ms: millis(retry.initial.as_duration()),
+        max_ms: millis(retry.max.as_duration()),
+    }
 }
 
 fn ambiguity_gate(

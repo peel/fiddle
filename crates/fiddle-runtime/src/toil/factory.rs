@@ -27,7 +27,9 @@ use crate::factory::evaluation::{
     Validator,
 };
 use crate::factory::plan::{step, Plan, PlanError, PureStep, StepFailure};
-use crate::factory::publication::{self, Notes, Publication, Publishes, TicketTarget, TrackerNote};
+use crate::factory::publication::{
+    self, CheckReads, Notes, Publication, Publishes, TicketTarget, TrackerNote,
+};
 use crate::factory::registry::{Capability, ContractRequirements, EffectAuthority};
 use crate::factory::runner::{Delivered, Edit, Editor, TailStep};
 use crate::factory::sources::JIRA_ISSUE;
@@ -97,6 +99,8 @@ pub struct Planned {
     pub reaching: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_reads: Option<CheckReads>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -736,7 +740,15 @@ impl Publishes for Publishing {
                 reaching: planned.reaching,
             }),
             check_workflow: planned.check_workflow,
+            check_reads: planned.check_reads,
         })
+    }
+
+    fn requests_a_check(output: &Value) -> bool {
+        matches!(
+            serde_json::from_value::<Concluded>(output.clone()),
+            Ok(Concluded::Finished(change)) if change.publication.check_workflow.is_some()
+        )
     }
 }
 
@@ -897,6 +909,7 @@ mod tests {
             draft: true,
             reaching: "In Review".to_string(),
             check_workflow: None,
+            check_reads: None,
         }
     }
 
@@ -1046,6 +1059,30 @@ mod tests {
             Some("verify.yml")
         );
         assert_eq!(published(&finished()).unwrap().check_workflow, None);
+        assert!(Publishing::requests_a_check(&output));
+        assert!(!Publishing::requests_a_check(&finished()));
+        assert!(!Publishing::requests_a_check(
+            &json!({"terminal": "no_change", "payload": {"reason": "r"}})
+        ));
+        let reads = CheckReads {
+            attempts: 6,
+            initial_ms: 250,
+            max_ms: 2_000,
+        };
+        let mut planned_reads = planned();
+        planned_reads.check_workflow = Some("verify.yml".to_string());
+        planned_reads.check_reads = Some(reads);
+        let read = json!({"terminal": "finished", "payload": {
+            "issue": "ISP-42", "revision": "2026-08-30T10:00:00Z",
+            "summary": "corrected it", "files": ["src/lib.rs"], "publication": planned_reads}});
+        assert_eq!(published(&read).unwrap().check_reads, Some(reads));
+        assert!(
+            serde_json::to_value(planned())
+                .unwrap()
+                .get("check_reads")
+                .is_none(),
+            "a plan with no read bound serializes as before"
+        );
         let refused = delivering(&finished(), &[], |delivered| {
             match checked_tail()[2].effect {
                 TailEffect::Claimed(build) => build(delivered).err().map(|error| error.to_string()),

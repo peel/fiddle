@@ -1717,6 +1717,7 @@ impl Publishes for Published {
             extends: publishing.extends,
             ticket: None,
             check_workflow: None,
+            check_reads: None,
         })
     }
 }

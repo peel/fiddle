@@ -3531,6 +3531,30 @@ mod tests {
     }
 
     #[test]
+    fn the_toil_tail_gives_the_check_request_its_deployment_rule() {
+        let config: Config = toml::from_str(
+            "[project]\nname = \"p\"\n\n[stub]\nroot = \"s\"\n\n[report]\ndir = \"r\"\n\n\
+             [github]\nrepo = \"acme/r\"\nbase = \"main\"\n\
+             token = { env = \"FIDDLE_GITHUB_TOKEN\" }\n\n\
+             [github.policy]\nensure_check_requested = \"deny\"\n",
+        )
+        .unwrap();
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let steps = (toil::GATE.tail)();
+        let held: Vec<&TailStep<'_>> = steps.iter().collect();
+        let check = EffectName::shipped(fiddle_runtime::core::ENSURE_CHECK_REQUESTED);
+        assert!(steps.iter().any(|step| step.kind == check));
+        assert_eq!(
+            run_policy(&config, &store, &held).rule_for(&check),
+            DeploymentRule::Deny
+        );
+    }
+
+    #[test]
     fn each_blocking_cause_maps_to_its_own_error_and_exit() {
         let store = RecordSettings {
             repository: PathBuf::from("record"),
