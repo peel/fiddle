@@ -3630,3 +3630,16 @@ filing does, and add a lane where the answer POST is refused with a 4xx and the 
 
 Origin: implementation (fiddle-ga86, fiddle-4izo fix RULINGS item 6)
 Tags: #debt #effects #github
+
+### 2026-12-08 — The Jira claim time comes from the wall clock, not the injected Clock
+`FileVerdict::apply` in `crates/fiddle-runtime/src/jira/file_verdict.rs` writes `claimed_at_ms` from
+`SystemTime::now()` through `now_ms()`, while `claim::run` reads the bound of ADR 100 against its
+injected `Clock`. Two clocks decide one bound. The runtime lane holds the comparison with a test
+clock, and the acceptance lanes age the stored time, so no test drives a skew between the two.
+`EffectContext` carries no clock, so passing the injected one to the effect is not a small change.
+
+Action: give `EffectContext` the run's `Clock`, write `claimed_at_ms` from it, and add a lane where
+the two clocks disagree.
+
+Origin: evaluation (fiddle-ga86 evaluation 3, fiddle-4izo fix RULINGS item 10d)
+Tags: #debt #effects #jira
