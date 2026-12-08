@@ -266,11 +266,18 @@ impl FileVerdict {
         _authorized: &AuthorizedEffect<Self>,
     ) -> Result<(), JiraError> {
         let client = ctx.jira_client()?;
+        let claimed_at_ms = now_ms().ok_or_else(|| {
+            JiraError::NotSent(
+                "the clock reads before 1970, so no claim time could be written and no claim \
+                 or create was sent"
+                    .to_string(),
+            )
+        })?;
         let unclaimed = match client
             .api(
                 "PUT",
                 &self.claim_path(),
-                Some(&self.claiming(now_ms())),
+                Some(&self.claiming(claimed_at_ms)),
                 &ctx.cancel,
             )
             .await
@@ -331,15 +338,25 @@ impl FileVerdict {
                 Some(&self.claim(Some(&key))),
                 &ctx.cancel,
             )
-            .await?;
-        match (200..300).contains(&recorded.status) {
-            true => Ok(()),
-            false => Err(JiraError::Malformed(format!(
-                "issue {key} was created and the claim on `{}` could not be given its key: \
-                 HTTP {}",
-                self.anchor, recorded.status
-            ))),
-        }
+            .await;
+        self.recorded(key, recorded)
+    }
+
+    fn recorded(
+        &self,
+        key: String,
+        recorded: Result<crate::jira::http::JiraResponse, JiraError>,
+    ) -> Result<(), JiraError> {
+        let cause = match recorded {
+            Ok(answered) if (200..300).contains(&answered.status) => return Ok(()),
+            Ok(answered) => format!("HTTP {}", answered.status),
+            Err(failed) => failed.to_string(),
+        };
+        Err(JiraError::Unrecorded {
+            key,
+            anchor: self.anchor.clone(),
+            cause,
+        })
     }
 
     async fn withdrawn(&self, ctx: &EffectContext) {
@@ -377,11 +394,15 @@ impl FileVerdict {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+fn now_ms() -> Option<u64> {
+    since_the_epoch(std::time::SystemTime::now())
+}
+
+fn since_the_epoch(at: std::time::SystemTime) -> Option<u64> {
+    at.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .filter(|ms| *ms > 0)
 }
 
 fn search_path(jql: &str, token: Option<&str>) -> String {
@@ -470,6 +491,43 @@ mod tests {
                 "the table holds {outcome:?}, so it cannot pass with every status mapped alike"
             );
         }
+    }
+
+    #[test]
+    fn a_key_that_could_not_be_recorded_after_the_create_is_unknown_whatever_the_cause() {
+        for cause in [
+            JiraError::Unconnected("cancelled before the request was sent".into()),
+            JiraError::Unconnected("connection refused".into()),
+            JiraError::Unreachable("connection reset".into()),
+        ] {
+            let said = cause.to_string();
+            let unrecorded = verdict()
+                .recorded("IDENT-7".to_string(), Err(cause))
+                .unwrap_err();
+            assert_eq!(
+                unrecorded.outcome(EffectPhase::Apply),
+                EffectOutcome::Unknown,
+                "{unrecorded}"
+            );
+            assert_eq!(
+                unrecorded.to_string(),
+                format!(
+                    "issue IDENT-7 was created and the claim on `IDENT-1` could not be given its \
+                     key: {said}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_clock_before_1970_names_no_claim_time() {
+        let before = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(since_the_epoch(before), None);
+        assert_eq!(since_the_epoch(std::time::UNIX_EPOCH), None);
+        assert_eq!(
+            since_the_epoch(std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_000)),
+            Some(1_000)
+        );
     }
 
     #[test]

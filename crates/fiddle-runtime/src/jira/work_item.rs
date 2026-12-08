@@ -317,6 +317,7 @@ mod tests {
             JiraError::Refused(_) => "refused",
             JiraError::Unclaimed { .. } => "unclaimed",
             JiraError::SentUnsettled { .. } => "sent unsettled",
+            JiraError::Unrecorded { .. } => "unrecorded",
             JiraError::Unreachable(_) => "unreachable",
             JiraError::Unconnected(_) => "unconnected",
             JiraError::TimedOut(_) => "timed out",

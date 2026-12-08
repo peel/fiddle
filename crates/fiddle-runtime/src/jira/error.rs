@@ -30,6 +30,15 @@ pub enum JiraError {
     Unclaimed { anchor: String, cause: String },
 
     #[error(
+        "issue {key} was created and the claim on `{anchor}` could not be given its key: {cause}"
+    )]
+    Unrecorded {
+        key: String,
+        anchor: String,
+        cause: String,
+    },
+
+    #[error(
         "the create was sent and {said}, so whether an issue carries `{marker}` is unknown \
          until one can be read"
     )]
@@ -84,6 +93,7 @@ impl AdapterError for JiraError {
                 JiraError::Claimed { .. }
                 | JiraError::Malformed(_)
                 | JiraError::SentUnsettled { .. }
+                | JiraError::Unrecorded { .. }
                 | JiraError::TimedOut(_)
                 | JiraError::Unreachable(_) => EffectOutcome::Unknown,
             },
@@ -105,6 +115,7 @@ impl AdapterError for JiraError {
             | JiraError::Refused(_)
             | JiraError::Unclaimed { .. }
             | JiraError::SentUnsettled { .. }
+            | JiraError::Unrecorded { .. }
             | JiraError::Unconnected(_)
             | JiraError::TimedOut(_)
             | JiraError::NotSent(_) => RetryAdvice::default(),
@@ -117,6 +128,7 @@ impl AdapterError for JiraError {
             | JiraError::RateLimited(_)
             | JiraError::Claimed { .. }
             | JiraError::SentUnsettled { .. }
+            | JiraError::Unrecorded { .. }
             | JiraError::Unconnected(_)
             | JiraError::TimedOut(_)
             | JiraError::Unreachable(_) => true,
@@ -144,6 +156,7 @@ impl AdapterError for JiraError {
             | JiraError::Refused(_)
             | JiraError::Unclaimed { .. }
             | JiraError::SentUnsettled { .. }
+            | JiraError::Unrecorded { .. }
             | JiraError::Unreachable(_)
             | JiraError::Unconnected(_)
             | JiraError::TimedOut(_)
@@ -172,6 +185,7 @@ mod tests {
             JiraError::Refused(_) => "refused",
             JiraError::Unclaimed { .. } => "unclaimed",
             JiraError::SentUnsettled { .. } => "sent unsettled",
+            JiraError::Unrecorded { .. } => "unrecorded",
             JiraError::Unreachable(_) => "unreachable",
             JiraError::Unconnected(_) => "unconnected",
             JiraError::TimedOut(_) => "timed out",
@@ -203,6 +217,11 @@ mod tests {
             JiraError::SentUnsettled {
                 marker: "fx-abc123".into(),
                 said: "the site answered HTTP 503".into(),
+            },
+            JiraError::Unrecorded {
+                key: "IDENT-7".into(),
+                anchor: "IDENT-1".into(),
+                cause: "HTTP 503".into(),
             },
             JiraError::Unreachable("connection refused".into()),
             JiraError::Unconnected("connection refused".into()),
@@ -249,6 +268,11 @@ mod tests {
             JiraError::SentUnsettled {
                 marker: planted.into(),
                 said: planted.into(),
+            },
+            JiraError::Unrecorded {
+                key: planted.into(),
+                anchor: planted.into(),
+                cause: planted.into(),
             },
             JiraError::Unreachable(planted.into()),
             JiraError::Unconnected(planted.into()),
@@ -327,6 +351,15 @@ mod tests {
                  `fx-abc123` is unknown until one can be read",
             ),
             (
+                JiraError::Unrecorded {
+                    key: "IDENT-7".into(),
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
+                },
+                "issue IDENT-7 was created and the claim on `IDENT-1` could not be given its key: \
+                 HTTP 503",
+            ),
+            (
                 JiraError::Unreachable("connection refused".into()),
                 "the site could not be reached: connection refused",
             ),
@@ -402,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sixteen_jira_failures_read_as_sixteen_failures() {
+    fn the_seventeen_jira_failures_read_as_seventeen_failures() {
         let cases = cases();
         let mut named: Vec<&str> = cases.iter().map(variant).collect();
         named.sort_unstable();
@@ -424,7 +457,8 @@ mod tests {
                 "unclaimed",
                 "unconfigured",
                 "unconnected",
-                "unreachable"
+                "unreachable",
+                "unrecorded"
             ],
             "every variant of JiraError has a case here"
         );
@@ -486,6 +520,14 @@ mod tests {
                 EffectOutcome::Unknown,
             ),
             (
+                JiraError::Unrecorded {
+                    key: "IDENT-7".into(),
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
+                },
+                EffectOutcome::Unknown,
+            ),
+            (
                 JiraError::Unreachable("connection refused".into()),
                 EffectOutcome::Unknown,
             ),
@@ -543,6 +585,7 @@ mod tests {
             [
                 "malformed",
                 "sent unsettled",
+                "unrecorded",
                 "unreachable",
                 "timed out",
                 "claimed"
@@ -645,6 +688,14 @@ mod tests {
                 },
                 true,
             ),
+            (
+                JiraError::Unrecorded {
+                    key: "IDENT-7".into(),
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
+                },
+                true,
+            ),
             (JiraError::Unreachable("connection refused".into()), true),
             (JiraError::Unconnected("connection refused".into()), true),
             (JiraError::TimedOut("HTTP 408".into()), true),
@@ -700,6 +751,7 @@ mod tests {
                 "absent or refused",
                 "rate limited",
                 "sent unsettled",
+                "unrecorded",
                 "unreachable",
                 "unconnected",
                 "timed out",
@@ -761,6 +813,14 @@ mod tests {
                 JiraError::SentUnsettled {
                     marker: "fx-abc123".into(),
                     said: "the site answered HTTP 503".into(),
+                },
+                None,
+            ),
+            (
+                JiraError::Unrecorded {
+                    key: "IDENT-7".into(),
+                    anchor: "IDENT-1".into(),
+                    cause: "HTTP 503".into(),
                 },
                 None,
             ),

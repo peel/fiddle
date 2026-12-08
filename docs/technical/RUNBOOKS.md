@@ -585,6 +585,14 @@ the second reads the check runs on the candidate commit. `[agent]
 max_capability_attempts` must be at least 2, because a bound of 1 stops the
 second run before it reads anything.
 
+### A filing claim that no run settles
+
+A claim on the ledger issue with no `filed` key and no `claimed_at_ms` was
+written before ADR 100, or by the legacy route, and no run settles it. Search the
+filing project for the marker label the suspension names. If one issue carries
+it, write its key into the claim property as `filed`. If none does, delete the
+property `/rest/api/3/issue/<ledger>/properties/<marker>`, and the next run files.
+
 ## The toil route, which works one labelled Jira ticket
 
 `fiddle run jira:KEY` with no `--capability` flag selects `toil`. It is not a

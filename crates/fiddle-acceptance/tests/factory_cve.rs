@@ -223,6 +223,8 @@ enum Write {
 #[derive(Default)]
 struct Held {
     lose_create_answer: bool,
+    closes_after_the_create: bool,
+    closed: bool,
     down: bool,
     refusing: Option<(Write, u16, usize)>,
     issues: Vec<Issue>,
@@ -254,13 +256,18 @@ impl Tracker {
             next: 100,
             ..Held::default()
         }));
-        let serving = Arc::clone(&held);
-        std::thread::spawn(move || {
-            while let Ok((stream, _)) = listener.accept() {
-                let _ = tracked(stream, &serving);
-            }
-        });
+        listening(listener, Arc::clone(&held));
         Tracker { port, held }
+    }
+
+    fn closes_after_the_create(&self) {
+        self.state().closes_after_the_create = true;
+    }
+
+    fn reopens(&self) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", self.port)).unwrap();
+        self.state().closed = false;
+        listening(listener, Arc::clone(&self.held));
     }
 
     fn base_url(&self) -> String {
@@ -367,6 +374,21 @@ fn decoded(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn listening(listener: std::net::TcpListener, held: Arc<Mutex<Held>>) {
+    std::thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            let _ = tracked(stream, &held);
+            if held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .closed
+            {
+                return;
+            }
+        }
+    });
 }
 
 fn tracked(mut stream: std::net::TcpStream, held: &Arc<Mutex<Held>>) -> std::io::Result<()> {
@@ -516,6 +538,9 @@ fn answered(line: &str, sent: &str, held: &mut Held) -> (u16, String) {
                 description: fields["description"].clone(),
             });
             held.created.push(body);
+            if std::mem::take(&mut held.closes_after_the_create) {
+                held.closed = true;
+            }
             if std::mem::take(&mut held.lose_create_answer) {
                 return (0, String::new());
             }
@@ -4276,6 +4301,46 @@ fn measure_a_second_generation_that_extends_the_pull_request_the_first_opened() 
             "pull_request_writes": pulls,
         })
     );
+}
+
+#[test]
+fn a_created_issue_whose_key_could_not_be_recorded_is_unknown_and_never_filed_twice() {
+    let world = World::new(declining(), Shared::None, Checks::Failing);
+    world.leased(SHORT_LEASE);
+    world.tracker.closes_after_the_create();
+    let broke = world.observed("run", CAPABILITY, &selected());
+    let broke_phases = phases(&world);
+    let created_at_break = world.tracker.created().len();
+    world.tracker.reopens();
+    let (rerun, _) = world.after_the_lease(&selected());
+    let measured = json!({
+        "broke": broke.summary(),
+        "broke_phases": broke_phases,
+        "created_at_break": created_at_break,
+        "rerun": rerun.summary(),
+        "rerun_phases": phases(&world),
+        "created": world.tracker.created().len(),
+        "tracker": world.tracker.lines(),
+    });
+    println!("{measured:#}");
+    assert_eq!(created_at_break, 1, "{measured:#}");
+    assert_eq!(
+        broke_phases,
+        vec![json!("unknown")],
+        "the create was answered 201 and its key was never recorded, so the claim is unknown: \
+         {measured:#}"
+    );
+    assert!(
+        broke.stdout.contains("was created and the claim on"),
+        "the suspension names the created issue: {measured:#}"
+    );
+    assert_eq!(
+        world.tracker.created().len(),
+        1,
+        "the rerun reads the issue the first run made and files nothing: {measured:#}"
+    );
+    assert_eq!(rerun.code, Some(0), "{measured:#}");
+    assert_eq!(phases(&world), vec![json!("committed")], "{measured:#}");
 }
 
 #[test]
