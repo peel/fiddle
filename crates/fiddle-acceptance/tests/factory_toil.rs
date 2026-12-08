@@ -2286,3 +2286,52 @@ fn a_policy_that_gates_the_gate_question_is_refused_before_any_work() {
         refused.stderr
     );
 }
+
+#[test]
+fn a_rejection_on_the_ticket_ends_the_run_rejected_and_acts_nothing() {
+    let world = World::built("eligible", gated_script(REFUSED), LEASE, GATE_POLICY);
+    let asked = world.run(Route::Observed);
+    world.tracker.replies("70121:stranger", "approve");
+    let ignored = world.run(Route::Observed);
+    world
+        .tracker
+        .replies(DECIDER, "reject: not before the release freeze");
+    let rejected = world.run(Route::Observed);
+    let again = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exits": [asked.code, ignored.code, rejected.code, again.code],
+            "questions": world.tracker.questions(),
+            "branch": world.published_branch().is_some(),
+            "pull_requests": world.pull_requests(),
+        }),
+        json!({
+            "exits": [10, 10, 12, 12],
+            "questions": 1,
+            "branch": false,
+            "pull_requests": 0,
+        }),
+        "an unentitled approval is ignored and an entitled rejection ends the run, and a rerun \
+         ends the same way without the effect: {}",
+        json!([
+            asked.summary(),
+            ignored.summary(),
+            rejected.summary(),
+            again.summary()
+        ])
+    );
+    world.tracker.replies(DECIDER, "Rename the module too.");
+    let directed = world.run(Route::Observed);
+    assert_eq!(
+        json!({
+            "exit": directed.code,
+            "questions": world.tracker.questions(),
+            "closings": world.tracker.closings(),
+            "branch": world.published_branch().is_some(),
+        }),
+        json!({"exit": 10, "questions": 2, "closings": 1, "branch": false}),
+        "after the closed question, an entitled comment directs the work again, so the new \
+         candidate is asked about once more: {}",
+        directed.summary()
+    );
+}
