@@ -251,6 +251,7 @@ pub enum Fault {
     Interrupted,
     Rejected { status: u16 },
     Unreadable,
+    Duplicate { count: usize },
 }
 
 impl std::fmt::Display for Fault {
@@ -260,6 +261,11 @@ impl std::fmt::Display for Fault {
             Fault::Interrupted => f.write_str("the exchange broke before an answer arrived"),
             Fault::Rejected { status } => write!(f, "the destination answered status {status}"),
             Fault::Unreadable => f.write_str("the destination answer could not be read"),
+            Fault::Duplicate { count } => write!(
+                f,
+                "{count} results at the destination carry this effect's name, so none is taken \
+                 as its own"
+            ),
         }
     }
 }

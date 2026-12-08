@@ -10,7 +10,7 @@ use super::legacy::{DestinationFacts, Held, Legacy, LegacyIdentity, ShortRef};
 use super::runner::{ClaimedDestination, Delivered, DeliveryClass, TailEffect, TailStep};
 use crate::effect::{
     AdapterError, EffectContext, EffectError, EffectOutcome, EffectPhase, IntegrationOperation,
-    ObservedState,
+    ObservedState, ReadRetry, RetryAdvice,
 };
 use crate::github::checks::EnsureCheckRequested;
 use crate::github::pulls::EnsurePullRequest;
@@ -19,6 +19,7 @@ use crate::github::{encode, GhError};
 use crate::jira::canonical_revision;
 use crate::jira::comment::carries_a_marker_fiddle_writes;
 use crate::jira::{AddComment, JiraHttp, LinkPullRequest, TransitionIssue};
+use std::time::Duration;
 
 pub const BRANCH_SEGMENT: &str = "branch";
 
@@ -47,6 +48,12 @@ const COMMENT_PREFIX: &str = "comment/";
 const RUN_PREFIX: &str = "run/";
 
 const REQUESTED: &str = "requested";
+
+const RUN_READS: u32 = 4;
+
+const RUN_READ_INITIAL: Duration = Duration::from_secs(1);
+
+const RUN_READ_MAX: Duration = Duration::from_secs(4);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TicketTarget {
@@ -439,6 +446,36 @@ impl<O: IntegrationOperation + Clone + 'static> Destination<O> {
         format!("{}{}", self.prefix, state.reference().unwrap_or_default())
     }
 
+    fn read_retry(&self) -> ReadRetry {
+        match self.holding {
+            Holding::Check { .. } => ReadRetry::bounded(RUN_READS, RUN_READ_INITIAL, RUN_READ_MAX),
+            _ => ReadRetry::none(),
+        }
+    }
+
+    async fn settled(&self) -> Result<Option<O::State>, O::Error> {
+        let retry = self.read_retry();
+        let effect = self.identity.effect_id();
+        let mut reads = 0;
+        loop {
+            let observed = self.operation.inspect(&self.context).await;
+            reads += 1;
+            let advice = match &observed {
+                Ok(Some(_)) => return observed,
+                Ok(None) => RetryAdvice::default(),
+                Err(error) if !error.is_worth_reading_again() => return observed,
+                Err(error) => error.advice(),
+            };
+            if reads >= retry.attempts() {
+                return observed;
+            }
+            tokio::select! {
+                _ = self.context.cancel.cancelled() => return observed,
+                _ = tokio::time::sleep(retry.delay(reads, advice, &effect)) => {}
+            }
+        }
+    }
+
     async fn gone_head(&self) -> Option<Delivery> {
         let Holding::Branch {
             repo,
@@ -511,7 +548,7 @@ impl<O: IntegrationOperation + Clone + 'static> ClaimedDestination for Destinati
                 },
             };
         }
-        match self.operation.inspect(&self.context).await {
+        match self.settled().await {
             Ok(Some(state)) => Delivery::Delivered {
                 receipt: self.receipt(&state),
             },
@@ -520,7 +557,15 @@ impl<O: IntegrationOperation + Clone + 'static> ClaimedDestination for Destinati
                     .to_string(),
             },
             Err(error) => Delivery::Unknown {
-                reason: format!("the destination took the write and could not be read: {error}"),
+                reason: match error.duplicates() {
+                    Some(count) => format!(
+                        "the destination took the write and then showed {}",
+                        Fault::Duplicate { count }
+                    ),
+                    None => {
+                        format!("the destination took the write and could not be read: {error}")
+                    }
+                },
             },
         }
     }
@@ -555,6 +600,8 @@ impl<O: IntegrationOperation + Clone + 'static> ClaimedDestination for Destinati
 fn unread(error: &GhError) -> Fault {
     match error {
         GhError::Http { status, .. } => Fault::Rejected { status: *status },
+        GhError::Duplicate { count } => Fault::Duplicate { count: *count },
+        GhError::Malformed(_) => Fault::Unreadable,
         _ => Fault::Unreachable,
     }
 }

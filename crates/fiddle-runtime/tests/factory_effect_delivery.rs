@@ -486,6 +486,7 @@ fn fault_name(fault: Fault) -> String {
         Fault::Interrupted => "interrupted".to_string(),
         Fault::Rejected { status } => format!("rejected_{status}"),
         Fault::Unreadable => "unreadable".to_string(),
+        Fault::Duplicate { count } => format!("duplicate_{count}"),
     }
 }
 

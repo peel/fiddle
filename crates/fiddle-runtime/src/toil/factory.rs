@@ -782,6 +782,7 @@ mod tests {
     use super::*;
     use crate::effect::EffectContext;
     use crate::factory::artifact::{ArtifactKind, ArtifactRef, ObjectId};
+    use crate::factory::runner::TailEffect;
     use fiddle_core::Digest;
 
     const TRIGGER: &str = "fiddle/toil";
@@ -1045,6 +1046,17 @@ mod tests {
             Some("verify.yml")
         );
         assert_eq!(published(&finished()).unwrap().check_workflow, None);
+        let refused = delivering(&finished(), &[], |delivered| {
+            match checked_tail()[2].effect {
+                TailEffect::Claimed(build) => build(delivered).err().map(|error| error.to_string()),
+                _ => None,
+            }
+        });
+        assert!(
+            refused.as_deref().is_some_and(|refused| refused
+                .contains("the publication names no workflow, so no check run is requested")),
+            "{refused:?}"
+        );
     }
 
     #[test]

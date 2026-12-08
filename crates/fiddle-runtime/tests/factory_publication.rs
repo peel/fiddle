@@ -170,28 +170,10 @@ fn a_checked_tail_requests_one_check_run_and_adopts_one_already_requested() {
     assert_eq!(outcome(&first), "ran");
     assert_eq!(outcome(&second), "ran");
     assert_eq!(world.dispatches(), 1, "a rerun dispatches no second run");
-    let receipt = first.as_ref().ok().and_then(|ran| {
-        ran.effects
-            .iter()
-            .find(|stage| stage.node.as_str().ends_with(publication::CHECK_SEGMENT))
-            .and_then(|stage| stage.claim.as_ref())
-            .and_then(|claim| claim.receipt.clone())
-    });
-    assert_eq!(receipt.as_deref(), Some("run/4200"));
+    assert_eq!(check_receipt(&first).as_deref(), Some("run/4200"));
 
     let requested = World::new();
-    let target = fiddle_runtime::check_request_target(REPO, WORKFLOW, BRANCH);
-    let effect = effect_id(PROJECT, INVOCATION, ENSURE_CHECK_REQUESTED, &target);
-    std::fs::write(
-        requested.stub.join("runs_seed"),
-        json!([{
-            "name": fiddle_runtime::github::run_name(&effect),
-            "status": "queued",
-            "head_branch": BRANCH,
-        }])
-        .to_string(),
-    )
-    .unwrap();
+    seeded_runs(&requested, &[this_run_name()]);
     let adopted = requested.run_tail(
         &requested.issue_at("r1", b"the ticket"),
         &publication::checked_tail::<Checked>(),
@@ -202,6 +184,96 @@ fn a_checked_tail_requests_one_check_run_and_adopts_one_already_requested() {
         0,
         "a run the legacy route already requested is adopted, not requested again"
     );
+    assert_eq!(check_receipt(&adopted).as_deref(), Some("run/4200"));
+}
+
+fn check_receipt(ran: &Result<Ran, EditError>) -> Option<String> {
+    ran.as_ref().ok().and_then(|ran| {
+        ran.effects
+            .iter()
+            .find(|stage| stage.node.as_str().ends_with(publication::CHECK_SEGMENT))
+            .and_then(|stage| stage.claim.as_ref())
+            .and_then(|claim| claim.receipt.clone())
+    })
+}
+
+fn seeded_runs(world: &World, names: &[String]) {
+    let runs: Vec<Value> = names
+        .iter()
+        .map(|name| json!({"name": name, "status": "queued", "head_branch": BRANCH}))
+        .collect();
+    std::fs::write(world.stub.join("runs_seed"), Value::Array(runs).to_string()).unwrap();
+}
+
+fn this_run_name() -> String {
+    let target = fiddle_runtime::check_request_target(REPO, WORKFLOW, BRANCH);
+    fiddle_runtime::github::run_name(&effect_id(
+        PROJECT,
+        INVOCATION,
+        ENSURE_CHECK_REQUESTED,
+        &target,
+    ))
+}
+
+#[test]
+fn a_check_run_listed_late_within_the_read_bound_is_delivered_with_one_dispatch() {
+    let world = World::new();
+    std::fs::write(world.stub.join("runs_listed_from_read"), "3").unwrap();
+    let ran = world.run_tail(
+        &world.issue_at("r1", b"the ticket"),
+        &publication::checked_tail::<Checked>(),
+    );
+    assert_eq!(outcome(&ran), "ran");
+    assert_eq!(world.dispatches(), 1);
+    assert_eq!(check_receipt(&ran).as_deref(), Some("run/4200"));
+}
+
+#[test]
+fn a_check_run_listed_after_the_read_bound_is_unknown_and_its_resume_dispatches_nothing() {
+    let world = World::new();
+    let facts = world.issue_at("r1", b"the ticket");
+    std::fs::write(world.stub.join("runs_listed_from_read"), "50").unwrap();
+    let unknown = world.run_tail(&facts, &publication::checked_tail::<Checked>());
+    assert_eq!(outcome(&unknown), "suspended unresolved_effect");
+    assert_eq!(world.dispatches(), 1);
+    std::fs::remove_file(world.stub.join("runs_listed_from_read")).unwrap();
+    let resumed = world.run_tail(&facts, &publication::checked_tail::<Checked>());
+    assert_eq!(outcome(&resumed), "ran");
+    assert_eq!(world.dispatches(), 1, "the resume adopts the run it lost");
+    assert_eq!(check_receipt(&resumed).as_deref(), Some("run/4200"));
+}
+
+#[test]
+fn two_runs_with_this_effect_s_name_are_named_and_neither_is_taken() {
+    let world = World::new();
+    seeded_runs(&world, &[this_run_name(), this_run_name()]);
+    let ran = world.run_tail(
+        &world.issue_at("r1", b"the ticket"),
+        &publication::checked_tail::<Checked>(),
+    );
+    let told = outcome(&ran);
+    assert!(
+        told.contains("2 results at the destination carry this effect's name"),
+        "{told}"
+    );
+    assert_eq!(world.dispatches(), 0);
+}
+
+#[test]
+fn a_full_page_of_runs_is_refused_and_nothing_is_dispatched() {
+    let world = World::new();
+    let others: Vec<String> = (0..100).map(|at| format!("someone-else-{at}")).collect();
+    seeded_runs(&world, &others);
+    let ran = world.run_tail(
+        &world.issue_at("r1", b"the ticket"),
+        &publication::checked_tail::<Checked>(),
+    );
+    let told = outcome(&ran);
+    assert!(
+        told.contains("the destination did not settle `ensure_check_requested`: the destination answer could not be read"),
+        "{told}"
+    );
+    assert_eq!(world.dispatches(), 0);
 }
 
 fn exercise(input: Value) -> Value {

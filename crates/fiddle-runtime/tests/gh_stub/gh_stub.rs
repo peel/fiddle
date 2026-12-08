@@ -579,9 +579,16 @@ fn world_answer(dir: &Path, key: &str, path: &str) -> (u16, String) {
                 return (status, format!(r#"{{"message":"scripted {status}"}}"#));
             }
         }
+        let read = std::fs::read_to_string(dir.join("runs_reads"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u16>().ok())
+            .unwrap_or(0)
+            + 1;
+        std::fs::write(dir.join("runs_reads"), read.to_string()).unwrap();
+        let lagging = unreadable(dir, "runs_listed_from_read").is_some_and(|from| from > read);
         let dispatched = landed
             .iter()
-            .filter(|w| landed_key(w, "dispatches"))
+            .filter(|w| !lagging && landed_key(w, "dispatches"))
             .map(|w| {
                 let body = parse(w["body"].as_str().unwrap_or("{}"));
                 serde_json::json!({

@@ -3655,3 +3655,28 @@ that a pass or a failure does not depend on load.
 Origin: evaluation (fiddle-4izo U6, RULINGS item 4b)
 Owner: F8 (fiddle-4izo)
 Tags: #debt #test #cve
+
+### 2026-12-08 — A check run handed over from the legacy route, and the run's name
+U7 of fiddle-4izo lets toil's observed tail request a check run (`publication::checked_tail`). Before
+it dispatches, the step reads the workflow's dispatched runs on the branch and adopts a run named for
+this effect, so a run the legacy `publish_change` already requested is not requested twice. Three
+points rest on facts no test in the tree can settle:
+
+- The handover works only if the legacy run and the observed step derive the same effect id: the
+  same project, invocation, effect name and `check_request_target(repo, workflow, branch)`.
+- A run is found by its name, so the deployment's workflow must set
+  `run-name: fiddle-${{ inputs.fiddle_effect_id }}`. A workflow without that line gets a run named
+  for the workflow, the read finds nothing, and every resume dispatches again.
+- `EnsureCheckRequested::inspect` (`crates/fiddle-runtime/src/github/checks.rs:381`) matches the
+  listed run's `name`. GitHub may carry the `run-name` value in `display_title` and keep the workflow
+  name in `name`. One live probe against a workflow with `run-name` settles which field to read.
+
+The read asks for 100 runs a page and refuses a full page, so a busy branch with 100 or more
+dispatched runs is refused rather than read past its first page.
+
+Action: run the live probe, fix the field if it is `display_title`, document the `run-name`
+requirement in the operator docs, and page the read if a full page is ever met in practice.
+
+Origin: evaluation (fiddle-4izo U7, Task 7.4, RULINGS item 11c)
+Owner: F8 (fiddle-4izo)
+Tags: #debt #github #toil

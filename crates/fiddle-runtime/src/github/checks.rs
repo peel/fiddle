@@ -235,6 +235,8 @@ impl ObservedState for WorkflowRun {
     }
 }
 
+pub const RUNS_PAGE: usize = 100;
+
 #[derive(Clone)]
 pub struct EnsureCheckRequested {
     repo: String,
@@ -275,7 +277,7 @@ impl EnsureCheckRequested {
 
     fn runs_path(&self) -> String {
         format!(
-            "/repos/{}/actions/workflows/{}/runs?branch={}&event=workflow_dispatch",
+            "/repos/{}/actions/workflows/{}/runs?branch={}&event=workflow_dispatch&per_page={RUNS_PAGE}",
             self.repo,
             self.workflow,
             encode(&self.git_ref),
@@ -366,6 +368,13 @@ impl IntegrationOperation for EnsureCheckRequested {
             ))
         })?;
 
+        if runs.len() >= RUNS_PAGE {
+            return Err(GhError::Malformed(format!(
+                "{} listed a full page of {RUNS_PAGE} runs, so a run of this effect may be on a \
+                 later page and none is read",
+                self.runs_path()
+            )));
+        }
         let wanted = self.run_name();
         let ours: Vec<&serde_json::Value> = runs
             .iter()
