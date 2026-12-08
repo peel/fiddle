@@ -3643,3 +3643,16 @@ the two clocks disagree.
 
 Origin: evaluation (fiddle-ga86 evaluation 3, fiddle-4izo fix RULINGS item 10d)
 Tags: #debt #effects #jira
+
+### 2026-12-08 — A Jira question is posted and then read back with `?`
+`JiraConversation::request` in `crates/fiddle-runtime/src/jira/conversation.rs` (lines 214-216 at
+9b68c299) applies the question, then calls `inspect(...).await?`. A post that landed followed by a
+read that fails returns `ConversationError::Site`, which says nothing about the post. No production
+caller drives this path today. It is not the shape of the ga86 key-write duplicate, because a
+question is found again by its marker before it is posted again.
+
+Action: map a failed read after a landed post to an error that names the post as made, and add a
+lane where the read after the post fails.
+
+Origin: implementation (fiddle-ga86 item 9a audit, fiddle-4izo fix RULINGS item 14e)
+Tags: #debt #jira #decision

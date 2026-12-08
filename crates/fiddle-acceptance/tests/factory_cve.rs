@@ -378,20 +378,18 @@ fn decoded(text: &str) -> String {
 
 fn listening(listener: std::net::TcpListener, held: Arc<Mutex<Held>>) {
     std::thread::spawn(move || {
-        while let Ok((stream, _)) = listener.accept() {
-            let _ = tracked(stream, &held);
-            if held
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .closed
-            {
-                return;
-            }
+        let mut open = Some(listener);
+        while let Some(Ok((stream, _))) = open.as_ref().map(std::net::TcpListener::accept) {
+            let _ = tracked(stream, &held, &mut open);
         }
     });
 }
 
-fn tracked(mut stream: std::net::TcpStream, held: &Arc<Mutex<Held>>) -> std::io::Result<()> {
+fn tracked(
+    mut stream: std::net::TcpStream,
+    held: &Arc<Mutex<Held>>,
+    open: &mut Option<std::net::TcpListener>,
+) -> std::io::Result<()> {
     use std::io::{Read, Write};
     let mut request = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -427,12 +425,16 @@ fn tracked(mut stream: std::net::TcpStream, held: &Arc<Mutex<Held>>) -> std::io:
         .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
         .map(|(_, value)| value.trim().to_string())
         .unwrap_or_default();
-    let (status, body) = {
+    let (status, body, closing) = {
         let mut held = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         held.lines.push(line.clone());
         held.authorizations.push(authorization);
-        answered(&line, &sent, &mut held)
+        let (status, body) = answered(&line, &sent, &mut held);
+        (status, body, held.closed)
     };
+    if closing {
+        open.take();
+    }
     if status == 0 {
         return Ok(());
     }

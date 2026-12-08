@@ -588,10 +588,23 @@ second run before it reads anything.
 ### A filing claim that no run settles
 
 A claim on the ledger issue with no `filed` key and no `claimed_at_ms` was
-written before ADR 100, or by the legacy route, and no run settles it. Search the
-filing project for the marker label the suspension names. If one issue carries
-it, write its key into the claim property as `filed`. If none does, delete the
-property `/rest/api/3/issue/<ledger>/properties/<marker>`, and the next run files.
+written before ADR 100, and no run settles it. Before you change it, find out
+whether the ticket exists. If the suspension names an issue ("issue <key> was
+created and ..."), read that issue directly. Otherwise search the filing project
+for the marker label, and only once the claim is more than 24 hours old, so that
+the search index has admitted any issue the run created.
+
+If an issue carries the marker, write its key into the claim property as
+`filed`. On either route the next run settles the claim as filed and files
+nothing.
+
+If no issue carries it, what to do depends on the route. On the legacy route,
+delete the property `/rest/api/3/issue/<ledger>/properties/<marker>`, and the next
+run files. On the observed route a deleted property does not help: an inspection
+that finds neither a claim nor an issue proves nothing, so the claim stays
+unknown. Write `claimed_at_ms` into the property instead, set to a time more than
+24 hours ago, and leave out `filed`. The next run settles the claim by absence
+(ADR 100) and files once.
 
 ## The toil route, which works one labelled Jira ticket
 
