@@ -467,11 +467,7 @@ impl RecordSettings {
                 | GateError::Unrecorded(_)
                 | GateError::Unclosed(_) => FactoryError::TailIncomplete { reason },
             },
-            RunError::Declined { .. } => FactoryError::Rejected {
-                reason,
-                effects: Vec::new(),
-                output: None,
-            },
+            RunError::Declined { .. } => FactoryError::Declined { reason },
             RunError::NotSent { .. } => FactoryError::TailIncomplete { reason },
             RunError::Displaced { .. } => FactoryError::CandidateDisplaced { reason },
             RunError::Exhausted { .. } => FactoryError::BudgetExhausted { reason },
@@ -1602,6 +1598,13 @@ pub enum FactoryError {
         current: Option<String>,
     },
 
+    #[error("an entitled person refused the effect: {reason}")]
+    #[diagnostic(
+        code(fiddle::factory::declined),
+        help("a later run ends the same way; a new comment on the ticket directs the work again")
+    )]
+    Declined { reason: String },
+
     #[error("independent acceptance rejected the candidate: {reason}")]
     #[diagnostic(code(fiddle::factory::rejected))]
     Rejected {
@@ -1763,7 +1766,7 @@ impl FactoryError {
             | FactoryError::AdmissionHeld { .. }
             | FactoryError::CandidateDisplaced { .. }
             | FactoryError::ScratchUnavailable { .. } => Exit::Retryable,
-            FactoryError::Rejected { .. } => Exit::Rejected,
+            FactoryError::Rejected { .. } | FactoryError::Declined { .. } => Exit::Rejected,
             FactoryError::RecordAwaiting { .. }
             | FactoryError::TailAwaiting { .. }
             | FactoryError::JoinWaiting { .. }
@@ -3702,6 +3705,30 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_by_an_entitled_person_exits_12_and_names_no_acceptance() {
+        let store = RecordSettings {
+            repository: PathBuf::from("record"),
+            remote: "/srv/record.git".to_string(),
+            policy: DeploymentRule::Allow,
+        };
+        let refused = store.run_refusal(RunError::Declined {
+            segment: "branch".to_string(),
+            reason: "not before the release freeze".to_string(),
+        });
+        let said = refused.to_string();
+        assert_eq!(
+            (
+                matches!(refused, FactoryError::Declined { .. }),
+                crate::exit::code(refused.exit()),
+                said.contains("an entitled person refused the effect"),
+                said.contains("acceptance"),
+            ),
+            (true, 12, true, false),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn each_fan_out_refusal_maps_to_its_own_error_and_exit() {
         use fiddle_runtime::agent::account::Refused;
         use fiddle_runtime::core::Digest;
@@ -3716,6 +3743,7 @@ mod tests {
             let named = match &error {
                 FactoryError::JoinWaiting { .. } => "join_waiting",
                 FactoryError::Rejected { .. } => "rejected",
+                FactoryError::Declined { .. } => "declined",
                 FactoryError::RecordMoved { .. } => "record_moved",
                 FactoryError::RecordUnavailable { .. } => "record_unavailable",
                 FactoryError::BudgetExhausted { .. } => "budget_exhausted",

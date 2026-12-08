@@ -2320,6 +2320,14 @@ fn a_rejection_on_the_ticket_ends_the_run_rejected_and_acts_nothing() {
             again.summary()
         ])
     );
+    assert!(
+        rejected
+            .stderr
+            .contains("an entitled person refused the effect")
+            && !rejected.stderr.contains("independent acceptance"),
+        "the refusal is told as a person's, not as an acceptance rejection: {}",
+        rejected.stderr
+    );
     world.tracker.replies(DECIDER, "Rename the module too.");
     let directed = world.run(Route::Observed);
     assert_eq!(
