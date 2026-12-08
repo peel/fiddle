@@ -1085,7 +1085,9 @@ mod tests {
         );
         let refused = delivering(&finished(), &[], |delivered| {
             match checked_tail()[2].effect {
-                TailEffect::Claimed(build) => build(delivered).err().map(|error| error.to_string()),
+                TailEffect::Guarded { build, .. } => {
+                    build(delivered).err().map(|error| error.to_string())
+                }
                 _ => None,
             }
         });
