@@ -2367,3 +2367,95 @@ fn a_policy_that_gates_the_gate_question_is_refused_before_any_work() {
         refused.stderr
     );
 }
+
+fn publish_footprint(branch: bool, pull_requests: usize, checks_requested: usize) -> Value {
+    json!({
+        "branch_published": branch,
+        "pull_requests": pull_requests,
+        "checks_requested": checks_requested,
+    })
+}
+
+fn dispatches(forge: &Path) -> usize {
+    std::fs::read_to_string(forge.join("world"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry["key"]
+                .as_str()
+                .is_some_and(|key| key.starts_with("POST") && key.contains("dispatches"))
+        })
+        .count()
+}
+
+fn with_workflow(config: &Path) {
+    let document = std::fs::read_to_string(config).unwrap();
+    std::fs::write(
+        config,
+        document.replace(
+            "git = \"git\"\n",
+            "git = \"git\"\nworkflow = \"verify.yml\"\n",
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_toil_tail_does_the_publish_change_job() {
+    let legacy = World::paired("eligible", Route::Legacy);
+    let work = legacy.scenario.dir().join("fixture");
+    legacy.scenario.write_work_item("fiddle-m0-demo", "open");
+    let document = std::fs::read_to_string(legacy.scenario.config_path()).unwrap();
+    std::fs::write(
+        legacy.scenario.config_path(),
+        document.replace(
+            "git = \"git\"\n",
+            &format!(
+                "git = \"git\"\nwork = {}\nworkflow = \"verify.yml\"\n",
+                toml_string(&work)
+            ),
+        ),
+    )
+    .unwrap();
+    let published = legacy.launch(
+        &legacy.scenario.config_path(),
+        &[
+            "run",
+            "beans:fiddle-m0-demo",
+            "--capability",
+            "publish_change",
+        ],
+    );
+    let legacy_footprint = publish_footprint(
+        !support::git_says(
+            &legacy.forge.join("remote.git"),
+            &["for-each-ref", "refs/heads/"],
+        )
+        .is_empty(),
+        legacy.pull_requests(),
+        dispatches(&legacy.forge),
+    );
+
+    let observed = World::paired("eligible", Route::Observed);
+    with_workflow(&observed.observed_config);
+    let ran = observed.run(Route::Observed);
+    let observed_footprint = publish_footprint(
+        observed.published_branch().is_some(),
+        observed.pull_requests(),
+        dispatches(&observed.forge),
+    );
+
+    assert_eq!(
+        observed_footprint,
+        legacy_footprint,
+        "the toil tail does publish_change's job: {}",
+        json!({"legacy": published.summary(), "observed": ran.summary()})
+    );
+    assert_eq!(
+        legacy_footprint,
+        json!({"branch_published": true, "pull_requests": 1, "checks_requested": 1}),
+        "the legacy job itself is as publish.rs states it: {}",
+        published.summary()
+    );
+}
