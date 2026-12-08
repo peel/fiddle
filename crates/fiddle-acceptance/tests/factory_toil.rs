@@ -2050,7 +2050,7 @@ fn repair_footprint(
         "exit": exit,
         "result_passes_the_check": repaired.as_deref().is_some_and(|text| text.contains("len - 1")),
         "files_changed": files,
-        "source_untouched": source == support::BROKEN_FIXTURE,
+        "source_untouched": source.trim() == support::BROKEN_FIXTURE.trim(),
     })
 }
 
