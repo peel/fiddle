@@ -579,7 +579,13 @@ impl<'a> DeliveryExecutor<'a> {
         let authorized = self
             .authorize(&request, DeliveryClass::Claimed, conditioned)
             .await?;
-        let claim = Digest::of_fields(CLAIM_ID, &[authorized.effect_id.0.as_bytes()]);
+        let claim = Digest::of_fields(
+            CLAIM_ID,
+            &[
+                authorized.effect_id.0.as_bytes(),
+                &request.lease.generation().0 .0,
+            ],
+        );
         let bar = match barrier {
             Barrier::Unbarred => None,
             Barrier::Deadline { window_ms } => Some(DispatchBar::Deadline {

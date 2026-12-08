@@ -562,7 +562,11 @@ impl World {
             approval,
             unreadable: case.unreadable,
         });
-        let claim_id = Digest::of_fields(CLAIM_ID, &[observed_effect.0.as_bytes()]);
+        let generation = GenerationId::of(
+            &RequestKey::derive(&work_key(case.invocation), ANSWER, &[], &[]).unwrap(),
+        );
+        let claim_id =
+            Digest::of_fields(CLAIM_ID, &[observed_effect.0.as_bytes(), &generation.0 .0]);
         if case.claimed {
             self.claim_in_hand(&case, claim_id, &payload_of(Payload::Current), &resource);
         }

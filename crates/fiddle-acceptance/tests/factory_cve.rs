@@ -4230,8 +4230,7 @@ fn a_claim_past_the_bound_whose_issue_exists_settles_as_filed_and_files_nothing(
 }
 
 #[test]
-#[ignore = "the measurement for fiddle-bo7w; run with --ignored"]
-fn measure_a_second_generation_that_extends_the_pull_request_the_first_opened() {
+fn a_second_generation_extends_the_pull_request_the_first_opened() {
     let extended = [
         usage(calls(
             "write_file",
@@ -4284,9 +4283,7 @@ fn measure_a_second_generation_that_extends_the_pull_request_the_first_opened() 
         .filter(|argv| argv.contains("/pulls") && (argv.contains("POST") || argv.contains("PATCH")))
         .map(Value::String)
         .collect();
-    println!(
-        "{:#}",
-        json!({
+    let measured = json!({
             "first": first.summary(),
             "first_generation": held,
             "claims_after_first": claims_after_first,
@@ -4299,7 +4296,49 @@ fn measure_a_second_generation_that_extends_the_pull_request_the_first_opened() 
             "branches_after_second": world.remediation_branches(),
             "paid": world.gateway.served(),
             "pull_request_writes": pulls,
-        })
+    });
+    println!("{measured:#}");
+    let by = |claims: &Value, operation: &str| -> Vec<Value> {
+        claims
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|claim| claim["operation"] == json!(operation))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(first.code, Some(0), "{measured:#}");
+    assert_eq!(
+        second.code,
+        Some(0),
+        "a later generation extends the pull request the first opened: {measured:#}"
+    );
+    assert_ne!(
+        world.remediation_branches(),
+        branches_after_first,
+        "the branch moves to the second generation's candidate: {measured:#}"
+    );
+    assert_eq!(
+        measured["pull_request_writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|write| write.as_str().is_some_and(|argv| argv.contains("POST")))
+            .count(),
+        1,
+        "pull request #7 is reused and never opened twice: {measured:#}"
+    );
+    let branch_claims = by(&measured["claims_after_second"], "ensure_branch_published");
+    assert_eq!(
+        branch_claims.len(),
+        2,
+        "the record keeps both generations' branch claims: {measured:#}"
+    );
+    assert!(
+        branch_claims
+            .iter()
+            .all(|claim| claim["phase"] == json!("committed")),
+        "{measured:#}"
     );
 }
 
@@ -4341,6 +4380,32 @@ fn a_created_issue_whose_key_could_not_be_recorded_is_unknown_and_never_filed_tw
     );
     assert_eq!(rerun.code, Some(0), "{measured:#}");
     assert_eq!(phases(&world), vec![json!("committed")], "{measured:#}");
+}
+
+#[test]
+fn a_second_generation_finds_the_ticket_the_first_filed_and_files_nothing() {
+    let world = World::new(declining(), Shared::None, Checks::Failing);
+    world.leased(SHORT_LEASE);
+    let first = world.observed("run", CAPABILITY, &selected());
+    let filed = world.tracker.created().len();
+    let (second, _) = world.after_the_lease(&asked(SELECTED, "CRITICAL"));
+    let measured = json!({
+        "first": first.summary(),
+        "filed_by_the_first": filed,
+        "second": second.summary(),
+        "claims": world.claims(),
+        "created": world.tracker.created().len(),
+        "tracker": world.tracker.lines(),
+    });
+    println!("{measured:#}");
+    assert_eq!(first.code, Some(0), "{measured:#}");
+    assert_eq!(filed, 1, "{measured:#}");
+    assert_eq!(second.code, Some(0), "{measured:#}");
+    assert_eq!(
+        world.tracker.created().len(),
+        1,
+        "the second generation finds the ticket by its marker and files nothing: {measured:#}"
+    );
 }
 
 #[test]

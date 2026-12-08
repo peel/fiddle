@@ -2724,3 +2724,123 @@ fn git(dir: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
+
+#[test]
+fn a_generation_keeps_one_claim_across_its_retries_and_a_new_generation_takes_its_own() {
+    let world = World::new("jira:ISP-G");
+    let authority = world.authority("a");
+    let clock = TestClock::at(ACQUIRED_AT);
+    let first = admit(&authority, &clock, "first");
+    let adapters = Adapters::start(&world, &clock);
+    let effects = DeliveryEffects::link(LINKED).unwrap();
+    let requirements = requirements(&[CLAIMED]);
+    let cancel = CancellationToken::new();
+    let deployment = Rule(DeploymentRule::Allow);
+    let scope = scope(&deployment, &cancel);
+    let step = step(&[CLAIMED]);
+    let claimed = |lease: &Admitted| {
+        let executor = DeliveryExecutor::new(&effects, &requirements, &authority, &scope, &clock);
+        let proposal = DeliveryProposal {
+            effect: EffectName::parse(CLAIMED).unwrap(),
+            resource: RESOURCE.to_string(),
+            payload: PAYLOAD.to_string(),
+            epoch: lease.lease.epoch(),
+            precondition: None,
+        };
+        let request = DeliveryRequest {
+            lease: &lease.lease,
+            step: &step,
+            proposal: &proposal,
+            decision: None,
+        };
+        deliver(&executor, "claimed", request, &adapters)["outcome"].clone()
+    };
+    let posts = || {
+        adapters
+            .claim
+            .destination
+            .arrivals()
+            .iter()
+            .filter(|arrival| arrival.method == "POST" && arrival.body == PAYLOAD)
+            .count()
+    };
+    let claims = || {
+        world
+            .remote_record()
+            .map(|record| {
+                record
+                    .claims
+                    .iter()
+                    .map(|claim| {
+                        json!({
+                            "id": claim.id.to_string(),
+                            "phase": serde_json::to_value(claim.phase).unwrap(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    let sent = claimed(&first);
+    let retried = claimed(&first);
+    let retried_posts = posts();
+    let retried_claims = claims();
+
+    clock.set(SUCCEEDED_AT);
+    let observed = block(authority.read(&cancel)).unwrap();
+    let later = GenerationId::of(
+        &RequestKey::derive(authority.work(), "answer the brief again", &[], &[]).unwrap(),
+    );
+    let second = match block(acquire(
+        &authority,
+        &scope,
+        &clock,
+        observed.as_ref(),
+        later,
+        "second",
+        TERM_MS,
+    )) {
+        Ok(Proceeded::Ran(admitted)) => admitted,
+        other => panic!("the second generation is admitted: {:?}", other.err()),
+    };
+    let extended = claimed(&second);
+    let after = claims();
+
+    let measured = json!({
+        "first_generation": [sent, retried],
+        "posts_after_the_retry": retried_posts,
+        "claims_after_the_retry": retried_claims,
+        "second_generation": extended,
+        "posts": posts(),
+        "claims": after,
+    });
+    assert_eq!(
+        measured["first_generation"],
+        json!(["dispatched", "observed"]),
+        "{measured:#}"
+    );
+    assert_eq!(
+        retried_posts, 1,
+        "a retried generation sends once: {measured:#}"
+    );
+    assert_eq!(retried_claims.len(), 1, "{measured:#}");
+    assert_eq!(extended, json!("dispatched"), "{measured:#}");
+    assert_eq!(
+        posts(),
+        2,
+        "a new generation sends its own effect: {measured:#}"
+    );
+    assert_eq!(
+        after.len(),
+        2,
+        "the record keeps both generations' claims: {measured:#}"
+    );
+    assert_ne!(after[0]["id"], after[1]["id"], "{measured:#}");
+    assert!(
+        after
+            .iter()
+            .all(|claim| claim["phase"] == json!("committed")),
+        "{measured:#}"
+    );
+}
