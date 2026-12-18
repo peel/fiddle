@@ -4386,7 +4386,8 @@ fn a_created_issue_whose_key_could_not_be_recorded_is_unknown_and_never_filed_tw
 
 #[test]
 fn a_second_generation_finds_the_ticket_the_first_filed_and_files_nothing() {
-    let world = World::new(declining(), Shared::None, Checks::Failing);
+    let script = declining().into_iter().chain(declining()).collect();
+    let world = World::new(script, Shared::None, Checks::Failing);
     world.leased(SHORT_LEASE);
     let first = world.observed("run", CAPABILITY, &selected());
     let filed = world.tracker.created().len();
