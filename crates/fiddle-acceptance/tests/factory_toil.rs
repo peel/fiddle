@@ -1064,6 +1064,26 @@ impl World {
             .count()
     }
 
+    fn record_claims(&self) -> Vec<String> {
+        self.record_refs()
+            .iter()
+            .flat_map(|reference| {
+                let record: Value = serde_json::from_str(&support::git_says(
+                    &self.record_remote,
+                    &["show", &format!("{reference}:record.json")],
+                ))
+                .unwrap_or(Value::Null);
+                record["claims"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|claim| claim["operation"].as_str().unwrap_or_default().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     fn record_holds(&self, text: &str) -> bool {
         support::git_says(
             &self.record_remote,
@@ -2457,5 +2477,158 @@ fn the_toil_tail_does_the_publish_change_job() {
         json!({"branch_published": true, "pull_requests": 1, "checks_requested": 1}),
         "the legacy job itself is as publish.rs states it: {}",
         published.summary()
+    );
+}
+
+const CHECK_EFFECT: &str = "ensure_check_requested";
+
+const DISPATCH_SCRIPT: &str = "POST_repos_acme_icecube_actions_workflows_verify.yml_dispatches";
+
+const NAMED_WORKFLOW: &str = "git = \"git\"\nworkflow = \"verify.yml\"\n";
+
+fn without_workflow(config: &Path) {
+    let document = std::fs::read_to_string(config).unwrap();
+    assert!(document.contains(NAMED_WORKFLOW), "{document}");
+    std::fs::write(config, document.replace(NAMED_WORKFLOW, "git = \"git\"\n")).unwrap();
+}
+
+fn names_a_workflow(config: &Path) -> bool {
+    std::fs::read_to_string(config)
+        .unwrap()
+        .contains(NAMED_WORKFLOW)
+}
+
+fn stage_nodes(ran: &Launched) -> Vec<String> {
+    ran.payload()["effects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|stage| stage["node"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn check_stages(ran: &Launched) -> usize {
+    stage_nodes(ran)
+        .iter()
+        .filter(|node| node.ends_with("/check"))
+        .count()
+}
+
+#[test]
+fn a_deployment_with_no_workflow_leaves_no_trace_of_the_check_step() {
+    let world = World::paired("eligible", Route::Observed);
+    let ran = world.run(Route::Observed);
+    assert_eq!(ran.code, Some(0), "{:#}", ran.summary());
+    assert!(!names_a_workflow(&world.observed_config));
+    assert_eq!(dispatches(&world.forge), 0, "no check run is requested");
+    let nodes = stage_nodes(&ran);
+    assert!(
+        nodes.iter().any(|node| node.ends_with("/pull-request")),
+        "the other tail steps ran: {nodes:?}"
+    );
+    assert_eq!(check_stages(&ran), 0, "no check stage: {nodes:?}");
+    let claims = world.record_claims();
+    assert!(
+        claims
+            .iter()
+            .any(|claim| claim == "ensure_branch_published"),
+        "the other tail steps claimed: {claims:?}"
+    );
+    assert!(
+        !claims.iter().any(|claim| claim == CHECK_EFFECT),
+        "no check claim is recorded: {claims:?}"
+    );
+}
+
+#[test]
+fn a_policy_with_no_rule_for_the_check_still_runs_without_a_workflow() {
+    let world = World::built(
+        "eligible",
+        observed_script("eligible"),
+        LEASE,
+        "[github.policy]\n\"ensure_branch_published\" = \"allow\"\n",
+    );
+    let ran = world.run(Route::Observed);
+    assert_eq!(ran.code, Some(0), "{:#}", ran.summary());
+    assert!(world.published_branch().is_some());
+    assert_eq!(world.pull_requests(), 1);
+    assert_eq!(dispatches(&world.forge), 0);
+    assert_eq!(check_stages(&ran), 0, "{:?}", stage_nodes(&ran));
+}
+
+#[test]
+fn a_plan_made_with_a_workflow_requests_the_check_after_the_workflow_is_removed() {
+    let world = World::leasing("eligible");
+    with_workflow(&world.observed_config);
+    let refused = world.forge.join("script").join(DISPATCH_SCRIPT);
+    std::fs::write(&refused, "403 1 normal").unwrap();
+    let first = world.run(Route::Observed);
+    assert_eq!(first.code, Some(11), "{:#}", first.summary());
+    assert_eq!(dispatches(&world.forge), 0);
+    std::fs::remove_file(&refused).unwrap();
+    without_workflow(&world.observed_config);
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let resumed = world.run(Route::Observed);
+    assert_eq!(resumed.code, Some(0), "{:#}", resumed.summary());
+    assert_eq!(
+        dispatches(&world.forge),
+        1,
+        "the plan named a workflow, so the check is requested"
+    );
+    assert_eq!(check_stages(&resumed), 1, "{:?}", stage_nodes(&resumed));
+    let claims = world.record_claims();
+    assert!(
+        claims.iter().any(|claim| claim == CHECK_EFFECT),
+        "{claims:?}"
+    );
+}
+
+#[test]
+fn a_plan_made_without_a_workflow_requests_no_check_after_one_is_added() {
+    let world = World::leasing("eligible");
+    world.tracker.refuses_transitions_with(Some(429));
+    let first = world.run(Route::Observed);
+    assert_eq!(first.code, Some(11), "{:#}", first.summary());
+    world.tracker.refuses_transitions_with(None);
+    with_workflow(&world.observed_config);
+    assert!(names_a_workflow(&world.observed_config));
+    std::thread::sleep(LEASE_LAPSE);
+    world.clone_the_record();
+    let resumed = world.run(Route::Observed);
+    assert_eq!(resumed.code, Some(0), "{:#}", resumed.summary());
+    assert_eq!(
+        dispatches(&world.forge),
+        0,
+        "the plan named no workflow, so no check is requested"
+    );
+    assert_eq!(check_stages(&resumed), 0, "{:?}", stage_nodes(&resumed));
+    assert!(
+        !world
+            .record_claims()
+            .iter()
+            .any(|claim| claim == CHECK_EFFECT),
+        "{:?}",
+        world.record_claims()
+    );
+}
+
+#[test]
+fn a_deny_rule_refuses_the_check_before_it_is_requested() {
+    let world = World::built(
+        "eligible",
+        observed_script("eligible"),
+        LEASE,
+        "[github.policy]\n\"ensure_check_requested\" = \"deny\"\n",
+    );
+    with_workflow(&world.observed_config);
+    let ran = world.run(Route::Observed);
+    assert_eq!(ran.code, Some(20), "{:#}", ran.summary());
+    assert!(ran.stderr.contains(CHECK_EFFECT), "{:#}", ran.summary());
+    assert_eq!(world.pull_requests(), 1, "the steps before it ran");
+    assert_eq!(dispatches(&world.forge), 0, "nothing was dispatched");
+    assert!(
+        world.published_branch().is_some(),
+        "the steps before it ran"
     );
 }
