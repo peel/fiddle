@@ -2726,7 +2726,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn a_generation_keeps_one_claim_across_its_retries_and_a_new_generation_takes_its_own() {
+fn a_generation_keeps_one_claim_across_its_retries_and_a_new_generation_takes_its_own_without_resending(
+) {
     let world = World::new("jira:ISP-G");
     let authority = world.authority("a");
     let clock = TestClock::at(ACQUIRED_AT);
@@ -2825,11 +2826,11 @@ fn a_generation_keeps_one_claim_across_its_retries_and_a_new_generation_takes_it
         "a retried generation sends once: {measured:#}"
     );
     assert_eq!(retried_claims.len(), 1, "{measured:#}");
-    assert_eq!(extended, json!("dispatched"), "{measured:#}");
+    assert_eq!(extended, json!("observed"), "{measured:#}");
     assert_eq!(
         posts(),
-        2,
-        "a new generation sends its own effect: {measured:#}"
+        1,
+        "a new generation inspects first and sends nothing the destination holds: {measured:#}"
     );
     assert_eq!(
         after.len(),

@@ -25,13 +25,15 @@ impl ClaimPhase {
             (
                 ClaimPhase::Prepared | ClaimPhase::ProvenNotSent,
                 ClaimPhase::Applying
-            ) | (
-                ClaimPhase::Applying,
-                ClaimPhase::Committed | ClaimPhase::ProvenNotSent | ClaimPhase::Unknown
-            ) | (
-                ClaimPhase::Unknown,
-                ClaimPhase::Committed | ClaimPhase::ProvenNotSent
-            )
+            ) | (ClaimPhase::Prepared, ClaimPhase::Committed)
+                | (
+                    ClaimPhase::Applying,
+                    ClaimPhase::Committed | ClaimPhase::ProvenNotSent | ClaimPhase::Unknown
+                )
+                | (
+                    ClaimPhase::Unknown,
+                    ClaimPhase::Committed | ClaimPhase::ProvenNotSent
+                )
         )
     }
 }
@@ -284,14 +286,78 @@ pub async fn run_renewing(
                         head: observed.clone(),
                     }));
                 }
-                ClaimPhase::Prepared | ClaimPhase::ProvenNotSent => observed.clone(),
+                ClaimPhase::Prepared => observed.clone(),
+                ClaimPhase::ProvenNotSent => {
+                    return dispatch_once(
+                        authority,
+                        scope,
+                        clock,
+                        observed.clone(),
+                        lease,
+                        request.id,
+                        effect,
+                        renewer,
+                    )
+                    .await;
+                }
             }
         }
     };
-    dispatch_once(
+    inspect_before_dispatch(
         authority, scope, clock, head, lease, request.id, effect, renewer,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn inspect_before_dispatch(
+    authority: &RecordAuthority,
+    scope: &RecordScope<'_>,
+    clock: &dyn Clock,
+    head: RecordHead,
+    lease: &AdmissionLease,
+    id: Digest,
+    effect: &impl ClaimedEffect,
+    renewer: &mut impl Renewer,
+) -> Result<Proceeded<Claimed>, ClaimError> {
+    lease.current(head.record(), clock)?;
+    let (inspected, head) = proceed!(renewer.kept(head, None, effect.inspect()).await?);
+    let head = proceed!(renewer.refresh(head).await?);
+    match inspected {
+        Inspection::Committed { receipt } => {
+            let head = proceed!(
+                record_once(
+                    authority,
+                    scope,
+                    &head,
+                    id,
+                    ClaimPhase::Committed,
+                    Some(receipt.clone()),
+                )
+                .await?
+            );
+            let observed = ClaimOutcome::Observed {
+                receipt: Some(receipt),
+            };
+            Ok(Proceeded::Ran(
+                Outcome::Ready(observed).claimed(authority, id, head),
+            ))
+        }
+        Inspection::NotSent {
+            barred:
+                barred @ ArrivalBarred::Unindexed {
+                    claimed_at_ms,
+                    bound_ms,
+                },
+            proof,
+        } if !barred.holds(None, clock.now_ms()) => Ok(Proceeded::Ran(
+            Outcome::Suspended(unindexed(&proof, claimed_at_ms, bound_ms))
+                .claimed(authority, id, head),
+        )),
+        Inspection::NotSent { .. } | Inspection::Unresolved { .. } => {
+            dispatch_once(authority, scope, clock, head, lease, id, effect, renewer).await
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -420,11 +486,10 @@ async fn recover_without_redispatch(
         } => (
             ClaimPhase::Unknown,
             None,
-            Some(Outcome::Suspended(format!(
-                "{proof}; the claim was taken at {}, and its absence settles it as not sent \
-                 from {}",
-                instant(claimed_at_ms),
-                instant(claimed_at_ms.saturating_add(bound_ms))
+            Some(Outcome::Suspended(unindexed(
+                &proof,
+                claimed_at_ms,
+                bound_ms,
             ))),
         ),
         Inspection::NotSent { barred, .. } => (
@@ -448,6 +513,14 @@ async fn recover_without_redispatch(
         None => dispatch_once(authority, scope, clock, head, lease, id, effect, renewer).await,
         Some(outcome) => Ok(Proceeded::Ran(outcome.claimed(authority, id, head))),
     }
+}
+
+fn unindexed(proof: &str, claimed_at_ms: u64, bound_ms: u64) -> String {
+    format!(
+        "{proof}; the claim was taken at {}, and its absence settles it as not sent from {}",
+        instant(claimed_at_ms),
+        instant(claimed_at_ms.saturating_add(bound_ms))
+    )
 }
 
 fn instant(at_ms: u64) -> String {

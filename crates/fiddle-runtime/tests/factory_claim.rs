@@ -1891,3 +1891,74 @@ fn an_unindexed_claim_settles_by_absence_only_once_its_bound_has_passed() {
         })
     );
 }
+
+#[test]
+fn a_new_claim_inspects_before_its_first_dispatch_and_sends_only_what_the_destination_lacks() {
+    let first = |now_ms: u64, held: bool| {
+        let world = World::new("jira:ISP-F");
+        let authority = world.authority("a");
+        let clock = TestClock::at(ACQUIRED_AT);
+        let admitted = admit(&authority, &clock, "worker");
+        let sink = Sink::start(Answer::Receipt, Some(world.probe()));
+        let effect = Unindexed {
+            inner: HttpEffect::new(sink.address, PAYLOAD),
+            claimed_at_ms: ACQUIRED_AT,
+        };
+        if held {
+            block(effect.inner.dispatch());
+        }
+        clock.set(now_ms);
+        let claimed = settle(block(run(
+            &authority,
+            &scope(&CancellationToken::new()),
+            &clock,
+            &admitted.head,
+            &admitted.lease,
+            &request(&world.work, "effect", PAYLOAD, None),
+            &effect,
+        )));
+        json!({
+            "claimed": claimed["outcome"],
+            "receipt": claimed["receipt"],
+            "detail": claimed["detail"],
+            "sink_dispatches": sink.dispatches(),
+            "sink_inspections": sink.inspections(),
+            "history": world.claim_history(),
+        })
+    };
+    assert_eq!(
+        json!({
+            "held_by_the_destination": first(ACQUIRED_AT, true),
+            "younger_than_its_bound": first(ACQUIRED_AT + UNINDEXED_BOUND - 1, false),
+            "at_its_bound_and_absent": first(ACQUIRED_AT + UNINDEXED_BOUND, false),
+        }),
+        json!({
+            "held_by_the_destination": {
+                "claimed": "observed",
+                "receipt": "receipt-1",
+                "detail": null,
+                "sink_dispatches": 1,
+                "sink_inspections": 1,
+                "history": [[], ["prepared"], ["committed"]],
+            },
+            "younger_than_its_bound": {
+                "claimed": "suspended",
+                "receipt": null,
+                "detail": "the sink holds no request for the payload; the claim was taken at \
+                           1970-01-01T00:00:01Z, and its absence settles it as not sent from \
+                           1970-01-01T00:00:06Z",
+                "sink_dispatches": 0,
+                "sink_inspections": 1,
+                "history": [[], ["prepared"]],
+            },
+            "at_its_bound_and_absent": {
+                "claimed": "dispatched",
+                "receipt": "receipt-1",
+                "detail": null,
+                "sink_dispatches": 1,
+                "sink_inspections": 1,
+                "history": [[], ["prepared"], ["applying"], ["committed"]],
+            },
+        })
+    );
+}
